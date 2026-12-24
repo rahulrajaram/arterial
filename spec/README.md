@@ -7,6 +7,13 @@ the code is wrong, unless an entry misstates the standard.
 | File | Contents | Checked by |
 | --- | --- | --- |
 | `symbols.tsv` | Every role of the 978 standard symbols, and arterial's status for it | `tests/symbols.sh` |
+| `characters.tsv` | Syntax type and constituent traits of 101 characters | `tests/grammar.sh` |
+| `macro-characters.tsv` | The standard macro characters and the characters after `#`, with examples | `tests/grammar.sh` |
+| `tokens.lisp` | What a token means: number, symbol, keyword or error | `tests/grammar.sh` |
+| `lambda-lists.lisp` | The ten kinds of lambda list; two are checked so far, DEFUN's and DEFMACRO's | `tests/grammar.sh` |
+
+Entries say how firm the standard is. `required`: it fixes the behaviour. `permitted`: it leaves a choice, and
+the entry records ours. `undefined`: it says nothing or calls it undefined, so any safe behaviour will do.
 
 ## symbols.tsv
 
@@ -26,3 +33,27 @@ To support something new, change its row in the same commit as the code.
 
 A program may not redefine any of these names as a function or macro, and may not bind the variables that
 arterial lacks. It may use other names, such as `LIST`, as lexical variables (CLHS 11.1.2.1.2).
+
+## macro-characters.tsv
+
+`level` is `defined`, `error` (reading it must signal an error) or `undefined`. In `example`, `\n` stands for a
+newline. `result` is what arterial prints, or `refused`.
+
+## Grammars
+
+`tokens.lisp` describes a sequence of characters, and `lambda-lists.lisp` a sequence of list elements. The same
+notation serves both, and `tests/grammar.lisp` uses it both to generate examples and to judge mutated ones.
+
+| Notation | Matches |
+| --- | --- |
+| `(seq X ...)` | each X in turn |
+| `(? X ...)`, `(* X ...)`, `(+ X ...)` | the sequence at most once, any number of times, at least once |
+| `(or X ...)` | any one X |
+| `(all X ...)` | the whole input, which every X must match |
+| `(list X ...)` | one element that is a list matching the sequence |
+| `(refused X)` | standard syntax that arterial refuses |
+| `(at-most-once K X)` | X, if K occurs at most once |
+| `dot` | the dot of a dotted list |
+| `"."` | that character, unescaped |
+| `&key` and similar | that lambda-list keyword |
+| any other name | its `define` or `chars` entry, or a terminal explained at the top of the file |
