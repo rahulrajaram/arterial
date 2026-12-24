@@ -1,0 +1,163 @@
+/// Text to Lisp data. Syntax arterial lacks is refused, never misread as a symbol.
+namespace arterial
+
+struct Reader { text: Vec<u8>, at: u64 = 0, quasi: bool = false }
+
+fn Reader.new(text: str) -> Reader { Reader { text: std.bytes.of_str(text) } }
+
+fn refuse_at(r: Reader, what: str) -> Refused {
+    let line: u64 = 1
+    for i in 0..std.num.min(r.at, r.text.len()) { if r.text[i] == 10 { line += 1 } }
+    Refused { what: "line $line: $what" }
+}
+
+fn skip_blank(mut r: Reader) {
+    while r.at < r.text.len() {
+        let c = r.text[r.at]
+        if c == 59 {
+            while r.at < r.text.len() && r.text[r.at] != 10 { r.at += 1 }
+        } else if c == 32 || (c >= 9 && c <= 13) {
+            r.at += 1
+        } else { return }
+    }
+}
+
+/// The next datum, or `.None` at the end of the text.
+fn read(mut rt: Rt, mut r: Reader) -> Option<u64> needs { std.Unsafe } fails { Refused } {
+    skip_blank(mut r)
+    if r.at >= r.text.len() { return .None }
+    .Some(read_datum(mut rt, mut r)?)
+}
+
+fn read_datum(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+    skip_blank(mut r)
+    if r.at >= r.text.len() { fail refuse_at(r, "end of file inside a form") }
+    let c = r.text[r.at]
+    if c == 40 { r.at += 1; return read_list(mut rt, mut r)? }
+    if c == 41 { fail refuse_at(r, "unmatched close parenthesis") }
+    if c == 39 {
+        r.at += 1
+        let x = read_datum(mut rt, mut r)?
+        return wrap(mut rt, "QUOTE", x)?
+    }
+    if c == 96 {
+        if r.quasi { fail refuse_at(r, "nested backquote is not supported") }
+        r.at += 1
+        r.quasi = true
+        let x = read_datum(mut rt, mut r)?
+        r.quasi = false
+        return expand_quasi(mut rt, x)?
+    }
+    if c == 44 {
+        if !r.quasi { fail refuse_at(r, "comma outside a backquote") }
+        r.at += 1
+        let splice = r.at < r.text.len() && r.text[r.at] == 64
+        if splice { r.at += 1 }
+        // The unquoted form is ordinary code, so a comma directly inside it is an error.
+        r.quasi = false
+        let x = read_datum(mut rt, mut r)?
+        r.quasi = true
+        return wrap(mut rt, if splice { "%splice" } else { "%unquote" }, x)?
+    }
+    read_atom(mut rt, mut r)?
+}
+
+fn wrap(mut rt: Rt, head: str, x: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let h = intern(mut rt, head)?
+    list_of(rt, [h, x])?
+}
+
+fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+    let items: Vec<u64> = []
+    let tail = rt.nil
+    while true {
+        skip_blank(mut r)
+        if r.at >= r.text.len() { fail refuse_at(r, "end of file inside a list") }
+        let c = r.text[r.at]
+        if c == 41 { r.at += 1; break }
+        let next = r.at + 1
+        if c == 46 && next < r.text.len() && is_delimiter(r.text[next]) {
+            if items.len() == 0 { fail refuse_at(r, "nothing before the dot") }
+            if r.quasi { fail refuse_at(r, "dotted backquote is not supported") }
+            r.at += 1
+            tail = read_datum(mut rt, mut r)?
+            skip_blank(mut r)
+            if r.at >= r.text.len() || r.text[r.at] != 41 { fail refuse_at(r, "expected one datum after the dot") }
+            r.at += 1
+            break
+        }
+        items.push(read_datum(mut rt, mut r)?)
+    }
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        tail = cons(rt, items[i], tail)?
+    }
+    tail
+}
+
+fn is_delimiter(c: u8) -> bool { c <= 32 || c == 40 || c == 41 || c == 39 || c == 34 || c == 59 || c == 96 || c == 44 }
+fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+    let from = r.at
+    let name = std.bytes.Bytes.new()
+    let digits: u64 = 0
+    let numeric = true
+    while r.at < r.text.len() && !is_delimiter(r.text[r.at]) {
+        let c = r.text[r.at]
+        if c == 35 || c == 124 || c == 92 || c == 58 || c > 126 {
+            fail refuse_at(r, "unsupported syntax: # | \\ : or a non-ASCII character")
+        }
+        if is_digit(c) { digits += 1 } else if !(r.at == from && (c == 43 || c == 45)) { numeric = false }
+        name.push_byte(if c >= 97 && c <= 122 { c - 32 } else { c })
+        r.at += 1
+    }
+    if r.at == from { fail refuse_at(r, "strings are not supported") }
+    if numeric && digits > 0 { return read_integer(r, from)? }
+    let first = r.text[from]
+    // Floats and ratios start like numbers; `1+` and `1-` are the only such symbols accepted.
+    let n = r.at - from
+    let starts = is_digit(first) || ((first == 43 || first == 45 || first == 46) && n > 1 && (is_digit(r.text[from + 1]) || r.text[from + 1] == 46)) 
+    let one_op = n == 2 && first == 49 && (r.text[from + 1] == 43 || r.text[from + 1] == 45)
+    if (starts && !one_op) || (first == 46 && n == 1) { fail refuse_at(r, "only integers are supported as numbers") }
+    let text = name.to_str() ?? fail refuse_at(r, "bad symbol")
+    intern(mut rt, text)?
+}
+
+/// Fixnums hold 63 bits, the same range as SBCL on x86-64.
+fn read_integer(r: Reader, from: u64) -> u64 fails { Refused } {
+    let negative = r.text[from] == 45
+    let limit: u64 = if negative { 4611686018427387904 } else { 4611686018427387903 }
+    let n: u64 = 0
+    for i in from..r.at {
+        let c = r.text[i]
+        if !is_digit(c) { continue }
+        let d = (c - 48).to_u64()
+        if n > (limit - d) / 10 { fail refuse_at(r, "integer needs a bignum, which is not supported") }
+        n = n * 10 + d
+    }
+    let v = if negative { 0i64 - n.to_i64() } else { n.to_i64() }
+    (v * 2).to_u64()
+}
+
+/// Rewrites a backquoted datum into calls to CONS and %APPEND2.
+fn expand_quasi(mut rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if !is_cons(x) {
+        if is_fixnum(x) || x == rt.nil || x == rt.t { return x }
+        return wrap(mut rt, "QUOTE", x)?
+    }
+    let unquote = intern(mut rt, "%unquote")?
+    let splice = intern(mut rt, "%splice")?
+    if car(x) == unquote { return car(cdr(x)) }
+    if car(x) == splice { fail Refused { what: "splice outside a list" } }
+    let head = car(x)
+    let rest = expand_quasi(mut rt, cdr(x))?
+    if is_cons(head) && car(head) == splice {
+        let f = intern(mut rt, "%APPEND2")?
+        return list_of(rt, [f, car(cdr(head)), rest])?
+    }
+    let f = intern(mut rt, "CONS")?
+    let h = expand_quasi(mut rt, head)?
+    list_of(rt, [f, h, rest])?
+}

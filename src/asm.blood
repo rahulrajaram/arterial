@@ -1,0 +1,85 @@
+/// The x86-64 instructions the compiler emits, plus labels.
+///
+/// Fixed registers: r12 allocation pointer, r13 context block, r14 NIL.
+/// Values are computed into rax; temporaries live on the Lisp stack.
+namespace arterial
+
+@derive(Copy) struct Fixup { at: u64, label: u64 }
+
+struct Asm { code: Vec<u8> = [], labels: Vec<u64> = [], fixups: Vec<Fixup> = [] }
+
+const UNBOUND: u64 = 0xffff_ffff_ffff_ffff
+
+// Condition codes; flipping the low bit negates one.
+const CC_O: u8 = 0
+const CC_B: u8 = 2
+const CC_E: u8 = 4
+const CC_NE: u8 = 5
+const CC_A: u8 = 7
+const CC_NS: u8 = 9
+const CC_L: u8 = 12
+const CC_GE: u8 = 13
+const CC_LE: u8 = 14
+const CC_G: u8 = 15
+
+fn emit(mut a: Asm, bytes: [u8]) { for b in bytes { a.code.push(b) } }
+
+fn emit32(mut a: Asm, v: i64) {
+    let u = v.to_u64()
+    for i in 0..4u64 { a.code.push(((u >> (i * 8)) & 255).to_u8()) }
+}
+
+fn emit_constant(mut a: Asm, v: u64) {
+    emit(mut a, [0x48u8, 0xb8])
+    for i in 0..8u64 { a.code.push(((v >> (i * 8)) & 255).to_u8()) }
+}
+
+fn new_label(mut a: Asm) -> u64 {
+    a.labels.push(UNBOUND)
+    a.labels.len() - 1
+}
+
+fn bind(mut a: Asm, label: u64) { a.labels[label] = a.code.len() }
+
+fn jump(mut a: Asm, label: u64) {
+    a.code.push(0xe9)
+    a.fixups.push(Fixup { at: a.code.len(), label: label })
+    emit32(mut a, 0)
+}
+
+fn jump_if(mut a: Asm, cc: u8, label: u64) {
+    emit(mut a, [0x0fu8, 0x80 + cc])
+    a.fixups.push(Fixup { at: a.code.len(), label: label })
+    emit32(mut a, 0)
+}
+
+/// Patches every jump. An unbound label is a compiler bug, so it traps.
+fn finish(move a: Asm) -> Vec<u8> {
+    let Asm { code, labels, fixups } = move a
+    for f in fixups {
+        assert labels[f.label] != UNBOUND
+        let d = (labels[f.label].to_i64() - f.at.to_i64() - 4).to_u64()
+        for i in 0..4u64 { code[f.at + i] = ((d >> (i * 8)) & 255).to_u8() }
+    }
+    code
+}
+
+/// The entry trampoline, the raise path and the undefined-function target.
+fn runtime_stubs() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    // Save r12's allocation pointer, return to the host stack, restore callee-saved registers.
+    let leave: Vec<u8> = [0x4d, 0x89, 0x65, CTX_ALLOC, 0x49, 0x8b, 0x65, CTX_RSP,
+        0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, 0xc3]
+    let enter = Asm {}
+    emit(mut enter, [0x55u8, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57])
+    emit(mut enter, [0x49u8, 0x89, 0xf5, 0x49, 0x89, 0x65, CTX_RSP, 0x49, 0x8b, 0x65, CTX_STACK_TOP])
+    emit(mut enter, [0x4du8, 0x8b, 0x65, CTX_ALLOC, 0x4d, 0x8b, 0x75, CTX_NIL, 0x31, 0xc9, 0xff, 0xd7])
+    emit(mut enter, leave)
+    let raise = Asm {}
+    emit(mut raise, [0x49u8, 0x89, 0x45, CTX_ERROR, 0x49, 0x89, 0x55, CTX_DATUM])
+    emit(mut raise, leave)
+    let undefined = Asm {}
+    emit(mut undefined, [0x48u8, 0x89, 0xc2, 0xb8])
+    emit32(mut undefined, ERR_UNDEFINED.to_i64())
+    emit(mut undefined, [0x41u8, 0xff, 0x65, CTX_RAISE])
+    (finish(move enter), finish(move raise), finish(move undefined))
+}

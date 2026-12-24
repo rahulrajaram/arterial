@@ -1,0 +1,46 @@
+# arterial
+
+A Common Lisp compiler written in [Blood](https://github.com/anomalyco/blood). The goals are a
+near-instant edit loop and answers that are never silently wrong.
+
+It is at an early stage: a reader, macros, and a one-pass native x86-64 compiler for a small
+subset of the language. Anything outside that subset is refused with a message.
+
+## Build and run
+
+You need Blood 0.0.22 on Linux x86-64.
+
+    blood build arterial.main -o arterial
+    ./arterial tests/programs/basics.lisp
+
+arterial evaluates each form in the file and prints its value or its error. It exits with status 2
+for bad usage or an unreadable file, and 3 if the program needs something it does not support.
+
+## What works
+
+- Fixnums (63-bit), symbols, conses, lists, and backquote.
+- `if`, `cond`, `and`, `or`, `when`, `unless`, `let`, `let*`, `setq` on lexical variables, `progn`,
+  `block`, `return-from`, `tagbody`, `go`, `dotimes`, `dolist`.
+- `defun` and `defmacro` with required and `&rest` parameters, and live redefinition.
+- Type, arity, undefined-name and division errors, plus heap and stack exhaustion.
+
+Not yet: garbage collection, bignums, floats, strings, characters, packages, closures, `funcall`,
+special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
+
+## Test
+
+    blood test src
+    tests/compare.sh          # needs SBCL; set SBCL=/path/to/sbcl if it is not on PATH
+
+`compare.sh` runs `tests/programs` and freshly generated random programs through both arterial and
+SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 300 forms.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `src/reader.blood` | Text to Lisp data |
+| `src/compile.blood` | Lisp data to machine code |
+| `src/asm.blood` | Instruction bytes, labels and the runtime entry stubs |
+| `src/heap.blood` | Tagged values, symbols, heap and executable memory |
+| `src/prelude.blood` | Standard functions and macros written in Lisp |

@@ -1,0 +1,649 @@
+/// One pass from Lisp data to x86-64.
+///
+/// A function's frame holds its variables and temporaries at depths known while
+/// compiling, so non-local jumps only reset rsp. Arguments are pushed left to
+/// right, ecx holds their count, and the caller pops them.
+namespace arterial
+
+const ERR_TYPE: u64 = 1
+const ERR_BIGNUM: u64 = 2
+const ERR_DIVISION: u64 = 3
+const ERR_ARGUMENTS: u64 = 4
+const ERR_UNDEFINED: u64 = 5
+const ERR_UNBOUND: u64 = 6
+const ERR_HEAP: u64 = 7
+const ERR_STACK: u64 = 8
+
+/// Keeps every frame inside STACK_MARGIN.
+const MAX_DEPTH: u64 = 4000
+
+@derive(Copy) struct Variable { symbol: u64, disp: i64 }
+@derive(Copy) struct Target { name: u64, label: u64, depth: u64 }
+@derive(Copy) struct Stub { error: u64, label: u64 }
+
+struct Fn {
+    a: Asm = Asm {}
+    depth: u64 = 0
+    vars: Vec<Variable> = []
+    blocks: Vec<Target> = []
+    tags: Vec<Target> = []
+    stubs: Vec<Stub> = []
+}
+
+pub enum Outcome { Value(u64), Error { code: u64, datum: u64 } }
+
+fn refuse(move what: str) -> Refused { Refused { what: what } }
+
+/// The out-of-line raise for `error`, shared within a function. rax carries the datum.
+fn stub(mut f: Fn, error: u64) -> u64 {
+    for s in f.stubs { if s.error == error { return s.label } }
+    let label = new_label(mut f.a)
+    f.stubs.push(Stub { error: error, label: label })
+    label
+}
+
+fn trap_if(mut f: Fn, cc: u8, error: u64) {
+    let l = stub(mut f, error)
+    jump_if(mut f.a, cc, l)
+}
+
+fn push_value(mut f: Fn) fails { Refused } {
+    if f.depth >= MAX_DEPTH { fail refuse("a function needs too large a frame") }
+    f.a.code.push(0x50)
+    f.depth += 1
+}
+
+fn pop_left(mut f: Fn) {
+    f.a.code.push(0x5a)
+    f.depth -= 1
+}
+
+/// Drops everything above `depth`, wherever control came from.
+fn reset_depth(mut f: Fn, depth: u64) {
+    emit(mut f.a, [0x48u8, 0x8d, 0xa5])
+    emit32(mut f.a, 0 - depth.to_i64() * 8)
+    f.depth = depth
+}
+
+fn emit_nil(mut f: Fn) { emit(mut f.a, [0x4cu8, 0x89, 0xf0]) }
+fn compare_nil(mut f: Fn) { emit(mut f.a, [0x4cu8, 0x39, 0xf0]) }
+
+/// Conses rdx (car) and rax (cdr) into rax, clobbering rcx.
+fn emit_cons(mut f: Fn) {
+    emit(mut f.a, [0x49u8, 0x8d, 0x4c, 0x24, 0x10, 0x49, 0x3b, 0x4d, CTX_HEAP_LIMIT])
+    trap_if(mut f, CC_A, ERR_HEAP)
+    emit(mut f.a, [0x49u8, 0x89, 0x14, 0x24, 0x49, 0x89, 0x44, 0x24, 0x08])
+    emit(mut f.a, [0x49u8, 0x8d, 0x44, 0x24, 0x01, 0x49, 0x89, 0xcc])
+}
+
+fn check_fixnum(mut f: Fn) {
+    emit(mut f.a, [0xa8u8, 0x01])
+    trap_if(mut f, CC_NE, ERR_TYPE)
+}
+
+/// Pops the left operand into rdx and requires fixnums in rdx and rax.
+fn fixnum_pair(mut f: Fn) {
+    pop_left(mut f)
+    check_fixnum(mut f)
+    emit(mut f.a, [0xf6u8, 0xc2, 0x01])
+    trap_if(mut f, CC_NE, ERR_TYPE)
+}
+
+/// Sets the flags so that E means rax is a cons.
+fn compare_cons(mut f: Fn) { emit(mut f.a, [0x89u8, 0xc1, 0x83, 0xe1, 0x07, 0x83, 0xf9, 0x01]) }
+
+fn arity(name: str, args: Vec<u64>, n: u64) fails { Refused } {
+    if args.len() != n { fail refuse("$name needs $n argument(s), got ${args.len()}") }
+}
+
+fn gen_body(mut rt: Rt, mut f: Fn, forms: [u64]) needs { Sys, std.Unsafe } fails { Refused } {
+    if forms.len() == 0 { emit_nil(mut f) }
+    for x in forms { gen(mut rt, mut f, x)? }
+}
+
+fn check_binding_name(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
+    if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("cannot bind this as a variable") }
+    if symbol_name(rt, s).starts_with("&") { fail refuse("unsupported lambda-list keyword") }
+}
+
+fn gen_variable(mut rt: Rt, mut f: Fn, s: u64) needs { std.Unsafe } {
+    if s == rt.nil { emit_nil(mut f); return }
+    if s == rt.t { emit_constant(mut f.a, s); return }
+    if find_variable(f, s) is .Some(disp) {
+        emit(mut f.a, [0x48u8, 0x8b, 0x85])
+        emit32(mut f.a, disp)
+        return
+    }
+    emit_constant(mut f.a, s)
+    let l = stub(mut f, ERR_UNBOUND)
+    jump(mut f.a, l)
+}
+
+fn find_variable(f: Fn, s: u64) -> Option<i64> {
+    let i = f.vars.len()
+    while i > 0 {
+        i -= 1
+        if f.vars[i].symbol == s { return .Some(f.vars[i].disp) }
+    }
+    .None
+}
+
+fn find_target(ts: Vec<Target>, name: u64) -> Option<Target> {
+    let i = ts.len()
+    while i > 0 {
+        i -= 1
+        if ts[i].name == name { return .Some(ts[i]) }
+    }
+    .None
+}
+
+/// Compiles `x` so that its value ends in rax.
+fn gen(mut rt: Rt, mut f: Fn, x: u64) needs { Sys, std.Unsafe } fails { Refused } {
+    if is_symbol(x) { gen_variable(mut rt, mut f, x); return }
+    if !is_cons(x) { emit_constant(mut f.a, x); return }
+    let head = car(x)
+    if !is_symbol(head) { fail refuse("the head of a call must be a symbol") }
+    let name = symbol_name(rt, head)
+    let args = elements(rt, cdr(x))?
+    if gen_flags(mut rt, mut f, name, args)? is .Some(cc) {
+        emit_nil(mut f)
+        emit(mut f.a, [0x49u8, 0x0f, 0x40 + cc, 0x45, CTX_T])
+        return
+    }
+    if gen_special(mut rt, mut f, name, args)? { return }
+    if gen_builtin(mut rt, mut f, name, args)? { return }
+    if macro_entry(head) != 0 {
+        let expansion = expand(mut rt, head, args)?
+        gen(mut rt, mut f, expansion)?
+        return
+    }
+    let depth = f.depth
+    for arg in args {
+        gen(mut rt, mut f, arg)?
+        push_value(mut f)?
+    }
+    f.a.code.push(0xb9)
+    emit32(mut f.a, args.len().to_i64())
+    emit_constant(mut f.a, head)
+    emit(mut f.a, [0xffu8, 0x50, 0x05])
+    if args.len() > 0 {
+        emit(mut f.a, [0x48u8, 0x81, 0xc4])
+        emit32(mut f.a, args.len().to_i64() * 8)
+    }
+    f.depth = depth
+}
+
+/// Jumps to `otherwise` when `x` is NIL, without materialising a boolean.
+fn gen_test(mut rt: Rt, mut f: Fn, x: u64, otherwise: u64) needs { Sys, std.Unsafe } fails { Refused } {
+    if is_cons(x) && is_symbol(car(x)) {
+        let name = symbol_name(rt, car(x))
+        let args = elements(rt, cdr(x))?
+        if gen_flags(mut rt, mut f, name, args)? is .Some(cc) {
+            jump_if(mut f.a, cc ^ 1, otherwise)
+            return
+        }
+    }
+    gen(mut rt, mut f, x)?
+    compare_nil(mut f)
+    jump_if(mut f.a, CC_E, otherwise)
+}
+
+fn comparison(name: str) -> Option<u8> {
+    if name == "=" { return .Some(CC_E) }
+    if name == "<" { return .Some(CC_L) }
+    if name == ">" { return .Some(CC_G) }
+    if name == "<=" { return .Some(CC_LE) }
+    if name == ">=" { return .Some(CC_GE) }
+    .None
+}
+
+/// Predicates: leaves the answer in the flags and returns the condition for true.
+fn gen_flags(mut rt: Rt, mut f: Fn, name: str, args: Vec<u64>) -> Option<u8> needs { Sys, std.Unsafe } fails { Refused } {
+    if comparison(name) is .Some(cc) {
+        if args.len() != 2 { return .None }
+        gen(mut rt, mut f, args[0])?
+        push_value(mut f)?
+        gen(mut rt, mut f, args[1])?
+        fixnum_pair(mut f)
+        emit(mut f.a, [0x48u8, 0x39, 0xc2])
+        return .Some(cc)
+    }
+    if name == "EQ" {
+        arity(name, args, 2)?
+        gen(mut rt, mut f, args[0])?
+        push_value(mut f)?
+        gen(mut rt, mut f, args[1])?
+        pop_left(mut f)
+        emit(mut f.a, [0x48u8, 0x39, 0xc2])
+        return .Some(CC_E)
+    }
+    let not = name == "NOT" || name == "NULL"
+    if !not && name != "CONSP" && name != "ATOM" && name != "INTEGERP" && name != "SYMBOLP" { return .None }
+    arity(name, args, 1)?
+    gen(mut rt, mut f, args[0])?
+    if not { compare_nil(mut f); return .Some(CC_E) }
+    if name == "INTEGERP" { emit(mut f.a, [0xa8u8, 0x01]); return .Some(CC_E) }
+    if name == "SYMBOLP" {
+        emit(mut f.a, [0x89u8, 0xc1, 0x83, 0xe1, 0x07, 0x83, 0xf9, 0x03])
+        return .Some(CC_E)
+    }
+    compare_cons(mut f)
+    .Some(if name == "CONSP" { CC_E } else { CC_NE })
+}
+
+fn gen_special(mut rt: Rt, mut f: Fn, name: str, args: Vec<u64>) -> bool needs { Sys, std.Unsafe } fails { Refused } {
+    let n = args.len()
+    if name == "QUOTE" {
+        arity(name, args, 1)?
+        emit_constant(mut f.a, args[0])
+    } else if name == "PROGN" {
+        gen_body(mut rt, mut f, args)?
+    } else if name == "IF" {
+        if n != 2 && n != 3 { fail refuse("IF needs 2 or 3 arguments") }
+        let otherwise = new_label(mut f.a)
+        let end = new_label(mut f.a)
+        gen_test(mut rt, mut f, args[0], otherwise)?
+        gen(mut rt, mut f, args[1])?
+        jump(mut f.a, end)
+        bind(mut f.a, otherwise)
+        if n == 3 { gen(mut rt, mut f, args[2])? } else { emit_nil(mut f) }
+        bind(mut f.a, end)
+    } else if name == "WHEN" || name == "UNLESS" {
+        if n == 0 { fail refuse("$name needs a test") }
+        let otherwise = new_label(mut f.a)
+        let end = new_label(mut f.a)
+        gen_test(mut rt, mut f, args[0], otherwise)?
+        if name == "WHEN" { gen_body(mut rt, mut f, args[1..n])? } else { emit_nil(mut f) }
+        jump(mut f.a, end)
+        bind(mut f.a, otherwise)
+        if name == "WHEN" { emit_nil(mut f) } else { gen_body(mut rt, mut f, args[1..n])? }
+        bind(mut f.a, end)
+    } else if name == "COND" {
+        let end = new_label(mut f.a)
+        for clause in args {
+            let parts = elements(rt, clause)?
+            if parts.len() == 0 { fail refuse("empty COND clause") }
+            let next = new_label(mut f.a)
+            if parts.len() == 1 {
+                gen(mut rt, mut f, parts[0])?
+                compare_nil(mut f)
+                jump_if(mut f.a, CC_NE, end)
+            } else {
+                gen_test(mut rt, mut f, parts[0], next)?
+                gen_body(mut rt, mut f, parts[1..parts.len()])?
+                jump(mut f.a, end)
+            }
+            bind(mut f.a, next)
+        }
+        emit_nil(mut f)
+        bind(mut f.a, end)
+    } else if name == "AND" || name == "OR" {
+        let is_and = name == "AND"
+        if n == 0 { gen_variable(mut rt, mut f, if is_and { rt.t } else { rt.nil }) }
+        let end = new_label(mut f.a)
+        for i in 0..n {
+            gen(mut rt, mut f, args[i])?
+            if i + 1 < n {
+                compare_nil(mut f)
+                jump_if(mut f.a, if is_and { CC_E } else { CC_NE }, end)
+            }
+        }
+        bind(mut f.a, end)
+    } else if name == "LET" || name == "LET*" {
+        if n == 0 { fail refuse("$name needs bindings") }
+        gen_let(mut rt, mut f, args, name == "LET*")?
+    } else if name == "SETQ" {
+        if n % 2 != 0 { fail refuse("odd number of arguments to SETQ") }
+        if n == 0 { emit_nil(mut f) }
+        for i in 0..n / 2 {
+            let s = args[i * 2]
+            check_binding_name(rt, s)?
+            let .Some(disp) = find_variable(f, s) else { fail refuse("SETQ of ${symbol_name(rt, s)}: only lexical variables are supported") }
+            gen(mut rt, mut f, args[i * 2 + 1])?
+            emit(mut f.a, [0x48u8, 0x89, 0x85])
+            emit32(mut f.a, disp)
+        }
+    } else if name == "BLOCK" {
+        if n == 0 || !is_symbol(args[0]) { fail refuse("BLOCK needs a name") }
+        let end = new_label(mut f.a)
+        let depth = f.depth
+        f.blocks.push(Target { name: args[0], label: end, depth: depth })
+        gen_body(mut rt, mut f, args[1..n])?
+        let _ = f.blocks.pop() ?? fail refuse("block stack")
+        bind(mut f.a, end)
+        reset_depth(mut f, depth)
+    } else if name == "RETURN-FROM" || name == "RETURN" {
+        let from = name == "RETURN-FROM"
+        let at: u64 = if from { 1 } else { 0 }
+        if n < at || n > at + 1 { fail refuse("wrong number of arguments to $name") }
+        let target = if from { args[0] } else { rt.nil }
+        let .Some(b) = find_target(f.blocks, target) else { fail refuse("$name: no such block") }
+        if n > at { gen(mut rt, mut f, args[at])? } else { emit_nil(mut f) }
+        jump(mut f.a, b.label)
+    } else if name == "TAGBODY" {
+        gen_tagbody(mut rt, mut f, args)?
+    } else if name == "GO" {
+        arity(name, args, 1)?
+        let .Some(t) = find_target(f.tags, args[0]) else { fail refuse("GO: no such tag") }
+        jump(mut f.a, t.label)
+    } else if is_unsupported(name) {
+        fail refuse("$name is not supported here")
+    } else { return false }
+    true
+}
+
+/// Standard operators that would misbehave if treated as undefined functions.
+fn is_unsupported(name: str) -> bool {
+    let names: Vec<str> = ["DEFUN", "DEFMACRO", "DECLARE", "FUNCTION", "LAMBDA", "FLET", "LABELS", "MACROLET",
+        "SYMBOL-MACROLET", "SETF", "INCF", "DECF", "PUSH", "POP", "LOOP", "DO", "DO*", "PROG", "PROG*", "PROG1", "PROG2",
+        "CASE", "ECASE", "CCASE", "TYPECASE", "ETYPECASE", "CTYPECASE", "DEFVAR", "DEFPARAMETER", "DEFCONSTANT",
+        "DEFSTRUCT", "DEFCLASS", "DEFGENERIC", "DEFMETHOD", "DEFINE-CONDITION", "DEFPACKAGE", "IN-PACKAGE",
+        "EVAL-WHEN", "THE", "LOCALLY", "LOAD-TIME-VALUE", "CATCH", "THROW", "UNWIND-PROTECT", "PROGV",
+        "MULTIPLE-VALUE-CALL", "MULTIPLE-VALUE-PROG1", "MULTIPLE-VALUE-BIND", "MULTIPLE-VALUE-LIST",
+        "MULTIPLE-VALUE-SETQ", "DESTRUCTURING-BIND", "HANDLER-CASE", "HANDLER-BIND", "IGNORE-ERRORS", "RESTART-CASE",
+        "PSETQ", "PSETF", "ASSERT", "CHECK-TYPE", "DECLAIM", "TIME", "TRACE", "WITH-OPEN-FILE", "DO-SYMBOLS"]
+    names.contains(name)
+}
+
+fn gen_let(mut rt: Rt, mut f: Fn, args: Vec<u64>, sequential: bool) needs { Sys, std.Unsafe } fails { Refused } {
+    let depth = f.depth
+    let scope = f.vars.len()
+    let fresh: Vec<Variable> = []
+    for binding in elements(rt, args[0])? {
+        let symbol = if is_cons(binding) { car(binding) } else { binding }
+        check_binding_name(rt, symbol)?
+        if is_cons(binding) {
+            let parts = elements(rt, binding)?
+            if parts.len() > 2 { fail refuse("malformed LET binding") }
+            if parts.len() == 2 { gen(mut rt, mut f, parts[1])? } else { emit_nil(mut f) }
+        } else { emit_nil(mut f) }
+        push_value(mut f)?
+        let v = Variable { symbol: symbol, disp: 0 - f.depth.to_i64() * 8 }
+        if sequential { f.vars.push(v) } else {
+            for o in fresh { if o.symbol == symbol { fail refuse("variable bound twice in one LET") } }
+            fresh.push(v)
+        }
+    }
+    for v in fresh { f.vars.push(v) }
+    gen_body(mut rt, mut f, args[1..args.len()])?
+    f.vars.truncate(scope)
+    reset_depth(mut f, depth)
+}
+
+fn gen_tagbody(mut rt: Rt, mut f: Fn, args: Vec<u64>) needs { Sys, std.Unsafe } fails { Refused } {
+    let scope = f.tags.len()
+    let depth = f.depth
+    for x in args {
+        if is_cons(x) { continue }
+        for i in scope..f.tags.len() { if f.tags[i].name == x { fail refuse("duplicate TAGBODY tag") } }
+        let label = new_label(mut f.a)
+        f.tags.push(Target { name: x, label: label, depth: depth })
+    }
+    let next = scope
+    for x in args {
+        if is_cons(x) { gen(mut rt, mut f, x)?; continue }
+        let label = f.tags[next].label
+        next += 1
+        bind(mut f.a, label)
+        reset_depth(mut f, depth)
+    }
+    f.tags.truncate(scope)
+    emit_nil(mut f)
+}
+
+fn gen_builtin(mut rt: Rt, mut f: Fn, name: str, args: Vec<u64>) -> bool needs { Sys, std.Unsafe } fails { Refused } {
+    let n = args.len()
+    if name == "+" || name == "-" || name == "*" {
+        if n == 0 {
+            if name == "-" { fail refuse("- needs an argument") }
+            emit_constant(mut f.a, if name == "+" { 0 } else { 2 })
+            return true
+        }
+        gen(mut rt, mut f, args[0])?
+        if n == 1 {
+            check_fixnum(mut f)
+            if name == "-" {
+                emit(mut f.a, [0x48u8, 0xf7, 0xd8])
+                trap_if(mut f, CC_O, ERR_BIGNUM)
+            }
+        }
+        for i in 1..n {
+            push_value(mut f)?
+            gen(mut rt, mut f, args[i])?
+            fixnum_pair(mut f)
+            if name == "+" { emit(mut f.a, [0x48u8, 0x01, 0xd0]) }
+            if name == "*" { emit(mut f.a, [0x48u8, 0xd1, 0xfa, 0x48, 0x0f, 0xaf, 0xc2]) }
+            if name == "-" { emit(mut f.a, [0x48u8, 0x29, 0xc2]) }
+            trap_if(mut f, CC_O, ERR_BIGNUM)
+            if name == "-" { emit(mut f.a, [0x48u8, 0x89, 0xd0]) }
+        }
+    } else if comparison(name) is .Some(cc) {
+        gen_chain(mut rt, mut f, name, args, cc)?
+    } else if name == "1+" || name == "1-" {
+        arity(name, args, 1)?
+        gen(mut rt, mut f, args[0])?
+        check_fixnum(mut f)
+        emit(mut f.a, [0x48u8, 0x83, if name == "1+" { 0xc0u8 } else { 0xe8u8 }, 0x02])
+        trap_if(mut f, CC_O, ERR_BIGNUM)
+    } else if name == "REM" || name == "MOD" {
+        arity(name, args, 2)?
+        gen(mut rt, mut f, args[0])?
+        push_value(mut f)?
+        gen(mut rt, mut f, args[1])?
+        fixnum_pair(mut f)
+        emit(mut f.a, [0x48u8, 0x85, 0xc0])
+        trap_if(mut f, CC_E, ERR_DIVISION)
+        // Untagged operands fit in 63 bits, so idiv cannot overflow.
+        emit(mut f.a, [0x48u8, 0x89, 0xc1, 0x48, 0xd1, 0xf9, 0x48, 0x89, 0xd0, 0x48, 0xd1, 0xf8, 0x48, 0x99, 0x48, 0xf7, 0xf9])
+        if name == "MOD" {
+            let done = new_label(mut f.a)
+            emit(mut f.a, [0x48u8, 0x85, 0xd2])
+            jump_if(mut f.a, CC_E, done)
+            emit(mut f.a, [0x48u8, 0x89, 0xd0, 0x48, 0x31, 0xc8])
+            jump_if(mut f.a, CC_NS, done)
+            emit(mut f.a, [0x48u8, 0x01, 0xca])
+            bind(mut f.a, done)
+        }
+        emit(mut f.a, [0x48u8, 0x8d, 0x04, 0x12])
+    } else if name == "CONS" {
+        arity(name, args, 2)?
+        gen(mut rt, mut f, args[0])?
+        push_value(mut f)?
+        gen(mut rt, mut f, args[1])?
+        pop_left(mut f)
+        emit_cons(mut f)
+    } else if name == "LIST" {
+        for x in args {
+            gen(mut rt, mut f, x)?
+            push_value(mut f)?
+        }
+        emit_nil(mut f)
+        for _ in 0..n {
+            pop_left(mut f)
+            emit_cons(mut f)
+        }
+    } else if name == "CAR" || name == "CDR" {
+        arity(name, args, 1)?
+        gen(mut rt, mut f, args[0])?
+        let done = new_label(mut f.a)
+        compare_nil(mut f)
+        jump_if(mut f.a, CC_E, done)
+        compare_cons(mut f)
+        trap_if(mut f, CC_NE, ERR_TYPE)
+        emit(mut f.a, [0x48u8, 0x8b, 0x40, if name == "CAR" { 0xffu8 } else { 0x07u8 }])
+        bind(mut f.a, done)
+    } else { return false }
+    true
+}
+
+/// Comparisons with other than two arguments: all are evaluated and checked first.
+fn gen_chain(mut rt: Rt, mut f: Fn, name: str, args: Vec<u64>, cc: u8) needs { Sys, std.Unsafe } fails { Refused } {
+    let n = args.len()
+    if n == 0 { fail refuse("$name needs an argument") }
+    let depth = f.depth
+    for x in args {
+        gen(mut rt, mut f, x)?
+        check_fixnum(mut f)
+        push_value(mut f)?
+    }
+    let no = new_label(mut f.a)
+    let end = new_label(mut f.a)
+    for i in 1..n {
+        emit(mut f.a, [0x48u8, 0x8b, 0x95])
+        emit32(mut f.a, 0 - (depth + i).to_i64() * 8)
+        emit(mut f.a, [0x48u8, 0x8b, 0x85])
+        emit32(mut f.a, 0 - (depth + i + 1).to_i64() * 8)
+        emit(mut f.a, [0x48u8, 0x39, 0xc2])
+        jump_if(mut f.a, cc ^ 1, no)
+    }
+    gen_variable(mut rt, mut f, rt.t)
+    jump(mut f.a, end)
+    bind(mut f.a, no)
+    emit_nil(mut f)
+    bind(mut f.a, end)
+    reset_depth(mut f, depth)
+}
+
+/// Compiles and installs a function. `block` names its implicit block, if any.
+fn compile_function(mut rt: Rt, params: u64, body: [u64], block: Option<u64>) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    let f = Fn {}
+    let required: Vec<u64> = []
+    let rest: Option<u64> = .None
+    let items = elements(rt, params)?
+    let i: u64 = 0
+    while i < items.len() {
+        let is_rest = is_symbol(items[i]) && (symbol_name(rt, items[i]) == "&REST" || symbol_name(rt, items[i]) == "&BODY")
+        if is_rest {
+            if i + 2 != items.len() { fail refuse("only one variable may follow &REST") }
+            i += 1
+        }
+        let s = items[i]
+        check_binding_name(rt, s)?
+        if required.contains(s) { fail refuse("duplicate parameter") }
+        if is_rest { rest = .Some(s) } else { required.push(s) }
+        i += 1
+    }
+    let k = required.len()
+    emit(mut f.a, [0x55u8, 0x48, 0x89, 0xe5, 0x49, 0x3b, 0x65, CTX_STACK_LIMIT])
+    trap_if(mut f, CC_B, ERR_STACK)
+    emit(mut f.a, [0x81u8, 0xf9])
+    emit32(mut f.a, k.to_i64())
+    trap_if(mut f, if rest.is_some() { CC_B } else { CC_NE }, ERR_ARGUMENTS)
+    for j in 0..k {
+        if rest.is_some() {
+            // Offsets depend on the actual count, so copy the required arguments down.
+            emit(mut f.a, [0x48u8, 0x8b, 0x84, 0xcd])
+            emit32(mut f.a, 8 - j.to_i64() * 8)
+            push_value(mut f)?
+            f.vars.push(Variable { symbol: required[j], disp: 0 - f.depth.to_i64() * 8 })
+        } else {
+            f.vars.push(Variable { symbol: required[j], disp: 8 + (k - j).to_i64() * 8 })
+        }
+    }
+    if rest is .Some(s) {
+        emit(mut f.a, [0x48u8, 0x8d, 0x75, 0x10, 0x89, 0xcf, 0x81, 0xef])
+        emit32(mut f.a, k.to_i64())
+        emit_nil(mut f)
+        let again = new_label(mut f.a)
+        let done = new_label(mut f.a)
+        bind(mut f.a, again)
+        emit(mut f.a, [0x85u8, 0xff])
+        jump_if(mut f.a, CC_E, done)
+        emit(mut f.a, [0x48u8, 0x8b, 0x16])
+        emit_cons(mut f)
+        emit(mut f.a, [0x48u8, 0x83, 0xc6, 0x08, 0xff, 0xcf])
+        jump(mut f.a, again)
+        bind(mut f.a, done)
+        push_value(mut f)?
+        f.vars.push(Variable { symbol: s, disp: 0 - f.depth.to_i64() * 8 })
+    }
+    let end = new_label(mut f.a)
+    if block is .Some(b) { f.blocks.push(Target { name: b, label: end, depth: f.depth }) }
+    gen_body(mut rt, mut f, body)?
+    bind(mut f.a, end)
+    emit(mut f.a, [0xc9u8, 0xc3])
+    for i in 0..f.stubs.len() {
+        let s = f.stubs[i]
+        bind(mut f.a, s.label)
+        emit(mut f.a, [0x48u8, 0x89, 0xc2, 0xb8])
+        emit32(mut f.a, s.error.to_i64())
+        emit(mut f.a, [0x41u8, 0xff, 0x65, CTX_RAISE])
+    }
+    let Fn { a, .. } = move f
+    install(mut rt, finish(move a))?
+}
+
+fn call(rt: Rt, entry: u64) -> Outcome needs { Sys, std.Unsafe } {
+    ctx_set(rt, CTX_ERROR, 0)
+    let v = Sys.enter(rt.enter_at, entry, rt.ctx)
+    let code = ctx_get(rt, CTX_ERROR)
+    if code != 0 { return Outcome.Error { code: code, datum: ctx_get(rt, CTX_DATUM) } }
+    Outcome.Value(v)
+}
+
+/// Compiles `x` as a throwaway function, runs it, and reclaims its code.
+fn run_form(mut rt: Rt, x: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let mark = rt.code_used
+    let entry = compile_function(mut rt, rt.nil, [x], .None)?
+    let out = call(rt, entry)
+    rt.code_used = mark
+    out
+}
+
+fn expand(mut rt: Rt, head: u64, args: Vec<u64>) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    // Call the expander through a private symbol, with each argument quoted.
+    let name = symbol_name(rt, head)
+    let expander = intern(mut rt, "%expander")?
+    set_function(expander, macro_entry(head))
+    let quote = intern(mut rt, "QUOTE")?
+    let form: Vec<u64> = [expander]
+    for x in args { form.push(list_of(rt, [quote, x])?) }
+    let call_form = list_of(rt, form)?
+    match run_form(mut rt, call_form)? {
+        .Value(v) => v
+        .Error { code, .. } => fail refuse("expanding $name signalled ${error_name(code)}")
+    }
+}
+
+/// Evaluates one top-level form.
+pub fn eval(mut rt: Rt, x: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    if !is_cons(x) || !is_symbol(car(x)) { return run_form(mut rt, x)? }
+    let head = symbol_name(rt, car(x))
+    if head == "PROGN" {
+        let last = Outcome.Value(rt.nil)
+        for y in elements(rt, cdr(x))? {
+            last = eval(mut rt, y)?
+            if last is .Error { .. } { return last }
+        }
+        return last
+    }
+    if head != "DEFUN" && head != "DEFMACRO" { return run_form(mut rt, x)? }
+    let parts = elements(rt, cdr(x))?
+    if parts.len() < 2 { fail refuse("$head needs a name and a lambda list") }
+    let s = parts[0]
+    check_binding_name(rt, s)?
+    let name = symbol_name(rt, s)
+    if is_reserved(name) { fail refuse("$name is built in and cannot be redefined") }
+    let entry = compile_function(mut rt, parts[1], parts[2..parts.len()], .Some(s))?
+    if head == "DEFUN" {
+        set_function(s, entry)
+        set_macro(s, 0)
+    } else {
+        set_macro(s, entry)
+        set_function(s, rt.undefined_at)
+    }
+    Outcome.Value(s)
+}
+
+fn is_reserved(name: str) -> bool {
+    let names: Vec<str> = ["QUOTE", "PROGN", "IF", "WHEN", "UNLESS", "COND", "AND", "OR", "LET", "LET*", "SETQ", "BLOCK",
+        "RETURN-FROM", "RETURN", "TAGBODY", "GO", "+", "-", "*", "1+", "1-", "REM", "MOD", "CONS", "LIST", "CAR", "CDR",
+        "=", "<", ">", "<=", ">=", "EQ", "NOT", "NULL", "CONSP", "ATOM", "INTEGERP", "SYMBOLP"]
+    names.contains(name) || is_unsupported(name)
+}
+
+pub fn error_name(code: u64) -> str {
+    let names: Vec<str> = ["", "TYPE-ERROR", "NEEDS-BIGNUM", "DIVISION-BY-ZERO", "PROGRAM-ERROR", "UNDEFINED-FUNCTION",
+        "UNBOUND-VARIABLE", "HEAP-EXHAUSTED", "STACK-EXHAUSTED"]
+    names[code].clone()
+}

@@ -1,0 +1,175 @@
+/// Tagged words, the Lisp heap, symbols and the executable code region.
+///
+/// Tags (low three bits): `xx0` fixnum (63-bit signed), `001` cons, `011` symbol.
+/// There is no collector yet: running out of heap is reported as HEAP-EXHAUSTED.
+namespace arterial
+
+extern service Sys {
+    fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn memfd(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
+    fn truncate(fd: i32, len: i64) -> i32 = "ftruncate";
+    fn install(dst: u64, bytes: [u8]) -> u64 = "memcpy";
+    @indirect fn enter(fp: u64, code: u64, ctx: u64) -> u64;
+}
+
+/// Something arterial does not implement, or a malformed program. Never a wrong answer.
+@derive(Show) pub struct Refused { pub what: str }
+
+const HEAP_BYTES: u64 = 1073741824
+const CODE_BYTES: u64 = 268435456
+const STACK_BYTES: u64 = 67108864
+/// Room below the checked stack limit for one frame's pushes.
+const STACK_MARGIN: u64 = 65536
+
+// Context block offsets; generated code reaches them through r13.
+const CTX_RSP: u8 = 0
+const CTX_ERROR: u8 = 8
+const CTX_DATUM: u8 = 16
+const CTX_STACK_LIMIT: u8 = 24
+const CTX_HEAP_LIMIT: u8 = 32
+const CTX_ALLOC: u8 = 40
+const CTX_NIL: u8 = 48
+const CTX_T: u8 = 56
+const CTX_RAISE: u8 = 64
+const CTX_STACK_TOP: u8 = 72
+
+const TAG_CONS: u64 = 1
+const TAG_SYMBOL: u64 = 3
+
+struct Rt {
+    ctx: u64
+    code_rw: u64
+    code_rx: u64
+    code_used: u64 = 0
+    enter_at: u64 = 0
+    undefined_at: u64 = 0
+    symbols: Map<str, u64> = Map.new()
+    names: Vec<str> = []
+    nil: u64 = 0
+    t: u64 = 0
+}
+
+/// The only two raw memory accesses; every caller passes a tagged heap or context address.
+fn load(at: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).read() }
+fn store(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
+fn ctx_get(rt: Rt, off: u8) -> u64 needs { std.Unsafe } { load(rt.ctx + off.to_u64()) }
+fn ctx_set(rt: Rt, off: u8, v: u64) needs { std.Unsafe } { store(rt.ctx + off.to_u64(), v) }
+
+fn map_or_refuse(len: u64, prot: i32, flags: i32, fd: i32) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    let at = Sys.map(0, len, prot, flags, fd, 0)
+    if at == std.u64.MAX { fail Refused { what: "mmap failed" } }
+    at
+}
+
+fn Rt.new() -> Rt needs { Sys, std.Unsafe } fails { Refused } {
+    // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
+    let ctx = map_or_refuse(4096, 3, 0x22, -1)?
+    let heap = map_or_refuse(HEAP_BYTES, 3, 0x4022, -1)?
+    let stack = map_or_refuse(STACK_BYTES, 3, 0x4022, -1)?
+    // Code has a writable view and an executable view, so no page is ever both.
+    let fd = Sys.memfd(c"arterial-code", 1)
+    if fd < 0 || Sys.truncate(fd, CODE_BYTES.to_i64()) != 0 { fail Refused { what: "cannot reserve code memory" } }
+    let rw = map_or_refuse(CODE_BYTES, 3, 1, fd)?
+    let rx = map_or_refuse(CODE_BYTES, 5, 1, fd)?
+    let rt = Rt { ctx: ctx, code_rw: rw, code_rx: rx }
+    ctx_set(rt, CTX_ALLOC, heap)
+    ctx_set(rt, CTX_HEAP_LIMIT, heap + HEAP_BYTES)
+    ctx_set(rt, CTX_STACK_LIMIT, stack + STACK_MARGIN)
+    ctx_set(rt, CTX_STACK_TOP, stack + STACK_BYTES)
+    let (enter, raise, undefined) = runtime_stubs()
+    let raise_at = install(mut rt, raise)?
+    ctx_set(rt, CTX_RAISE, raise_at)
+    rt.enter_at = install(mut rt, enter)?
+    rt.undefined_at = install(mut rt, undefined)?
+    rt.nil = intern(mut rt, "NIL")?
+    rt.t = intern(mut rt, "T")?
+    ctx_set(rt, CTX_NIL, rt.nil)
+    ctx_set(rt, CTX_T, rt.t)
+    rt
+}
+
+/// Copies code into the region and returns its executable address.
+fn install(mut rt: Rt, code: Vec<u8>) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    if rt.code_used + code.len() + 16 > CODE_BYTES { fail Refused { what: "code memory exhausted" } }
+    let off = rt.code_used
+    let _ = Sys.install(rt.code_rw + off, code)
+    rt.code_used = (off + code.len() + 15) / 16 * 16
+    rt.code_rx + off
+}
+
+fn alloc(rt: Rt, bytes: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let at = ctx_get(rt, CTX_ALLOC)
+    if at + bytes > ctx_get(rt, CTX_HEAP_LIMIT) { fail Refused { what: "heap exhausted while reading" } }
+    ctx_set(rt, CTX_ALLOC, at + bytes)
+    at
+}
+
+fn cons(rt: Rt, a: u64, d: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let at = alloc(rt, 16)?
+    store(at, a)
+    store(at + 8, d)
+    at + TAG_CONS
+}
+
+/// Symbol cells: name index, function entry, macro entry (0 if none), unused.
+fn intern(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
+    if rt.symbols.lookup_str(name) is .Some(s) { return s }
+    let at = alloc(rt, 32)?
+    store(at, rt.names.len())
+    store(at + 8, rt.undefined_at)
+    store(at + 16, 0)
+    rt.names.push(name.clone())
+    rt.symbols.insert(name.clone(), at + TAG_SYMBOL)
+    at + TAG_SYMBOL
+}
+
+fn is_cons(v: u64) -> bool { v & 7 == TAG_CONS }
+fn is_symbol(v: u64) -> bool { v & 7 == TAG_SYMBOL }
+fn is_fixnum(v: u64) -> bool { v & 1 == 0 }
+fn car(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_CONS) }
+fn cdr(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_CONS + 8) }
+fn symbol_name(rt: Rt, s: u64) -> str needs { std.Unsafe } { rt.names[load(s - TAG_SYMBOL)].clone() }
+fn set_function(s: u64, entry: u64) needs { std.Unsafe } { store(s - TAG_SYMBOL + 8, entry) }
+fn macro_entry(s: u64) -> u64 needs { std.Unsafe } { load(s - TAG_SYMBOL + 16) }
+fn set_macro(s: u64, entry: u64) needs { std.Unsafe } { store(s - TAG_SYMBOL + 16, entry) }
+
+/// The elements of a proper list.
+fn elements(rt: Rt, list: u64) -> Vec<u64> needs { std.Unsafe } fails { Refused } {
+    let out: Vec<u64> = []
+    let at = list
+    while is_cons(at) {
+        out.push(car(at))
+        at = cdr(at)
+    }
+    if at != rt.nil { fail Refused { what: "dotted list in a form" } }
+    out
+}
+
+fn list_of(rt: Rt, xs: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
+    let out = rt.nil
+    let i = xs.len()
+    while i > 0 {
+        i -= 1
+        out = cons(rt, xs[i], out)?
+    }
+    out
+}
+
+fn print(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    if is_fixnum(v) { out.push_i64(v.to_i64() / 2); return }
+    if is_symbol(v) { out.push_str(symbol_name(rt, v)); return }
+    out.push_str("(")
+    let at = v
+    print(rt, car(at), mut out)
+    at = cdr(at)
+    while is_cons(at) {
+        out.push_str(" ")
+        print(rt, car(at), mut out)
+        at = cdr(at)
+    }
+    if at != rt.nil {
+        out.push_str(" . ")
+        print(rt, at, mut out)
+    }
+    out.push_str(")")
+}

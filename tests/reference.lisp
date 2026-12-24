@@ -1,0 +1,22 @@
+;;; Prints what SBCL gives for a program, in arterial's output format.
+;;; Run by tests/compare.sh. (--script would abort on stack exhaustion instead of signalling it.)
+(defpackage :program (:use :cl))
+(in-package :program)
+(setf *print-pretty* nil)
+(declaim (sb-ext:muffle-conditions warning sb-ext:compiler-note))
+(defun cl-user::describe-error (e)
+  (typecase e
+    (undefined-function (format nil "ERROR UNDEFINED-FUNCTION ~a" (cell-error-name e)))
+    (unbound-variable (format nil "ERROR UNBOUND-VARIABLE ~a" (cell-error-name e)))
+    (division-by-zero "ERROR DIVISION-BY-ZERO")
+    (type-error "ERROR TYPE-ERROR")
+    (program-error "ERROR PROGRAM-ERROR")
+    (t (format nil "ERROR ~a" (type-of e)))))
+(let ((*error-output* (make-broadcast-stream)))
+  (with-open-file (in (car (last sb-ext:*posix-argv*)))
+    (loop for form = (read in nil in)
+          until (eq form in)
+          do (write-line
+              (handler-case (prin1-to-string (eval form))
+                (storage-condition () "ERROR STACK-EXHAUSTED")
+                (error (e) (cl-user::describe-error e)))))))
