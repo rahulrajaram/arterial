@@ -44,3 +44,7 @@ SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 
 | `src/asm.blood` | Instruction bytes, labels and the runtime entry stubs |
 | `src/heap.blood` | Tagged values, symbols, heap and executable memory |
 | `src/prelude.blood` | Standard functions and macros written in Lisp |
+
+## License
+
+MIT. See [LICENSE](LICENSE).
