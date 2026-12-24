@@ -297,6 +297,7 @@
          (items (flat (cdr form)))
          (items (cond (bare '())
                       ((chance 2) items)
+                      ((chance 4) (append items '(w)))
                       (t (mutate items '(nil t 5 :k w v0 b0 a0 dot (w) (w 7) (v0 7 8) (g w) (7) (if 7) (quote) (quote q)
                                     (return) (return-from b0) (return-from b9 7) (go a0) (go 5) (go b0)
                                     (setq w) (setq w 7) (setq v0 7) (declare))))))
