@@ -244,6 +244,7 @@
     ;; Operators with rules about names are judged only on their own, below; skip a default that has one.
     ;; Arterial refuses a repeated variable. The same name in a default is fine, but looks alike here, so skip both.
     (unless (or (find-if (lambda (x) (member x '(go return return-from setq tagbody let dolist dotimes))) (leaves items))
+                (> (count 'quote (leaves items)) 1) ; could be a pattern that binds QUOTE twice
                 (and accepted (not (distinct-p (unflat items)))) (malformed-dot-p items))
       (values (let ((*print-pretty* nil)) (format nil "(~(~a~) f ~:[()~;~:*~s~] 1)" operator (unflat items)))
               (if accepted "F" "refused")
