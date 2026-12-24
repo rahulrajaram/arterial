@@ -1,0 +1,54 @@
+;;; The syntax of the 25 special operators (CLHS 3.1.2.1.2.1) and of the macros arterial has.
+;;; See README.md for the notation. Lambda lists come from lambda-lists.lisp. Terminals:
+;;; `form` is an atom, a call whose arguments are forms, or a use of an operator below;
+;;; `compound` is a form that is a list; `object` is anything; `symbol` is any symbol; `string` is a string;
+;;; `var` is a symbol that may be bound; `tag` is a symbol or an integer.
+;;; These must also be visible where they stand, and arterial refuses them if not (the standard leaves that undefined):
+;;; `block-name` names an enclosing block, `go-tag` a tag of an enclosing TAGBODY, `lexical` a lexical variable.
+
+(define declaration (? (refused (list declare (* object)))))                          ; 3.3; needs no check yet
+(define body (seq declaration (* form)))
+(define documented-body (seq declaration (? (refused string)) declaration (* form)))  ; 3.4.11
+(define function-name (or symbol (list setf symbol)))
+(define lambda-expression (list lambda (list ordinary) documented-body))              ; 3.1.2.1.2.4
+(define local-functions (list (* (list function-name (list ordinary) documented-body))))
+(define binding (or var (list var (? form))))
+(define tagged-body (* (or tag compound)))                                            ; an atom is a tag, even NIL
+(define loop-body (seq declaration tagged-body))
+
+;; (operator NAME SECTION ARTERIAL GRAMMAR-OF-THE-ARGUMENTS)
+(operator block "5.3" supported (seq symbol (* form)))
+(operator catch "5.3" refused (seq form (* form)))
+(operator eval-when "3.8" refused
+  (seq (list (* (or :compile-toplevel :load-toplevel :execute compile load eval))) (* form)))
+(operator flet "5.3" refused (seq local-functions body))
+(operator function "5.3" refused (or function-name lambda-expression))
+(operator go "5.3" supported go-tag)
+(operator if "5.3" supported (seq form form (? form)))
+(operator labels "5.3" refused (seq local-functions body))
+(operator let "5.3" supported (seq (list (* binding)) body))      ; a name bound twice: undefined, refused
+(operator let* "5.3" supported (seq (list (* binding)) body))     ; a name bound twice: allowed
+(operator load-time-value "3.8" refused (seq form (? (or t nil))))
+(operator locally "3.8" refused body)
+(operator macrolet "5.3" refused (seq (list (* (list symbol (list macro) documented-body))) body))
+(operator multiple-value-call "5.3" refused (seq form (* form)))
+(operator multiple-value-prog1 "5.3" refused (seq form (* form)))
+(operator progn "5.3" supported (* form))
+(operator progv "5.3" refused (seq form form (* form)))
+(operator quote "3.8" supported object)
+(operator return-from "5.3" supported (seq block-name (? form)))
+(operator setq "5.3" supported (* lexical form))
+(operator symbol-macrolet "3.8" refused (seq (list (* (list var form))) body))
+(operator tagbody "5.3" supported tagged-body)                    ; a tag used twice: undefined, refused
+(operator the "3.8" refused (seq object form))
+(operator throw "5.3" refused (seq form form))
+(operator unwind-protect "5.3" refused (seq form (* form)))
+
+(operator and "5.3" supported (* form))
+(operator cond "5.3" supported (* (list (+ form))))
+(operator dolist "6.2" supported (seq (list var form (? form)) loop-body))
+(operator dotimes "6.2" supported (seq (list var form (? form)) loop-body))
+(operator or "5.3" supported (* form))
+(operator return "5.3" supported (? form))                        ; needs an enclosing block named NIL
+(operator unless "5.3" supported (seq form (* form)))
+(operator when "5.3" supported (seq form (* form)))
