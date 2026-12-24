@@ -1,7 +1,12 @@
 /// Text to Lisp data. Syntax arterial lacks is refused, never misread as a symbol.
 namespace arterial
 
-struct Reader { text: Vec<u8>, at: u64 = 0, quasi: bool = false }
+///
+/// `internal` lets the prelude write arterial's own names, which start with `%` and keep their case.
+struct Reader { text: Vec<u8>, at: u64 = 0, quasi: bool = false, internal: bool = false, nesting: u64 = 0 }
+
+/// Deepest nesting of forms accepted, well inside the 8 MiB stack that reading and compiling recurse on.
+const MAX_NESTING: u64 = 1000
 
 fn Reader.new(text: str) -> Reader { Reader { text: std.bytes.of_str(text) } }
 
@@ -16,7 +21,7 @@ fn skip_blank(mut r: Reader) {
         let c = r.text[r.at]
         if c == 59 {
             while r.at < r.text.len() && r.text[r.at] != 10 { r.at += 1 }
-        } else if c == 32 || (c >= 9 && c <= 13) {
+        } else if is_whitespace(c) {
             r.at += 1
         } else { return }
     }
@@ -30,6 +35,14 @@ fn read(mut rt: Rt, mut r: Reader) -> Option<u64> needs { std.Unsafe } fails { R
 }
 
 fn read_datum(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+    if r.nesting >= MAX_NESTING { fail refuse_at(r, "forms are nested more than $MAX_NESTING deep") }
+    r.nesting += 1
+    let x = read_nested(mut rt, mut r)?
+    r.nesting -= 1
+    x
+}
+
+fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
     skip_blank(mut r)
     if r.at >= r.text.len() { fail refuse_at(r, "end of file inside a form") }
     let c = r.text[r.at]
@@ -57,7 +70,7 @@ fn read_datum(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Ref
         r.quasi = false
         let x = read_datum(mut rt, mut r)?
         r.quasi = true
-        return wrap(mut rt, if splice { "%splice" } else { "%unquote" }, x)?
+        return helper(mut rt, if splice { "%splice" } else { "%unquote" }, [x])?
     }
     read_atom(mut rt, mut r)?
 }
@@ -96,42 +109,126 @@ fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     tail
 }
 
-fn is_delimiter(c: u8) -> bool { c <= 32 || c == 40 || c == 41 || c == 39 || c == 34 || c == 59 || c == 96 || c == 44 }
+fn is_whitespace(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 12 || c == 13 || c == 127 }
+/// Whitespace and the terminating macro characters `"'(),;` and backquote (CLHS 2.1.4).
+fn is_delimiter(c: u8) -> bool { is_whitespace(c) || c == 34 || c == 39 || c == 40 || c == 41 || c == 44 || c == 59 || c == 96 }
 fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+fn is_sign(c: u8) -> bool { c == 43 || c == 45 }
+fn is_letter(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
 
-fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+/// A token (CLHS 2.2, steps 5 to 9). `escaped` means some character was escaped, which rules out a number.
+struct Token { text: std.bytes.Bytes, escaped: bool = false, colons: u64 = 0, leading_colon: bool = false }
+
+fn read_token(mut r: Reader) -> Token fails { Refused } {
+    let t = Token { text: std.bytes.Bytes.new() }
+    let keep_case = r.internal && r.text[r.at] == 37
     let from = r.at
-    let name = std.bytes.Bytes.new()
-    let digits: u64 = 0
-    let numeric = true
-    while r.at < r.text.len() && !is_delimiter(r.text[r.at]) {
+    let multiple = false // inside |...|
+    while r.at < r.text.len() && (multiple || !is_delimiter(r.text[r.at])) {
         let c = r.text[r.at]
-        if c == 35 || c == 124 || c == 92 || c == 58 || c > 126 {
-            fail refuse_at(r, "unsupported syntax: # | \\ : or a non-ASCII character")
+        if c == 124 {
+            multiple = !multiple
+            t.escaped = true
+        } else if c == 92 {
+            r.at += 1
+            if r.at >= r.text.len() { fail refuse_at(r, "end of file after a backslash") }
+            t.escaped = true
+            t.text.push_byte(plain_character(r)?)
+        } else if multiple {
+            t.text.push_byte(plain_character(r)?)
+        } else if c == 58 {
+            t.colons += 1
+            if r.at == from { t.leading_colon = true }
+        } else {
+            let p = plain_character(r)?
+            t.text.push_byte(if p >= 97 && p <= 122 && !keep_case { p - 32 } else { p })
         }
-        if is_digit(c) { digits += 1 } else if !(r.at == from && (c == 43 || c == 45)) { numeric = false }
-        name.push_byte(if c >= 97 && c <= 122 { c - 32 } else { c })
         r.at += 1
     }
-    if r.at == from { fail refuse_at(r, "strings are not supported") }
-    if numeric && digits > 0 { return read_integer(r, from)? }
-    let first = r.text[from]
-    // Floats and ratios start like numbers; `1+` and `1-` are the only such symbols accepted.
-    let n = r.at - from
-    let starts = is_digit(first) || ((first == 43 || first == 45 || first == 46) && n > 1 && (is_digit(r.text[from + 1]) || r.text[from + 1] == 46)) 
-    let one_op = n == 2 && first == 49 && (r.text[from + 1] == 43 || r.text[from + 1] == 45)
-    if (starts && !one_op) || (first == 46 && n == 1) { fail refuse_at(r, "only integers are supported as numbers") }
-    let text = name.to_str() ?? fail refuse_at(r, "bad symbol")
+    if multiple { fail refuse_at(r, "end of file inside |...|") }
+    t
+}
+
+fn plain_character(r: Reader) -> u8 fails { Refused } {
+    let c = r.text[r.at]
+    if c > 126 || (c < 32 && !is_whitespace(c)) { fail refuse_at(r, "only ASCII text is supported") }
+    c
+}
+
+fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+    let c = r.text[r.at]
+    if c == 34 { fail refuse_at(r, "strings are not supported") }
+    if c == 35 { fail refuse_at(r, "reader macros starting with # are not supported") }
+    let is_internal = r.internal && c == 37
+    let t = read_token(mut r)?
+    let text = t.text.to_str() ?? fail refuse_at(r, "bad symbol")
+    if t.colons > 0 {
+        if t.colons != 1 || !t.leading_colon { fail refuse_at(r, "package prefixes are not supported") }
+        if text == "" && !t.escaped { fail refuse_at(r, "a colon needs a name") }
+        return intern_keyword(mut rt, text)?
+    }
+    if is_internal { return internal(mut rt, text)? }
+    if t.escaped { return intern(mut rt, text)? }
+    match numeric_syntax(text) {
+        .Integer => return read_integer(r, text)?,
+        .Other => { fail refuse_at(r, "ratios and floats are not supported") }
+        .None => {}
+    }
+    if is_only_dots(text) { fail refuse_at(r, "a dot is not allowed here") }
     intern(mut rt, text)?
 }
 
+fn is_only_dots(text: str) -> bool {
+    for c in std.bytes.of_str(text) { if c != 46 { return false } }
+    true
+}
+
+@derive(Copy, Eq) enum Numeric { None, Integer, Other }
+
+/// Matches a whole token against the number grammar of CLHS 2.3.1.
+fn numeric_syntax(text: str) -> Numeric {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    let i: u64 = if n > 0 && is_sign(b[0]) { 1 } else { 0 }
+    let start = i
+    i = skip_digits(b, i)
+    let whole = i - start
+    if i == n { return if whole > 0 { .Integer } else { .None } }
+    if b[i] == 47 {
+        let end = skip_digits(b, i + 1)
+        return if whole > 0 && end > i + 1 && end == n { .Other } else { .None }
+    }
+    let fraction: u64 = 0
+    if b[i] == 46 {
+        if i + 1 == n { return if whole > 0 { .Integer } else { .None } } // `5.` is a decimal integer
+        let end = skip_digits(b, i + 1)
+        fraction = end - i - 1
+        i = end
+        if i == n { return .Other }
+    }
+    // [sign] {digit}* . {digit}+ [exponent], or [sign] {digit}+ [. {digit}*] exponent
+    if whole == 0 && fraction == 0 { return .None }
+    let c = b[i]
+    if c != 69 && c != 83 && c != 70 && c != 68 && c != 76 { return .None }
+    i += 1
+    if i < n && is_sign(b[i]) { i += 1 }
+    let end = skip_digits(b, i)
+    if end > i && end == n { .Other } else { .None }
+}
+
+fn skip_digits(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_digit(b[i]) { i += 1 }
+    i
+}
+
 /// Fixnums hold 63 bits, the same range as SBCL on x86-64.
-fn read_integer(r: Reader, from: u64) -> u64 fails { Refused } {
-    let negative = r.text[from] == 45
+fn read_integer(r: Reader, text: str) -> u64 fails { Refused } {
+    let b = std.bytes.of_str(text)
+    let negative = b[0] == 45
     let limit: u64 = if negative { 4611686018427387904 } else { 4611686018427387903 }
     let n: u64 = 0
-    for i in from..r.at {
-        let c = r.text[i]
+    for c in b {
         if !is_digit(c) { continue }
         let d = (c - 48).to_u64()
         if n > (limit - d) / 10 { fail refuse_at(r, "integer needs a bignum, which is not supported") }
@@ -141,23 +238,39 @@ fn read_integer(r: Reader, from: u64) -> u64 fails { Refused } {
     (v * 2).to_u64()
 }
 
-/// Rewrites a backquoted datum into calls to CONS and %APPEND2.
+/// Rewrites a backquoted datum into calls that build it. A final `,@` form becomes the tail as it is.
 fn expand_quasi(mut rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     if !is_cons(x) {
         if is_fixnum(x) || x == rt.nil || x == rt.t { return x }
         return wrap(mut rt, "QUOTE", x)?
     }
-    let unquote = intern(mut rt, "%unquote")?
-    let splice = intern(mut rt, "%splice")?
+    let unquote = internal(mut rt, "%unquote")?
+    let splice = internal(mut rt, "%splice")?
     if car(x) == unquote { return car(cdr(x)) }
     if car(x) == splice { fail Refused { what: "splice outside a list" } }
-    let head = car(x)
-    let rest = expand_quasi(mut rt, cdr(x))?
-    if is_cons(head) && car(head) == splice {
-        let f = intern(mut rt, "%APPEND2")?
-        return list_of(rt, [f, car(cdr(head)), rest])?
+    let items = elements(rt, x)?
+    let built = rt.nil
+    let pending: Vec<u64> = [] // elements before `built`, last first
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        if is_cons(items[i]) && car(items[i]) == splice {
+            built = prepend(mut rt, mut pending, built)?
+            let form = car(cdr(items[i]))
+            let append = internal(mut rt, "%append2")?
+            built = if built == rt.nil { form } else { list_of(rt, [append, form, built])? }
+        } else { pending.push(expand_quasi(mut rt, items[i])?) }
     }
-    let f = intern(mut rt, "CONS")?
-    let h = expand_quasi(mut rt, head)?
-    list_of(rt, [f, h, rest])?
+    prepend(mut rt, mut pending, built)?
+}
+
+/// `(%list* ELEMENT... TAIL)`, emptying `pending`.
+fn prepend(mut rt: Rt, mut pending: Vec<u64>, tail: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if pending.len() == 0 { return tail }
+    pending.push(internal(mut rt, "%list*")?)
+    pending.reverse()
+    pending.push(tail)
+    let form = list_of(rt, pending)?
+    pending.clear()
+    form
 }

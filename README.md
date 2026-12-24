@@ -18,11 +18,13 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
 
 ## What works
 
-- Fixnums (63-bit), symbols, conses, lists, and backquote.
+- Fixnums (63-bit), symbols, keywords, conses, lists, and backquote. Symbol escapes (`\a`, `|a b|`).
 - `if`, `cond`, `and`, `or`, `when`, `unless`, `let`, `let*`, `setq` on lexical variables, `progn`,
   `block`, `return-from`, `tagbody`, `go`, `dotimes`, `dolist`.
-- `defun` and `defmacro` with required and `&rest` parameters, and live redefinition.
+- `defun` and `defmacro` with full lambda lists (`&optional`, `&rest`, `&key`, `&aux`, and nested patterns
+  in macros; not `&environment`), and live redefinition.
 - Type, arity, undefined-name and division errors, plus heap and stack exhaustion.
+- Standard names that are missing are refused by name. Forms may nest 1,000 deep.
 
 Not yet: garbage collection, bignums, floats, strings, characters, packages, closures, `funcall`,
 special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
@@ -40,6 +42,8 @@ SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 
 | Path | Contents |
 | --- | --- |
 | `src/reader.blood` | Text to Lisp data |
+| `src/lambda_list.blood` | Lambda lists, and the core forms they turn into |
+| `src/standard.blood` | The names Common Lisp defines |
 | `src/compile.blood` | Lisp data to machine code |
 | `src/asm.blood` | Register conventions and the runtime entry stubs |
 | `src/heap.blood` | Tagged values, symbols and the heap |

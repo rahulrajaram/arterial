@@ -16,33 +16,41 @@ fn describe(rt: Rt, outcome: Outcome) -> str needs { std.Unsafe } {
     }
 }
 
-fn start() -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+/// A program being evaluated one form at a time.
+struct Session { rt: Rt, reader: Reader }
+
+fn Session.new(text: str) -> Session needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let rt = Rt.new()?
     let r = Reader.new(PRELUDE)
+    r.internal = true
     while true {
         let .Some(x) = read(mut rt, mut r)? else { break }
-        let _ = eval(mut rt, x)?
+        if eval(mut rt, x)? is .Error { .. } { fail refuse("the prelude does not load") }
     }
-    rt
+    rt.booting = false
+    Session { rt: move rt, reader: Reader.new(text) }
 }
 
-/// Evaluates a whole program; each line is one top-level form's result.
-fn run_text(text: str, mut out: std.bytes.Bytes) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let rt = start()?
-    let r = Reader.new(text)
-    while true {
-        let .Some(x) = read(mut rt, mut r)? else { break }
-        let outcome = eval(mut rt, x)?
-        if outcome is .Error { code, .. } && code == ERR_BIGNUM { fail refuse("integer result needs a bignum") }
-        out.push_str(describe(rt, outcome))
-        out.push_str("\n")
-    }
+/// Evaluates the next top-level form and describes its result.
+fn Session.next(mut s: Session) -> Option<str> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let .Some(x) = read(mut s.rt, mut s.reader)? else { return .None }
+    let outcome = eval(mut s.rt, x)?
+    if outcome is .Error { code, .. } && code == ERR_BIGNUM { fail refuse("integer result needs a bignum") }
+    .Some(describe(s.rt, outcome))
 }
 
-/// Runs a program, reporting a refusal on standard error as exit status 3.
-fn run_guarded(text: str, mut out: std.bytes.Bytes) -> u8 needs { Sys, execmem.Sys, std.Unsafe, std.sys.Stdio } {
-    try { run_text(text, mut out)?; 0 } catch {
+/// Evaluates a program, writing each result before the next form starts. A refusal goes to standard error.
+fn run(text: str) -> u8 needs { Sys, execmem.Sys, std.Unsafe, std.sys.Stdio } {
+    try {
+        let s = Session.new(text)?
+        while true {
+            let .Some(result) = s.next()? else { break }
+            std.sys.Stdio.write_out(std.bytes.of_str("$result\n"))?
+        }
+        0
+    } catch {
         Refused { what } => { std.sys.Stdio.eprintln("arterial: unsupported or invalid: $what"); 3 }
+        _ => 2
     }
 }
 
@@ -55,9 +63,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let text = try { std.sys.Fs.read_text(args[0])? } catch {
         _ => { std.sys.Stdio.eprintln("arterial: cannot read ${args[0]}"); return 2 }
     }
-    let out = std.bytes.Bytes.new()
     let status: u8 = 0
-    provide { std.Unsafe } { provide { Sys, execmem.Sys } { status = run_guarded(text, mut out) } }
-    try { std.sys.Stdio.write_out(out)? } catch { _ => { return 2 } }
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } { status = run(text) } }
     status
 }

@@ -1,10 +1,17 @@
 /// Expectations written from the language definition, independent of SBCL.
 namespace arterial
 
-/// The printed results, or the refusal.
+/// The printed results, ending with the refusal if there is one.
 fn result_of(text: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
     let out = std.bytes.Bytes.new()
-    try { run_text(text, mut out)?; out.to_str() ?? "?" } catch { Refused { what } => "refused: $what" }
+    try {
+        let s = Session.new(text)?
+        while true {
+            let .Some(line) = s.next()? else { break }
+            out.push_str("$line\n")
+        }
+    } catch { Refused { what } => out.push_str("refused: $what") }
+    out.to_str() ?? "?"
 }
 
 test "evaluates and prints" {
@@ -31,9 +38,9 @@ test "fixnum arithmetic is exact up to its limits and refused beyond them" {
 
 test "unsupported syntax and operators are refused, not misread" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        let programs: Vec<str> = ["1.5", "1/2", "\"text\"", ":key", "#'car", "|a|", "(lambda (x) x)", "(setf x 1)",
+        let programs: Vec<str> = ["1.5", "1/2", "\"text\"", "a:b", "a::b", ":", "#'car", "|a", "a\\", "(lambda (x) x)", "(setf x 1)",
             "(defun car (x) x)", "(let ((nil 1)) 1)", "(let ((x 1) (x 2)) x)", "(go x)", "(return 1)", "(car", ")",
-            "(defun f (&optional x) x)", ",x", "`(a `(b))", "(car 1 2)", "(setq undeclared 1)"]
+            ",x", "`(a `(b))", "(car 1 2)", "(setq undeclared 1)"]
         for p in programs { assert result_of(p).starts_with("refused: ") }
     } }
 }
@@ -48,5 +55,165 @@ test "errors do not disturb later forms" {
 test "an endless list exhausts the heap cleanly" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         assert result_of("(let ((x nil)) (tagbody again (setq x (cons 1 x)) (go again)))\n") == "ERROR HEAP-EXHAUSTED\n"
+    } }
+}
+
+fn repeat(piece: str, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count { out.push_str(piece) }
+    out.to_str() ?? "?"
+}
+
+test "every argument is evaluated before any is checked (CLHS 3.1.2.1.2.3)" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for op in ["+", "-", "*", "<", ">", "<=", ">=", "="] {
+            assert result_of("(block b ($op 'a 1 (return-from b 5)))") == "5\n"
+            assert result_of("(block b ($op 'a (return-from b 5)))") == "5\n"
+        }
+        assert result_of("(+ 'a 1 (foo))") == "ERROR UNDEFINED-FUNCTION FOO\n"
+        assert result_of("(- 'a 1 (mod 1 0))") == "ERROR DIVISION-BY-ZERO\n"
+        assert result_of("(+ 1 2 'a)\n(* 1 'a 3)\n(- 9 1 2 3)\n(* 2 3 4)\n(+ 1 -2 3 4)")
+            == "ERROR TYPE-ERROR\nERROR TYPE-ERROR\n3\n24\n6\n"
+    } }
+}
+
+test "standard macros and backquote cannot see or replace user names" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(let ((%limit 5)) (dotimes (i 1 %limit) nil))") == "5\n"
+        assert result_of("(let ((%tail 7)) (dolist (x nil %tail) nil))") == "7\n"
+        assert result_of("(let ((n 0)) (tagbody (dotimes (i 3) (setq n (+ n 1)) (go %end)) (setq n 100) %end) n)") == "1\n"
+        assert result_of("(defun %append2 (a b) 'mine)\n`(1 ,@'(2) 3)\n(%append2 1 2)") == "%APPEND2\n(1 2 3)\nMINE\n"
+        assert result_of("(defun append (a) a)").starts_with("refused: APPEND is standard")
+    } }
+}
+
+test "a final splice becomes the tail (CLHS 2.4.6)" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("`(1 ,@2)\n`(1 ,@'(2 . 3))\n`(,@5)\n`(,@'(1) ,@nil 2 ,@'(3 4) 5)\n`(,@'(1 . 2) 3)")
+            == "(1 . 2)\n(1 2 . 3)\n5\n(1 2 3 4 5)\nERROR TYPE-ERROR\n"
+    } }
+}
+
+test "missing standard names are refused by name" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(eql 1 1)") == "refused: EQL is not supported here"
+        assert result_of("(pushnew 1 x)") == "refused: PUSHNEW is not supported here"
+        assert result_of("most-positive-fixnum") == "refused: MOST-POSITIVE-FIXNUM is not supported yet"
+        assert result_of("(let ((*print-base* 2)) 5)").starts_with("refused: binding the standard variable *PRINT-BASE*")
+        assert result_of("(defun mapcar (f l) l)").starts_with("refused: MAPCAR is standard")
+        // Other standard names are ordinary variables, and unknown names are still the program's error.
+        assert result_of("(let ((list 1) (count 2)) (+ list count))\n(foo)\nfoo")
+            == "3\nERROR UNDEFINED-FUNCTION FOO\nERROR UNBOUND-VARIABLE FOO\n"
+    } }
+}
+
+test "tokens follow the number and symbol grammar (CLHS 2.2, 2.3)" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("'(5. -5. +5 -0 007 +7.)") == "(5 -5 5 0 7 7)\n"
+        for p in ["1.5", "+.5", "-1.", "1/2", "-1/2", "1e5", "1.e5", ".5d0", "1.5s-3", "1F+2", "3L0"] {
+            let refused = result_of(p).contains("ratios and floats are not supported")
+            assert refused == (p != "-1.")
+        }
+        // Reserved or ordinary tokens that match no number syntax are symbols.
+        assert result_of("'(1a 1e 1/ 1/2a 1.5.2 +-1 1+2 1_2)") == "(|1A| |1E| |1/| |1/2A| |1.5.2| |+-1| |1+2| |1_2|)\n"
+        assert result_of("'(+1+ 12ab .a a. ...a ~a $ %x)") == "(+1+ 12AB .A A. ...A ~A $ %X)\n"
+        assert result_of("'(a . b)\n'(a .b)\n'(a.b)") == "(A . B)\n(A .B)\n(A.B)\n"
+        for p in [".", "'..", "'...", "'( . a)", "'(a . )", "'(a . b c)"] { assert result_of(p).starts_with("refused: line 1") }
+    } }
+}
+
+test "escapes and keywords (CLHS 2.1.4.5, 2.1.4.6, 2.3.4)" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("'(|foo bar| \\a a\\|b |a\\\\b| \\1 |A| ab|cd|EF || |...|)")
+            == "(|foo bar| |a| |A\\|B| |a\\\\b| |1| A |ABcdEF| || |...|)\n"
+        assert result_of("(eq 'abc '|ABC|)\n(eq '|abc| 'abc)") == "T\nNIL\n"
+        assert result_of(":foo\n'(:foo |:FOO| :|a b| :1)\n(eq :a ':a)\n(eq :a 'a)") == ":FOO\n(:FOO |:FOO| :|a b| :|1|)\nT\nNIL\n"
+        assert result_of("(let ((:a 1)) 2)").starts_with("refused: ")
+        // An escaped name is never one of arterial's own.
+        assert result_of("(let ((|%limit| 5)) (dotimes (i 1 |%limit|) nil))\n(|%list*| 1 2)\n(|car| 1)")
+            == "5\nERROR UNDEFINED-FUNCTION %list*\nERROR UNDEFINED-FUNCTION car\n"
+    } }
+}
+
+test "ordinary lambda lists (CLHS 3.4.1)" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let f = "(defun f (a &optional b (c 3 cp) (d (list a b c))) (list a b c cp d))\n"
+        assert result_of("$f(f 1)\n(f 1 2 nil)\n(f)\n(f 1 2 3 4 5)")
+            == "F\n(1 NIL 3 NIL (1 NIL 3))\n(1 2 NIL T (1 2 NIL))\nERROR PROGRAM-ERROR\nERROR PROGRAM-ERROR\n"
+        let g = "(defun g (&key a (b 2 bp) ((:zz c) a) ((d d))) (list a b bp c d))\n"
+        assert result_of("$g(g :zz 5 :a 1 :a 9)\n(g :b nil 'd 4)\n(g :c 1)\n(g :a)\n(g :c 1 :allow-other-keys t)\n(g :c 1 :allow-other-keys nil)")
+            == "G\n(1 2 NIL 5 NIL)\n(NIL NIL T NIL 4)\nERROR PROGRAM-ERROR\nERROR PROGRAM-ERROR\n(NIL 2 NIL NIL NIL)\nERROR PROGRAM-ERROR\n"
+        assert result_of("(defun h (a &rest r &key b &allow-other-keys &aux (n (length r)) z) (list a r b n z))\n(h 1 :b 2 :q 3)")
+            == "H\n(1 (:B 2 :Q 3) 2 4 NIL)\n"
+        assert result_of("(defun k (&aux (x 1)) x)\n(k)\n(k 1)") == "K\n1\nERROR PROGRAM-ERROR\n"
+        // The implicit block does not cover the defaults.
+        assert result_of("(defun m (&optional (x (return-from m 1))) x)") == "refused: RETURN-FROM: no such block"
+        for l in ["(a a)", "(a &optional a)", "(&optional &optional a)", "(&key a &optional b)", "(&rest)", "(&rest a b)",
+            "(&rest a &rest b)", "(&allow-other-keys)", "(&optional (a 1 b c))", "(&aux (a 1 b))", "(&key ((:a)))", "(a . b)",
+            "((a b))", "(&optional ((a b)))", "(&whole w)", "(&body b)", "(&environment e)", "(1)", "(nil)", "(t)", "(:a)", "a"] {
+            assert result_of("(defun f $l 1)").starts_with("refused: ")
+        }
+    } }
+}
+
+test "macro lambda lists destructure (CLHS 3.4.4)" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let m = "(defmacro m (&whole w (a (b)) &optional ((c d) '(8 9)) &body e) `'(,w ,a ,b ,c ,d ,e))\n"
+        assert result_of("$m(m (1 (2)))\n(m (1 (2)) (3 4) 5 6)")
+            == "M\n((M (1 (2))) 1 2 8 9 NIL)\n((M (1 (2)) (3 4) 5 6) 1 2 3 4 (5 6))\n"
+        assert result_of("(defmacro m (a . b) `'(,a ,b))\n(m 1)\n(m 1 2 3)\n(defmacro n (a &key ((:k (b c)) '(1 2))) `'(,a ,b ,c))\n(n 0)\n(n 0 :k (3 4))")
+            == "M\n(1 NIL)\n(1 (2 3))\nN\n(0 1 2)\n(0 3 4)\n"
+        for call in ["(m)", "(m 1)", "(m (1))", "(m (1 2 3))", "(m (1 2) 3)"] {
+            assert result_of("(defmacro m ((a b)) nil)\n$call").starts_with("M\nrefused: expanding M signalled PROGRAM-ERROR")
+        }
+        assert result_of("(defmacro d (name) `(defun ,name () 5))\n(d five)\n(five)") == "D\nFIVE\n5\n"
+    } }
+}
+
+test "symbols that look like potential numbers print escaped (CLHS 2.3.1.1, 22.1.3.3.1)" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("'(^1 _1 +a1 ^1/2 +a1b2)") == "(|^1| |_1| |+A1| |^1/2| |+A1B2|)\n"
+        assert result_of("'(1+ 1- + - ^ _a a1 +ab1 ^1+ /1 -> a.b)") == "(1+ 1- + - ^ _A A1 +AB1 ^1+ /1 -> A.B)\n"
+    } }
+}
+
+test "malformed loops and lambda lists are refused" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for p in ["(dotimes (i 3 1 2) nil)", "(dotimes (i) 1)", "(dotimes i 1)", "(dolist (x) 1)", "(dolist (x nil 1 2) 1)",
+            "(dolist (1 nil) 1)", "(defun f (&body x) x)"] {
+            assert result_of(p).starts_with("refused: ")
+        }
+        assert result_of("(defmacro m (&body x) (car x))\n(m 4 5)") == "M\n4\n"
+    } }
+}
+
+test "endless and very deep nesting is refused after earlier results" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("1\n(defmacro m () '(m))\n(m)").starts_with("1\nM\nrefused: forms are nested more than")
+        assert result_of("(defmacro m () '(let ((x 1)) (m)))\n(m)").starts_with("M\nrefused: forms are nested more than")
+        for open in ["(", "'", "`", "(not ", "(progn ", "(let ((x 1)) ", "(if 1 ", "(cond (1 ", "(+ 1 2 "] {
+            assert result_of("1\n${repeat(open, 100000)}").starts_with("1\nrefused: line 2: ")
+        }
+    } }
+}
+
+test "nesting just inside the limit works" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for open in ["(progn ", "(let ((x 1)) ", "(+ 0 0 "] {
+            let last = std.bytes.Bytes.new()
+            last.push_str("(progn ")
+            last.push_str(repeat(open, 990))
+            last.push_str("7")
+            last.push_str(repeat(")", 991))
+            assert result_of(last.to_str() ?? "?") == "7\n"
+        }
+    } }
+}
+
+test "deep and long data prints without recursion" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let deep = result_of("(let ((x nil)) (dotimes (i 100000 x) (setq x (cons x nil))))")
+        assert deep.len() == 200000 + 4 && deep.starts_with("((((") && deep.ends_with("))))\n")
+        assert result_of("'((1 . 2) (3 (4) . 5) nil . 6)") == "((1 . 2) (3 (4) . 5) NIL . 6)\n"
     } }
 }

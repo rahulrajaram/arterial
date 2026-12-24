@@ -1,0 +1,251 @@
+/// Lambda lists (CLHS 3.4.1 ordinary, 3.4.4 macro), and the core forms that bind their variables.
+///
+///     ({pattern}* [&optional {var | (pattern [init [supplied]])}*] [{&rest | &body} var]
+///      [&key {var | ({var | (key pattern)} [init [supplied]])}* [&allow-other-keys]]
+///      [&aux {var | (var [init])}*])
+///
+/// A pattern is a variable; in a macro it may also be a nested lambda list. Macros also allow a leading
+/// `&whole var`, `&body`, and a dotted tail that means `&rest`. `&environment` is refused for now.
+namespace arterial
+
+@derive(Copy, Eq) enum LambdaKind { Function, Macro }
+
+/// `supplied` is 0 when the program names no supplied-p variable.
+@derive(Copy) struct Defaulted { key: u64 = 0, pattern: u64, init: u64, supplied: u64 = 0 }
+
+struct LambdaList {
+    whole: u64 = 0
+    required: Vec<u64> = []
+    optional: Vec<Defaulted> = []
+    rest: u64 = 0
+    has_key: bool = false
+    keys: Vec<Defaulted> = []
+    allow_other_keys: bool = false
+    aux: Vec<Defaulted> = []
+}
+
+fn bad_lambda_list(what: str) -> Refused { Refused { what: "malformed lambda list: $what" } }
+
+/// Parses `list`, adding every variable to `names`, which must stay distinct.
+fn parse_lambda_list(mut rt: Rt, list: u64, kind: LambdaKind, mut names: Vec<u64>) -> LambdaList needs { std.Unsafe } fails { Refused } {
+    let out = LambdaList {}
+    let is_macro = kind == LambdaKind.Macro
+    // 0 required, 1 optional, 2 after rest, 3 key, 4 after allow-other-keys, 5 aux
+    let section: u64 = 0
+    let at = list
+    let first = true
+    while is_cons(at) {
+        let x = car(at)
+        at = cdr(at)
+        let marker = if is_symbol(x) { operator_name(rt, x) } else { "" }
+        if marker.starts_with("&") {
+            let is_rest = marker == "&REST" || (is_macro && marker == "&BODY")
+            if is_macro && first && marker == "&WHOLE" {
+                if !is_cons(at) { fail bad_lambda_list("&WHOLE needs a variable") }
+                out.whole = car(at)
+                add_name(rt, out.whole, mut names)?
+                at = cdr(at)
+            } else if marker == "&OPTIONAL" && section < 1 {
+                section = 1
+            } else if is_rest && section < 2 {
+                if !is_cons(at) { fail bad_lambda_list("$marker needs a variable") }
+                out.rest = car(at)
+                add_name(rt, out.rest, mut names)?
+                at = cdr(at)
+                section = 2
+            } else if marker == "&KEY" && section < 3 {
+                section = 3
+                out.has_key = true
+            } else if marker == "&ALLOW-OTHER-KEYS" && section == 3 {
+                section = 4
+                out.allow_other_keys = true
+            } else if marker == "&AUX" && section < 5 {
+                section = 5
+            } else { fail bad_lambda_list("$marker is not allowed here") }
+            first = false
+            continue
+        }
+        first = false
+        if section == 0 {
+            add_pattern(mut rt, x, is_macro, mut names)?
+            out.required.push(x)
+        } else if section == 1 {
+            let d = parse_defaulted(rt, x, false)?
+            add_pattern(mut rt, d.pattern, is_macro && is_cons(x), mut names)?
+            if d.supplied != 0 { add_name(rt, d.supplied, mut names)? }
+            out.optional.push(d)
+        } else if section == 3 {
+            let d = parse_defaulted(rt, x, true)?
+            if d.key == 0 {
+                add_name(rt, d.pattern, mut names)?
+                d.key = intern_keyword(mut rt, symbol_name(rt, d.pattern))?
+            } else { add_pattern(mut rt, d.pattern, is_macro, mut names)? }
+            if d.supplied != 0 { add_name(rt, d.supplied, mut names)? }
+            out.keys.push(d)
+        } else if section == 5 {
+            let d = parse_defaulted(rt, x, false)?
+            if d.supplied != 0 { fail bad_lambda_list("&AUX takes a variable and a value") }
+            add_name(rt, d.pattern, mut names)?
+            out.aux.push(d)
+        } else { fail bad_lambda_list("a variable follows the &REST variable or &ALLOW-OTHER-KEYS") }
+    }
+    if at != rt.nil {
+        if !is_macro || section > 1 { fail bad_lambda_list("dotted") }
+        out.rest = at
+        add_name(rt, at, mut names)?
+    }
+    out
+}
+
+/// `var`, `(pattern [init [supplied]])` or, for keys, `((key pattern) [init [supplied]])`.
+fn parse_defaulted(rt: Rt, x: u64, is_key: bool) -> Defaulted needs { std.Unsafe } fails { Refused } {
+    if !is_cons(x) { return Defaulted { pattern: x, init: rt.nil } }
+    let parts = elements(rt, x)?
+    if parts.len() > 3 { fail bad_lambda_list("too many parts in a parameter") }
+    let d = Defaulted { pattern: parts[0], init: if parts.len() > 1 { parts[1] } else { rt.nil } }
+    if parts.len() > 2 { d.supplied = parts[2] }
+    if is_key && is_cons(parts[0]) {
+        let pair = elements(rt, parts[0])?
+        if pair.len() != 2 || !is_symbol(pair[0]) { fail bad_lambda_list("expected (KEYWORD VARIABLE)") }
+        d.key = pair[0]
+        d.pattern = pair[1]
+    }
+    d
+}
+
+fn add_name(rt: Rt, s: u64, mut names: Vec<u64>) needs { std.Unsafe } fails { Refused } {
+    check_binding_name(rt, s)?
+    if names.contains(s) { fail bad_lambda_list("${symbol_name(rt, s)} appears twice") }
+    names.push(s)
+}
+
+/// A nested pattern is parsed again when it is bound; here only its names are checked.
+fn add_pattern(mut rt: Rt, x: u64, may_nest: bool, mut names: Vec<u64>) needs { std.Unsafe } fails { Refused } {
+    if may_nest && (is_cons(x) || x == rt.nil) { let _ = parse_lambda_list(mut rt, x, .Macro, mut names)?; return }
+    add_name(rt, x, mut names)?
+}
+
+/// Builds the LET* bindings for everything a machine-level parameter list cannot express.
+struct Binder { bindings: Vec<u64> = [] }
+
+fn Binder.bind(mut b: Binder, rt: Rt, variable: u64, form: u64) needs { std.Unsafe } fails { Refused } {
+    b.bindings.push(list_of(rt, [variable, form])?)
+}
+
+/// Calls to the prelude's helpers and the standard operators.
+fn helper(mut rt: Rt, name: str, args: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
+    let form: Vec<u64> = [internal(mut rt, name)?]
+    for x in args { form.push(x) }
+    list_of(rt, form)?
+}
+fn standard(mut rt: Rt, name: str, args: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
+    let form: Vec<u64> = [intern(mut rt, name)?]
+    for x in args { form.push(x) }
+    list_of(rt, form)?
+}
+
+/// Binds `pattern` to the value of `form`, going one `level` deeper for a nested lambda list.
+fn bind_pattern(mut rt: Rt, mut b: Binder, pattern: u64, form: u64, level: u64) needs { std.Unsafe } fails { Refused } {
+    if is_symbol(pattern) && pattern != rt.nil { b.bind(rt, pattern, form)?; return }
+    let args = internal(mut rt, "%args${level + 1}")?
+    b.bind(rt, args, form)?
+    let names: Vec<u64> = []
+    let nested = parse_lambda_list(mut rt, pattern, .Macro, mut names)?
+    if nested.whole != 0 { b.bind(rt, nested.whole, args)? }
+    bind_list(mut rt, mut b, nested, nested.required, args, level + 1)?
+}
+
+/// Binds the parameters of `l` from the list in the variable `args`, checking the number of arguments
+/// and the keywords before any default is evaluated.
+fn bind_list(mut rt: Rt, mut b: Binder, l: LambdaList, required: Vec<u64>, args: u64, level: u64) needs { std.Unsafe } fails { Refused } {
+    let ignore = internal(mut rt, "%ignore")?
+    let next = standard(mut rt, "CDR", [args])?
+    let value = standard(mut rt, "CAR", [args])?
+    for x in required {
+        let form = helper(mut rt, "%required", [args])?
+        bind_pattern(mut rt, mut b, x, form, level)?
+        b.bind(rt, args, next)?
+    }
+    for d in l.optional {
+        let form = standard(mut rt, "IF", [args, value, d.init])?
+        bind_pattern(mut rt, mut b, d.pattern, form, level)?
+        if d.supplied != 0 {
+            let supplied = standard(mut rt, "IF", [args, rt.t, rt.nil])?
+            b.bind(rt, d.supplied, supplied)?
+        }
+        b.bind(rt, args, next)?
+    }
+    if l.rest != 0 { b.bind(rt, l.rest, args)? }
+    if l.has_key {
+        let names: Vec<u64> = []
+        for d in l.keys { names.push(d.key) }
+        let allowed = wrap(mut rt, "QUOTE", list_of(rt, names)?)?
+        let check = helper(mut rt, "%check-keys", [args, allowed, if l.allow_other_keys { rt.t } else { rt.nil }])?
+        b.bind(rt, ignore, check)?
+        let cell = internal(mut rt, "%cell")?
+        for d in l.keys {
+            let key = wrap(mut rt, "QUOTE", d.key)?
+            let find = helper(mut rt, "%find-key", [args, key])?
+            b.bind(rt, cell, find)?
+            let found = standard(mut rt, "CAR", [cell])?
+            if d.supplied != 0 {
+                // The default may not see its own supplied-p variable, so the value is bound first.
+                let form = standard(mut rt, "IF", [cell, found, d.init])?
+                bind_pattern(mut rt, mut b, d.pattern, form, level)?
+                let supplied = standard(mut rt, "IF", [cell, rt.t, rt.nil])?
+                b.bind(rt, d.supplied, supplied)?
+            } else {
+                let form = standard(mut rt, "IF", [cell, found, d.init])?
+                bind_pattern(mut rt, mut b, d.pattern, form, level)?
+            }
+        }
+    } else if l.rest == 0 {
+        let check = helper(mut rt, "%no-more", [args])?
+        b.bind(rt, ignore, check)?
+    }
+    for d in l.aux { b.bind(rt, d.pattern, d.init)? }
+}
+
+/// A function reduced to what the code generator handles: required parameters, one rest variable, a body.
+struct Lowered { required: Vec<u64>, rest: u64, body: Vec<u64> }
+
+/// `block` names the implicit block, which covers the body but not the defaults (CLHS 3.4.11, DEFUN).
+fn lower_function(mut rt: Rt, params: u64, body: [u64], block: u64) -> Lowered needs { std.Unsafe } fails { Refused } {
+    let names: Vec<u64> = []
+    let l = parse_lambda_list(mut rt, params, .Function, mut names)?
+    let inner = block_form(mut rt, block, body)?
+    if l.optional.len() == 0 && !l.has_key && l.aux.len() == 0 {
+        return Lowered { required: l.required.clone(), rest: l.rest, body: [inner] }
+    }
+    let args = internal(mut rt, "%args0")?
+    let b = Binder {}
+    let none: Vec<u64> = []
+    // Without &optional, &rest or &key the count is checked by the function's entry code instead.
+    let takes_more = l.optional.len() > 0 || l.has_key || l.rest != 0
+    if takes_more { bind_list(mut rt, mut b, l, none, args, 0)? }
+    else { for d in l.aux { b.bind(rt, d.pattern, d.init)? } }
+    let form = standard(mut rt, "LET*", [list_of(rt, b.bindings)?, inner])?
+    Lowered { required: l.required.clone(), rest: if takes_more { args } else { 0 }, body: [form] }
+}
+
+/// A macro function takes the whole form as its one argument.
+fn lower_macro(mut rt: Rt, params: u64, body: [u64], block: u64) -> Lowered needs { std.Unsafe } fails { Refused } {
+    let names: Vec<u64> = []
+    let l = parse_lambda_list(mut rt, params, .Macro, mut names)?
+    let inner = block_form(mut rt, block, body)?
+    let form = internal(mut rt, "%form")?
+    let args = internal(mut rt, "%args0")?
+    let b = Binder {}
+    if l.whole != 0 { b.bind(rt, l.whole, form)? }
+    let rest = standard(mut rt, "CDR", [form])?
+    b.bind(rt, args, rest)?
+    bind_list(mut rt, mut b, l, l.required, args, 0)?
+    let whole = standard(mut rt, "LET*", [list_of(rt, b.bindings)?, inner])?
+    Lowered { required: [form], rest: 0, body: [whole] }
+}
+
+fn block_form(mut rt: Rt, name: u64, body: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
+    let form: Vec<u64> = [intern(mut rt, "BLOCK")?, name]
+    for x in body { form.push(x) }
+    list_of(rt, form)?
+}
