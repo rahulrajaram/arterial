@@ -24,7 +24,7 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
 - `defun` and `defmacro` with full lambda lists (`&optional`, `&rest`, `&key`, `&aux`, and nested patterns
   in macros; not `&environment`), and live redefinition.
 - Type, arity, undefined-name and division errors, plus heap and stack exhaustion.
-- A copying garbage collector. Up to 1 GiB can be live.
+- A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
 
 Not yet: bignums, floats, strings, characters, packages, closures, `funcall`,
