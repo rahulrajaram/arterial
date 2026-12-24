@@ -14,8 +14,9 @@ provide { std.Unsafe } { provide { execmem.Sys } {
 
 - **Never writable and executable at once.** The region is mapped twice: code is written through one
   view and runs through the other.
-- **Reuse.** `mark` and `rewind` drop everything installed after a point. Installing into reused space
-  makes the processor discard the old instructions first.
+- **Reuse.** `mark` then `rewind` drops everything installed in between; `keep` ends a mark and drops
+  nothing. Marks nest, and using one that has ended traps. Installing into reused space makes the
+  processor discard the old instructions first.
 - `install` fails with `Error.Full` when there is no room, and leaves the region as it was.
 
 Running generated code is unsafe: `call` trusts the address and the code. Installing and calling are
