@@ -31,6 +31,7 @@ special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compi
 
     blood test src pkg/x64 pkg/execmem
     tests/compare.sh          # needs SBCL; set SBCL=/path/to/sbcl if it is not on PATH
+    tests/standard.sh         # answers taken from the language definition; no SBCL needed
 
 `compare.sh` runs `tests/programs` and freshly generated random programs through both arterial and
 SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 300 forms.
