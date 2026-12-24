@@ -2,21 +2,33 @@
 ///
 /// Conses are in the heap. Symbols and their names have a space of their own: they never move and are
 /// never freed, so generated code may contain their addresses.
-/// There is no collector yet: running out of heap is reported as HEAP-EXHAUSTED.
+/// The heap is two spaces used in turn: see collect.blood.
 namespace arterial
 
-extern service Sys {
+pub extern service Sys {
     fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
     fn advise(addr: u64, len: u64, advice: i32) -> i32 = "madvise";
+    fn protect(addr: u64, len: u64, prot: i32) -> i32 = "mprotect";
 }
 
 /// Something arterial does not implement, or a malformed program. Never a wrong answer.
 @derive(Show) pub struct Refused { pub what: str }
 
-const HEAP_BYTES: u64 = 1073741824
+/// How the heap is managed. `bytes` is the size of each space, so the most that can be live.
+///
+/// `stress` collects whenever it is allowed, never uses an address twice, and checks every step.
+@derive(Copy) pub struct Memory { pub bytes: u64 = 1073741824, pub stress: bool = false }
+pub const STRESS: Memory = Memory { bytes: 16777216, stress: true }
+/// Address space that stress mode moves through.
+const STRESS_RANGE: u64 = 274877906944
+
 const CODE_BYTES: u64 = 268435456
 const STACK_BYTES: u64 = 67108864
 const SYMBOL_BYTES: u64 = 268435456
+const PAGE: u64 = 4096
+const PROT_NONE: i32 = 0
+const PROT_READ_WRITE: i32 = 3
+const MADV_DONTNEED: i32 = 4
 const MADV_NOHUGEPAGE: i32 = 15
 /// Room below the checked stack limit for one frame's pushes.
 const STACK_MARGIN: u64 = 65536
@@ -32,6 +44,17 @@ const CTX_NIL: u64 = 48
 const CTX_T: u64 = 56
 const CTX_RAISE: u64 = 64
 const CTX_STACK_TOP: u64 = 72
+/// Where generated code goes when it has no room to allocate, with the place to retry in rcx.
+const CTX_ROOM: u64 = 80
+// What such code had in its registers, and how many bytes it needs.
+const CTX_RESUME: u64 = 88
+const CTX_SAVED_RAX: u64 = 96
+const CTX_SAVED_RDX: u64 = 104
+const CTX_SAVED_RSI: u64 = 112
+const CTX_SAVED_RDI: u64 = 120
+const CTX_SAVED_RSP: u64 = 128
+const CTX_SAVED_RBP: u64 = 136
+const CTX_NEEDED: u64 = 144
 /// The constant table: every value in generated code that is neither a symbol nor a fixnum.
 const CTX_CONSTANTS: u64 = 4096
 const MAX_CONSTANTS: u64 = 8388608
@@ -40,6 +63,23 @@ struct Rt {
     ctx: u64
     code: execmem.Region
     enter_at: u64 = 0
+    resume_at: u64 = 0
+    stress: bool
+    /// The space in use, its end, and the size of each space.
+    heap: u64
+    heap_end: u64
+    space_bytes: u64
+    /// The space not in use. Stress mode has none: it moves on through one large range, up to `reserved_end`.
+    spare: u64
+    reserved_end: u64
+    /// Lisp code stops here to let the collector run. The host itself may allocate up to `heap_end`.
+    collect_at: u64
+    /// How many running calls into Lisp code have a caller that holds values. Collecting must wait for them.
+    holding: u64 = 0
+    /// The rest of each top-level PROGN being evaluated.
+    pending: Vec<u64> = []
+    collections: u64 = 0
+    bytes_copied: u64 = 0
     undefined_at: u64 = 0
     symbols: Map<str, u64> = Map.new()
     keywords: Map<str, u64> = Map.new()
@@ -61,32 +101,39 @@ struct Rt {
 @inline fn ctx_get(rt: Rt, off: u64) -> u64 needs { std.Unsafe } { load(rt.ctx + off) }
 @inline fn ctx_set(rt: Rt, off: u64, v: u64) needs { std.Unsafe } { store(rt.ctx + off, v) }
 
-fn map_or_refuse(len: u64, flags: i32) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let at = Sys.map(0, len, 3, flags, -1, 0) // PROT_READ|PROT_WRITE
+fn map_or_refuse(len: u64, prot: i32) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let at = Sys.map(0, len, prot, 0x4022, -1, 0) // MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
     if at == std.u64.MAX { fail Refused { what: "mmap failed" } }
     at
 }
 
-fn Rt.new() -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    // MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
-    let ctx = map_or_refuse(CTX_CONSTANTS + MAX_CONSTANTS * 8, 0x4022)?
-    let heap = map_or_refuse(HEAP_BYTES, 0x4022)?
-    let stack = map_or_refuse(STACK_BYTES, 0x4022)?
-    let symbol_space = map_or_refuse(SYMBOL_BYTES, 0x4022)?
+fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let ctx = map_or_refuse(CTX_CONSTANTS + MAX_CONSTANTS * 8, PROT_READ_WRITE)?
+    let mapped = if memory.stress { STRESS_RANGE } else { memory.bytes * 2 }
+    let heap = map_or_refuse(mapped, if memory.stress { PROT_NONE } else { PROT_READ_WRITE })?
+    if memory.stress && Sys.protect(heap, memory.bytes, PROT_READ_WRITE) != 0 { fail Refused { what: "mprotect failed" } }
+    let stack = map_or_refuse(STACK_BYTES, PROT_READ_WRITE)?
+    let symbol_space = map_or_refuse(SYMBOL_BYTES, PROT_READ_WRITE)?
     let code = try { execmem.Region.new(CODE_BYTES)? } catch {
         _ => { fail Refused { what: "cannot reserve code memory" } }
     }
     // These are barely used at first, and zeroing a huge page for each would show in the startup time.
     let _ = Sys.advise(ctx, CTX_CONSTANTS + MAX_CONSTANTS * 8, MADV_NOHUGEPAGE)
     let _ = Sys.advise(symbol_space, SYMBOL_BYTES, MADV_NOHUGEPAGE)
-    let rt = Rt { ctx: ctx, code: move code, symbol_space: symbol_space }
+    let rt = Rt {
+        ctx: ctx, code: move code, symbol_space: symbol_space, stress: memory.stress
+        heap: heap, heap_end: heap + memory.bytes, space_bytes: memory.bytes, spare: heap + memory.bytes, reserved_end: heap + mapped
+        collect_at: heap + (if memory.stress { 0 } else { std.num.min(COLLECT_AFTER, memory.bytes) })
+    }
     ctx_set(rt, CTX_ALLOC, heap)
-    ctx_set(rt, CTX_HEAP_LIMIT, heap + HEAP_BYTES)
     ctx_set(rt, CTX_STACK_LIMIT, stack + STACK_MARGIN)
     ctx_set(rt, CTX_STACK_TOP, stack + STACK_BYTES)
     let raise_at = install(mut rt, raise_stub())?
     ctx_set(rt, CTX_RAISE, raise_at)
+    let room_at = install(mut rt, room_stub())?
+    ctx_set(rt, CTX_ROOM, room_at)
     rt.enter_at = install(mut rt, enter_stub())?
+    rt.resume_at = install(mut rt, resume_stub())?
     rt.undefined_at = install(mut rt, undefined_stub())?
     rt.nil = intern(mut rt, "NIL")?
     rt.t = intern(mut rt, "T")?
@@ -103,7 +150,7 @@ fn install(mut rt: Rt, code: Vec<u8>) -> u64 needs { Sys, execmem.Sys, std.Unsaf
 
 @inline fn alloc(rt: Rt, bytes: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     let at = ctx_get(rt, CTX_ALLOC)
-    if at + bytes > ctx_get(rt, CTX_HEAP_LIMIT) { fail Refused { what: "heap exhausted while reading" } }
+    if at + bytes > rt.heap_end { fail Refused { what: "heap exhausted while reading" } }
     ctx_set(rt, CTX_ALLOC, at + bytes)
     at
 }

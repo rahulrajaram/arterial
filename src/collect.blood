@@ -1,0 +1,138 @@
+/// The collector: copies everything reachable to another space, in the order it is found.
+///
+/// It runs on the host's stack while Lisp code waits in the resume stub, or between top-level forms.
+/// Roots are the waiting code's stack and registers, every value cell of a symbol, the constant table
+/// and `Rt.pending`. Nothing else may hold the address of an object in the heap when it runs.
+namespace arterial
+
+/// Collect after allocating this much, or as much as was live, whichever is more.
+const COLLECT_AFTER: u64 = 67108864
+/// In stress mode, live data beyond this is collected at intervals of 1/64 of its size, not at every allocation.
+const STRESS_EVERY: u64 = 65536
+
+struct Copier { from: u64, from_end: u64, free: u64 }
+
+/// Whether `v` is the address of a cons or of an object with a header. Symbols never move.
+@inline(always) fn is_movable(v: u64) -> bool { v & 15 == TAG_CONS || v & 15 == TAG_FUNCTION || v & 15 == TAG_OBJECT }
+
+/// Where `v` is after the collection, copying its object if this is the first time it is met.
+fn forward(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
+    if !is_movable(v) { return v }
+    let at = v - (v & 15)
+    if at < c.from || at >= c.from_end { return v }
+    let first = load(at)
+    if first & 15 == TAG_FORWARDED { return first - TAG_FORWARDED + (v & 15) }
+    let to = c.free
+    store(to, first)
+    if is_header(first) {
+        let size = object_size(first)
+        for i in 1..size / 8 { store(to + i * 8, load(at + i * 8)) }
+        c.free += size
+    } else {
+        store(to + 8, load(at + 8))
+        c.free += 16
+    }
+    store(at, to + TAG_FORWARDED)
+    to + (v & 15)
+}
+
+@inline(always) fn forward_cell(mut c: Copier, at: u64) needs { std.Unsafe } { store(at, forward(mut c, load(at))) }
+
+/// The waiting code's frames. In each, the words from the lowest slot up to the saved rbp are values.
+fn forward_stack(mut c: Copier, rt: Rt) needs { std.Unsafe } {
+    let at = ctx_get(rt, CTX_SAVED_RSP)
+    let frame = ctx_get(rt, CTX_SAVED_RBP)
+    while frame != 0 {
+        assert at <= frame
+        while at < frame {
+            forward_cell(mut c, at)
+            at += 8
+        }
+        at = frame + 16
+        frame = load(frame)
+    }
+    assert at == ctx_get(rt, CTX_STACK_TOP)
+}
+
+/// Collects, and returns whether there is now room for `needed` bytes. `waiting` says whether Lisp code is.
+fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsafe } {
+    assert rt.holding == 0
+    let used_end = ctx_get(rt, CTX_ALLOC)
+    let checked = rt.stress && (rt.collections < 1000 || rt.collections % 64 == 0)
+    let before = if checked { census(rt, waiting) } else { Census {} }
+    let to = next_space(rt)
+    let c = Copier { from: rt.heap, from_end: used_end, free: to }
+    if waiting {
+        forward_cell(mut c, rt.ctx + CTX_SAVED_RAX)
+        forward_cell(mut c, rt.ctx + CTX_SAVED_RDX)
+        forward_stack(mut c, rt)
+    }
+    let at = rt.symbol_space
+    let end = at + rt.symbol_bytes_used
+    while at < end {
+        let h = load(at)
+        for i in 1..header_values(h) + 1 { forward_cell(mut c, at + i * 8) }
+        at += object_size(h)
+    }
+    for i in 0..rt.constants { forward_cell(mut c, rt.ctx + CTX_CONSTANTS + i * 8) }
+    for i in 0..rt.pending.len() { rt.pending[i] = forward(mut c, rt.pending[i]) }
+    // What has been copied but not yet looked at is itself the list of work left.
+    at = to
+    while at < c.free {
+        let first = load(at)
+        if is_header(first) {
+            for i in 1..header_values(first) + 1 { forward_cell(mut c, at + i * 8) }
+            at += object_size(first)
+        } else {
+            forward_cell(mut c, at)
+            forward_cell(mut c, at + 8)
+            at += 16
+        }
+    }
+    let old = rt.heap
+    enter_space(mut rt, to, used_end)
+    ctx_set(rt, CTX_ALLOC, c.free)
+    let live = c.free - to
+    rt.collections += 1
+    rt.bytes_copied += live
+    if checked { check_collection(rt, waiting, before, old, used_end) }
+    let free = rt.heap_end - c.free
+    let fits = needed <= free && free >= rt.space_bytes / 20
+    // When it does not fit, the form is abandoned and the next one starts with a collection.
+    rt.collect_at = if fits { c.free + std.num.min(free, std.num.max(needed, interval(rt, live))) } else { c.free }
+    fits
+}
+
+fn interval(rt: Rt, live: u64) -> u64 {
+    if !rt.stress { return std.num.max(COLLECT_AFTER, live) }
+    if live > STRESS_EVERY { live / 1024 * 16 } else { 0 }
+}
+
+/// Where to copy to. In stress mode that is always memory that has never held an object, so that
+/// an address the collector missed keeps pointing at memory nobody can read.
+fn next_space(rt: Rt) -> u64 needs { Sys, std.Unsafe } {
+    if !rt.stress { return rt.spare }
+    let to = (ctx_get(rt, CTX_ALLOC) + PAGE) / PAGE * PAGE
+    assert to + rt.space_bytes <= rt.reserved_end
+    assert Sys.protect(to, rt.space_bytes, PROT_READ_WRITE) == 0
+    to
+}
+
+fn enter_space(mut rt: Rt, to: u64, used_end: u64) needs { Sys, std.Unsafe } {
+    if rt.stress {
+        let _ = Sys.advise(rt.heap, to - rt.heap, MADV_DONTNEED)
+        assert Sys.protect(rt.heap, to - rt.heap, PROT_NONE) == 0
+    } else { rt.spare = rt.heap }
+    rt.heap = to
+    rt.heap_end = to + rt.space_bytes
+}
+
+/// Called when Lisp code has stopped for want of room. False means the form has to be abandoned.
+fn make_room(mut rt: Rt) -> bool needs { Sys, std.Unsafe } {
+    rt.holding == 0 && collect(mut rt, true, ctx_get(rt, CTX_NEEDED))
+}
+
+/// Between top-level forms, when no Lisp code is waiting and the last result has been printed.
+fn collect_between_forms(mut rt: Rt) needs { Sys, std.Unsafe } {
+    if ctx_get(rt, CTX_ALLOC) >= rt.collect_at { let _ = collect(mut rt, false, 0) }
+}

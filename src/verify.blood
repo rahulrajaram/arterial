@@ -1,0 +1,142 @@
+/// Checks on every collection in stress mode. They share nothing with the collector but the layout, and
+/// the last one does not even use its idea of where values are.
+namespace arterial
+
+/// What is reachable: this must not change when it is copied.
+@derive(Eq, Show) struct Census { objects: u64 = 0, bytes: u64 = 0 }
+
+/// The addresses of all root cells.
+fn root_cells(rt: Rt, waiting: bool) -> Vec<u64> needs { std.Unsafe } {
+    let cells: Vec<u64> = []
+    if waiting {
+        cells.push(rt.ctx + CTX_SAVED_RAX)
+        cells.push(rt.ctx + CTX_SAVED_RDX)
+        // From the outermost frame inwards, unlike the collector.
+        let frames: Vec<u64> = []
+        let frame = ctx_get(rt, CTX_SAVED_RBP)
+        while frame != 0 { frames.push(frame); frame = load(frame) }
+        let i = frames.len()
+        while i > 0 {
+            i -= 1
+            let lowest = if i == 0 { ctx_get(rt, CTX_SAVED_RSP) } else { frames[i - 1] + 16 }
+            let at = frames[i]
+            while at > lowest { at -= 8; cells.push(at) }
+        }
+    }
+    for at in symbols_of(rt) { for i in 1..SYMBOL_VALUES + 1 { cells.push(at + i * 8) } }
+    for i in 0..rt.constants { cells.push(rt.ctx + CTX_CONSTANTS + i * 8) }
+    cells
+}
+
+/// Where each symbol starts.
+fn symbols_of(rt: Rt) -> Vec<u64> needs { std.Unsafe } {
+    let out: Vec<u64> = []
+    let at = rt.symbol_space
+    while at < rt.symbol_space + rt.symbol_bytes_used {
+        if header_kind(load(at)) == KIND_SYMBOL { out.push(at) }
+        at += object_size(load(at))
+    }
+    out
+}
+
+fn is_in_heap(rt: Rt, at: u64) -> bool needs { std.Unsafe } { at >= rt.heap && at < ctx_get(rt, CTX_ALLOC) }
+
+/// Counts what can be reached, following addresses depth first.
+fn census(rt: Rt, waiting: bool) -> Census needs { std.Unsafe } {
+    let seen: Vec<bool> = []
+    for _ in 0..(ctx_get(rt, CTX_ALLOC) - rt.heap) / 16 { seen.push(false) }
+    let todo: Vec<u64> = rt.pending.clone()
+    for cell in root_cells(rt, waiting) { todo.push(load(cell)) }
+    let out = Census {}
+    while todo.len() > 0 {
+        let v = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let at = v / 16 * 16
+        if !is_movable(v) || !is_in_heap(rt, at) || seen[(at - rt.heap) / 16] { continue }
+        seen[(at - rt.heap) / 16] = true
+        let first = load(at)
+        out.objects += 1
+        if is_header(first) {
+            for i in 1..header_values(first) + 1 { todo.push(load(at + i * 8)) }
+            out.bytes += object_size(first)
+        } else {
+            todo.push(first)
+            todo.push(load(at + 8))
+            out.bytes += 16
+        }
+    }
+    out
+}
+
+/// Traps unless the heap after a collection is sound and holds exactly what was reachable before it.
+fn check_collection(rt: Rt, waiting: bool, before: Census, old: u64, old_end: u64) needs { std.Unsafe } {
+    // What starts at each 16 bytes: 0 nothing, 1 a cons, 2 an object with a header.
+    let starts: Vec<u8> = []
+    let cells = root_cells(rt, waiting)
+    let after = Census {}
+    let at = rt.heap
+    while at < ctx_get(rt, CTX_ALLOC) {
+        let first = load(at)
+        let size: u64 = if is_header(first) { object_size(first) } else { 16 }
+        let values: u64 = if is_header(first) { header_values(first) } else { 2 }
+        starts.push(if is_header(first) { 2 } else { 1 })
+        for _ in 1..size / 16 { starts.push(0) }
+        let from: u64 = if is_header(first) { 8 } else { 0 }
+        for i in 0..values { cells.push(at + from + i * 8) }
+        after.objects += 1
+        after.bytes += size
+        at += size
+    }
+    assert at == ctx_get(rt, CTX_ALLOC)
+    assert after == before
+    let is_symbol_start: Vec<bool> = []
+    for _ in 0..rt.symbol_bytes_used / 16 { is_symbol_start.push(false) }
+    for s in symbols_of(rt) { is_symbol_start[(s - rt.symbol_space) / 16] = true }
+    for cell in cells { check_value(rt, load(cell), starts, is_symbol_start) }
+    for v in rt.pending { check_value(rt, v, starts, is_symbol_start) }
+    check_no_old_address(rt, waiting, old, old_end)
+}
+
+fn check_value(rt: Rt, v: u64, starts: Vec<u8>, is_symbol_start: Vec<bool>) needs { std.Unsafe } {
+    if is_fixnum(v) { return }
+    let at = v / 16 * 16
+    let is_fixed = at >= rt.symbol_space && at < rt.symbol_space + rt.symbol_bytes_used
+    if is_fixed && is_symbol(v) { assert is_symbol_start[(at - rt.symbol_space) / 16]; return }
+    if is_fixed { assert v & 15 == TAG_OBJECT && is_header(load(at)) && header_kind(load(at)) != KIND_SYMBOL; return }
+    assert is_movable(v) && is_in_heap(rt, at)
+    assert starts[(at - rt.heap) / 16] == (if is_cons(v) { 1u8 } else { 2 })
+}
+
+/// Traps if any word anywhere could still be an address in the space just left, whatever that word is for.
+fn check_no_old_address(rt: Rt, waiting: bool, old: u64, old_end: u64) needs { std.Unsafe } {
+    if waiting {
+        for at in [CTX_SAVED_RAX, CTX_SAVED_RDX, CTX_SAVED_RSI, CTX_SAVED_RDI] { check_words(rt.ctx + at, rt.ctx + at + 8, old, old_end) }
+        check_words(ctx_get(rt, CTX_SAVED_RSP), ctx_get(rt, CTX_STACK_TOP), old, old_end)
+    }
+    check_words(rt.symbol_space, rt.symbol_space + rt.symbol_bytes_used, old, old_end)
+    check_words(rt.ctx + CTX_CONSTANTS, rt.ctx + CTX_CONSTANTS + rt.constants * 8, old, old_end)
+    check_words(rt.heap, ctx_get(rt, CTX_ALLOC), old, old_end)
+    for v in rt.pending { assert !is_movable(v) || v < old || v >= old_end }
+    // Code can hold an address at any byte.
+    let at = ctx_get(rt, CTX_RAISE)
+    let end = at + CODE_BYTES - rt.code.available()
+    let low = load(at)
+    while at + 16 <= end {
+        let high = load(at + 8)
+        for k in 0..8u64 {
+            let word = if k == 0 { low } else { low >> k * 8 | high << 64 - k * 8 }
+            assert !is_movable(word) || word < old || word >= old_end
+        }
+        low = high
+        at += 8
+    }
+}
+
+fn check_words(from: u64, to: u64, old: u64, old_end: u64) needs { std.Unsafe } {
+    let at = from
+    while at < to {
+        let word = load(at)
+        assert !is_movable(word) || word < old || word >= old_end
+        at += 8
+    }
+}

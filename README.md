@@ -24,9 +24,10 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
 - `defun` and `defmacro` with full lambda lists (`&optional`, `&rest`, `&key`, `&aux`, and nested patterns
   in macros; not `&environment`), and live redefinition.
 - Type, arity, undefined-name and division errors, plus heap and stack exhaustion.
+- A copying garbage collector. Up to 1 GiB can be live.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
 
-Not yet: garbage collection, bignums, floats, strings, characters, packages, closures, `funcall`,
+Not yet: bignums, floats, strings, characters, packages, closures, `funcall`,
 special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
 
 ## Test
@@ -36,6 +37,8 @@ special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compi
     tests/standard.sh         # answers taken from the language definition; no SBCL needed
     tests/symbols.sh          # arterial does what spec/symbols.tsv says; no SBCL needed
     tests/grammar.sh          # tokens, lambda lists and operators from spec/; SBCL only runs the generator
+    tests/stress.sh PROGRAM   # all of the above with a collection at every allocation, each one checked;
+                              # PROGRAM comes from: blood build arterial_stress.main -o PROGRAM
 
 `compare.sh` runs `tests/programs` and freshly generated random programs through both arterial and
 SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 300 forms.
@@ -51,6 +54,8 @@ SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 
 | `src/asm.blood` | Register conventions and the runtime entry stubs |
 | `src/object.blood` | How values and objects are laid out |
 | `src/heap.blood` | Where they live: the heap, the symbol space and the constant table |
+| `src/collect.blood` | The copying garbage collector |
+| `src/verify.blood` | Its checks, for stress mode |
 | `src/prelude.blood` | Standard functions and macros written in Lisp |
 | `spec` | What the language definition requires, as data, and what arterial supports |
 | `pkg/x64` | x86-64 assembler, usable on its own |
