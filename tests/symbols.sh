@@ -9,7 +9,7 @@ set -u
 cd "$(dirname "$0")/.."
 [ -x ./arterial ] || { echo "build first: blood build arterial.main -o arterial"; exit 2; }
 # Names an open finding covers. When a count reaches zero, delete the entry; the check then stays strict.
-declare -A open=([operator]=F5 [variable]=F6 [redefine]=F12)
+declare -A open=()
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 export tmp
 
