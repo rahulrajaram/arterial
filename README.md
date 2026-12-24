@@ -35,6 +35,7 @@ special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compi
     tests/compare.sh          # needs SBCL; set SBCL=/path/to/sbcl if it is not on PATH
     tests/standard.sh         # answers taken from the language definition; no SBCL needed
     tests/symbols.sh          # arterial does what spec/symbols.tsv says; no SBCL needed
+    tests/grammar.sh          # tokens and lambda lists generated from spec/; SBCL only runs the generator
 
 `compare.sh` runs `tests/programs` and freshly generated random programs through both arterial and
 SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 300 forms.
