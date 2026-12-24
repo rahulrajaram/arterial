@@ -37,9 +37,9 @@ special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compi
     tests/standard.sh         # answers taken from the language definition; no SBCL needed
     tests/symbols.sh          # arterial does what spec/symbols.tsv says; no SBCL needed
     tests/grammar.sh          # tokens, lambda lists and operators from spec/; SBCL only runs the generator
-    tests/ansi.sh             # the ANSI suite; needs SBCL, and ANSI_TEST=/path/to/ansi-test
     tests/stress.sh PROGRAM   # all of the above with a collection at every allocation, each one checked;
                               # PROGRAM comes from: blood build arterial_stress.main -o PROGRAM
+    tests/ansi.sh             # the ANSI suite; needs SBCL, and ANSI_TEST=/path/to/ansi-test
 
 A script that lacks a tool it needs prints SKIP and exits 77. That is not a pass.
 
