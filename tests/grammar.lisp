@@ -98,7 +98,8 @@
         (append (subseq items 0 nested) (list (unflat (mutate (flat (nth nested items)) extra)))
                 (nthcdr (1+ nested) items))
         (append (subseq items 0 (if (and marker (chance 3)) (setf i marker) i))
-                (ecase (random 4)
+                (ecase (if (eql i marker) 4 (random 4))
+                  (4 (list (pick (remove-if-not #'marker-p extra))))
                   (0 (list (pick extra)))
                   (1 '())
                   (2 (and items (list (pick items) (or (nth i items) (pick items)))))
@@ -145,14 +146,13 @@
 (defun name-of (items) (remove nil (mapcar (lambda (x) (if (consp x) (second x) x)) items)))
 (defun quoted (name) (format nil "|~{~a~}|" (loop for c in name when (find c "|\\") collect #\\ collect c)))
 (defun escaped-invalid-p (x) (and (consp x) (cdr x) (eq (gethash (second x) *syntax*) :invalid)))
-(defun token-case ()
-  "A program and its result, or NIL if the text turned out not to be one token."
-  (let* ((text (text-of (generate (fifth (pick *rules*)))))
-         (text (if (chance 3) text
-                   (coerce (mutate (coerce text 'list)
-                                   (loop for c being the hash-keys of *syntax*
-                                         unless (member c '(#\Newline #\Return)) collect c)) 'string)))
-         (items (if (string= text "") :other (tokenize text))))
+(defun random-token-case ()
+  (let* ((valid (text-of (generate (fifth (pick *rules*)))))
+         (extra (loop for c being the hash-keys of *syntax* unless (member c '(#\Newline #\Return)) collect c)))
+    (token-case (if (chance 3) valid (coerce (mutate (coerce valid 'list) extra) 'string)))))
+(defun token-case (text)
+  "A program that reads TEXT, its result and the rule that gave it; NIL if TEXT is not one token."
+  (let ((items (if (string= text "") :other (tokenize text))))
     (unless (eq items :other)
       (destructuring-bind (rule section level status grammar)
           (cond ((eq items :error) '(invalid "2.2" required refused nil))
@@ -169,6 +169,13 @@
                                (format nil "(~d)" (parse-integer (coerce (remove #\. name) 'string))) rule))
               (symbol (values (same "" name) "(T NIL)" rule))
               (keyword (values (same ":" (cdr name)) "(T NIL)" rule)))))))))
+(defun character-cases ()
+  "Every character between two letters: whitespace separates them, and a constituent joins them."
+  (loop for c being the hash-keys of *syntax* using (hash-value type)
+        for text = (format nil "a~ab" c)
+        if (eq type :whitespace) collect (list (format nil "'(~a)" text) "(A B)")
+        else if (member type '(:constituent :invalid :non-terminating-macro))
+          collect (multiple-value-list (token-case text))))
 
 ;;; Macro characters: one example each.
 (defun fields (line)
@@ -234,7 +241,10 @@
             do (write-case "character" n program result)
             finally (format t "macro characters: ~d~%" (1- n)))
       (load-grammar "spec/tokens.lisp")
-      (write-cases "tokens" #'token-case)
+      (loop for (program result) in (character-cases) for n from 1
+            do (write-case "between" n program result)
+            finally (format t "characters: ~d~%" (1- n)))
+      (write-cases "tokens" #'random-token-case)
       (load-grammar "spec/lambda-lists.lisp")
       (write-cases "defun" (lambda () (lambda-list-case 'ordinary 'defun)))
       (write-cases "defmacro" (lambda () (lambda-list-case 'macro 'defmacro))))))
