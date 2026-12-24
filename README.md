@@ -48,7 +48,8 @@ SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 
 | `src/standard.blood` | The names Common Lisp defines |
 | `src/compile.blood` | Lisp data to machine code |
 | `src/asm.blood` | Register conventions and the runtime entry stubs |
-| `src/heap.blood` | Tagged values, symbols and the heap |
+| `src/object.blood` | How values and objects are laid out |
+| `src/heap.blood` | Where they live: the heap, the symbol space and the constant table |
 | `src/prelude.blood` | Standard functions and macros written in Lisp |
 | `spec` | What the language definition requires, as data, and what arterial supports |
 | `pkg/x64` | x86-64 assembler, usable on its own |

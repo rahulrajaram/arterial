@@ -1,0 +1,107 @@
+/// The layout rules a collector will rely on.
+namespace arterial
+
+test "a header gives back what it was made from" {
+    for size in [(0u64, 0u64), (1, 0), (0, 1), (0, 8), (0, 9), (4, 0), (3, 17), (MAX_FIELD - 1, MAX_FIELD - 1)] {
+        let h = header(KIND_SYMBOL, size.0, size.1)
+        assert is_header(h) && header_kind(h) == KIND_SYMBOL
+        assert header_values(h) == size.0 && header_bytes(h) == size.1
+        assert !is_cons(h) && !is_symbol(h) && !is_fixnum(h)
+        let end = 8 + size.0 * 8 + size.1
+        assert object_size(h) % 16 == 0 && object_size(h) >= end && object_size(h) < end + 16
+    }
+}
+
+test "each of the 16 low-bit patterns has one meaning" {
+    for low in 0..16u64 {
+        let v = 4096 + low
+        assert is_fixnum(v) == (low % 2 == 0)
+        assert is_cons(v) == (low == 1) && is_symbol(v) == (low == 3) && is_header(v) == (low == 15)
+    }
+}
+
+test "generated tag checks look at all four bits" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(defun f () (let ((x '(1))) (list (consp x) (atom x) (symbolp x)))) (f) (f) (f)") catch { _ => { assert false; return } }
+        assert (s.next() catch { _ => .None }) == .Some("F")
+        let slot = CTX_CONSTANTS + (s.rt.constants - 1) * 8
+        // Patterns that share their low three bits with a cons and a symbol.
+        for case in [(0u64, "(T NIL NIL)"), (9, "(NIL T NIL)"), (11, "(NIL T NIL)")] {
+            if case.0 != 0 { ctx_set(s.rt, slot, 4096 + case.0) }
+            assert (s.next() catch { _ => .None }) == .Some(case.1.clone())
+        }
+    } }
+}
+
+test "the symbol space can be walked object by object, and holds every symbol with its name" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(defun f (long-parameter-name) '(|| a |1234567| |12345678| |123456789| :key :a))") catch { _ => { assert false; return } }
+        assert (s.next() catch { _ => .None }) == .Some("F")
+        let rt = s.rt
+        let found: u64 = 0
+        let at = rt.symbol_space
+        let end = at + rt.symbol_bytes_used
+        while at < end {
+            let h = load(at)
+            assert is_header(h) && header_kind(h) == KIND_SYMBOL && header_values(h) == SYMBOL_VALUES
+            let symbol = at + TAG_SYMBOL
+            for cell in [SYMBOL_ENTRY, SYMBOL_MACRO, SYMBOL_FLAGS] { assert is_fixnum(load(at + cell)) }
+            at += object_size(h)
+            assert load(symbol - TAG_SYMBOL + SYMBOL_NAME) == at + TAG_OBJECT
+            assert is_header(load(at)) && header_kind(load(at)) == KIND_BYTES && header_values(load(at)) == 0
+            at += object_size(load(at))
+            let name = symbol_name(symbol)
+            let table = if flags(symbol) & KEYWORD != 0 { rt.keywords } else if flags(symbol) & INTERNAL != 0 { rt.internals } else { rt.symbols }
+            assert table.lookup_str(name) == .Some(symbol)
+            let is_operator = flags(symbol) & (STANDARD + INTERNAL) != 0
+            assert operator_name(rt, symbol) == (if is_operator { name } else { "" })
+            found += 1
+        }
+        assert at == end && found == rt.symbols.len() + rt.keywords.len() + rt.internals.len()
+        for name in ["", "1234567", "12345678", "123456789", "LONG-PARAMETER-NAME"] { assert rt.symbols.lookup_str(name) is .Some(_) }
+    } }
+}
+
+test "code reads movable constants from the table and records every symbol address" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defun f () '(1 (a) :k)) (defmacro m (x) `(quote (,x b))) (defun g (x) (cons '(2) (m x))) (eq (f) (f)) (cons (f) (g 1))"
+        let s = Session.new(program) catch { _ => { assert false; return } }
+        let before = s.rt.constants
+        let results: Vec<str> = []
+        while (s.next() catch { _ => .None }) is .Some(r) { results.push(r) }
+        assert results == ["F", "M", "G", "T", "((1 (A) :K) (2) X B)"]
+        // One for F and two for G; M's template holds only symbols. What ran only once left nothing.
+        assert s.rt.constants == before + 3
+        for i in 0..s.rt.constants { assert is_cons(ctx_get(s.rt, CTX_CONSTANTS + i * 8)) }
+
+        let heap_end = ctx_get(s.rt, CTX_HEAP_LIMIT)
+        let from = ctx_get(s.rt, CTX_RAISE)
+        let to = install(mut s.rt, [0xc3u8]) catch { _ => 0 }
+        let symbols: u64 = 0
+        for i in 0..(to - from) / 8 {
+            let low = load(from + i * 8)
+            let high = load(from + i * 8 + 8)
+            for k in 0..8u64 {
+                let word = if k == 0 { low } else { low >> k * 8 | high << 64 - k * 8 }
+                assert word < heap_end - HEAP_BYTES || word >= heap_end
+                if word >= s.rt.symbol_space && word < s.rt.symbol_space + s.rt.symbol_bytes_used {
+                    assert is_symbol(word) && s.rt.addresses.contains(from + i * 8 + k)
+                    symbols += 1
+                }
+            }
+        }
+        assert symbols > 0 && symbols == s.rt.addresses.len()
+    } }
+}
+
+test "dropped code gives its constants and addresses back, also after an error" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("'(1) (car (cdr '(1 2))) (car (cons (car 5) '(1))) (progn '(2) (dotimes (i 3 '(3)) '(4)))") catch { _ => { assert false; return } }
+        let constants = s.rt.constants
+        let addresses = s.rt.addresses.len()
+        for want in ["(1)", "2", "ERROR TYPE-ERROR", "(3)"] {
+            assert (s.next() catch { _ => .None }) == .Some(want.clone())
+            assert s.rt.constants == constants && s.rt.addresses.len() == addresses
+        }
+    } }
+}

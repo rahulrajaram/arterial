@@ -1,0 +1,92 @@
+/// How Lisp values and objects are laid out.
+///
+/// A value is one word; its low four bits say what it is:
+///
+///     xxx0  fixnum, 63-bit signed        0011  symbol
+///     0001  cons                         0111  other object
+///
+/// Two patterns are never values: 1111 starts an object's header, and 1011 is kept for the collector.
+/// Objects start on a 16-byte boundary. A cons is its two values. Every other object starts with a
+/// header, which says how many values follow it and how many raw bytes follow those.
+/// Addresses of generated code are multiples of 16, so in a value cell they pass for fixnums.
+namespace arterial
+
+const TAG_CONS: u64 = 1
+const TAG_SYMBOL: u64 = 3
+const TAG_OBJECT: u64 = 7
+const TAG_HEADER: u64 = 15
+
+/// What a header describes.
+const KIND_SYMBOL: u64 = 1
+const KIND_BYTES: u64 = 2
+
+/// Both sizes in a header must be below this.
+const MAX_FIELD: u64 = 268435456
+
+// A symbol's cells, from the start of the object. Its flags are even, so they too pass for a fixnum.
+const SYMBOL_NAME: u64 = 8
+const SYMBOL_ENTRY: u64 = 16
+const SYMBOL_MACRO: u64 = 24
+const SYMBOL_FLAGS: u64 = 32
+const SYMBOL_VALUES: u64 = 4
+
+/// Bits 0-3 mark a header, 4-7 hold the kind, 8-35 the number of values and 36-63 the number of raw bytes.
+fn header(kind: u64, values: u64, bytes: u64) -> u64 {
+    assert kind < 16 && values < MAX_FIELD && bytes < MAX_FIELD
+    TAG_HEADER | kind << 4 | values << 8 | bytes << 36
+}
+
+fn is_header(w: u64) -> bool { w & 15 == TAG_HEADER }
+fn header_kind(h: u64) -> u64 { h >> 4 & 15 }
+fn header_values(h: u64) -> u64 { h >> 8 & (MAX_FIELD - 1) }
+fn header_bytes(h: u64) -> u64 { h >> 36 }
+
+/// The space an object with this header takes.
+fn object_size(h: u64) -> u64 { (8 + header_values(h) * 8 + header_bytes(h) + 15) / 16 * 16 }
+
+/// The only two raw memory accesses; every caller passes the address of a cell in an object or the context.
+@inline fn load(at: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).read() }
+@inline fn store(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
+
+@inline fn is_fixnum(v: u64) -> bool { v & 1 == 0 }
+@inline fn is_cons(v: u64) -> bool { v & 15 == TAG_CONS }
+@inline fn is_symbol(v: u64) -> bool { v & 15 == TAG_SYMBOL }
+
+@inline fn car(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_CONS) }
+@inline fn cdr(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_CONS + 8) }
+
+@inline fn flags(s: u64) -> u64 needs { std.Unsafe } { load(s - TAG_SYMBOL + SYMBOL_FLAGS) }
+fn set_flags(s: u64, v: u64) needs { std.Unsafe } { store(s - TAG_SYMBOL + SYMBOL_FLAGS, v) }
+fn function_entry(s: u64) -> u64 needs { std.Unsafe } { load(s - TAG_SYMBOL + SYMBOL_ENTRY) }
+fn set_function(s: u64, entry: u64) needs { std.Unsafe } { store(s - TAG_SYMBOL + SYMBOL_ENTRY, entry) }
+/// 0 when the symbol names no macro.
+fn macro_entry(s: u64) -> u64 needs { std.Unsafe } { load(s - TAG_SYMBOL + SYMBOL_MACRO) }
+fn set_macro(s: u64, entry: u64) needs { std.Unsafe } { store(s - TAG_SYMBOL + SYMBOL_MACRO, entry) }
+
+fn symbol_name(s: u64) -> str needs { std.Unsafe } { bytes_text(load(s - TAG_SYMBOL + SYMBOL_NAME)) }
+
+/// Writes a KIND_BYTES object holding `text` into zeroed memory at `at`.
+fn write_bytes(at: u64, text: str) needs { std.Unsafe } {
+    let bytes = std.bytes.of_str(text)
+    store(at, header(KIND_BYTES, 0, bytes.len()))
+    let word: u64 = 0
+    for i in 0..bytes.len() {
+        word |= bytes[i].to_u64() << i % 8 * 8
+        if i % 8 == 7 || i + 1 == bytes.len() {
+            store(at + 8 + i / 8 * 8, word)
+            word = 0
+        }
+    }
+}
+
+fn bytes_text(v: u64) -> str needs { std.Unsafe } {
+    let at = v - TAG_OBJECT + 8
+    let n = header_bytes(load(at - 8))
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n / 8 { out.push_u64_le(load(at + i * 8)) }
+    if n % 8 != 0 {
+        let last = load(at + n / 8 * 8)
+        for i in 0..n % 8 { out.push_byte((last >> i * 8 & 255).to_u8()) }
+    }
+    out.to_str() ?? "?"
+}

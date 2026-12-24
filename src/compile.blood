@@ -29,6 +29,8 @@ struct Fn {
     blocks: Vec<Target> = []
     tags: Vec<Target> = []
     stubs: Vec<Stub> = []
+    /// Where the code contains the address of a symbol.
+    addresses: Vec<u64> = []
 }
 
 pub enum Outcome { Value(u64), Error { code: u64, datum: u64 } }
@@ -98,12 +100,19 @@ fn fixnum_pair(mut f: Fn) {
 /// Sets the flags so that Equal means rax has this tag. Clobbers rcx.
 fn compare_tag(mut f: Fn, tag: u64) {
     f.a.mov32(.Rcx, .Rax)
-    f.a.alu32_imm(.And, .Rcx, 7)
+    f.a.alu32_imm(.And, .Rcx, 15)
     f.a.alu32_imm(.Cmp, .Rcx, tag.to_i64())
 }
 
-/// Loads a Lisp value or symbol. The full-size immediate keeps every embedded value findable.
-fn emit_constant(mut f: Fn, v: u64) { let _ = f.a.mov_imm64(.Rax, v) }
+/// Loads a value. One that the collector may move comes from the constant table.
+fn emit_constant(mut rt: Rt, mut f: Fn, v: u64) needs { std.Unsafe } fails { Refused } {
+    if !is_symbol(v) && !is_fixnum(v) {
+        f.a.load(.Rax, field(add_constant(mut rt, v)?))
+        return
+    }
+    let at = f.a.mov_imm64(.Rax, v)
+    if is_symbol(v) { f.addresses.push(at) }
+}
 
 fn arity(name: str, args: Vec<u64>, n: u64) fails { Refused } {
     if args.len() != n { fail refuse("$name needs $n argument(s), got ${args.len()}") }
@@ -116,20 +125,20 @@ fn gen_body(mut rt: Rt, mut f: Fn, forms: [u64]) needs { Sys, execmem.Sys, std.U
 
 fn check_binding_name(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
     if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("cannot bind this as a variable") }
-    if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("binding the standard variable ${symbol_name(rt, s)} is not supported") }
+    if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("binding the standard variable ${symbol_name(s)} is not supported") }
     if flags(s) & KEYWORD != 0 { fail refuse("a keyword cannot be a variable") }
-    if symbol_name(rt, s).starts_with("&") { fail refuse("${symbol_name(rt, s)} is not allowed here") }
+    if symbol_name(s).starts_with("&") { fail refuse("${symbol_name(s)} is not allowed here") }
 }
 
 fn gen_variable(mut rt: Rt, mut f: Fn, s: u64) needs { std.Unsafe } fails { Refused } {
     if s == rt.nil { emit_nil(mut f); return }
-    if s == rt.t || flags(s) & KEYWORD != 0 { emit_constant(mut f, s); return }
+    if s == rt.t || flags(s) & KEYWORD != 0 { emit_constant(mut rt, mut f, s)?; return }
     if find_variable(f, s) is .Some(disp) {
         f.a.load(.Rax, x64.at(.Rbp, disp))
         return
     }
-    if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("${symbol_name(rt, s)} is not supported yet") }
-    emit_constant(mut f, s)
+    if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("${symbol_name(s)} is not supported yet") }
+    emit_constant(mut rt, mut f, s)?
     let l = stub(mut f, ERR_UNBOUND)
     f.a.jump(l)
 }
@@ -167,7 +176,7 @@ fn gen(mut rt: Rt, mut f: Fn, x: u64) needs { Sys, execmem.Sys, std.Unsafe } fai
 
 fn gen_nested(mut rt: Rt, mut f: Fn, x: u64) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if is_symbol(x) { gen_variable(mut rt, mut f, x)?; return }
-    if !is_cons(x) { emit_constant(mut f, x); return }
+    if !is_cons(x) { emit_constant(mut rt, mut f, x)?; return }
     let head = car(x)
     if !is_symbol(head) { fail refuse("the head of a call must be a symbol") }
     let name = operator_name(rt, head)
@@ -191,8 +200,8 @@ fn gen_nested(mut rt: Rt, mut f: Fn, x: u64) needs { Sys, execmem.Sys, std.Unsaf
         push_value(mut f)?
     }
     f.a.mov_imm(.Rcx, args.len())
-    emit_constant(mut f, head)
-    f.a.call_mem(x64.at(.Rax, 8 - TAG_SYMBOL.to_i64()))
+    emit_constant(mut rt, mut f, head)?
+    f.a.call_mem(x64.at(.Rax, SYMBOL_ENTRY.to_i64() - TAG_SYMBOL.to_i64()))
     if args.len() > 0 { f.a.alu_imm(.Add, .Rsp, args.len().to_i64() * 8) }
     f.depth = depth
 }
@@ -260,7 +269,7 @@ fn gen_flags(mut rt: Rt, mut f: Fn, name: str, args: Vec<u64>) -> Option<x64.Con
 fn gen_special(mut rt: Rt, mut f: Fn, name: str, args: Vec<u64>) -> bool needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if name == "QUOTE" {
         arity(name, args, 1)?
-        emit_constant(mut f, args[0])
+        emit_constant(mut rt, mut f, args[0])?
     } else if name == "PROGN" {
         gen_body(mut rt, mut f, args)?
     } else if name == "IF" {
@@ -354,7 +363,7 @@ fn gen_setq(mut rt: Rt, mut f: Fn, args: Vec<u64>) needs { Sys, execmem.Sys, std
         let s = args[i * 2]
         check_binding_name(rt, s)?
         let .Some(disp) = find_variable(f, s) else {
-            fail refuse("SETQ of ${symbol_name(rt, s)}: only lexical variables are supported")
+            fail refuse("SETQ of ${symbol_name(s)}: only lexical variables are supported")
         }
         gen(mut rt, mut f, args[i * 2 + 1])?
         f.a.store(x64.at(.Rbp, disp), .Rax)
@@ -441,7 +450,7 @@ fn gen_builtin(mut rt: Rt, mut f: Fn, name: str, args: Vec<u64>) -> bool needs {
     if name == "+" || name == "-" || name == "*" {
         if n == 0 {
             if name == "-" { fail refuse("- needs an argument") }
-            emit_constant(mut f, if name == "+" { 0 } else { 2 })
+            emit_constant(mut rt, mut f, if name == "+" { 0 } else { 2 })?
             return true
         }
         if n > 2 { gen_sum(mut rt, mut f, name, args)?; return true }
@@ -638,8 +647,10 @@ fn compile_function(mut rt: Rt, l: Lowered) -> u64 needs { Sys, execmem.Sys, std
         f.a.bind(s.label)
         emit_raise(mut f.a, s.error)
     }
-    let Fn { a, .. } = move f
-    install(mut rt, a.finish())?
+    let Fn { a, addresses, .. } = move f
+    let entry = install(mut rt, a.finish())?
+    for offset in addresses { rt.addresses.push(entry + offset) }
+    entry
 }
 
 fn call(rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } {
@@ -650,12 +661,16 @@ fn call(rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } {
     Outcome.Value(v)
 }
 
-/// Compiles `x` as a throwaway function, runs it, and reclaims its code.
+/// Compiles `x` as a throwaway function, runs it, and reclaims its code and what belongs to it.
 fn run_form(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let mark = rt.code.mark()
+    let constants = rt.constants
+    let addresses = rt.addresses.len()
     let entry = compile_function(mut rt, Lowered { required: [], rest: 0, body: [x] })?
     let out = call(rt, entry)
     rt.code.rewind(mark)
+    rt.constants = constants
+    rt.addresses.truncate(addresses)
     out
 }
 
@@ -667,7 +682,7 @@ fn expand(mut rt: Rt, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } f
     let quoted = wrap(mut rt, "QUOTE", form)?
     match run_form(mut rt, list_of(rt, [expander, quoted])?)? {
         .Value(v) => v
-        .Error { code, .. } => fail refuse("expanding ${symbol_name(rt, car(form))} signalled ${error_name(code)}")
+        .Error { code, .. } => fail refuse("expanding ${symbol_name(car(form))} signalled ${error_name(code)}")
     }
 }
 
@@ -695,7 +710,7 @@ fn eval_nested(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem
     if parts.len() < 2 { fail refuse("$head needs a name and a lambda list") }
     let s = parts[0]
     if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("$head needs a symbol to define") }
-    if flags(s) & STANDARD != 0 && !rt.booting { fail refuse("${symbol_name(rt, s)} is standard and cannot be redefined") }
+    if flags(s) & STANDARD != 0 && !rt.booting { fail refuse("${symbol_name(s)} is standard and cannot be redefined") }
     let body = parts[2..parts.len()]
     if head == "DEFUN" {
         let lowered = lower_function(mut rt, parts[1], body, s)?

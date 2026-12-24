@@ -1,11 +1,13 @@
-/// Tagged words, the Lisp heap and symbols.
+/// Where Lisp objects live, and the tables the host keeps about them.
 ///
-/// Tags (low three bits): `xx0` fixnum (63-bit signed), `001` cons, `011` symbol.
+/// Conses are in the heap. Symbols and their names have a space of their own: they never move and are
+/// never freed, so generated code may contain their addresses.
 /// There is no collector yet: running out of heap is reported as HEAP-EXHAUSTED.
 namespace arterial
 
 extern service Sys {
     fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn advise(addr: u64, len: u64, advice: i32) -> i32 = "madvise";
 }
 
 /// Something arterial does not implement, or a malformed program. Never a wrong answer.
@@ -14,6 +16,8 @@ extern service Sys {
 const HEAP_BYTES: u64 = 1073741824
 const CODE_BYTES: u64 = 268435456
 const STACK_BYTES: u64 = 67108864
+const SYMBOL_BYTES: u64 = 268435456
+const MADV_NOHUGEPAGE: i32 = 15
 /// Room below the checked stack limit for one frame's pushes.
 const STACK_MARGIN: u64 = 65536
 
@@ -28,9 +32,9 @@ const CTX_NIL: u64 = 48
 const CTX_T: u64 = 56
 const CTX_RAISE: u64 = 64
 const CTX_STACK_TOP: u64 = 72
-
-const TAG_CONS: u64 = 1
-const TAG_SYMBOL: u64 = 3
+/// The constant table: every value in generated code that is neither a symbol nor a fixnum.
+const CTX_CONSTANTS: u64 = 4096
+const MAX_CONSTANTS: u64 = 8388608
 
 struct Rt {
     ctx: u64
@@ -40,18 +44,22 @@ struct Rt {
     symbols: Map<str, u64> = Map.new()
     keywords: Map<str, u64> = Map.new()
     internals: Map<str, u64> = Map.new()
-    names: Vec<str> = []
+    symbol_space: u64
+    symbol_bytes_used: u64 = 0
+    /// The names of standard and internal symbols, by the operator number in their flags. The first is no name.
+    operators: Vec<str> = [""]
+    /// How many entries of the constant table are in use.
+    constants: u64 = 0
+    /// Where generated code contains the address of a symbol. An image loaded elsewhere needs these.
+    addresses: Vec<u64> = []
     /// True while the prelude, which may define standard functions, is loading.
     booting: bool = true
     nil: u64 = 0
     t: u64 = 0
 }
 
-/// The only two raw memory accesses; every caller passes a tagged heap or context address.
-fn load(at: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).read() }
-fn store(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
-fn ctx_get(rt: Rt, off: u64) -> u64 needs { std.Unsafe } { load(rt.ctx + off) }
-fn ctx_set(rt: Rt, off: u64, v: u64) needs { std.Unsafe } { store(rt.ctx + off, v) }
+@inline fn ctx_get(rt: Rt, off: u64) -> u64 needs { std.Unsafe } { load(rt.ctx + off) }
+@inline fn ctx_set(rt: Rt, off: u64, v: u64) needs { std.Unsafe } { store(rt.ctx + off, v) }
 
 fn map_or_refuse(len: u64, flags: i32) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let at = Sys.map(0, len, 3, flags, -1, 0) // PROT_READ|PROT_WRITE
@@ -60,14 +68,18 @@ fn map_or_refuse(len: u64, flags: i32) -> u64 needs { Sys, execmem.Sys, std.Unsa
 }
 
 fn Rt.new() -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    // MAP_PRIVATE|MAP_ANONYMOUS, and MAP_NORESERVE for the large ones
-    let ctx = map_or_refuse(4096, 0x22)?
+    // MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
+    let ctx = map_or_refuse(CTX_CONSTANTS + MAX_CONSTANTS * 8, 0x4022)?
     let heap = map_or_refuse(HEAP_BYTES, 0x4022)?
     let stack = map_or_refuse(STACK_BYTES, 0x4022)?
+    let symbol_space = map_or_refuse(SYMBOL_BYTES, 0x4022)?
     let code = try { execmem.Region.new(CODE_BYTES)? } catch {
         _ => { fail Refused { what: "cannot reserve code memory" } }
     }
-    let rt = Rt { ctx: ctx, code: move code }
+    // These are barely used at first, and zeroing a huge page for each would show in the startup time.
+    let _ = Sys.advise(ctx, CTX_CONSTANTS + MAX_CONSTANTS * 8, MADV_NOHUGEPAGE)
+    let _ = Sys.advise(symbol_space, SYMBOL_BYTES, MADV_NOHUGEPAGE)
+    let rt = Rt { ctx: ctx, code: move code, symbol_space: symbol_space }
     ctx_set(rt, CTX_ALLOC, heap)
     ctx_set(rt, CTX_HEAP_LIMIT, heap + HEAP_BYTES)
     ctx_set(rt, CTX_STACK_LIMIT, stack + STACK_MARGIN)
@@ -89,29 +101,44 @@ fn install(mut rt: Rt, code: Vec<u8>) -> u64 needs { Sys, execmem.Sys, std.Unsaf
     try { rt.code.install(code)? } catch { _ => { fail Refused { what: "code memory exhausted" } } }
 }
 
-fn alloc(rt: Rt, bytes: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+@inline fn alloc(rt: Rt, bytes: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     let at = ctx_get(rt, CTX_ALLOC)
     if at + bytes > ctx_get(rt, CTX_HEAP_LIMIT) { fail Refused { what: "heap exhausted while reading" } }
     ctx_set(rt, CTX_ALLOC, at + bytes)
     at
 }
 
-fn cons(rt: Rt, a: u64, d: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+@inline fn cons(rt: Rt, a: u64, d: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     let at = alloc(rt, 16)?
     store(at, a)
     store(at + 8, d)
     at + TAG_CONS
 }
 
-/// Symbol cells: name index, function entry, macro entry (0 if none), flags.
 fn new_symbol(mut rt: Rt, name: str, flags: u64) -> u64 needs { std.Unsafe } fails { Refused } {
-    let at = alloc(rt, 32)?
-    store(at, rt.names.len())
-    store(at + 8, rt.undefined_at)
-    store(at + 16, 0)
-    store(at + 24, flags)
-    rt.names.push(name.clone())
-    at + TAG_SYMBOL
+    let h = header(KIND_SYMBOL, SYMBOL_VALUES, 0)
+    let at = rt.symbol_space + rt.symbol_bytes_used
+    let name_at = at + object_size(h)
+    let used = rt.symbol_bytes_used + object_size(h) + object_size(header(KIND_BYTES, 0, name.len()))
+    if used > SYMBOL_BYTES { fail Refused { what: "too many symbols" } }
+    rt.symbol_bytes_used = used
+    write_bytes(name_at, name)
+    store(at, h)
+    store(at + SYMBOL_NAME, name_at + TAG_OBJECT)
+    let s = at + TAG_SYMBOL
+    set_function(s, rt.undefined_at)
+    set_macro(s, 0)
+    set_flags(s, flags)
+    s
+}
+
+/// Adds `v` to the constant table and returns where it is in the context block.
+fn add_constant(mut rt: Rt, v: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if rt.constants >= MAX_CONSTANTS { fail Refused { what: "too many constants" } }
+    let offset = CTX_CONSTANTS + rt.constants * 8
+    ctx_set(rt, offset, v)
+    rt.constants += 1
+    offset
 }
 
 fn intern(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
@@ -132,28 +159,21 @@ fn intern_keyword(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Ref
 fn internal(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
     if rt.internals.lookup_str(name) is .Some(s) { return s }
     let s = new_symbol(mut rt, name, INTERNAL)?
+    add_operator(mut rt, s, name)
     rt.internals.insert(name.clone(), s)
     s
 }
 
-/// The name of a standard or internal symbol, and "" for one that belongs to the program.
-fn operator_name(rt: Rt, s: u64) -> str needs { std.Unsafe } {
-    if flags(s) & (STANDARD + INTERNAL) != 0 { symbol_name(rt, s) } else { "" }
+/// Numbers a standard or internal symbol, so that its name can be found without reading the symbol space.
+fn add_operator(mut rt: Rt, s: u64, name: str) needs { std.Unsafe } {
+    set_flags(s, flags(s) | rt.operators.len() << OPERATOR_SHIFT)
+    rt.operators.push(name.clone())
 }
 
-fn flags(s: u64) -> u64 needs { std.Unsafe } { load(s - TAG_SYMBOL + 24) }
-fn set_flags(s: u64, v: u64) needs { std.Unsafe } { store(s - TAG_SYMBOL + 24, v) }
-fn is_undefined(rt: Rt, s: u64) -> bool needs { std.Unsafe } { load(s - TAG_SYMBOL + 8) == rt.undefined_at }
+/// The name of a standard or internal symbol, and "" for one that belongs to the program.
+fn operator_name(rt: Rt, s: u64) -> str needs { std.Unsafe } { rt.operators[flags(s) >> OPERATOR_SHIFT].clone() }
 
-fn is_cons(v: u64) -> bool { v & 7 == TAG_CONS }
-fn is_symbol(v: u64) -> bool { v & 7 == TAG_SYMBOL }
-fn is_fixnum(v: u64) -> bool { v & 1 == 0 }
-fn car(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_CONS) }
-fn cdr(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_CONS + 8) }
-fn symbol_name(rt: Rt, s: u64) -> str needs { std.Unsafe } { rt.names[load(s - TAG_SYMBOL)].clone() }
-fn set_function(s: u64, entry: u64) needs { std.Unsafe } { store(s - TAG_SYMBOL + 8, entry) }
-fn macro_entry(s: u64) -> u64 needs { std.Unsafe } { load(s - TAG_SYMBOL + 16) }
-fn set_macro(s: u64, entry: u64) needs { std.Unsafe } { store(s - TAG_SYMBOL + 16, entry) }
+fn is_undefined(rt: Rt, s: u64) -> bool needs { std.Unsafe } { function_entry(s) == rt.undefined_at }
 
 /// The elements of a proper list.
 fn elements(rt: Rt, list: u64) -> Vec<u64> needs { std.Unsafe } fails { Refused } {
@@ -211,7 +231,7 @@ fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
     if is_fixnum(v) { out.push_i64(v.to_i64() / 2); return }
     if flags(v) & KEYWORD != 0 { out.push_str(":") }
     if flags(v) & INTERNAL != 0 { out.push_str("#:") }
-    let name = symbol_name(rt, v)
+    let name = symbol_name(v)
     if !needs_escape(name) { out.push_str(name); return }
     out.push_str("|")
     for c in std.bytes.of_str(name) {
