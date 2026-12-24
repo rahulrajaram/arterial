@@ -1,0 +1,316 @@
+/// An x86-64 assembler: each method appends one instruction, and labels stand for places in the code.
+///
+/// Plain names work on 64-bit registers; a `32` suffix means the 32-bit form, which clears the
+/// upper half of its destination. Displacements and immediates that do not fit their field trap,
+/// so an operand is never silently cut short.
+namespace x64
+
+@derive(Copy, Eq, Show) pub enum Reg { Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11, R12, R13, R14, R15 }
+
+/// Conditions for `jump_if`, `set_if` and `move_if`. `Below`/`Above` compare unsigned, `Less`/`Greater` signed.
+@derive(Copy, Eq, Show) pub enum Cond {
+    Overflow, NoOverflow, Below, AboveEqual, Equal, NotEqual, BelowEqual, Above,
+    Negative, NotNegative, ParityEven, ParityOdd, Less, GreaterEqual, LessEqual, Greater
+}
+
+/// Two-operand arithmetic. `Cmp` only sets the flags.
+@derive(Copy, Eq, Show) pub enum Alu { Add, Or, Adc, Sbb, And, Sub, Xor, Cmp }
+@derive(Copy, Eq, Show) pub enum Shift { Left, Right, RightSigned }
+/// `Mul`, `Div` and `DivSigned` use the fixed pair rdx:rax.
+@derive(Copy, Eq, Show) pub enum Unary { Not, Neg, Mul, MulSigned, Div, DivSigned }
+@derive(Copy, Eq, Show) pub enum Scale { One, Two, Four, Eight }
+
+@derive(Copy) pub struct Index { pub reg: Reg, pub scale: Scale }
+/// The memory at `base + index * scale + disp`.
+@derive(Copy) pub struct Mem { pub base: Reg, pub disp: i64 = 0, pub index: Option<Index> = .None }
+
+pub fn at(base: Reg, disp: i64) -> Mem { Mem { base: base, disp: disp } }
+/// `index` cannot be `Rsp`; the hardware has no encoding for it.
+pub fn at_index(base: Reg, index: Reg, scale: Scale, disp: i64) -> Mem {
+    assert index != Reg.Rsp
+    Mem { base: base, disp: disp, index: .Some(Index { reg: index, scale: scale }) }
+}
+
+/// A place in one `Asm`'s code, bound at most once.
+@derive(Copy) pub struct Label { priv id: u64 }
+@derive(Copy) struct Fixup { at: u64, label: u64 }
+
+pub struct Asm { priv code: Vec<u8> = [], priv labels: Vec<u64> = [], priv fixups: Vec<Fixup> = [] }
+
+const UNBOUND: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn Asm.new() -> Asm { Asm {} }
+
+/// Bytes emitted so far. Instructions never move, so this is also the next one's offset.
+pub fn Asm.len(a: Asm) -> u64 { a.code.len() }
+
+pub fn Asm.new_label(mut a: Asm) -> Label {
+    a.labels.push(UNBOUND)
+    Label { id: a.labels.len() - 1 }
+}
+
+/// Places `l` here.
+pub fn Asm.bind(mut a: Asm, l: Label) {
+    assert a.labels[l.id] == UNBOUND
+    a.labels[l.id] = a.code.len()
+}
+
+/// Resolves every label and returns the code, which runs at any address. A used but unbound label traps.
+pub fn Asm.finish(move a: Asm) -> Vec<u8> {
+    let Asm { code, labels, fixups } = move a
+    for f in fixups {
+        let target = labels[f.label]
+        assert target != UNBOUND
+        let d = target.to_i64() - f.at.to_i64() - 4
+        assert fits32(d)
+        let bits = d.to_u64()
+        for i in 0..4u64 { code[f.at + i] = ((bits >> (i * 8)) & 255).to_u8() }
+    }
+    code
+}
+
+/// Appends bytes as they are, for data or an instruction this package lacks.
+pub fn Asm.raw(mut a: Asm, bytes: [u8]) { for b in bytes { a.code.push(b) } }
+
+// ---- encoding
+
+fn Reg.number(r: Reg) -> u8 {
+    match r {
+        .Rax => 0, .Rcx => 1, .Rdx => 2, .Rbx => 3, .Rsp => 4, .Rbp => 5, .Rsi => 6, .Rdi => 7,
+        .R8 => 8, .R9 => 9, .R10 => 10, .R11 => 11, .R12 => 12, .R13 => 13, .R14 => 14, .R15 => 15
+    }
+}
+
+fn Cond.number(c: Cond) -> u8 {
+    match c {
+        .Overflow => 0, .NoOverflow => 1, .Below => 2, .AboveEqual => 3,
+        .Equal => 4, .NotEqual => 5, .BelowEqual => 6, .Above => 7,
+        .Negative => 8, .NotNegative => 9, .ParityEven => 10, .ParityOdd => 11,
+        .Less => 12, .GreaterEqual => 13, .LessEqual => 14, .Greater => 15
+    }
+}
+
+/// The condition that holds exactly when `c` does not.
+pub fn Cond.negate(c: Cond) -> Cond {
+    match c {
+        .Overflow => .NoOverflow, .NoOverflow => .Overflow, .Below => .AboveEqual, .AboveEqual => .Below,
+        .Equal => .NotEqual, .NotEqual => .Equal, .BelowEqual => .Above, .Above => .BelowEqual,
+        .Negative => .NotNegative, .NotNegative => .Negative, .ParityEven => .ParityOdd, .ParityOdd => .ParityEven,
+        .Less => .GreaterEqual, .GreaterEqual => .Less, .LessEqual => .Greater, .Greater => .LessEqual
+    }
+}
+
+fn Alu.number(op: Alu) -> u8 {
+    match op { .Add => 0, .Or => 1, .Adc => 2, .Sbb => 3, .And => 4, .Sub => 5, .Xor => 6, .Cmp => 7 }
+}
+
+fn fits8(v: i64) -> bool { v >= -128 && v <= 127 }
+fn fits32(v: i64) -> bool { v >= -2147483648 && v <= 2147483647 }
+
+fn emit_le(mut a: Asm, v: u64, count: u64) {
+    for i in 0..count { a.code.push(((v >> (i * 8)) & 255).to_u8()) }
+}
+
+/// A sign-extended 32-bit field.
+fn emit32(mut a: Asm, v: i64) {
+    assert fits32(v)
+    emit_le(mut a, v.to_u64(), 4)
+}
+
+/// `opcode` is one byte, or `0x0fXX` for the two-byte map. `force` emits a REX prefix even when
+/// empty, which byte operations need to reach spl, bpl, sil and dil.
+fn emit_prefix(mut a: Asm, wide: bool, force: bool, opcode: u64, reg: u8, index: u8, base: u8) {
+    let rex = 0x40u8 + (if wide { 8u8 } else { 0u8 }) + reg / 8 * 4 + index / 8 * 2 + base / 8
+    if rex != 0x40 || force { a.code.push(rex) }
+    if opcode > 0xff { a.code.push(0x0f) }
+    a.code.push((opcode & 255).to_u8())
+}
+
+fn emit_reg(mut a: Asm, wide: bool, force: bool, opcode: u64, reg: u8, rm: Reg) {
+    let base = rm.number()
+    emit_prefix(mut a, wide, force, opcode, reg, 0, base)
+    a.code.push(0xc0 + reg % 8 * 8 + base % 8)
+}
+
+fn emit_mem(mut a: Asm, wide: bool, force: bool, opcode: u64, reg: u8, m: Mem) {
+    let base = m.base.number()
+    let index: u8 = 4 // means none
+    let scale: u8 = 0
+    if m.index is .Some(x) {
+        assert x.reg != Reg.Rsp
+        index = x.reg.number()
+        scale = match x.scale { .One => 0, .Two => 1, .Four => 2, .Eight => 3 }
+    }
+    emit_prefix(mut a, wide, force, opcode, reg, index, base)
+    // rbp and r13 with no displacement would mean something else, so they always carry one.
+    let mode: u8 = if m.disp == 0 && base % 8 != 5 { 0 } else if fits8(m.disp) { 1 } else { 2 }
+    if m.index.is_some() || base % 8 == 4 {
+        a.code.push(mode * 64 + reg % 8 * 8 + 4)
+        a.code.push(scale * 64 + index % 8 * 8 + base % 8)
+    } else {
+        a.code.push(mode * 64 + reg % 8 * 8 + base % 8)
+    }
+    if mode == 1 { emit_le(mut a, m.disp.to_u64(), 1) }
+    if mode == 2 { emit32(mut a, m.disp) }
+}
+
+fn emit_target(mut a: Asm, l: Label) {
+    a.fixups.push(Fixup { at: a.code.len(), label: l.id })
+    emit_le(mut a, 0, 4)
+}
+
+// ---- moves
+
+pub fn Asm.mov(mut a: Asm, dst: Reg, src: Reg) { emit_reg(mut a, true, false, 0x89, src.number(), dst) }
+pub fn Asm.mov32(mut a: Asm, dst: Reg, src: Reg) { emit_reg(mut a, false, false, 0x89, src.number(), dst) }
+
+/// Sets `dst` to `v` in the shortest encoding. Leaves the flags alone.
+pub fn Asm.mov_imm(mut a: Asm, dst: Reg, v: u64) {
+    let r = dst.number()
+    if v <= 0xffff_ffff {
+        emit_prefix(mut a, false, false, 0xb8 + (r % 8).to_u64(), 0, 0, r)
+        emit_le(mut a, v, 4)
+    } else if fits32(v.to_i64()) {
+        emit_reg(mut a, true, false, 0xc7, 0, dst)
+        emit_le(mut a, v, 4)
+    } else { let _ = a.mov_imm64(dst, v) }
+}
+
+/// Sets `dst` to `v` with a full 8-byte immediate, and returns the immediate's offset so that it
+/// can be found or replaced later.
+pub fn Asm.mov_imm64(mut a: Asm, dst: Reg, v: u64) -> u64 {
+    let r = dst.number()
+    emit_prefix(mut a, true, false, 0xb8 + (r % 8).to_u64(), 0, 0, r)
+    let offset = a.code.len()
+    emit_le(mut a, v, 8)
+    offset
+}
+
+pub fn Asm.load(mut a: Asm, dst: Reg, src: Mem) { emit_mem(mut a, true, false, 0x8b, dst.number(), src) }
+pub fn Asm.load32(mut a: Asm, dst: Reg, src: Mem) { emit_mem(mut a, false, false, 0x8b, dst.number(), src) }
+/// Loads one byte, clearing the rest of `dst`.
+pub fn Asm.load8(mut a: Asm, dst: Reg, src: Mem) { emit_mem(mut a, false, false, 0x0fb6, dst.number(), src) }
+pub fn Asm.store(mut a: Asm, dst: Mem, src: Reg) { emit_mem(mut a, true, false, 0x89, src.number(), dst) }
+pub fn Asm.store32(mut a: Asm, dst: Mem, src: Reg) { emit_mem(mut a, false, false, 0x89, src.number(), dst) }
+/// Stores the low byte of `src`.
+pub fn Asm.store8(mut a: Asm, dst: Mem, src: Reg) {
+    let r = src.number()
+    emit_mem(mut a, false, r >= 4, 0x88, r, dst)
+}
+/// Stores a sign-extended 32-bit immediate as 8 bytes.
+pub fn Asm.store_imm(mut a: Asm, dst: Mem, v: i64) {
+    emit_mem(mut a, true, false, 0xc7, 0, dst)
+    emit32(mut a, v)
+}
+/// Computes an address without touching memory or the flags.
+pub fn Asm.lea(mut a: Asm, dst: Reg, src: Mem) { emit_mem(mut a, true, false, 0x8d, dst.number(), src) }
+/// The run-time address of `l`.
+pub fn Asm.lea_label(mut a: Asm, dst: Reg, l: Label) {
+    let r = dst.number()
+    emit_prefix(mut a, true, false, 0x8d, r, 0, 0)
+    a.code.push(r % 8 * 8 + 5)
+    emit_target(mut a, l)
+}
+pub fn Asm.move_if(mut a: Asm, c: Cond, dst: Reg, src: Reg) {
+    emit_reg(mut a, true, false, 0x0f40 + c.number().to_u64(), dst.number(), src)
+}
+/// Reads `src` whether or not `c` holds.
+pub fn Asm.load_if(mut a: Asm, c: Cond, dst: Reg, src: Mem) {
+    emit_mem(mut a, true, false, 0x0f40 + c.number().to_u64(), dst.number(), src)
+}
+pub fn Asm.push(mut a: Asm, r: Reg) {
+    let n = r.number()
+    emit_prefix(mut a, false, false, 0x50 + (n % 8).to_u64(), 0, 0, n)
+}
+pub fn Asm.pop(mut a: Asm, r: Reg) {
+    let n = r.number()
+    emit_prefix(mut a, false, false, 0x58 + (n % 8).to_u64(), 0, 0, n)
+}
+pub fn Asm.push_mem(mut a: Asm, src: Mem) { emit_mem(mut a, false, false, 0xff, 6, src) }
+
+// ---- arithmetic
+
+pub fn Asm.alu(mut a: Asm, op: Alu, dst: Reg, src: Reg) {
+    emit_reg(mut a, true, false, op.number().to_u64() * 8 + 1, src.number(), dst)
+}
+pub fn Asm.alu32(mut a: Asm, op: Alu, dst: Reg, src: Reg) {
+    emit_reg(mut a, false, false, op.number().to_u64() * 8 + 1, src.number(), dst)
+}
+pub fn Asm.alu_imm(mut a: Asm, op: Alu, dst: Reg, v: i64) { emit_alu_imm(mut a, true, op, dst, v) }
+pub fn Asm.alu32_imm(mut a: Asm, op: Alu, dst: Reg, v: i64) { emit_alu_imm(mut a, false, op, dst, v) }
+pub fn Asm.alu_load(mut a: Asm, op: Alu, dst: Reg, src: Mem) {
+    emit_mem(mut a, true, false, op.number().to_u64() * 8 + 3, dst.number(), src)
+}
+pub fn Asm.alu_store(mut a: Asm, op: Alu, dst: Mem, src: Reg) {
+    emit_mem(mut a, true, false, op.number().to_u64() * 8 + 1, src.number(), dst)
+}
+pub fn Asm.alu_mem_imm(mut a: Asm, op: Alu, dst: Mem, v: i64) {
+    let short = fits8(v)
+    emit_mem(mut a, true, false, if short { 0x83 } else { 0x81 }, op.number(), dst)
+    if short { emit_le(mut a, v.to_u64(), 1) } else { emit32(mut a, v) }
+}
+
+fn emit_alu_imm(mut a: Asm, wide: bool, op: Alu, dst: Reg, v: i64) {
+    if fits8(v) {
+        emit_reg(mut a, wide, false, 0x83, op.number(), dst)
+        emit_le(mut a, v.to_u64(), 1)
+        return
+    }
+    if dst == Reg.Rax { emit_prefix(mut a, wide, false, op.number().to_u64() * 8 + 5, 0, 0, 0) }
+    else { emit_reg(mut a, wide, false, 0x81, op.number(), dst) }
+    emit32(mut a, v)
+}
+
+/// Sets the flags from `x & y`.
+pub fn Asm.test(mut a: Asm, x: Reg, y: Reg) { emit_reg(mut a, true, false, 0x85, y.number(), x) }
+pub fn Asm.test32(mut a: Asm, x: Reg, y: Reg) { emit_reg(mut a, false, false, 0x85, y.number(), x) }
+/// Sets the flags from the low byte of `x` and `mask`.
+pub fn Asm.test8_imm(mut a: Asm, x: Reg, mask: u8) {
+    let r = x.number()
+    if r == 0 { a.code.push(0xa8) } else { emit_reg(mut a, false, r >= 4, 0xf6, 0, x) }
+    a.code.push(mask)
+}
+
+/// Signed multiply keeping the low 64 bits; Overflow is set when the full product does not fit.
+pub fn Asm.imul(mut a: Asm, dst: Reg, src: Reg) { emit_reg(mut a, true, false, 0x0faf, dst.number(), src) }
+
+pub fn Asm.unary(mut a: Asm, op: Unary, r: Reg) {
+    let n: u8 = match op { .Not => 2, .Neg => 3, .Mul => 4, .MulSigned => 5, .Div => 6, .DivSigned => 7 }
+    emit_reg(mut a, true, false, 0xf7, n, r)
+}
+/// Sign-extends rax into rdx:rax, as `DivSigned` expects.
+pub fn Asm.sign_extend_rax(mut a: Asm) { a.raw([0x48u8, 0x99]) }
+
+fn Shift.number(op: Shift) -> u8 { match op { .Left => 4, .Right => 5, .RightSigned => 7 } }
+pub fn Asm.shift(mut a: Asm, op: Shift, r: Reg, count: u8) {
+    assert count < 64
+    if count == 1 { emit_reg(mut a, true, false, 0xd1, op.number(), r); return }
+    emit_reg(mut a, true, false, 0xc1, op.number(), r)
+    a.code.push(count)
+}
+/// Shifts by the low six bits of rcx.
+pub fn Asm.shift_by_cl(mut a: Asm, op: Shift, r: Reg) { emit_reg(mut a, true, false, 0xd3, op.number(), r) }
+/// Sets the low byte of `r` to 1 or 0 and leaves the rest unchanged.
+pub fn Asm.set_if(mut a: Asm, c: Cond, r: Reg) {
+    emit_reg(mut a, false, r.number() >= 4, 0x0f90 + c.number().to_u64(), 0, r)
+}
+
+// ---- control flow
+
+pub fn Asm.jump(mut a: Asm, l: Label) { a.code.push(0xe9); emit_target(mut a, l) }
+pub fn Asm.jump_if(mut a: Asm, c: Cond, l: Label) {
+    a.code.push(0x0f)
+    a.code.push(0x80 + c.number())
+    emit_target(mut a, l)
+}
+pub fn Asm.jump_reg(mut a: Asm, r: Reg) { emit_reg(mut a, false, false, 0xff, 4, r) }
+pub fn Asm.jump_mem(mut a: Asm, target: Mem) { emit_mem(mut a, false, false, 0xff, 4, target) }
+pub fn Asm.call(mut a: Asm, l: Label) { a.code.push(0xe8); emit_target(mut a, l) }
+pub fn Asm.call_reg(mut a: Asm, r: Reg) { emit_reg(mut a, false, false, 0xff, 2, r) }
+pub fn Asm.call_mem(mut a: Asm, target: Mem) { emit_mem(mut a, false, false, 0xff, 2, target) }
+pub fn Asm.ret(mut a: Asm) { a.code.push(0xc3) }
+pub fn Asm.leave(mut a: Asm) { a.code.push(0xc9) }
+/// Stops the program or debugger here.
+pub fn Asm.breakpoint(mut a: Asm) { a.code.push(0xcc) }
+/// An instruction that always faults; marks places control must not reach.
+pub fn Asm.undefined(mut a: Asm) { a.raw([0x0fu8, 0x0b]) }

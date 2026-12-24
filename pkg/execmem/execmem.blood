@@ -1,0 +1,101 @@
+/// Memory for code generated at run time.
+///
+/// A region is one block of memory mapped twice: a view that can be written and a view that can be
+/// executed. Code is installed through the first and called through the second.
+/// Linux on x86-64 only: other processors would also need an instruction cache flush.
+namespace execmem
+
+pub extern service Sys {
+    fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn unmap(addr: u64, len: u64) -> i32 = "munmap";
+    fn memfd(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
+    fn truncate(fd: i32, len: i64) -> i32 = "ftruncate";
+    fn close(fd: i32) -> i32 = "close";
+    fn copy(dst: u64, bytes: [u8]) -> u64 = "memcpy";
+    @indirect fn invoke(fp: u64, a: u64, b: u64, c: u64) -> u64;
+}
+
+@derive(Copy, Eq, Show) pub enum Error {
+    /// The system refused the memory.
+    Unavailable
+    /// The region has no room left for this code.
+    Full
+}
+
+pub struct Region {
+    priv write: u64
+    priv execute: u64
+    priv size: u64
+    priv used: u64 = 0
+    /// Everything below this offset may already have been executed.
+    priv touched: u64 = 0
+    priv serialize_at: u64 = 0
+}
+
+/// A point to return to with `rewind`.
+@derive(Copy) pub struct Mark { priv used: u64 }
+
+const PAGE: u64 = 4096
+const PROT_READ_WRITE: i32 = 3
+const PROT_READ_EXECUTE: i32 = 5
+const MAP_SHARED: i32 = 1
+const MFD_CLOEXEC: u32 = 1
+
+/// Reserves room for at least `capacity` bytes of code. Pages take real memory only once used.
+pub fn Region.new(capacity: u64) -> Region needs { Sys, std.Unsafe } fails { Error } {
+    if capacity == 0 || capacity > 0x7fff_0000_0000 { fail Error.Unavailable }
+    let size = (capacity + PAGE - 1) / PAGE * PAGE
+    let fd = Sys.memfd(c"execmem", MFD_CLOEXEC)
+    if fd < 0 { fail Error.Unavailable }
+    // The mappings keep the memory alive after the descriptor is closed.
+    defer Sys.close(fd)
+    if Sys.truncate(fd, size.to_i64()) != 0 { fail Error.Unavailable }
+    let write = Sys.map(0, size, PROT_READ_WRITE, MAP_SHARED, fd, 0)
+    if write == std.u64.MAX { fail Error.Unavailable }
+    let execute = Sys.map(0, size, PROT_READ_EXECUTE, MAP_SHARED, fd, 0)
+    if execute == std.u64.MAX {
+        let _ = Sys.unmap(write, size)
+        fail Error.Unavailable
+    }
+    let r = Region { write: write, execute: execute, size: size }
+    // push rbx; xor eax, eax; cpuid; pop rbx; ret
+    r.serialize_at = r.install([0x53u8, 0x31, 0xc0, 0x0f, 0xa2, 0x5b, 0xc3])?
+    r
+}
+
+/// Copies `code` into the region and returns the address to call, aligned to 16 bytes.
+/// The code must work at any address; it stays valid until the region is rewound past it or closed.
+pub fn Region.install(mut r: Region, code: [u8]) -> u64 needs { Sys, std.Unsafe } fails { Error } {
+    let from = r.used
+    if code.len() > r.size - from { fail Error.Full }
+    let _ = Sys.copy(r.write + from, code)
+    let end = from + code.len()
+    r.used = std.num.min((end + 15) / 16 * 16, r.size)
+    // The processor may still hold old instructions from reused space, because they were replaced
+    // through a different address. Executing CPUID discards them.
+    if from < r.touched { let _ = Sys.invoke(r.serialize_at, 0, 0, 0) }
+    r.touched = std.num.max(r.touched, r.used)
+    r.execute + from
+}
+
+/// Bytes still free.
+pub fn Region.available(r: Region) -> u64 { r.size - r.used }
+
+/// Remembers how much is installed, so that later code can be dropped again.
+pub fn Region.mark(r: Region) -> Mark { Mark { used: r.used } }
+
+/// Drops everything installed after `m`. Nothing may call that code, or be running it, any more.
+pub fn Region.rewind(mut r: Region, m: Mark) {
+    assert m.used <= r.used
+    r.used = m.used
+}
+
+/// Returns the memory to the system. Every address from `install` becomes invalid.
+pub fn Region.close(move r: Region) needs { Sys, std.Unsafe } {
+    let _ = Sys.unmap(r.write, r.size)
+    let _ = Sys.unmap(r.execute, r.size)
+}
+
+/// Calls code that follows the C calling convention with up to three integer or pointer arguments
+/// and returns rax. A function that takes fewer ignores the rest.
+pub fn call(address: u64, a: u64, b: u64, c: u64) -> u64 needs { Sys, std.Unsafe } { Sys.invoke(address, a, b, c) }
