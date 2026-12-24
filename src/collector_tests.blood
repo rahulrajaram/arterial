@@ -1,0 +1,182 @@
+/// The collector, tested directly and through programs. `result_of` runs every other test in stress mode too.
+namespace arterial
+
+const SMALL: Memory = Memory { bytes: 4194304 }
+
+fn next_of(mut s: Session) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    (s.next() catch { Refused { what } => .Some("refused: $what") }) ?? "end"
+}
+
+test "shared and circular structure keeps its shape, and garbage is dropped" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.with("", STRESS) catch { _ => { assert false; return } }
+        let _ = collect(mut rt, false, 0)
+        let shared = cons(rt, 2, 4) catch { _ => 0 }
+        let ring = cons(rt, 6, 8) catch { _ => 0 }
+        store(ring - TAG_CONS + 8, ring)
+        let _ = cons(rt, shared, ring) catch { _ => 0 }
+        let top = cons(rt, shared, shared) catch { _ => 0 }
+        rt.pending = [top, ring, shared]
+        assert collect(mut rt, false, 0)
+        let moved = rt.pending[0]
+        assert moved != top && car(moved) == cdr(moved) && car(moved) == rt.pending[2]
+        assert car(car(moved)) == 2 && cdr(car(moved)) == 4
+        assert rt.pending[1] != ring && cdr(rt.pending[1]) == rt.pending[1] && car(rt.pending[1]) == 6
+        assert ctx_get(rt, CTX_ALLOC) == rt.heap + 3 * 16
+        assert rt.kept_end == rt.heap + 3 * 16
+    } }
+}
+
+test "an object's values are followed and its raw bytes are not" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.with("", STRESS) catch { _ => { assert false; return } }
+        let _ = collect(mut rt, false, 0)
+        let item = cons(rt, 10, 12) catch { _ => 0 }
+        // Two values, then 17 raw bytes that look like the same address.
+        let h = header(KIND_BYTES, 2, 17)
+        let at = alloc(rt, object_size(h)) catch { _ => 0 }
+        store(at, h)
+        for i in 1..5u64 { store(at + i * 8, item) }
+        store(at + 40, 201)
+        let after = cons(rt, 14, at + TAG_OBJECT) catch { _ => 0 }
+        // A second and a third way to reach the object, after the first has moved it.
+        rt.pending = [after, at + TAG_OBJECT, at + TAG_OBJECT]
+        // The raw copies of the old address are intended here, so only the collector itself runs.
+        rt.stress = false
+        assert collect(mut rt, false, 0)
+        let moved = cdr(rt.pending[0])
+        assert moved & 15 == TAG_OBJECT && load(moved - TAG_OBJECT) == h
+        assert rt.pending[1] == moved && rt.pending[2] == moved
+        let first = load(moved - TAG_OBJECT + 8)
+        assert first != item && car(first) == 10 && cdr(first) == 12 && load(moved - TAG_OBJECT + 16) == first
+        assert load(moved - TAG_OBJECT + 24) == item && load(moved - TAG_OBJECT + 32) == item && load(moved - TAG_OBJECT + 40) == 201
+        assert ctx_get(rt, CTX_ALLOC) == rt.heap + 32 + object_size(h)
+    } }
+}
+
+test "every value cell of a symbol is a root" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.with("'last-symbol", STRESS) catch { _ => { assert false; return } }
+        assert next_of(mut s) == "LAST-SYMBOL"
+        let Session { rt, .. } = move s
+        let symbol = rt.symbols.lookup_str("LAST-SYMBOL") ?? 0
+        for cell in [SYMBOL_MACRO, SYMBOL_FLAGS, SYMBOL_ENTRY] {
+            let saved = load(symbol - TAG_SYMBOL + cell)
+            let v = cons(rt, 2, 4) catch { _ => 0 }
+            store(symbol - TAG_SYMBOL + cell, v)
+            assert collect(mut rt, false, 0)
+            let moved = load(symbol - TAG_SYMBOL + cell)
+            assert moved != v && is_cons(moved) && car(moved) == 2 && cdr(moved) == 4
+            store(symbol - TAG_SYMBOL + cell, saved)
+        }
+    } }
+}
+
+test "values survive in frames, arguments, rest lists and constants" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defun count-up (n) (if (= n 0) nil (let ((mine (list n (cons n 'x)))) (cons mine (count-up (- n 1))))))
+(defun gather (a &rest r) (cons a r))
+(defun keep () '(1 (2 3) k))
+(defun six (a b c d e f) (list (cons f a) (cons e b) (cons d c)))
+(count-up 3)
+(let ((kept (keep))) (count-up 50) (list (eq kept (keep)) kept))
+(gather (list 1) (list 2) (cons 3 4) (list 5 6) nil (list 7))
+(six (list 1) (list 2) (list 3) (list 4) (list 5) (list 6))
+(let ((x (list 1 2))) (let ((y (cons x x))) (count-up 20) (list (eq (car y) (cdr y)) (eq (car y) x) y)))"
+        let want = "COUNT-UP\nGATHER\nKEEP\nSIX\n((3 (3 . X)) (2 (2 . X)) (1 (1 . X)))\n(T (1 (2 3) K))\n((1) (2) (3 . 4) (5 6) NIL (7))\n"
+        assert result_of(program) == "$want(((6) 1) ((5) 2) ((4) 3))\n(T T ((1 2) 1 2))\n"
+    } }
+}
+
+test "memory is reused, so a program can allocate many times the heap" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // 1,000,000 conses are 16 MB, four times the space.
+        let s = Session.with("(defun churn (n) (let ((x nil)) (dotimes (i n x) (setq x (cons i nil))))) (churn 1000000)", SMALL) catch { _ => { assert false; return } }
+        assert next_of(mut s) == "CHURN" && next_of(mut s) == "(999999)"
+        assert s.rt.collections >= 3
+    } }
+}
+
+test "forms that only read are collected between, so a program can read more than the heap holds" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Each form reads 5,000 conses, and nothing the program runs makes any. 262,144 fit.
+        let form = "(car '(7${repeat(" 1", 4999)}))\n"
+        let s = Session.with(repeat(form, 120), SMALL) catch { _ => { assert false; return } }
+        for i in 0..120 { assert next_of(mut s) == "7" }
+        assert next_of(mut s) == "end"
+    } }
+}
+
+test "a heap full of live data is reported, and later forms run" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.with("(defun fill-up (l) (tagbody again (setq l (cons 1 l)) (go again))) (fill-up nil) (list 1 2) (fill-up (quote (1))) (cons 3 4)", SMALL) catch { _ => { assert false; return } }
+        for want in ["FILL-UP", "ERROR HEAP-EXHAUSTED", "(1 2)", "ERROR HEAP-EXHAUSTED", "(3 . 4)", "end"] { assert next_of(mut s) == want.clone() }
+    } }
+}
+
+test "a form is abandoned when less than 5% of the heap stays free, not when 10% does" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // N conses stay live, of the 262,144 that fit, while 60,000 more are dropped one by one.
+        let program = "(defun build (n) (let ((l nil)) (dotimes (i n l) (setq l (cons i l)))))
+(defun churn (n) (let ((x nil)) (dotimes (i n x) (setq x (cons i nil)))))
+(defun run (n) (let ((l (build n))) (churn 60000) (car l)))
+(run 235000) (run 254000) (run 10)"
+        let s = Session.with(program, SMALL) catch { _ => { assert false; return } }
+        for want in ["BUILD", "CHURN", "RUN", "234999", "ERROR HEAP-EXHAUSTED", "9"] { assert next_of(mut s) == want.clone() }
+    } }
+}
+
+test "an error deep in a recursion leaves nothing that a later collection follows" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defun dig (n l) (if (= n 0) (car 5) (car (cons (dig (- n 1) (cons n l)) l)))) (dig 200 nil) (dig 3 nil) (list 1 (list 2) 3) (dig 200 nil) (cons 1 2)"
+        assert result_of(program) == "DIG\nERROR TYPE-ERROR\nERROR TYPE-ERROR\n(1 (2) 3)\nERROR TYPE-ERROR\n(1 . 2)\n"
+    } }
+}
+
+test "a top-level PROGN keeps the forms still to come" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(progn (list 1 2) (progn (defun f () '(a b)) (list 3 4) (setq)) (list 5 (f)) (progn (cons 6 (f))))"
+        assert result_of(program) == "(6 A B)\n"
+        assert result_of("(progn (list 1) (car 1) (list 2)) (progn (list 3) (list 4))") == "ERROR TYPE-ERROR\n(4)\n"
+        let s = Session.with(program, STRESS) catch { _ => { assert false; return } }
+        assert next_of(mut s) == "(6 A B)" && s.rt.pending.len() == 0
+    } }
+}
+
+test "nothing is collected while a macro expander runs, however much it allocates" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defun churn (n) (let ((x nil)) (dotimes (i n x) (setq x (list i x)) (setq x (car x)))))
+(defmacro m (x) (churn 1000) (list 'list (list 'quote x) (churn 10)))
+(let ((a (list 1))) (list a (m (b c)) (m (d)) a))
+(churn 1000)"
+        // `collect` traps if it is entered while an expander runs.
+        assert result_of(program) == "CHURN\nM\n((1) ((B C) 9) ((D) 9) (1))\n999\n"
+        let s = Session.with(program, STRESS) catch { _ => { assert false; return } }
+        assert next_of(mut s) == "CHURN" && next_of(mut s) == "M"
+        let before = s.rt.collections
+        assert next_of(mut s) == "((1) ((B C) 9) ((D) 9) (1))"
+        assert s.rt.collections > before && s.rt.collections < before + 20
+        before = s.rt.collections
+        assert next_of(mut s) == "999" && s.rt.collections > before + 1000
+    } }
+}
+
+test "the count of callers that hold values nests, and comes back after an error or a refusal" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.with("(list 1 2) (cons (car 5) 1) (no-such-place) (go nowhere) (defmacro bad () (car 5)) (bad)", STRESS) catch { _ => { assert false; return } }
+        let forms: Vec<u64> = []
+        while (read(mut s.rt, mut s.reader) catch { _ => .None }) is .Some(x) { forms.push(x) }
+        assert forms.len() == 6
+        let _ = eval(mut s.rt, forms[4]) catch { _ => { assert false; return } }
+        let collections = s.rt.collections
+        s.rt.holding = 1
+        for i in [0u64, 1, 2, 3, 5] {
+            for holds in [true, false] {
+                let refused = false
+                let _ = run_form(mut s.rt, forms[i], holds) catch { _ => { refused = true; Outcome.Value(0) } }
+                assert refused == (i == 3 || i == 5)
+                assert s.rt.holding == 1 && s.rt.collections == collections
+            }
+        }
+    } }
+}

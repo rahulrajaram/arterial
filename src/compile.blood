@@ -13,6 +13,8 @@ const ERR_UNDEFINED: u64 = 5
 const ERR_UNBOUND: u64 = 6
 const ERR_HEAP: u64 = 7
 const ERR_STACK: u64 = 8
+/// Not an error: Lisp code has stopped until there is room.
+const WANTS_ROOM: u64 = 255
 
 /// Keeps every frame inside STACK_MARGIN.
 const MAX_DEPTH: u64 = 4000
@@ -20,6 +22,8 @@ const MAX_DEPTH: u64 = 4000
 @derive(Copy) struct Variable { symbol: u64, disp: i64 }
 @derive(Copy) struct Target { name: u64, label: x64.Label, depth: u64, used: bool = false }
 @derive(Copy) struct Stub { error: u64, label: x64.Label }
+/// An allocation: `full` is where it goes without room, and `retry` where it starts again.
+@derive(Copy) struct Room { full: x64.Label, retry: x64.Label }
 
 struct Fn {
     a: x64.Asm = x64.Asm.new()
@@ -29,6 +33,7 @@ struct Fn {
     blocks: Vec<Target> = []
     tags: Vec<Target> = []
     stubs: Vec<Stub> = []
+    rooms: Vec<Room> = []
     /// Where the code contains the address of a symbol.
     addresses: Vec<u64> = []
 }
@@ -74,10 +79,16 @@ fn emit_nil(mut f: Fn) { f.a.mov(.Rax, NIL) }
 fn compare_nil(mut f: Fn) { f.a.alu(.Cmp, .Rax, NIL) }
 
 /// Conses rdx (car) and rax (cdr) into rax, clobbering rcx.
+///
+/// The collector may run here. Then rax and rdx must hold values, and so must every word of the frame;
+/// rsi and rdi keep their contents but are not looked at.
 fn emit_cons(mut f: Fn) {
+    let room = Room { full: f.a.new_label(), retry: f.a.new_label() }
+    f.rooms.push(room)
+    f.a.bind(room.retry)
     f.a.lea(.Rcx, x64.at(ALLOC, 16))
     f.a.alu_load(.Cmp, .Rcx, field(CTX_HEAP_LIMIT))
-    trap_if(mut f, .Above, ERR_HEAP)
+    f.a.jump_if(.Above, room.full)
     f.a.store(x64.at(ALLOC, 0), .Rdx)
     f.a.store(x64.at(ALLOC, 8), .Rax)
     f.a.lea(.Rax, x64.at(ALLOC, TAG_CONS.to_i64()))
@@ -648,27 +659,49 @@ fn compile_function(mut rt: Rt, l: Lowered) -> u64 needs { Sys, execmem.Sys, std
         f.a.bind(s.label)
         emit_raise(mut f.a, s.error)
     }
+    for i in 0..f.rooms.len() {
+        let room = f.rooms[i]
+        f.a.bind(room.full)
+        f.a.lea_label(.Rcx, room.retry)
+        f.a.jump_mem(field(CTX_ROOM))
+    }
     let Fn { a, addresses, .. } = move f
     let entry = install(mut rt, a.finish())?
     for offset in addresses { rt.addresses.push(entry + offset) }
     entry
 }
 
-fn call(rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } {
+/// Prepares to enter or resume Lisp code. The only place that sets the limit it checks.
+fn before_lisp(rt: Rt) needs { std.Unsafe } {
     ctx_set(rt, CTX_ERROR, 0)
+    ctx_set(rt, CTX_HEAP_LIMIT, if rt.holding == 0 { rt.collect_at } else { rt.heap_end })
+}
+
+fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } {
+    before_lisp(rt)
     let v = execmem.call(rt.enter_at, entry, rt.ctx, 0)
+    while ctx_get(rt, CTX_ERROR) == WANTS_ROOM {
+        if !make_room(mut rt) { return Outcome.Error { code: ERR_HEAP, datum: rt.nil } }
+        before_lisp(rt)
+        v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
+    }
     let code = ctx_get(rt, CTX_ERROR)
     if code != 0 { return Outcome.Error { code: code, datum: ctx_get(rt, CTX_DATUM) } }
     Outcome.Value(v)
 }
 
 /// Compiles `x` as a throwaway function, runs it, and reclaims its code and what belongs to it.
-fn run_form(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+///
+/// `holds` says whether anything above this call still needs a value it holds, other than in `rt.pending`.
+/// If so, nothing is collected: the collector could not find that value, or tell its owner where it went.
+fn run_form(mut rt: Rt, x: u64, holds: bool) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if holds { rt.holding += 1 }
+    defer { if holds { rt.holding -= 1 } }
     let mark = rt.code.mark()
     let constants = rt.constants
     let addresses = rt.addresses.len()
     let entry = compile_function(mut rt, Lowered { required: [], rest: 0, body: [x] })?
-    let out = call(rt, entry)
+    let out = call(mut rt, entry)
     rt.code.rewind(mark)
     rt.constants = constants
     rt.addresses.truncate(addresses)
@@ -681,7 +714,8 @@ fn expand(mut rt: Rt, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } f
     let expander = internal(mut rt, "%expander")?
     set_function(expander, macro_entry(car(form)))
     let quoted = wrap(mut rt, "QUOTE", form)?
-    match run_form(mut rt, list_of(rt, [expander, quoted])?)? {
+    // The compiler, or the evaluator, is in the middle of the form around this one.
+    match run_form(mut rt, list_of(rt, [expander, quoted])?, true)? {
         .Value(v) => v
         .Error { code, .. } => fail refuse("expanding ${symbol_name(car(form))} signalled ${error_name(code)}")
     }
@@ -692,21 +726,26 @@ pub fn eval(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe 
 
 fn eval_nested(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if nesting > MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
-    if !is_cons(x) || !is_symbol(car(x)) { return run_form(mut rt, x)? }
+    if !is_cons(x) || !is_symbol(car(x)) { return run_form(mut rt, x, false)? }
     if macro_entry(car(x)) != 0 {
         let expansion = expand(mut rt, x)?
         return eval_nested(mut rt, expansion, nesting + 1)?
     }
     let head = operator_name(rt, car(x))
     if head == "PROGN" {
+        let _ = elements(rt, cdr(x))? // refuses a dotted list before anything runs
         let last = Outcome.Value(rt.nil)
-        for y in elements(rt, cdr(x))? {
+        let at = rt.pending.len()
+        rt.pending.push(cdr(x))
+        while is_cons(rt.pending[at]) && last is .Value(_) {
+            let y = car(rt.pending[at])
+            rt.pending[at] = cdr(rt.pending[at])
             last = eval_nested(mut rt, y, nesting + 1)?
-            if last is .Error { .. } { return last }
         }
+        rt.pending.truncate(at)
         return last
     }
-    if head != "DEFUN" && head != "DEFMACRO" { return run_form(mut rt, x)? }
+    if head != "DEFUN" && head != "DEFMACRO" { return run_form(mut rt, x, false)? }
     let parts = elements(rt, cdr(x))?
     if parts.len() < 2 { fail refuse("$head needs a name and a lambda list") }
     let s = parts[0]
