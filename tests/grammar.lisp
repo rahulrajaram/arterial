@@ -7,6 +7,7 @@
 (defvar *definitions*) (defvar *chars*) (defvar *rules*)
 (defvar *standard* t) ; true to match all that the standard allows, false for what arterial accepts
 (defvar *operators* (make-hash-table)) ; name -> (section arterial grammar)
+(defvar *names* (make-hash-table :test 'equal)) ; the names in spec/symbols.tsv
 (defun load-grammar (&rest files)
   (setf *definitions* (make-hash-table) *chars* (make-hash-table) *rules* '())
   (dolist (file files)
@@ -68,9 +69,9 @@
          (destructuring-bind (section arterial grammar) (gethash (car x) *operators*)
            (declare (ignore section))
            (and (or *standard* (eq arterial 'supported)) (fits grammar (flat (cdr x))))))
-        ;; Arterial refuses a call to a standard name that it has no function for, such as &REST.
+        ;; A call. Arterial refuses one to a standard name; no program here calls a standard function it has.
         (t (and (not (member (car x) '(declare lambda setf)))
-                (or *standard* (not (marker-p (car x))) (eq (car x) '&other))
+                (or *standard* (null (car x)) (eq (car x) t) (not (gethash (symbol-name (car x)) *names*)))
                 (every-form-p (cdr x))))))
 (defun every-form-p (xs) (or (null xs) (and (consp xs) (form-p (car xs)) (every-form-p (cdr xs)))))
 ;; A dotted list as items: (a b . c) is a b DOT c.
@@ -313,6 +314,7 @@
     (loop for line = (read-line in nil) while line
           do (destructuring-bind (name &optional role section status &rest more) (fields line)
                (declare (ignore more))
+               (when role (setf (gethash name *names*) t))
                (let ((entry (gethash (intern name :grammar) *operators*)))
                  (when (or (equal role "special-operator") (and entry (equal role "macro")))
                    (unless (and entry (equal (first entry) section)
