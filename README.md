@@ -29,7 +29,7 @@ special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compi
 
 ## Test
 
-    blood test src
+    blood test src pkg/x64 pkg/execmem
     tests/compare.sh          # needs SBCL; set SBCL=/path/to/sbcl if it is not on PATH
 
 `compare.sh` runs `tests/programs` and freshly generated random programs through both arterial and
@@ -41,9 +41,11 @@ SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 
 | --- | --- |
 | `src/reader.blood` | Text to Lisp data |
 | `src/compile.blood` | Lisp data to machine code |
-| `src/asm.blood` | Instruction bytes, labels and the runtime entry stubs |
-| `src/heap.blood` | Tagged values, symbols, heap and executable memory |
+| `src/asm.blood` | Register conventions and the runtime entry stubs |
+| `src/heap.blood` | Tagged values, symbols and the heap |
 | `src/prelude.blood` | Standard functions and macros written in Lisp |
+| `pkg/x64` | x86-64 assembler, usable on its own |
+| `pkg/execmem` | Memory for generated code, usable on its own |
 
 ## License
 

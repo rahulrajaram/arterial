@@ -1,4 +1,4 @@
-/// Tagged words, the Lisp heap, symbols and the executable code region.
+/// Tagged words, the Lisp heap and symbols.
 ///
 /// Tags (low three bits): `xx0` fixnum (63-bit signed), `001` cons, `011` symbol.
 /// There is no collector yet: running out of heap is reported as HEAP-EXHAUSTED.
@@ -6,10 +6,6 @@ namespace arterial
 
 extern service Sys {
     fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
-    fn memfd(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
-    fn truncate(fd: i32, len: i64) -> i32 = "ftruncate";
-    fn install(dst: u64, bytes: [u8]) -> u64 = "memcpy";
-    @indirect fn enter(fp: u64, code: u64, ctx: u64) -> u64;
 }
 
 /// Something arterial does not implement, or a malformed program. Never a wrong answer.
@@ -22,25 +18,23 @@ const STACK_BYTES: u64 = 67108864
 const STACK_MARGIN: u64 = 65536
 
 // Context block offsets; generated code reaches them through r13.
-const CTX_RSP: u8 = 0
-const CTX_ERROR: u8 = 8
-const CTX_DATUM: u8 = 16
-const CTX_STACK_LIMIT: u8 = 24
-const CTX_HEAP_LIMIT: u8 = 32
-const CTX_ALLOC: u8 = 40
-const CTX_NIL: u8 = 48
-const CTX_T: u8 = 56
-const CTX_RAISE: u8 = 64
-const CTX_STACK_TOP: u8 = 72
+const CTX_RSP: u64 = 0
+const CTX_ERROR: u64 = 8
+const CTX_DATUM: u64 = 16
+const CTX_STACK_LIMIT: u64 = 24
+const CTX_HEAP_LIMIT: u64 = 32
+const CTX_ALLOC: u64 = 40
+const CTX_NIL: u64 = 48
+const CTX_T: u64 = 56
+const CTX_RAISE: u64 = 64
+const CTX_STACK_TOP: u64 = 72
 
 const TAG_CONS: u64 = 1
 const TAG_SYMBOL: u64 = 3
 
 struct Rt {
     ctx: u64
-    code_rw: u64
-    code_rx: u64
-    code_used: u64 = 0
+    code: execmem.Region
     enter_at: u64 = 0
     undefined_at: u64 = 0
     symbols: Map<str, u64> = Map.new()
@@ -52,35 +46,32 @@ struct Rt {
 /// The only two raw memory accesses; every caller passes a tagged heap or context address.
 fn load(at: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).read() }
 fn store(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
-fn ctx_get(rt: Rt, off: u8) -> u64 needs { std.Unsafe } { load(rt.ctx + off.to_u64()) }
-fn ctx_set(rt: Rt, off: u8, v: u64) needs { std.Unsafe } { store(rt.ctx + off.to_u64(), v) }
+fn ctx_get(rt: Rt, off: u64) -> u64 needs { std.Unsafe } { load(rt.ctx + off) }
+fn ctx_set(rt: Rt, off: u64, v: u64) needs { std.Unsafe } { store(rt.ctx + off, v) }
 
-fn map_or_refuse(len: u64, prot: i32, flags: i32, fd: i32) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
-    let at = Sys.map(0, len, prot, flags, fd, 0)
+fn map_or_refuse(len: u64, flags: i32) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let at = Sys.map(0, len, 3, flags, -1, 0) // PROT_READ|PROT_WRITE
     if at == std.u64.MAX { fail Refused { what: "mmap failed" } }
     at
 }
 
-fn Rt.new() -> Rt needs { Sys, std.Unsafe } fails { Refused } {
-    // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
-    let ctx = map_or_refuse(4096, 3, 0x22, -1)?
-    let heap = map_or_refuse(HEAP_BYTES, 3, 0x4022, -1)?
-    let stack = map_or_refuse(STACK_BYTES, 3, 0x4022, -1)?
-    // Code has a writable view and an executable view, so no page is ever both.
-    let fd = Sys.memfd(c"arterial-code", 1)
-    if fd < 0 || Sys.truncate(fd, CODE_BYTES.to_i64()) != 0 { fail Refused { what: "cannot reserve code memory" } }
-    let rw = map_or_refuse(CODE_BYTES, 3, 1, fd)?
-    let rx = map_or_refuse(CODE_BYTES, 5, 1, fd)?
-    let rt = Rt { ctx: ctx, code_rw: rw, code_rx: rx }
+fn Rt.new() -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    // MAP_PRIVATE|MAP_ANONYMOUS, and MAP_NORESERVE for the large ones
+    let ctx = map_or_refuse(4096, 0x22)?
+    let heap = map_or_refuse(HEAP_BYTES, 0x4022)?
+    let stack = map_or_refuse(STACK_BYTES, 0x4022)?
+    let code = try { execmem.Region.new(CODE_BYTES)? } catch {
+        _ => { fail Refused { what: "cannot reserve code memory" } }
+    }
+    let rt = Rt { ctx: ctx, code: move code }
     ctx_set(rt, CTX_ALLOC, heap)
     ctx_set(rt, CTX_HEAP_LIMIT, heap + HEAP_BYTES)
     ctx_set(rt, CTX_STACK_LIMIT, stack + STACK_MARGIN)
     ctx_set(rt, CTX_STACK_TOP, stack + STACK_BYTES)
-    let (enter, raise, undefined) = runtime_stubs()
-    let raise_at = install(mut rt, raise)?
+    let raise_at = install(mut rt, raise_stub())?
     ctx_set(rt, CTX_RAISE, raise_at)
-    rt.enter_at = install(mut rt, enter)?
-    rt.undefined_at = install(mut rt, undefined)?
+    rt.enter_at = install(mut rt, enter_stub())?
+    rt.undefined_at = install(mut rt, undefined_stub())?
     rt.nil = intern(mut rt, "NIL")?
     rt.t = intern(mut rt, "T")?
     ctx_set(rt, CTX_NIL, rt.nil)
@@ -88,13 +79,9 @@ fn Rt.new() -> Rt needs { Sys, std.Unsafe } fails { Refused } {
     rt
 }
 
-/// Copies code into the region and returns its executable address.
-fn install(mut rt: Rt, code: Vec<u8>) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
-    if rt.code_used + code.len() + 16 > CODE_BYTES { fail Refused { what: "code memory exhausted" } }
-    let off = rt.code_used
-    let _ = Sys.install(rt.code_rw + off, code)
-    rt.code_used = (off + code.len() + 15) / 16 * 16
-    rt.code_rx + off
+/// Installs code and returns the address to call.
+fn install(mut rt: Rt, code: Vec<u8>) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    try { rt.code.install(code)? } catch { _ => { fail Refused { what: "code memory exhausted" } } }
 }
 
 fn alloc(rt: Rt, bytes: u64) -> u64 needs { std.Unsafe } fails { Refused } {
