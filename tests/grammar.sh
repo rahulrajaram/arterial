@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Checks arterial against the grammars in spec/: tokens and lambda lists, valid and mutated, and macro characters.
-# Usage: tests/grammar.sh [COUNT] [SEED]. Needs SBCL to run the generator, but not for any answer.
+# Usage: tests/grammar.sh [COUNT] [SEED]. Needs SBCL to run the generator, but not for any answer. Exits 77 without it.
 set -u
 cd "$(dirname "$0")/.."
 sbcl=${SBCL:-sbcl} count=${1:-1000}
-if ! command -v "$sbcl" >/dev/null; then echo "SKIP: no SBCL found (set SBCL=/path/to/sbcl)"; exit 0; fi
+if ! command -v "$sbcl" >/dev/null; then echo "SKIP: no SBCL found (set SBCL=/path/to/sbcl)"; exit 77; fi
 [ -x ./arterial ] || { echo "build first: blood build arterial.main -o arterial"; exit 2; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 "$sbcl" --script tests/grammar.lisp "$tmp" "${2:-1}" "$count" || { echo "FAIL: the generator stopped"; exit 1; }

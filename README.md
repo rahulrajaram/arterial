@@ -36,6 +36,9 @@ special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compi
     tests/standard.sh         # answers taken from the language definition; no SBCL needed
     tests/symbols.sh          # arterial does what spec/symbols.tsv says; no SBCL needed
     tests/grammar.sh          # tokens, lambda lists and operators from spec/; SBCL only runs the generator
+    tests/ansi.sh             # the ANSI suite; needs SBCL, and ANSI_TEST=/path/to/ansi-test
+
+A script that lacks a tool it needs prints SKIP and exits 77. That is not a pass.
 
 `compare.sh` runs `tests/programs` and freshly generated random programs through both arterial and
 SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 300 forms.

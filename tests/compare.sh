@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Compares arterial with SBCL on tests/programs and on random programs.
-# Usage: tests/compare.sh [SEEDS] [FORMS_PER_SEED]; set SBCL to choose the reference.
+# Usage: tests/compare.sh [SEEDS] [FORMS_PER_SEED]; set SBCL to choose the reference. Exits 77 without one.
 set -u
 cd "$(dirname "$0")/.."
 sbcl=${SBCL:-sbcl}
-if ! command -v "$sbcl" >/dev/null; then echo "SKIP: no SBCL found (set SBCL=/path/to/sbcl)"; exit 0; fi
+if ! command -v "$sbcl" >/dev/null; then echo "SKIP: no SBCL found (set SBCL=/path/to/sbcl)"; exit 77; fi
 [ -x ./arterial ] || { echo "build first: blood build arterial.main -o arterial"; exit 2; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 export sbcl tmp
