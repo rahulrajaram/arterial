@@ -7,7 +7,7 @@ program=$(realpath "${1:?usage: tests/stress.sh PROGRAM}")
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 # The checks run ./arterial from the directory above their own, so give them one with this program in it.
-ln -s "$PWD/tests" "$PWD/spec" "$tmp/"
+ln -s "$PWD/tests" "$PWD/spec" "$PWD/src" "$tmp/"
 ln -s "$program" "$tmp/arterial"
 echo '(defun f (l) (tagbody again (setq l (cons 1 l)) (go again))) (f nil) (list 1 2)' >"$tmp/full.lisp"
 [ "$("$tmp/arterial" "$tmp/full.lisp")" = $'F\nERROR HEAP-EXHAUSTED\n(1 2)' ] || { echo "FAIL: a full heap"; exit 1; }
