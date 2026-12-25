@@ -73,6 +73,29 @@ Operations: 400,000 turns of a loop (2 million new keys), processor time without
 
 - **Platform:** Linux on x86-64 only.
 - **Blood** is pre-alpha itself. arterial needs exactly version 0.0.22; another one may not build it.
-- **Language:** no floats, ratios, integers beyond 63 bits, arrays or vectors, classes and generic functions, files, output other than to a string, or compiled files ✓. No threads. Of `loop` only a part.
-  Strings and conses can't be changed ✓. A structure can't be redefined with other slots ✓.
-  For each of the 978 names of the standard, `spec/symbols.tsv` says what works. What is missing is refused by name.
+- **Language:** most programs written for other Lisps need something that is still missing. We ran 200 everyday forms on 2026-12-25: 67 work, 133 are refused, and
+  none gave a wrong answer. The next section lists what is missing. `spec/symbols.tsv` says for each of the 978 names of the standard what works.
+
+### Everyday forms that are refused
+
+The message names what is missing ✓. If a new version can do more, this table changes with it.
+
+| Area | Refused | What works |
+| --- | --- | --- |
+| Definitions | `defun` and `defmacro` inside another form, such as `let`, `locally`, `when` or a function, so a function can't share a variable of a `let` around it; `defun` of a `(setf name)` | Both at top level and in a top-level `progn`; `flet`, `labels`; closures; `defvar` and `defparameter` anywhere |
+| Other definitions | `eval-when`, `deftype`, `defsetf`, `define-modify-macro`, `define-symbol-macro`, `macrolet`, `symbol-macrolet` | `defstruct` without `:include`, `define-condition`, `defpackage` |
+| Changing places | `setf` of parts of lists, strings and structures; `incf`, `decf`, `pop`, `pushnew`, `rotatef`, `psetf`, `psetq` | `setf` of variables, `getf` and `gethash`; `push` on a variable |
+| Loops | `do`, `do*`, `prog`; `loop` without clauses, counting with `from` or `below`, and its clauses `do`, `while`, `when`, `sum`, `count`, `append`, `repeat` and `with` | `dotimes`, `dolist`, `tagbody`; `loop` with `for` over lists, `collect` and `always` |
+| Lists | `last`, `butlast`, `nconc`, `mapc`, `mapcan`, `maplist`, `acons`, `pairlis`, `union`, `list-length`, `assoc-if` | `append`, `reverse`, `nreverse`, `mapcar`, `member`, `assoc`, `getf` |
+| Sequences | `sort`, `position`, `find-if`, `remove-if-not`, `remove-duplicates`, `map`, `coerce` | `length`, `subseq`, `find`, `count`, `reduce`, `every` |
+| Arrays | `make-array`, `vector`, `aref`, `make-string`, `vector-push-extend`, `#(1 2)` | |
+| Numbers | floats, ratios and `/`; `floor`, `truncate`, `round`, `abs`, `expt`, `sqrt`, `logand`, `ash`, `random`; integers beyond 63 bits | `+`, `-`, `*`, `mod`, `rem`, `min`, `max` |
+| Input and output | output to the terminal or a file: `(print 1)`, `(format t "a")`; `open`, `with-open-file`, `read-line`, `with-input-from-string`, `parse-integer` | Each top-level form's value is printed. `format nil`, `with-output-to-string` |
+| `format` | `~f`, `~t`, `~<`, `~r` without a base | `~a ~s ~d ~x ~b ~o ~c ~p ~% ~& ~* ~? ~{ ~[ ~(` |
+| Classes | `defclass`, `defgeneric`, `defmethod`, `make-instance`, `with-slots` | |
+| Binding the printer's and reader's variables | `*print-base*`, `*standard-output*` and the others of the standard | Your own special variables |
+| Values and functions | `prog1`, `prog2`, `the`, `complement`, `constantly`, `fboundp`, `fdefinition`, `documentation`, `compile` | `eval`, `funcall`, `apply`, `multiple-value-bind` |
+| Files and tools | `load`, `require`, `compile-file`, `use-package`, `trace`, `time`, `sleep`, `get-universal-time` | |
+| Reader | `#+`, `#-`, `#.`, `#x`, `#p` | `#'`, `#\a`, backquote |
+
+No threads. Strings and conses can't be changed ✓. A structure can't be redefined with other slots ✓.

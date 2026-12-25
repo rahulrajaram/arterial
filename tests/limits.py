@@ -42,19 +42,56 @@ LIMITS=[
 # What the document says, and a program that is refused, with a part of the message.
 REFUSED=[
 ('a handler that would take it is refused',DOWN+'(handler-case (down 9000000) (storage-condition () 1))','a handler that would take this is not supported'),
-('no floats','1.5','floats are not supported'),
-('ratios','(/ 1 3)','/ is not supported'),
+('floats, ratios','1.5','floats are not supported'),
+('ratios and `/`','(/ 1 3)','/ is not supported'),
 ('integers beyond 63 bits','4611686018427387904','needs a bignum'),
-('arrays or vectors','(make-array 3)','MAKE-ARRAY is not supported'),
-('arrays or vectors','#(1 2)','reader macro starting with # is not supported'),
-('classes and generic functions','(defclass a () ())','DEFCLASS is not supported'),
-('classes and generic functions','(defgeneric g (x))','DEFGENERIC is not supported'),
-('files','(open "x")','OPEN is not supported'),
-('output other than to a string','(print 1)','only to a string stream'),
-('compiled files','(compile-file "x")','COMPILE-FILE is not supported'),
+('Arrays','(make-array 3)','MAKE-ARRAY is not supported'),
+('`#(1 2)`','#(1 2)','reader macro starting with # is not supported'),
+('Classes','(defclass a () ())','DEFCLASS is not supported'),
+('`defgeneric`','(defgeneric g (x))','DEFGENERIC is not supported'),
+('or a file','(open "x")','OPEN is not supported'),
+('output to the terminal','(print 1)','only to a string stream'),
+('`compile-file`','(compile-file "x")','COMPILE-FILE is not supported'),
 ("Strings and conses can't be changed",'(rplaca (list 1) 2)','RPLACA is not supported'),
 ("Strings and conses can't be changed",'(let ((s "a")) (setf (char s 0) #\\b))','not supported'),
 ("A structure can't be redefined with other slots",'(defstruct s a) (defstruct s a b)','structure'),
+]
+
+# From the section on everyday forms: what the second column says, and a program for it.
+EVERYDAY=[
+('inside another form','(let ((n 0)) (defun bump () (setq n (1+ n))))','DEFUN is not supported here'),
+('inside another form','(let ((n 0)) (defmacro m () n))','DEFMACRO is not supported here'),
+('`locally`','(locally (defun f () 1))','DEFUN is not supported here'),
+('`when` or a function','(when t (defun f () 1))','DEFUN is not supported here'),
+('`when` or a function','(defun f () (defun g () 1))','DEFUN is not supported here'),
+('`defun` of a `(setf name)`','(defun (setf f) (v x) v)','DEFUN needs a symbol'),
+('without `:include`','(defstruct a) (defstruct (b (:include a)))','this option of DEFSTRUCT is not supported'),
+('`setf` of parts of lists','(let ((x (list 1))) (setf (car x) 2))','SETF of a (CAR ...) place'),
+('strings and structures','(defstruct p x) (let ((p (make-p))) (setf (p-x p) 2))','SETF of a (P-X ...) place'),
+('`loop` without clauses','(loop (return 1))','LOOP without clauses'),
+('`from`','(loop for i from 1 to 3 collect i)','LOOP does not support FOR with FROM'),
+('`below`','(loop for i below 3 collect i)','LOOP does not support FOR with BELOW'),
+*[('`%s`'%w,"(loop for x in '(1) %s x)"%w,'this clause of LOOP is not supported: '+w.upper()) for w in ('do','while','when','sum','count','append')],
+*[('`%s`'%w,'(loop %s x collect 1)'%w,'this clause of LOOP is not supported: '+w.upper()) for w in ('repeat','with')],
+('`(format t "a")`','(format t "a")','only to a string stream'),
+('`~f`','(format nil "~f" 1)','FORMAT does not support this directive'),('`~t`','(format nil "~t")','FORMAT does not support this directive'),
+('`~<`','(format nil "~<a~>")','FORMAT does not support this directive'),('`~r` without a base','(format nil "~r" 1)','only with a base'),
+('`*print-base*`','(let ((*print-base* 2)) 1)','binding the standard variable'),('`*standard-output*`','(let ((*standard-output* 1)) 1)','binding the standard variable'),
+*[('`%s`'%m,m+' 1','reader macro starting with #') for m in ('#+','#-','#.','#x','#p')],
+]
+# What the third column says works, one program for each row that has it.
+WORKS=[
+('`defvar` and `defparameter` anywhere','(progn (defun f () 1) (defmacro m () 2)) (let ((x 3)) (defvar *a* x) (defparameter *b* x)) (list (f) (m) *a* *b*)','(1 2 3 3)'),
+('`push` on a variable',"(let ((l nil) (p nil) (h (make-hash-table))) (push 1 l) (setf (getf p :a) 2 (gethash 1 h) 3) (list l p (gethash 1 h)))",'((1) (:A 2) 3)'),
+('`collect` and `always`',"(list (loop for x in '(1 2) for y on '(3 4) collect (cons x y)) (loop for x in '(1 2) always x))",'(((1 3 4) (2 4)) T)'),
+('`member`, `assoc`, `getf`',"(list (append '(1) '(2)) (reverse '(1 2)) (nreverse (list 1 2)) (mapcar #'1+ '(1)) (member 2 '(1 2)) (assoc 1 '((1 . 2))) (getf '(:a 1) :a))",'((1 2) (2 1) (2 1) (2) (2) (1 . 2) 1)'),
+('`reduce`, `every`',"(list (length \"ab\") (subseq \"abc\" 1) (find 1 '(1)) (count 1 '(1 1)) (reduce #'+ '(1 2)) (every #'evenp '(2)))",'(2 "bc" 1 2 3 T)'),
+('`mod`, `rem`, `min`, `max`','(list (+ 1 2) (- 1 2) (* 2 3) (mod -7 2) (rem -7 2) (min 1 2) (max 1 2))','(3 -1 6 1 -1 1 2)'),
+('`format nil`, `with-output-to-string`','(list (format nil "~a" 1) (with-output-to-string (s) (princ 1 s)))','("1" "1")'),
+('~? ~{ ~[ ~(','(format nil "~a ~s ~d ~x ~b ~o ~c ~p~*~?~{~a~}~[a~]~(A~)~&~%" 1 "a" 1 255 2 8 #\\a 2 0 "~a" (list 1) (list 1 2) 0)',''),
+('Your own special variables','(defvar *v* 1) (defun g () *v*) (let ((*v* 2)) (g))','2'),
+('`multiple-value-bind`',"(list (eval '(+ 1 2)) (funcall #'car '(1)) (apply #'+ '(1 2)) (multiple-value-bind (a b) (values 1 2) (list b a)))",'(3 1 3 (2 1))'),
+('backquote',"(list #'car #\\a `(1 ,@(list 2)))",'(#<FUNCTION'),
 ]
 
 def run(source):
@@ -77,6 +114,17 @@ for what,at,want,beyond,end in LIMITS:
     r=run(beyond); check(what,r[:2]==(0,'ERROR '+end) if re.fullmatch('[A-Z-]+',end) else refused(r,end),r)
 for what,source,message in REFUSED:
     r=run(source); check(what,refused(r,message),r)
+for what,source,message in EVERYDAY:
+    r=run(source); check(what,refused(r,message),r)
+# A name that stands alone in the second column is refused wherever it is called.
+rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
+# These have programs of their own above.
+above={'defun','defmacro','let','locally','when','setf','loop','from','below','while','sum','count','append','repeat','with','format'}
+for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
+    if name in above: continue
+    r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)
+for what,source,want in WORKS:
+    r=run(source); check(what,r[0]==0 and 'ERROR' not in r[1] and (r[1].startswith(want) or r[1]==want),r)
 r=run('(defun k (n) (let ((l nil)) (dotimes (i n) (setq l (list l))) l)) (equal (k 1000000) (k 1000000))'); check('nested 1,000,000 deep',r[:2]==(0,'T'),r)
 r=run(DOWN+'(down 9000000)'); check('50 calls',r[2].count('(DOWN ')==50 and ' more' in r[2],r)
 r=run('(car (format nil "~300a" 1))'); check('200 characters of each value',re.search('1 {190,199}\\.\\.\\.',r[2]) is not None,r)
