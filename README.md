@@ -37,6 +37,7 @@ special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compi
     tests/compare.sh          # needs SBCL; set SBCL=/path/to/sbcl if it is not on PATH
     tests/standard.sh         # answers taken from the language definition; no SBCL needed
     tests/symbols.sh          # arterial does what spec/symbols.tsv says; no SBCL needed
+    tests/function-values.sh  # functions passed around as values; SBCL only runs the generator
     tests/grammar.sh          # tokens, lambda lists and operators from spec/; SBCL only runs the generator
     tests/stress.sh PROGRAM   # all of the above with a collection at every allocation, each one checked;
                               # PROGRAM comes from: blood build arterial_stress.main -o PROGRAM
