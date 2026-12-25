@@ -33,6 +33,7 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
 - A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
 - Packages: `defpackage`, `in-package`, `find-package` and names with `:` and `::`. `*package*` is not a variable yet.
+- `defstruct` without options; the types of slots are accepted but not checked. `typecase` and `etypecase`.
 - `first`, `rest`, `equal`, `mapcar`, `reduce`, and `error` with a string: nothing can handle the error yet.
 - functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`, and closures; `flet` and `labels`
 

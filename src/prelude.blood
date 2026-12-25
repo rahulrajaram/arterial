@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 57] = [
+const LIBRARY: [Definition; 62] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -147,6 +147,94 @@ const LIBRARY: [Definition; 57] = [
       (if key (setq x (funcall key x)))
       (setq initial-value (if from-end (funcall f x initial-value) (funcall f initial-value x))))))"# },
     Definition { name: "ERROR", text: r#"(defun error (datum &rest arguments) (%error datum arguments))"# },
+    // Structures: see structures.blood. The variables of the constructor are named so that no program can read
+    // them, because CLHS keeps the names of the slots out of the scope of the forms.
+    Definition { name: "DEFSTRUCT", text: r#"(defmacro defstruct (name &rest slots)
+  (when (consp name)
+    (if (cdr name) (%refuse "this option of DEFSTRUCT is not supported:" (car (cdr name))))
+    (setq name (car name)))
+  (if (stringp (car slots)) (setq slots (cdr slots)))
+  (let ((names nil) (read-only nil) (parameters nil) (variables nil) (readers nil) (copied nil)
+        (functions nil) (type nil) (i 0))
+    (dolist (slot slots)
+      (let ((options nil) (form nil))
+        (when (consp slot)
+          (when (cdr slot) (setq form (car (cdr slot))) (setq options (cdr (cdr slot))))
+          (setq slot (car slot)))
+        (tagbody next
+          (when options
+            (unless (consp (cdr options)) (%refuse "malformed slot in DEFSTRUCT:" slot))
+            (cond ((eq (car options) :read-only) (if (car (cdr options)) (setq read-only (cons slot read-only))))
+                  ((eq (car options) :type))
+                  (t (%refuse "this slot option of DEFSTRUCT is not supported:" (car options))))
+            (setq options (cdr (cdr options)))
+            (go next)))
+        (let ((variable (%symbol-from 0 (list "slot " slot))))
+          (setq names (cons slot names))
+          (setq variables (cons variable variables))
+          (setq parameters (cons (list (list (%symbol-from t (list slot)) variable) form) parameters)))))
+    (setq names (%reverse names))
+    (setq type (%define-structure name (cons names (%reverse read-only))))
+    (setq functions (list (%symbol-from nil (list "MAKE-" name)) (%symbol-from nil (list "COPY-" name)) (%symbol-from nil (list name "-P"))))
+    (dolist (slot names)
+      (let ((reader (%symbol-from nil (list name "-" slot))))
+        (if (%memq reader functions) (%refuse "this DEFSTRUCT makes two functions with the name" reader))
+        (setq functions (cons reader functions))
+        (setq readers (cons `(defun ,reader (structure) (%slot structure ,type ,i)) readers))
+        (setq copied (cons `(%slot structure ,type ,i) copied))
+        (setq i (1+ i))))
+    `(progn
+       (defun ,(%symbol-from nil (list "MAKE-" name)) (&key ,@(%reverse parameters)) (%make-structure ,type ,@(%reverse variables)))
+       ,@(%reverse readers)
+       (defun ,(%symbol-from nil (list "COPY-" name)) (structure)
+         (if (%structure-p structure ,type) (%make-structure ,type ,@(%reverse copied)) (%slot structure 0 0)))
+       (defun ,(%symbol-from nil (list name "-P")) (object) (%structure-p object ,type))
+       ',name)))"# },
+    Definition { name: "TYPECASE", text: r#"(defmacro typecase (key &rest clauses)
+  `(let ((%key ,key)) (cond ,@(%type-clauses clauses t))))"# },
+    // No type has the number 0, so what %SLOT gets here is always of the wrong type.
+    Definition { name: "ETYPECASE", text: r#"(defmacro etypecase (key &rest clauses)
+  `(let ((%key ,key)) (cond ,@(%type-clauses clauses nil) (t (%slot %key 0 0)))))"# },
+    Definition { name: "%type-clauses", text: r#"(defun %type-clauses (clauses otherwise)
+  (let ((out nil))
+    (tagbody next
+      (when clauses
+        (let ((type (car (car clauses))) (body (cdr (car clauses))))
+          (setq out (cons (cons (if (and otherwise (eq type 'otherwise) (null (cdr clauses))) t (%type-test type))
+                                (if body body '(nil)))
+                          out)))
+        (setq clauses (cdr clauses))
+        (go next)))
+    (%reverse out)))"# },
+    // A form that tells whether the value of %KEY is of this type (CLHS 4.2.3). Types that will have more kinds
+    // of objects than there are now, such as NUMBER and VECTOR, are refused, or old answers would become wrong.
+    // EQ is EQL as long as there are no other numbers than fixnums.
+    Definition { name: "%type-test", text: r#"(defun %type-test (type)
+  (cond ((eq type t) t)
+        ((null type) nil)
+        ((symbolp type)
+         (cond ((eq type 'null) '(null %key))
+               ((eq type 'symbol) '(symbolp %key))
+               ((eq type 'cons) '(consp %key))
+               ((eq type 'list) '(or (null %key) (consp %key)))
+               ((eq type 'atom) '(atom %key))
+               ((eq type 'string) '(stringp %key))
+               ((eq type 'integer) '(integerp %key))
+               ((eq type 'character) '(%characterp %key))
+               ((eq type 'keyword) '(%keywordp %key))
+               ((eq type 'function) '(%functionp %key))
+               ((eq type 'package) '(packagep %key))
+               ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
+               (t (%refuse "TYPECASE does not support this type, or it is not defined yet:" type))))
+        ((not (consp type)) (%refuse "malformed type in TYPECASE:" type))
+        ((or (eq (car type) 'or) (eq (car type) 'and))
+         (let ((tests nil)) (dolist (x (cdr type) (cons (car type) (%reverse tests))) (setq tests (cons (%type-test x) tests)))))
+        ((eq (car type) 'member)
+         (let ((tests nil)) (dolist (x (cdr type) (cons 'or tests)) (setq tests (cons (list 'eq '%key (list 'quote x)) tests)))))
+        ((or (not (consp (cdr type))) (cdr (cdr type))) (%refuse "TYPECASE does not support this type:" type))
+        ((eq (car type) 'not) (list 'not (%type-test (car (cdr type)))))
+        ((eq (car type) 'eql) (list 'eq '%key (list 'quote (car (cdr type)))))
+        (t (%refuse "TYPECASE does not support this type:" type))))"# },
     Definition { name: "DEFPACKAGE", text: r#"(defmacro defpackage (name &rest options) (list '%defpackage (list 'quote name) (list 'quote options)))"# },
     Definition { name: "IN-PACKAGE", text: r#"(defmacro in-package (name) (list '%in-package (list 'quote name)))"# },
     Definition { name: "FIND-PACKAGE", text: r#"(defun find-package (name) (%find-package name))"# },
