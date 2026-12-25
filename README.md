@@ -4,7 +4,11 @@ A Common Lisp compiler written in [Blood](https://github.com/anomalyco/blood). T
 near-instant edit loop and answers that are never silently wrong.
 
 It is at an early stage: a reader, macros, and a one-pass native x86-64 compiler for a small
-subset of the language. Anything outside that subset is refused with a message.
+subset of the language. Anything outside that subset is refused with a message. Known exceptions, where
+arterial gives a wrong answer without a message, are listed under
+[Known wrong answers](LIMITS.md#known-wrong-answers) in LIMITS.md.
+
+Sizes, pauses, speed and missing parts are in [LIMITS.md](LIMITS.md).
 
 ## Build and run
 
@@ -42,8 +46,11 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
 - Special variables: `defvar`, `defparameter`, `defconstant`, `progv`, `symbol-value`, `set`, `boundp`, `makunbound`; `declaim`, `proclaim`,
   `locally` and `declare`. Of the declarations only `special` has an effect (see KNOWN-DIFFERENCES.md).
 
-Not yet: bignums, floats, `intern` and the rest of packages beyond `defpackage` and `in-package`,
-conditions, CLOS, `format`, `loop`, threads and compiled files.
+- Hash tables, conditions (`define-condition`, `handler-case`, `handler-bind`, `restart-case`), `setf`,
+  `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format` to a string, `intern`, and part of `loop`.
+
+Not yet: integers beyond 63 bits, ratios, floats, arrays, changing a string, CLOS, output to the terminal, files, `load`,
+`eval-when`, `macrolet`, the package functions that change a package, threads and compiled files. `spec/symbols.tsv` lists every standard name.
 
 ## Test
 
@@ -59,6 +66,7 @@ conditions, CLOS, `format`, `loop`, threads and compiled files.
     tests/values.sh           # which forms pass on multiple values, from spec/values.tsv; no SBCL needed
     tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
     tests/stores.py           # every store into an object goes through one function; reads the sources, needs Python
+    tests/limits.py           # the sizes in LIMITS.md, at the limit and beyond; needs Python and 4 GiB of memory
     tests/ansi.sh             # the ANSI suite; needs SBCL, and ANSI_TEST=/path/to/ansi-test
 
 A script that lacks a tool it needs prints SKIP and exits 77. That is not a pass.
