@@ -64,7 +64,7 @@
 (defun form-p (x)
   (cond ((atom x) t)
         ((not (symbolp (car x)))
-         (and *standard* (match 'lambda-expression (list (car x)) #'null) (every-form-p (cdr x))))
+         (and (match 'lambda-expression (list (car x)) #'null) (every-form-p (cdr x))))
         ((gethash (car x) *operators*)
          (destructuring-bind (section arterial grammar) (gethash (car x) *operators*)
            (declare (ignore section))
@@ -252,7 +252,8 @@
          (accepted (let ((*standard* nil)) (fits (fifth rule) items))))
     ;; Operators with rules about names are judged only on their own, below; skip a default that has one.
     ;; Arterial refuses a repeated variable. The same name in a default is fine, but looks alike here, so skip both.
-    (unless (or (find-if (lambda (x) (member x '(go return return-from setq tagbody let dolist dotimes))) (leaves items))
+    (unless (or (find-if (lambda (x) (member x '(go return return-from setq tagbody let dolist dotimes flet labels
+                                                 multiple-value-setq multiple-value-bind))) (leaves items))
                 (> (count 'quote (leaves items)) 1) ; could be a pattern that binds QUOTE twice
                 (and accepted (not (distinct-p (unflat items)))) (malformed-dot-p items))
       (values (let ((*print-pretty* nil)) (format nil "(~(~a~) f ~:[()~;~:*~s~] 1)" operator (unflat items)))
@@ -436,8 +437,10 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
              (let ((own (remove-if #'consp xs)))
                (and (= (length own) (length (remove-duplicates own)))
                     (every (lambda (y) (or (atom y) (scoped-p y blocks (append own tags) variables))) xs)))))
-    (if (atom x)
-        t
+    (cond
+      ((atom x) t)
+      ((consp (car x)) (and (or *as-supported* (function-scoped-p (cdar x) '() variables)) (all (cdr x))))
+      (t
         (destructuring-bind (name . args) x
           (case name
             (quote t)
@@ -458,6 +461,12 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
              (loop for (v form) on args by #'cddr
                    always (and (member v variables) (scoped-p form blocks tags variables))))
             (push (and (member (second args) variables) (scoped-p (first args) blocks tags variables)))
+            (multiple-value-setq (and (subsetp (first args) variables) (scoped-p (second args) blocks tags variables)))
+            (multiple-value-bind
+             (destructuring-bind (names form . body) args
+               (and (= (length names) (length (remove-duplicates names)))
+                    (scoped-p form blocks tags variables)
+                    (every (lambda (y) (scoped-p y blocks tags (append names variables))) body))))
             (cond (every #'all args))
             ((dolist dotimes)
              (destructuring-bind ((v form . result) . body) args
@@ -473,7 +482,7 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
                                      (scoped-p (second b) blocks tags (if (eq name 'let*) inner variables)))
                           do (push n inner))
                     (every (lambda (y) (scoped-p y blocks tags inner)) (cdr args)))))
-            (t (all args)))))))
+            (t (all args))))))))
 (defun operator-case (operator &optional bare)
   "A use of OPERATOR, valid or mutated; or if BARE, without any arguments."
   (let* ((form (loop (let ((*variables* '())) (catch 'retry (return (make-form 0 operator))))))

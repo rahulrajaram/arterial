@@ -12,16 +12,18 @@ namespace arterial
     /// The address of the constant table's entry for any other value.
     Constant(u64)
     Variable(u64)
-    /// The value of a symbol that names no variable here.
-    Unbound(u64)
+    /// The value of a symbol: a special variable, or a name that nobody declared.
+    SymbolValue(u64)
     Assign { variable: u64, value: u64 }
+    /// The same for a special variable, by its symbol.
+    SetSymbol { symbol: u64, value: u64 }
     Sequence(List)
     If { condition: u64, then: u64, otherwise: u64 }
     /// Pairs of a test and a body. The body is `NO_BODY` if the clause returns the test's value.
     Cond(List)
     And(List)
     Or(List)
-    /// Pairs of a variable and the node for its first value, evaluated in order.
+    /// Pairs of a variable and the node for its first value, evaluated in order. A special one is bound at once.
     Let { bindings: List, body: u64 }
     Block { block: u64, body: u64 }
     Leave { block: u64, value: u64 }
@@ -57,12 +59,14 @@ namespace arterial
     CallWithValues { function: u64, form: u64 }
     /// Gives the variables, of which there are at least two, the values of `form`, and NIL to those left over.
     BindValues { variables: List, form: u64, body: u64 }
+    /// PROGV: `old` makes a list of symbols and their values, which come back at the end, and `set` gives the new ones.
+    Rebind { old: u64, set: u64, body: u64 }
 }
 @derive(Copy) struct Placed { node: Node, place: u64 }
 const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
 /// What leaves its answer in the processor's flags.
-@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Symbolp, Stringp, Packagep, Listp, Characterp, Keywordp, Functionp, Structure(u32) }
+@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Symbolp, Stringp, Packagep, Listp, Characterp, Keywordp, Functionp, Structure(u32), Boundp, Constantp }
 
 @derive(Copy) enum Operator {
     Arithmetic(Arithmetic)
@@ -80,6 +84,10 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
     Maximum
     /// Store the second value into the car or cdr of the first, which is known to be a cons. The result is the second.
     SetCar, SetCdr
+    /// Of a symbol: its value, storing one, and taking it away.
+    ValueOf, SetValue, Unbind
+    /// The same as the first, but `Rt.undefined` if there is none.
+    OldValue
     Ask(Request)
 }
 @derive(Copy, Eq) enum Arithmetic { Add, Subtract, Multiply }
@@ -89,8 +97,11 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 @derive(Copy) struct Name { symbol: u64, number: u64, function: u64 }
 
 /// A variable belongs to the function that binds it.
-/// If FLET or LABELS made it, `function` is the number of the function it holds.
-@derive(Copy) struct Variable { owner: u64, captured: bool = false, assigned: bool = false, function: u64 = NO_BODY }
+/// If FLET or LABELS made it, `function` is the number of the function it holds. `special` is the symbol that it
+/// binds, or 0; then only the code that makes the binding uses the variable.
+@derive(Copy) struct Variable { owner: u64, captured: bool = false, assigned: bool = false, function: u64 = NO_BODY, special: u64 = 0 }
+/// The number under which `Tree.variable_names` has a name that is special here.
+const SPECIAL_HERE: u64 = 0xffff_ffff_ffff_fffe
 @derive(Copy) struct Range { from: u64 = 0, to: u64 = 0 }
 
 /// A definition, or a function written inside one.
@@ -130,6 +141,8 @@ struct Tree {
     /// Nodes whose parent does not exist yet.
     waiting: Vec<u64> = []
     variables: Vec<Variable> = []
+    /// The declared types of variables, with a `Literal` or `Constant` for each.
+    types: Vec<TypeOf> = []
     /// For each block, whether anything leaves it early.
     blocks: Vec<bool> = []
     tags: u64 = 0
@@ -159,6 +172,22 @@ fn Tree.declare(mut t: Tree, mut rt: Rt, symbol: u64) -> u64 needs { std.Unsafe 
     let number = t.new_variable()
     t.variable_names.push(Name { symbol: symbol, number: number, function: t.current })
     number
+}
+
+/// Declares a variable, or the binding of a special one.
+fn Tree.bind(mut t: Tree, mut rt: Rt, symbol: u64, special: bool) -> u64 needs { std.Unsafe } {
+    let number = t.declare(mut rt, symbol)
+    if special {
+        t.variables[number].special = symbol
+        t.variable_names[t.variable_names.len() - 1].number = SPECIAL_HERE
+    }
+    number
+}
+
+/// Reads and sets what `read_place` found.
+fn Tree.fetch(mut t: Tree, symbol: u64, number: u64) -> u64 { t.add(if number == SPECIAL_HERE { .SymbolValue(symbol) } else { .Variable(number) }) }
+fn Tree.assign(mut t: Tree, symbol: u64, number: u64, value: u64) -> u64 {
+    t.add(if number == SPECIAL_HERE { .SetSymbol { symbol: symbol, value: value } } else { .Assign { variable: number, value: value } })
 }
 
 fn Tree.new_variable(mut t: Tree) -> u64 {
@@ -243,6 +272,7 @@ fn check_binding_name(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
     if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("cannot bind this as a variable") }
     if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("binding the standard variable ${symbol_name(s)} is not supported") }
     if flags(s) & KEYWORD != 0 { fail refuse("a keyword cannot be a variable") }
+    if flags(s) & CONSTANT != 0 { fail refuse("${symbol_name(s)} is a constant") }
     // Only those of COMMON-LISP mean something, but another one is more likely a misspelling than a variable.
     if symbol_name(s).starts_with("&") { fail refuse("${symbol_name(s)} is not allowed here") }
 }
@@ -268,13 +298,13 @@ fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
 @inline(never) fn read_symbol(mut rt: Rt, mut t: Tree, s: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     if s == rt.nil { return t.add(.Nil) }
     if s == rt.t || flags(s) & KEYWORD != 0 { return t.add(.Literal(s)) }
-    if find_name(t.variable_names, s) is .Some(n) {
+    if find_name(t.variable_names, s) is .Some(n) && n.number != SPECIAL_HERE {
         t.use_variable(n.number)
         return t.add(.Variable(n.number))
     }
     if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("${symbol_name(s)} is not supported yet") }
     note_use(mut rt, s, USE_VARIABLE)
-    t.add(.Unbound(s))
+    t.add(.SymbolValue(s))
 }
 
 fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
@@ -297,6 +327,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     let name = operator_name(rt, head)
     if name == "LAMBDA" { return read_lambda(mut rt, mut t, x)? }
     if name != "" {
+        if flags(head) & ASKS_BY_NAME != 0 { note_call(mut rt, head, args) }
         let node = read_operator(mut rt, mut t, name, args)?
         if node is .Some(n) { return n }
     }
@@ -339,11 +370,15 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
     })
     t.current = index
     t.place = rt.place
-    for symbol in l.required { let _ = t.declare(mut rt, symbol) }
-    if l.rest != 0 { let _ = t.declare(mut rt, l.rest) }
     let start = rt.held.len()
+    let declared = Declared {}
+    for d in l.declarations { read_declaration(mut rt, mut declared, d)? }
+    for symbol in l.required { let _ = t.bind(mut rt, symbol, is_special(declared, symbol)) }
+    if l.rest != 0 { let _ = t.bind(mut rt, l.rest, is_special(declared, l.rest)) }
+    if !l.binds_more { t.apply(mut rt, declared)? }
+    let body_at = rt.held.len()
     for x in l.body { rt.held.push(x) }
-    let body = read_body(mut rt, mut t, Parts { at: start, len: l.body.len() })?
+    let body = read_body(mut rt, mut t, Parts { at: body_at, len: l.body.len() })?
     rt.held.truncate(start)
     t.functions[index].body = body
     t.functions[index].variables = Range { from: variables, to: t.variables.len() }
@@ -381,7 +416,7 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
     }
     let all = t.take(start)
     if !is_labels { for n in names { t.function_names.push(n) } }
-    let body = read_body(mut rt, mut t, rest_of(args, 1))?
+    let body = read_locally(mut rt, mut t, rest_of(args, 1))?
     t.function_names.truncate(scope)
     t.add(if is_labels { .Labels { functions: all, body: body } } else { .Let { bindings: all, body: body } })
 }
@@ -494,7 +529,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
 
 @inline(never) fn operator_kind(name: str) -> OperatorKind {
     for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
-    for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS"] { if name == x { return .Scope } }
+    for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "LOCALLY", "PROGV"] { if name == x { return .Scope } }
     for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO"] { if name == x { return .Control } }
     if name == "PUSH" { return .Composed }
     if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" { return .Values }
@@ -519,6 +554,8 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     .Some(if name == "PROGN" { read_body(mut rt, mut t, args)? }
         else if name == "SETQ" || name == "SETF" { read_setq(mut rt, mut t, name, args)? }
         else if name == "LET" || name == "LET*" { read_let(mut rt, mut t, args, name == "LET*")? }
+        else if name == "LOCALLY" { read_locally(mut rt, mut t, args)? }
+        else if name == "PROGV" { read_progv(mut rt, mut t, args)? }
         else { read_local_functions(mut rt, mut t, args, name == "LABELS")? })
 }
 
@@ -566,7 +603,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
             }
         }
         .Remainder | .Modulo | .Cons | .Char => arity(name, args, 2)?
-        .Increment | .Decrement | .Car | .Cdr | .Second | .Third | .Caar | .Cddr => arity(name, args, 1)?
+        .Increment | .Decrement | .Car | .Cdr | .Second | .Third | .Caar | .Cddr | .ValueOf => arity(name, args, 1)?
         _ => {}
     }
     let all = read_all(mut rt, mut t, args)?
@@ -597,6 +634,8 @@ fn predicate(name: str) -> Option<Predicate> {
     if name == "%keywordp" { return .Some(.Keywordp) }
     if name == "%functionp" { return .Some(.Functionp) }
     if name == "LISTP" { return .Some(.Listp) }
+    if name == "BOUNDP" { return .Some(.Boundp) }
+    if name == "%constantp" { return .Some(.Constantp) }
     .None
 }
 
@@ -622,6 +661,12 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "MAX" { return .Some(.Maximum) }
     if name == "%set-car" { return .Some(.SetCar) }
     if name == "%set-cdr" { return .Some(.SetCdr) }
+    if name == "SYMBOL-VALUE" { return .Some(.ValueOf) }
+    if name == "%set-value" { return .Some(.SetValue) }
+    if name == "%old-value" { return .Some(.OldValue) }
+    if name == "%unbind" { return .Some(.Unbind) }
+    if name == "%proclaim" { return .Some(.Ask(.Proclaim)) }
+    if name == "%define-constant" { return .Some(.Ask(.DefineConstant)) }
     if name == "%string" { return .Some(.Ask(.StringOf)) }
     if name == "%string-upcase" { return .Some(.Ask(.Upcase)) }
     if name == "%reverse-string" { return .Some(.Ask(.ReverseString)) }
@@ -632,6 +677,22 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%structure-number" { return .Some(.Ask(.StructureNumber)) }
     if name == "%has-own-macro" { return .Some(.Ask(.HasOwnMacro)) }
     if name == "%define-structure" { return .Some(.Ask(.DefineStructure)) }
+    if name == "%new-symbol" { return .Some(.Ask(.NewSymbol)) }
+    if name == "%define-condition" { return .Some(.Ask(.DefineCondition)) }
+    if name == "%condition-part" { return .Some(.Ask(.ConditionPart)) }
+    if name == "%condition-number" { return .Some(.Ask(.ConditionNumber)) }
+    if name == "%is-condition" { return .Some(.Ask(.IsCondition)) }
+    if name == "%new-condition" { return .Some(.Ask(.NewCondition)) }
+    if name == "%condition-slot" { return .Some(.Ask(.ConditionSlot)) }
+    if name == "%begin-report" { return .Some(.Ask(.BeginReport)) }
+    if name == "%end-report" { return .Some(.Ask(.EndReport)) }
+    if name == "%condition-type" { return .Some(.Ask(.ConditionType)) }
+    if name == "%join" { return .Some(.Ask(.Join)) }
+    if name == "%print" { return .Some(.Ask(.Print)) }
+    if name == "%part" { return .Some(.Ask(.Part)) }
+    if name == "%current-package" { return .Some(.Ask(.CurrentPackage)) }
+    if name == "%intern" { return .Some(.Ask(.Intern)) }
+    if name == "%find-status" { return .Some(.Ask(.FindStatus)) }
     if name == "%error" { return .Some(.Ask(.SignalError)) }
     if name == "%defpackage" { return .Some(.Ask(.DefinePackage)) }
     if name == "%in-package" { return .Some(.Ask(.InPackage)) }
@@ -676,19 +737,22 @@ fn operator_of(name: str) -> Option<Operator> {
     t.add(.Cond(all))
 }
 
-/// The number of the variable that `name` sets.
+/// The number of the variable that `name` sets, or `SPECIAL_HERE`.
 @inline(never) fn read_place(mut rt: Rt, mut t: Tree, name: str, place: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     if name != "SETQ" && is_cons(place) {
         let head = car(place)
         fail refuse("$name of ${if is_symbol(head) { "a (${symbol_name(head)} ...)" } else { "this" }} place is not supported yet")
     }
     check_binding_name(rt, place)?
-    if find_name(t.variable_names, place) is .Some(n) {
+    if find_name(t.variable_names, place) is .Some(n) && n.number != SPECIAL_HERE {
         t.use_variable(n.number)
         t.variables[n.number].assigned = true
         return n.number
     }
-    fail refuse("$name of ${symbol_name(place)}: only lexical variables are supported")
+    // Nobody declared it unless the name was found or has the flag.
+    if flags(place) & SPECIAL == 0 && find_name(t.variable_names, place) is .None { fail refuse("$name of ${symbol_name(place)}, which is no variable here") }
+    note_use(mut rt, place, USE_VARIABLE)
+    SPECIAL_HERE
 }
 
 /// `(push item place)`: the item comes first, and only then the old value.
@@ -698,16 +762,16 @@ fn operator_of(name: str) -> Option<Operator> {
     let variable = read_place(mut rt, mut t, "PUSH", place)?
     let form = part(rt, args, 0)
     let item = read_form(mut rt, mut t, form)?
-    t.add_push(variable, item)
+    t.add_push(place, variable, item)
 }
 
-@inline(never) fn Tree.add_push(mut t: Tree, variable: u64, item: u64) -> u64 {
-    let old = t.add(.Variable(variable))
+@inline(never) fn Tree.add_push(mut t: Tree, place: u64, variable: u64, item: u64) -> u64 {
+    let old = t.fetch(place, variable)
     t.waiting.push(item)
     t.waiting.push(old)
     let both = t.take(t.waiting.len() - 2)
     let value = t.add(.Operation { operation: .Cons, args: both })
-    t.add(.Assign { variable: variable, value: value })
+    t.assign(place, variable, value)
 }
 
 /// `(setf (getf plist indicator default) form)`. The three forms are evaluated in this order, and the old list is read
@@ -728,13 +792,15 @@ fn operator_of(name: str) -> Option<Operator> {
         t.waiting.push(node)
     }
     let bindings = t.take(start)
-    for v in [variable, indicator, value] {
+    let old = t.fetch(plist, variable)
+    t.waiting.push(old)
+    for v in [indicator, value] {
         let node = t.add(.Variable(v))
         t.waiting.push(node)
     }
     let all = t.take(start)
     let call = t.add(.Call { function: internal(mut rt, "%put-property")?, args: all })
-    let store = t.add(.Assign { variable: variable, value: call })
+    let store = t.assign(plist, variable, call)
     let result = t.add(.Variable(value))
     t.waiting.push(store)
     t.waiting.push(result)
@@ -756,7 +822,7 @@ fn operator_of(name: str) -> Option<Operator> {
         } else {
             let variable = read_place(mut rt, mut t, name, s)?
             let value = read_form(mut rt, mut t, form)?
-            t.add(.Assign { variable: variable, value: value })
+            t.assign(s, variable, value)
         }
         if args.len == 2 { return node }
         t.waiting.push(node)
@@ -768,33 +834,63 @@ fn operator_of(name: str) -> Option<Operator> {
 @inline(never) fn read_let(mut rt: Rt, mut t: Tree, args: Parts, sequential: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len == 0 { fail refuse("LET needs a list of variables") }
     let scope = t.variable_names.len()
+    let declarations: u64 = 0
+    let all = read_bindings(mut rt, mut t, args, sequential, mut declarations)?
+    let body = read_body(mut rt, mut t, rest_of(args, 1 + declarations))?
+    t.variable_names.truncate(scope)
+    t.add(.Let { bindings: all, body: body })
+}
+
+/// Reads the bindings and the declarations of a LET, and makes the variables visible to the body.
+@inline(never) fn read_bindings(mut rt: Rt, mut t: Tree, args: Parts, sequential: bool, mut declarations: u64) -> List needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let start = t.waiting.len()
-    let fresh: Vec<Name> = []
     let bindings = hold(mut rt, part(rt, args, 0))?
+    let declared = take_declarations(mut rt, rest_of(args, 1))?
+    declarations = declared.forms
+    let fresh: Vec<Name> = []
+    // LET binds special variables after the last value, so these wait. The numbers are of the variables they wait in.
+    let late: Vec<Name> = []
     for i in 0..bindings.len {
         let binding = part(rt, bindings, i)
         let symbol = if is_cons(binding) { car(binding) } else { binding }
         check_binding_name(rt, symbol)?
-        let value = if is_cons(binding) {
-            let parts = hold(mut rt, cdr(binding))?
-            if parts.len > 1 { fail refuse("malformed LET binding") }
-            read_body(mut rt, mut t, parts)?
-        } else { t.add(.Nil) }
-        let variable = t.declare(mut rt, symbol)
+        let value = read_first_value(mut rt, mut t, binding)?
+        let special = is_special(declared, symbol)
+        let variable = t.bind(mut rt, symbol, special)
+        if special && !sequential && i + 1 < bindings.len {
+            t.variables[variable].special = 0
+            late.push(Name { symbol: symbol, number: variable, function: t.current })
+        }
         if !sequential {
             // LET's variables become visible together, after the last value.
             t.variable_names.truncate(t.variable_names.len() - 1)
             for o in fresh { if o.symbol == symbol { fail refuse("variable bound twice in one LET") } }
-            fresh.push(Name { symbol: symbol, number: variable, function: t.current })
+            fresh.push(Name { symbol: symbol, number: if special { SPECIAL_HERE } else { variable }, function: t.current })
         }
         t.waiting.push(variable)
         t.waiting.push(value)
     }
-    let all = t.take(start)
+    t.bind_late(late)
     for v in fresh { t.variable_names.push(v) }
-    let body = read_body(mut rt, mut t, rest_of(args, 1))?
-    t.variable_names.truncate(scope)
-    t.add(.Let { bindings: all, body: body })
+    t.apply(mut rt, declared)?
+    t.take(start)
+}
+
+@inline(never) fn read_first_value(mut rt: Rt, mut t: Tree, binding: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if !is_cons(binding) { return t.add(.Nil) }
+    let parts = hold(mut rt, cdr(binding))?
+    if parts.len > 1 { fail refuse("malformed LET binding") }
+    read_body(mut rt, mut t, parts)?
+}
+
+/// Adds bindings of special variables to a list for `Let`. Each name has the number of the variable with its value.
+fn Tree.bind_late(mut t: Tree, late: Vec<Name>) {
+    for l in late {
+        let variable = t.new_variable()
+        t.variables[variable].special = l.symbol
+        t.waiting.push(variable)
+        t.waiting.push(t.add(.Variable(l.number)))
+    }
 }
 
 /// VALUES, and forms that take the values of another.
@@ -897,7 +993,11 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
     let start = t.waiting.len()
     if names.len < 2 {
         // The value of the whole is the first one, also when it is not stored.
-        if names.len == 1 { return t.add(.Assign { variable: read_place(mut rt, mut t, "MULTIPLE-VALUE-SETQ", part(rt, names, 0))?, value: form }) }
+        if names.len == 1 { 
+            let s = part(rt, names, 0)
+            let variable = read_place(mut rt, mut t, "MULTIPLE-VALUE-SETQ", s)?
+            return t.assign(s, variable, form)
+        }
         t.waiting.push(form)
         let only = t.take(start)
         return t.add(.Values(only))
@@ -906,9 +1006,10 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
     for _ in 0..names.len { t.waiting.push(t.new_variable()) }
     let fresh = t.take(start)
     for i in 0..names.len {
-        let variable = read_place(mut rt, mut t, "MULTIPLE-VALUE-SETQ", part(rt, names, i))?
+        let s = part(rt, names, i)
+        let variable = read_place(mut rt, mut t, "MULTIPLE-VALUE-SETQ", s)?
         let value = t.add(.Variable(first + i))
-        t.waiting.push(t.add(.Assign { variable: variable, value: value }))
+        t.waiting.push(t.assign(s, variable, value))
     }
     t.waiting.push(t.add(.Variable(first)))
     let all = t.take(start)
@@ -930,19 +1031,32 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
     if args.len < 2 { fail refuse("MULTIPLE-VALUE-BIND needs a list of variables and a form") }
     let names = hold(mut rt, part(rt, args, 0))?
     let form = read_body(mut rt, mut t, Parts { at: args.at + 1, len: 1 })?
+    let declared = take_declarations(mut rt, rest_of(args, 2))?
     let scope = t.variable_names.len()
     let start = t.waiting.len()
+    let late: Vec<Name> = []
     for i in 0..names.len {
         let symbol = part(rt, names, i)
         check_binding_name(rt, symbol)?
         for j in 0..i { if part(rt, names, j) == symbol { fail refuse("variable bound twice in one MULTIPLE-VALUE-BIND") } }
-        let variable = t.declare(mut rt, symbol)
+        let special = is_special(declared, symbol)
+        let variable = t.bind(mut rt, symbol, special)
+        if special && names.len > 1 {
+            t.variables[variable].special = 0
+            late.push(Name { symbol: symbol, number: variable, function: t.current })
+        }
         t.waiting.push(variable)
         if names.len == 1 { t.waiting.push(form) }
     }
     let variables = t.take(start)
-    let body = read_body(mut rt, mut t, rest_of(args, 2))?
+    t.apply(mut rt, declared)?
+    let body = read_body(mut rt, mut t, rest_of(args, 2 + declared.forms))?
     t.variable_names.truncate(scope)
+    if late.len() > 0 {
+        t.bind_late(late)
+        let bindings = t.take(start)
+        body = t.add(.Let { bindings: bindings, body: body })
+    }
     // With fewer than two variables, a second value makes no difference.
     if names.len == 1 { return t.add(.Let { bindings: variables, body: body }) }
     if names.len == 0 {
