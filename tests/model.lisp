@@ -87,6 +87,12 @@
                  (if (eq status :external) s (throw 'reader-error "refused")))
                (ensure-symbol name p))))
         (t x)))
+(defun as-themselves (text)
+  "TEXT without SBCL's names for characters outside the standard ones. Arterial prints those as themselves (our choice)."
+  (loop for c across "λéΛÉß😀"
+        do (loop with name = (prin1-to-string c) for at = (search name text) while at
+                 do (setf text (format nil "~a#\\~a~a" (subseq text 0 at) c (subseq text (+ at (length name)))))))
+  text)
 (defun printed-value (x)
   (let ((home (cdr (assoc x *homes*))))
     (if home
@@ -94,7 +100,7 @@
           (if (eq x (accessible name *current*)) name
               (format nil "~a~a~a" (namespace-name home)
                       (if (member x (namespace-external home)) ":" "::") name)))
-        (prin1-to-string x))))
+        (as-themselves (prin1-to-string x)))))
 
 ;; A closure saves ENV, including :SPECIAL markers, but gets DYNAMIC
 ;; from its caller. Extending either list leaves the caller's list alone.
@@ -267,7 +273,7 @@
   (let ((*globals* nil) (*functions* nil) (*macros* nil) (*print-pretty* nil) (*current* nil) (*homes* nil)
         (*packages* (list (cons "CL" (make-namespace :name "COMMON-LISP")))))
     (assert (every #'form-p forms))
-    (values (format nil "~{~a~^~%~}" (loop for f in forms collect (top-level (prin1-to-string f))))
+    (values (format nil "~{~a~^~%~}" (loop for f in forms collect (top-level (as-themselves (prin1-to-string f)))))
             (if (supported-p rule)
                 (catch 'reader-error
                   (format nil "~{~a~^~%~}"

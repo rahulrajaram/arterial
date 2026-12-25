@@ -10,8 +10,11 @@ subset of the language. Anything outside that subset is refused with a message.
 
 You need Blood 0.0.22 on Linux x86-64.
 
-    blood build arterial.main -o arterial
+    blood build arterial.main -o arterial --lto full
     ./arterial tests/programs/basics.lisp
+
+Without `--lto full` it builds in about a third of the time and gives the same answers, but runs up to a third
+more instructions: Blood 0.0.22 then leaves calls of very small functions in place. `tests/quick.sh` builds that way.
 
 arterial evaluates each form in the file and prints its value or its error. It exits with status 2
 for bad usage or an unreadable file, and 3 if the program needs something it does not support.
@@ -45,7 +48,7 @@ special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compi
     tests/function-values.sh  # functions passed around as values; SBCL only runs the generator
     tests/grammar.sh          # tokens, lambda lists and operators from spec/; SBCL only runs the generator
     tests/stress.sh PROGRAM   # all of the above with a collection at every allocation, each one checked;
-                              # PROGRAM comes from: blood build arterial_stress.main -o PROGRAM
+                              # PROGRAM comes from: blood build arterial_stress.main -o PROGRAM --lto full
     tests/values.sh           # which forms pass on multiple values, from spec/values.tsv; no SBCL needed
     tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
     tests/ansi.sh             # the ANSI suite; needs SBCL, and ANSI_TEST=/path/to/ansi-test
