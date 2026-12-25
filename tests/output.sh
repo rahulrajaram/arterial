@@ -46,6 +46,11 @@ if [ -e /dev/full ]; then
   echo '1 2' >v.lisp
   timeout 20 "$program" --print-values v.lisp >/dev/full 2>err; code=$?; check "values to a full output" 2 '' "$none"
 fi
+# So does a reader that has gone, by the signal or, where that is ignored, by the failure.
+echo '(tagbody again (write-line "a line") (go again))' >e.lisp
+{ timeout 20 "$program" e.lisp 2>/dev/null; echo $? >code; } | head -1 >out
+count=$((count + 1))
+case $(cat code)$(cat out) in "141a line" | "2a line") ;; *) bad=$((bad + 1)); echo "FAIL a reader that has gone: status $(cat code)" ;; esac
 # A report that cannot be written changes nothing.
 echo "(car 5) (princ 1) (find-class 'x)" >c.lisp
 : >err; timeout 20 "$program" c.lisp >out 2>&-; code=$?; check "closed error output" 3 '1' ''
