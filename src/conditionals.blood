@@ -1,0 +1,210 @@
+/// `#+` and `#-` (CLHS 2.4.8.17), and reading over an expression without making anything of it, as with *READ-SUPPRESS*.
+namespace arterial
+
+/// What a program finds in *FEATURES* at first. Nothing here may claim more than arterial has: a program that finds
+/// :ANSI-CL expects all of the standard.
+const FEATURES: [str; 5] = ["ARTERIAL", "COMMON-LISP", "X86-64", "LINUX", "UNIX"]
+/// No list of features is longer, unless it is circular.
+const MAX_FEATURES: u64 = 65536
+
+fn first_features(mut rt: Rt) -> u64 needs { std.Unsafe } fails { Refused } {
+    let all: Vec<u64> = []
+    for name in FEATURES { all.push(intern_keyword(mut rt, name)?) }
+    list_of(rt, all)?
+}
+
+/// Goes to the next datum, over comments and over `#+` and `#-`, each with its test and, unless that says otherwise,
+/// with the expression after it.
+fn skip_blank(mut rt: Rt, mut r: Reader) needs { std.Unsafe } fails { Refused } {
+    skip_space(mut r)
+    let wanted: Option<u64> = .None // where the first test began that lets its expression be read
+    while is_conditional(r) {
+        let from = r.at
+        if r.is_between { r.form_at = from; r.list_at = from }
+        let is_plus = r.text[from + 1] == 43
+        r.at += 2
+        if holds(mut rt, mut r)? == is_plus {
+            if wanted is .None { wanted = .Some(from) }
+        } else { skip_datum(mut rt, mut r)? }
+        if !r.is_data && !r.internal { blank_out(mut rt, from, r.at) }
+        skip_space(mut r)
+    }
+    let .Some(from) = wanted else { return }
+    if r.at >= r.text.len() { fail ended(mut r, "after this test of features", from) }
+    if r.text[r.at] == 41 { fail stray(mut r) }
+    if r.text[r.at] == 46 && (r.at + 1 == r.text.len() || is_delimiter(r.text[r.at + 1])) { fail wrong_at(mut r, "a dot is not allowed here") }
+}
+
+@inline(always) fn is_conditional(r: Reader) -> bool {
+    r.at + 1 < r.text.len() && r.text[r.at] == 35 && (r.text[r.at + 1] == 43 || r.text[r.at + 1] == 45)
+}
+
+/// For whatever looks for a part of a form in the text: the elements of a list that were not read are no parts.
+fn blank_out(mut rt: Rt, from: u64, to: u64) {
+    for i in from..std.num.min(to, rt.live.len()) { if rt.live[i] != 10 { rt.live[i] = 32 } }
+}
+
+/// Reads a test, with KEYWORD as the current package, and says whether it holds.
+fn holds(mut rt: Rt, mut r: Reader) -> bool needs { std.Unsafe } fails { Refused } {
+    skip_blank(mut rt, mut r)?
+    let from = r.at
+    let (is_test, quasi, noted) = (r.is_test, r.quasi, rt.notes.len())
+    r.is_test = true
+    r.quasi = false
+    let x = read_datum(mut rt, mut r)?
+    r.is_test = is_test
+    r.quasi = quasi
+    rt.notes.truncate(noted)
+    let features = load(value_cell_of(standard_symbol(mut rt, "*FEATURES*")?))
+    is_true(rt, x, features)? ?? {
+        fail wrong(mut r, "a test of features is a name, (NOT TEST), (AND TEST...) or (OR TEST...)", Unread { from: from, to: r.at })
+    }
+}
+
+/// `.None` if `x` is no test.
+fn is_true(rt: Rt, x: u64, features: u64) -> Option<bool> needs { std.Unsafe } fails { Refused } {
+    if is_symbol(x) { return .Some(has_feature(rt, x, features)?) }
+    if !is_cons(x) || !is_symbol(car(x)) || flags(car(x)) & (KEYWORD | STANDARD) == 0 { return .None }
+    let name = symbol_name(car(x))
+    let at = cdr(x)
+    if name == "NOT" {
+        if !is_cons(at) || cdr(at) != rt.nil { return .None }
+        return if is_true(rt, car(at), features)? is .Some(b) { .Some(!b) } else { .None }
+    }
+    if name != "AND" && name != "OR" { return .None }
+    // Every part must be a test, also where the others decide.
+    let result = name == "AND"
+    while is_cons(at) {
+        let .Some(b) = is_true(rt, car(at), features)? else { return .None }
+        result = if name == "AND" { result && b } else { result || b }
+        at = cdr(at)
+    }
+    if at == rt.nil { .Some(result) } else { .None }
+}
+
+fn has_feature(rt: Rt, x: u64, features: u64) -> bool needs { std.Unsafe } fails { Refused } {
+    let at = features
+    for _ in 0..MAX_FEATURES {
+        if !is_cons(at) { break }
+        if car(at) == x { return true }
+        at = cdr(at)
+    }
+    if at != rt.nil { fail refuse("the value of *FEATURES* is not a proper list") }
+    false
+}
+
+/// Reads over the next expression (CLHS *READ-SUPPRESS*). Tokens are not looked at, so they can name packages that do not exist, and
+/// numbers and characters that arterial lacks. What does not end is an error as always, and so are the characters that `#` cannot precede.
+fn skip_datum(mut rt: Rt, mut r: Reader) needs { std.Unsafe } fails { Refused } {
+    if r.nesting >= MAX_NESTING { fail refuse_at(r, "forms are nested more than $MAX_NESTING deep") }
+    r.nesting += 1
+    skip_nested(mut rt, mut r)?
+    r.nesting -= 1
+}
+
+fn skip_nested(mut rt: Rt, mut r: Reader) needs { std.Unsafe } fails { Refused } {
+    skip_unread(mut rt, mut r)?
+    if r.at >= r.text.len() { fail unfinished(mut r) }
+    let c = r.text[r.at]
+    r.token_at = r.at
+    if c == 40 { return skip_list(mut rt, mut r)? }
+    if c == 41 { fail stray(mut r) }
+    if c == 39 || c == 96 {
+        r.at += 1
+        return skip_datum(mut rt, mut r)?
+    }
+    if c == 44 {
+        r.at += 1
+        if r.at < r.text.len() && (r.text[r.at] == 64 || r.text[r.at] == 46) { r.at += 1 }
+        return skip_datum(mut rt, mut r)?
+    }
+    if c == 34 {
+        r.at += 1
+        while true {
+            let next = next_code(mut r, "inside a string")?
+            if next == 34 { return }
+            if next == 92 { let _ = next_code(mut r, "inside a string")? }
+        }
+    }
+    if c == 35 { return skip_sharp(mut rt, mut r)? }
+    skip_token(mut r)?
+}
+
+fn skip_list(mut rt: Rt, mut r: Reader) needs { std.Unsafe } fails { Refused } {
+    let from = r.at
+    let around = r.list_at
+    r.list_at = from
+    r.at += 1
+    while true {
+        skip_unread(mut rt, mut r)?
+        if r.at >= r.text.len() { fail ended(mut r, "inside a list", from) }
+        if r.text[r.at] == 41 { r.at += 1; break }
+        skip_datum(mut rt, mut r)?
+    }
+    r.list_at = around
+}
+
+/// Goes to the next expression. Labels like `#1=` and comments in `#|...|#` are nothing here either.
+fn skip_unread(mut rt: Rt, mut r: Reader) needs { std.Unsafe } fails { Refused } {
+    while true {
+        skip_blank(mut rt, mut r)?
+        if r.at + 1 >= r.text.len() || r.text[r.at] != 35 { return }
+        if r.text[r.at + 1] == 124 { skip_comment(mut r)?; continue }
+        let at = skip_digits(r.text, r.at + 1)
+        if at >= r.text.len() || r.text[at] != 61 { return }
+        r.at = at + 1
+    }
+}
+
+/// CLHS 2.4.8.19. The reader is at the `#`. These nest.
+fn skip_comment(mut r: Reader) fails { Refused } {
+    let from = r.at
+    let depth: u64 = 0
+    while r.at + 1 < r.text.len() {
+        let (c, next) = (r.text[r.at], r.text[r.at + 1])
+        if c == 35 && next == 124 { depth += 1; r.at += 2 }
+        else if c == 124 && next == 35 {
+            depth -= 1
+            r.at += 2
+            if depth == 0 { return }
+        } else { r.at += 1 }
+    }
+    r.at = r.text.len()
+    fail ended(mut r, "inside a comment", from)
+}
+
+/// The reader is at the `#`. After it may come a number and must come a character that says what follows.
+fn skip_sharp(mut rt: Rt, mut r: Reader) needs { std.Unsafe } fails { Refused } {
+    let from = r.at
+    r.at = skip_digits(r.text, from + 1)
+    if r.at >= r.text.len() { fail ended(mut r, "after #", from) }
+    let c = r.text[r.at]
+    if c == 60 || c == 41 || is_whitespace(c) {
+        r.at = from
+        fail wrong_at(mut r, "# cannot stand before this character")
+    }
+    if c == 40 { return skip_list(mut rt, mut r)? }
+    if c == 34 { return skip_datum(mut rt, mut r)? }
+    r.at += 1
+    if c == 35 { return }
+    if c == 92 { let _ = next_code(mut r, "after #\\")? }
+    let upper = if c >= 97 && c <= 122 { c - 32 } else { c }
+    // `#\`, `#:`, `#*`, and the numbers of `#B`, `#O`, `#X` and `#R`.
+    if c == 92 || c == 58 || c == 42 || upper == 66 || upper == 79 || upper == 88 || upper == 82 { return skip_token(mut r)? }
+    // `#'`, `#.`, `#A`, `#C`, `#P` and `#S` take an expression. Another Lisp may have more of these.
+    if c == 39 || c == 46 || upper == 65 || upper == 67 || upper == 80 || upper == 83 { return skip_datum(mut rt, mut r)? }
+    if r.at < r.text.len() && r.text[r.at] != 41 && !is_whitespace(r.text[r.at]) { skip_datum(mut rt, mut r)? }
+}
+
+fn skip_token(mut r: Reader) fails { Refused } {
+    let multiple = false // inside |...|
+    while r.at < r.text.len() && (multiple || !is_delimiter(r.text[r.at])) {
+        if r.text[r.at] == 124 { multiple = !multiple }
+        else if r.text[r.at] == 92 {
+            r.at += 1
+            if r.at >= r.text.len() { let from = r.token_at; fail ended(mut r, "inside a name, after \\", from) }
+        }
+        r.at += 1
+    }
+    if multiple { let from = r.token_at; fail ended(mut r, "inside |...|", from) }
+}
