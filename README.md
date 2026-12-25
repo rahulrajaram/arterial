@@ -16,8 +16,9 @@ You need Blood 0.0.22 on Linux x86-64.
 Without `--lto full` it builds in about a third of the time and gives the same answers, but runs up to a third
 more instructions: Blood 0.0.22 then leaves calls of very small functions in place. `tests/quick.sh` builds that way.
 
-arterial evaluates each form in the file and prints its value or its error. It exits with status 2
-for bad usage or an unreadable file, and 3 if the program needs something it does not support.
+arterial evaluates each form in the file and prints its value or its error. An error ends only its own form.
+The exit status is 0 if all is well, 1 if any form ended in an error, 2 for bad usage or an unreadable file, and 3 if
+the program needs something arterial does not support. That stops the program, and counts even after errors.
 
 ## What works
 

@@ -18,7 +18,8 @@ FILE:LINE: TYPE: message
   Each printed value stops after 200 characters, followed by `...`, and printing really stops there, so a circular list cannot run on.
 - **While a macro runs**, its frame is followed by `top level` with the line of the macro call.
 - **A redefined function** that is still running keeps its old lines.
-- **A refusal** looks the same with the word `refused` in place of the type: `FILE:LINE: refused: message`. No handler sees it. Exit status 3.
+- **A refusal** looks the same with the word `refused` in place of the type: `FILE:LINE: refused: message`. No handler sees it. Exit status 3, even after errors.
+- **After an error** in a top-level form the program goes on with the next form. The exit status at the end is 1, and 0 only if no form ended in an error.
 - **The reader**: `FILE:LINE:COLUMN: reader: message`, columns from 1. At the end of the file the message ends with
   `the form that began on line N is not finished`, N being the outermost one.
 
