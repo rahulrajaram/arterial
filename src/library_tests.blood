@@ -55,14 +55,25 @@ fn library_uses() -> Vec<Use> {
     ]
 }
 
+/// For tests that count what a program leaves behind.
+fn compile_whole_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } {
+    for d in LIBRARY {
+        let s = library_symbol(mut rt, d) catch { _ => 0 }
+        if is_library_function(s) || is_library_macro(s) { assert (first_definition(mut rt, s) catch { _ => false }) }
+    }
+}
+
+fn first_definition(mut rt: Rt, s: u64) -> bool needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    compile_library(mut rt, s)?
+    true
+}
+
 test "every library definition a program can name has a use here" {
     let uses = library_uses()
     let count: u64 = 0
     let missing = ""
-    for line in PRELUDE.split("\n") {
-        if !line.starts_with("(def") { continue }
-        let words = std.text.split_whitespace(line)
-        let name = std.text.ascii_upper_str(words[1])
+    for d in LIBRARY {
+        let name = d.name
         if name.starts_with("%") { continue }
         count += 1
         let found = false
@@ -116,5 +127,83 @@ test "a first use of the library inside an expander, a default and a deep call" 
         assert result_of("(defun f (&optional (a (length '(1 2)))) a) (f)") == "F\n2\n"
         assert result_of("(defun f (n x) (if (= n 0) (append x x) (f (1- n) x))) (f 10000 '(1))") == "F\n(1 1)\n"
         assert result_of("(defun f (n) (if (= n 0) (dotimes (i 2 i)) (+ 1 (f (1- n))))) (f 10000)") == "F\n10002\n"
+    } }
+}
+
+test "nothing of the library is compiled before it is used" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(car '(1)) (append '(1) '(2))") catch { _ => { assert false; return } }
+        assert s.rt.units.len() == 0
+        let _ = s.next() catch { _ => .None }
+        assert s.rt.units.len() == 0
+        let _ = s.next() catch { _ => .None }
+        assert s.rt.units.len() > 0
+    } }
+}
+
+test "each library definition compiles as the first, by itself, in the room set aside for it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for i in 0..LIBRARY.len() {
+            let Session { rt, .. } = Session.with("", STRESS) catch { _ => { assert false; return } }
+            let s = library_symbol(mut rt, LIBRARY[i]) catch { _ => 0 }
+            let before = ctx_get(rt, CTX_ALLOC)
+            assert first_definition(mut rt, s) catch { _ => false }
+            assert ctx_get(rt, CTX_ALLOC) - before <= LIBRARY_HEAP / 4
+            assert !is_library_function(s) && !is_library_macro(s) && (macro_of(s) != 0 || !is_undefined(rt, s))
+            assert rt.holding == 0 && !rt.loading && rt.held.len() == 0
+        }
+    } }
+}
+
+/// What `program` gives when only `stack` bytes may be used.
+fn result_with_stack(program: str, stack: u64) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let s = Session.new(program) catch { _ => { return "no session" } }
+    ctx_set(s.rt, CTX_STACK_LIMIT, ctx_get(s.rt, CTX_STACK_TOP) - stack)
+    let out = std.bytes.Bytes.new()
+    while true {
+        let r = s.next() catch { Refused { what } => .Some("refused: $what") }
+        let .Some(text) = r else { break }
+        out.push_str("$text\n")
+        if text.starts_with("refused") { break }
+    }
+    out.to_str() ?? "?"
+}
+
+test "a first use of the library with little stack left works or is STACK-EXHAUSTED" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for u in library_uses() { assert result_with_stack(u.program, LIBRARY_STACK + 2048) == u.want }
+        for i in 0..60u64 {
+            let stack = LIBRARY_STACK - 200 + i * 16
+            let got = result_with_stack("(list 1 (append '(1) '(2)))", stack)
+            // What the caller uses itself is less than 200 bytes.
+            let exhausted = got == "ERROR STACK-EXHAUSTED\n"
+            assert exhausted || got == "(1 (1 2))\n"
+            assert exhausted || stack >= LIBRARY_STACK
+            assert !exhausted || stack < LIBRARY_STACK + 200
+        }
+    } }
+}
+
+test "a first use of the library with little heap left works or is HEAP-EXHAUSTED" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let worked: u64 = 0
+        let failed: u64 = 0
+        for i in 0..24u64 {
+            let n = 1500 * i + 30000
+            let program = "(let ((x nil)) (dotimes (i $n) (setq x (cons i x))) (list (append '(1) '(2)) (car x)))"
+            let s = Session.with(program, Memory { bytes: 1048576 }) catch { _ => { assert false; return } }
+            let got = (s.next() catch { Refused { what } => .Some("refused: $what") }) ?? ""
+            if got == "ERROR HEAP-EXHAUSTED" { failed += 1 } else { assert got == "((1 2) ${n - 1})"; worked += 1 }
+        }
+        assert worked > 0 && failed > 0
+    } }
+}
+
+test "a first use of the library moves the arguments that wait for it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defun f (x &rest y) (list x (append (list x 1) (list x 2) y) (length (list x x)) y)) (f (list 1 2) (list 3)) (apply 'append (list 1) (list (list 2) (list 3)))"
+        let s = Session.with(program, STRESS) catch { _ => { assert false; return } }
+        for want in ["F", "((1 2) ((1 2) 1 (1 2) 2 (3)) 2 ((3)))", "(1 2 3)"] { assert (s.next() catch { _ => .None }) == .Some(want.clone()) }
+        assert s.rt.collections > 0
     } }
 }

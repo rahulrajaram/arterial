@@ -608,10 +608,18 @@ fn before_lisp(rt: Rt) needs { std.Unsafe } {
 fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     before_lisp(rt)
     let v = execmem.call(rt.enter_at, entry, rt.ctx, 0)
-    while ctx_get(rt, CTX_ERROR) == WANTS_ROOM {
-        if !make_room(mut rt) { return Outcome.Error { code: ERR_HEAP, datum: rt.nil } }
-        before_lisp(rt)
-        v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
+    while true {
+        let stopped = ctx_get(rt, CTX_ERROR)
+        if stopped == WANTS_ROOM {
+            if !make_room(mut rt) { return Outcome.Error { code: ERR_HEAP, datum: rt.nil } }
+            before_lisp(rt)
+            v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
+        } else if stopped == ERR_UNDEFINED && is_library_function(ctx_get(rt, CTX_DATUM)) {
+            let error = first_call(mut rt, ctx_get(rt, CTX_DATUM))?
+            if error != 0 { return Outcome.Error { code: error, datum: rt.nil } }
+            before_lisp(rt)
+            v = execmem.call(rt.begin_at, 0, rt.ctx, 0)
+        } else { break }
     }
     let code = ctx_get(rt, CTX_ERROR)
     if code != 0 {
@@ -669,7 +677,7 @@ fn expand(mut rt: Rt, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } f
         let what = if outcome is .Error { code, .. } { error_name(code) } else { "" }
         fail refuse("expanding ${symbol_name(macro)} signalled $what")
     }
-    if !rt.stress { return expansion }
+    if !rt.stress || rt.holding > 0 { return expansion }
     // Nothing is collected while an expander runs, but the compiler has to be ready for it.
     rt.held.push(expansion)
     let _ = collect(mut rt, false, 0)
@@ -683,7 +691,7 @@ fn eval_nested(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem
     if nesting > MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
     if nesting == 0 { rt.expanders_used = 0 }
     if !is_cons(x) || !is_symbol(car(x)) { return run_form(mut rt, x, false)? }
-    if macro_of(car(x)) != 0 {
+    if macro_function(mut rt, car(x))? != 0 {
         let expansion = expand(mut rt, x)?
         return eval_nested(mut rt, expansion, nesting + 1)?
     }
@@ -707,7 +715,7 @@ fn eval_nested(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem
     if parts.len() < 2 { fail refuse("$head needs a name and a lambda list") }
     let s = parts[0]
     if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("$head needs a symbol to define") }
-    if flags(s) & STANDARD != 0 && !rt.booting { fail refuse("${symbol_name(s)} is standard and cannot be redefined") }
+    if flags(s) & STANDARD != 0 && !rt.loading { fail refuse("${symbol_name(s)} is standard and cannot be redefined") }
     let body = parts[2..parts.len()]
     if head == "DEFUN" {
         let lowered = lower_function(mut rt, parts[1], body, s)?
