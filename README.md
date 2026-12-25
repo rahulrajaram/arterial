@@ -26,8 +26,10 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
 - Type, arity, undefined-name and division errors, plus heap and stack exhaustion.
 - A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
+- functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`
 
-Not yet: bignums, floats, strings, characters, packages, closures, `funcall`,
+Not yet: bignums, floats, strings, characters, packages, closures (a `lambda` may not use
+variables, blocks or tags of the function around it),
 special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
 
 ## Test

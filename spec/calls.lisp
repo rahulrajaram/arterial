@@ -10,4 +10,4 @@
       (list anonymous arguments)))
 
 ;; (call NAME SECTION LEVEL ARTERIAL GRAMMAR)
-(call invocation "3.4.1" required refused invocation)
+(call invocation "3.4.1" required supported invocation)
