@@ -487,6 +487,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
             (lambda (or *as-supported* (function-scoped-p args blocks tags variables)))
             (locally (every (lambda (y) (scoped-p y blocks tags (append (declared-special args) variables))) args))
             (function (or (atom (car args)) *as-supported* (function-scoped-p (cdar args) blocks tags variables)))
+            (eval-when (or (null (intersection '(:execute eval) (car args))) (all (cdr args))))
             (defun (or *as-supported* (function-scoped-p (cdr args) blocks tags variables (cons (car args) blocks))))
             (defmacro (or *as-supported* (macro-scoped-p (cdr args) blocks tags variables (cons (car args) blocks))))
             ((flet labels)
