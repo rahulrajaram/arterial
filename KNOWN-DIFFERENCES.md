@@ -14,8 +14,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   The standard leaves this undefined; SBCL lets the second exit win.
 - **An error that nothing handles still ends its top-level form if a cleanup fails or tries to leave the form.** Every
   error is reported, and the form's result is the first. SBCL enters its debugger.
-- **`~` at the end of a line in a format control skips only the spaces and tabs that follow.** So says CLHS 22.3.9.3; SBCL
-  also skips empty lines.
+- **`~` at the end of a line in a format control skips the whitespace that follows only up to the next newline.** So
+  says CLHS 22.3.9.3; SBCL also skips empty lines.
 - **A reader of a condition slot signals a `type-error` for any other object.** In SBCL it is a generic function, and the
   error is that it has no applicable method.
 - **An exhausted stack or heap is a `storage-condition` and no `error`,** as in CLHS. A handler that would take one is refused.
@@ -23,6 +23,7 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **`~:(` and `~@(` take as part of a word what Unicode calls alphabetic or a number.** So `²`, a Roman numeral and a
   combining vowel sign do not end a word. In SBCL they do.
 - **`prin1` of a character outside ASCII writes the character itself,** as in `#\é`. SBCL writes its Unicode name.
+  The control characters 128 to 159 are written by number, as `#\U+0085`.
 - **`eval` compiles each part of a form just before it runs it.** What the compiler can't do ends the program where the
   form is evaluated, and no handler sees it. SBCL evaluates simple calls without its compiler.
 - **A malformed form ends the whole top-level form that contains it,** before any of that runs, with a `program-error`:
@@ -30,6 +31,10 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   (CLHS 3.2.5). SBCL warns, and the error comes when the malformed part runs.
   The forms of a `progn` at top level are top-level forms themselves: in `(progn (setq *n* 1) (if))` the first one runs.
   `locally` is compiled as a whole, though the standard has the same rule for it (CLHS 3.2.3.1), so there nothing runs.
+  Four kinds of definition do leave something behind if a form of the program inside them is malformed. After
+  `(define-condition c (error) ((x :initform (if) :reader c-x)))` the type `c` is there and `c-x` is its reader. `make-condition` of `c` ends in an `undefined-function` for the part that is missing. After `(defstruct p (x (if)))` there are no
+  functions for `p`, but `p` can't be defined again with other slots. After `(defvar v (if))` or `(defparameter v (if))` the variable `v` is
+  special, without a value. We mean to change that: correct the definition and run the program again.
 - **`go` without its tag and `return-from` without its block are malformed too.** The standard leaves both undefined.
 - **Macro calls are expanded also in code that can never run.** The standard leaves open when, and how often, a macro
   function is called. SBCL can leave such a call out, and expands in another order.

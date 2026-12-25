@@ -30,7 +30,7 @@ FAMILIES = {
     'reasons to stop': (r'WANTS_\w+', below(256)),
 }
 # Sizes, limits, shifts, masks, and values that stand alone.
-ALONE = r'''MAX_\w+ | MOST_\w+ | FEWEST_\w+ | LARGEST_\w+ | DEEPEST_\w+ | HASHED_PARTS | \w+_BYTES | \w+_MARGIN | \w+_SHIFT | \w+_BITS | \w+_VALUES
+ALONE = r'''COMPARED_CLOSELY | MAX_\w+ | MOST_\w+ | FEWEST_\w+ | LARGEST_\w+ | DEEPEST_\w+ | HASHED_PARTS | \w+_BYTES | \w+_MARGIN | \w+_SHIFT | \w+_BITS | \w+_VALUES
     | LIBRARY_STACK | LIBRARY_HEAP | COLLECT_AFTER | STRESS_\w+ | PAGE | PROT_\w+ | MADV_\w+ | NEAR_EXITS | FAR_EXITS | FIXED_CONSTANTS | RECORD_WORDS | USE_KIND
     | BOX_VALUE | EXIT_TARGET | STORE_ENTRIES | NO_\w+ | SPECIAL_HERE | VALUES_LOST | ONE_VALUE | NOT_ASCII | SLOTS_APART | POSITION_STEP | TEXT_FRAMES
     | EXPANDER_NESTING | UNMADE'''.replace('\n', '').replace(' ', '')

@@ -261,7 +261,8 @@
     (unless (or (find-if (lambda (x) (member x '(go return return-from setq tagbody let dolist dotimes flet labels
                                                  multiple-value-setq multiple-value-bind))) (leaves items))
                 (> (count 'quote (leaves items)) 1) ; could be a pattern that binds QUOTE twice
-                (and accepted (not (distinct-p (unflat items)))) (malformed-dot-p items))
+                (and accepted (not (distinct-p (unflat items)))) (malformed-dot-p items)
+                (names-marker-p items)) ; arterial refuses #'&KEY, as the function of any standard name that is none
       (values (let ((*print-pretty* nil)) (format nil "(~(~a~) f ~:[()~;~:*~s~] 1)" operator (unflat items)))
               (cond (accepted "F") (standard "refused")
                     ;; In a macro's list, or beside a repeated or unknown name, arterial may find something it lacks first.
@@ -270,6 +271,10 @@
                     ((or (eq kind 'macro) (intersection '(defvar defparameter declare) (leaves items)) (calls-marker-p items) (member '&other (leaves items)) (not (distinct-p (unflat items)))) "rejected")
                     (t "ERROR PROGRAM-ERROR"))
               (cond (accepted 'accepted) (standard 'standard-but-refused) (t 'invalid))))))
+(defun names-marker-p (x)
+  "True if (FUNCTION &KEY), or the same with another lambda-list keyword, is inside of X."
+  (and (consp x) (or (and (eq (car x) 'function) (consp (cdr x)) (symbolp (cadr x)) (marker-p (cadr x)))
+                     (names-marker-p (car x)) (names-marker-p (cdr x)))))
 (defun calls-marker-p (x)
   "True if a list inside of X begins with a lambda-list keyword, as if it were a function."
   (and (consp x) (or (and (consp (car x)) (symbolp (caar x)) (marker-p (caar x))) (calls-marker-p (car x)) (calls-marker-p (cdr x)))))
@@ -453,6 +458,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
 (defun scoped-p (x blocks tags variables)
   "True if a form arterial's grammar accepts also keeps the rules about names in spec/forms.lisp."
   (labels ((all (xs) (every (lambda (y) (scoped-p y blocks tags variables)) xs))
+           (place-p (place) (if (consp place) (all (cdr place)) (member place variables)))
            (tagged (xs blocks variables)
              (let ((own (remove-if #'consp xs)))
                (and (= (length own) (length (remove-duplicates own)))
@@ -463,8 +469,10 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
       (t
         (destructuring-bind (name . args) x
           (case name
-            ((quote declare) t)
+            (quote t)
             (lambda (or *as-supported* (function-scoped-p args blocks tags variables)))
+            ;; A standard name declared special is undefined (11.1.2.1.2), and refused.
+            (declare (notany (lambda (n) (gethash (symbol-name n) *names*)) (declared-special (list x))))
             (locally (every (lambda (y) (scoped-p y blocks tags (append (declared-special args) variables))) args))
             (function (or (atom (car args)) *as-supported* (function-scoped-p (cdar args) blocks tags variables)))
             ((flet labels)
@@ -479,10 +487,13 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
             (return (and (member nil blocks) (all args)))
             (tagbody (tagged args blocks variables))
             (go (member (car args) tags))
-            ((setq setf)
+            (setq
              (loop for (v form) on args by #'cddr
                    always (and (member v variables) (scoped-p form blocks tags variables))))
-            (push (and (member (second args) variables) (scoped-p (first args) blocks tags variables)))
+            (setf (loop for (place form) on args by #'cddr
+                        always (and (place-p place) (scoped-p form blocks tags variables))))
+            (push (and (place-p (second args)) (scoped-p (first args) blocks tags variables)))
+            ((pop incf decf) (and (place-p (first args)) (all (rest args))))
             (multiple-value-setq (and (subsetp (first args) variables) (scoped-p (second args) blocks tags variables)))
             (multiple-value-bind
              (destructuring-bind (names form . body) args

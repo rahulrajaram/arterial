@@ -3,10 +3,10 @@
 ;;; selects the cell holding INITIAL. Both record their evaluation.
 (define location
   (or (list variable x initial)
-      (refused (list car (list car box) (list list initial 99)))
-      (refused (list cdr (list cdr box) (list cons 99 initial)))
-      (refused (list nth (list nth index box) indexed))
-      (refused (list nested (list car (list cdr (list car box))) (list list (list list 99 initial))))
+      (list car (list car box) (list list initial 99))
+      (list cdr (list cdr box) (list cons 99 initial))
+      (list nth (list nth index box) indexed)
+      (list nested (list car (list cdr (list car box))) (list list (list list 99 initial)))
       (refused (list writer (list qa-head box) (list list initial 99)))))
 (define accessor
   (seq (list defun qa-head (list xs) (list car xs))
@@ -18,9 +18,9 @@
 (define update
   (or (list setf place value (? seen read-back))
       (list push value place)
-      (refused (list pop place))
-      (refused (list incf place (? value)))
-      (refused (list decf place (? value)))))
+      (list pop place)
+      (list incf place (? value))
+      (list decf place (? value))))
 
 ;; CLHS 5.3. NIL by itself names no keys. As a member it names one.
 (define clauses
@@ -47,12 +47,16 @@
       (list predicate comparison)))
 
 ;; Argument grammars for the generated subset (5.3, 12.2).
-(define target-place (or lexical (refused (list (or car cdr qa-head) form)) (refused (list nth form form))))
+(define target-place (or lexical (list (or car cdr) form) (refused (list qa-head form)) (list nth form form)))
 (operator setf "5.3" supported (* target-place form))
 (operator push "14.2" supported (seq form target-place))
-(operator pop "14.2" refused target-place)
-(operator incf "12.2" refused (seq target-place (? form)))
-(operator decf "12.2" refused (seq target-place (? form)))
+(operator pop "14.2" supported target-place)
+(operator incf "12.2" supported (seq target-place (? form)))
+(operator decf "12.2" supported (seq target-place (? form)))
+;; The functions that are places above, as a mutation can put a place where a form belongs.
+(operator car "14.2" supported form)
+(operator cdr "14.2" supported form)
+(operator nth "14.2" supported (* form)) ; a wrong number of arguments is an error only when it runs
 ;; In CASE, T and OTHERWISE by themselves only begin the last clause. In ECASE they would be keys like any other; refused.
 (define case-keys (or case-key (list (* object))))
 (operator case "5.3" supported (seq form (* (list case-keys (* form))) (? (list (or t otherwise) (* form)))))

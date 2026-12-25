@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Every store of a value into an object that a program can already reach must go through set_cell, or emit_set in generated code:
+a collector that keeps generations apart has to know of it. Usage: tests/stores.py [DIRECTORY], the one that has src.
+Any other store must fit a line below that says why it is none of these. A line that no store needs any more is a failure too.
+This reads text: it knows store, store_imm, a write through a MutPtr and an operation of the assembler on memory."""
+import glob,os,re,sys
+top=sys.argv[1] if len(sys.argv)>1 else os.path.dirname(os.path.abspath(__file__))+'/..'
+RULES=[  # file, function and target as regular expressions, and what is there
+ ('object','store','.*','the store itself'),
+ ('object','set_cell','at','the one way into an object'),
+ ('compile','emit_set','cell','the one way into an object, in generated code'),
+ ('collect','.*','.*','the collector'),
+ ('object','set_flags','.*','a symbol: the collector visits every one each time'),
+ ('compile|exits','.*',r'symbol_value\(.*','a symbol, given a value of its own for a while, or the old one again'),
+ ('.*','.*',r'constant_at\(.*','the table of constants, which the collector visits each time'),
+ ('heap','add_constant','at','the table of constants'),
+ ('heap','ctx_set','.*','the context'),
+ ('.*','.*',r'field\(.*|value_cell\(.*|x64\.at_index\(CONTEXT.*','the context'),
+ ('.*','.*',r'variable_slot\(.*|slot\(.*|record_word\(.*|x64\.at_index\(\.Rsp.*|record( \+ .*)?','the stack'),
+ ('exits','.*',r'target|value|list|x64\.at\(\.R10, RECORD_SECOND.*','the stack'),
+ ('handlers','error_found','at','the stack'),
+ ('.*','.*',r'exit_target\(.*','the address of a record, no value'),
+ ('.*','.*',r'x64\.at\(ALLOC.*','an object being made'),
+ ('compile','emit_closure','cell','an object being made'),
+ ('conditions','new_condition','.*','an object being made'),
+ ('heap','alloc_object|alloc_string|new_function|cons|new_string|new_symbol','.*','an object being made'),
+ ('packages','add_package',r'at( \+ 8)?','an object being made'),
+ ('heap','Rt.new','symbol_space.*','an object being made'),
+ ('object','write_bytes','.*','characters'),
+ ('requests','.*',r'out .*|w\.at','characters of a string being made'),
+ ('tables','.*',r'entries\.slot_at\(.*','the index of a table, which holds no values'),
+]
+def target(s):
+    """The first argument of the call that `s` goes on with."""
+    depth=0
+    for i,c in enumerate(s):
+        if c in '([{': depth+=1
+        elif c in ')]}':
+            if depth==0: return s[:i].strip()
+            depth-=1
+        elif c==',' and depth==0: return s[:i].strip()
+    return s.strip()
+def stores():
+    for path in sorted(glob.glob(top+'/src/*.blood')):
+        file=os.path.basename(path)[:-6]
+        if file.endswith('_tests'): continue
+        function=''
+        for number,line in enumerate(open(path),1):
+            line=re.sub(r'(^|\s)//.*','',line.rstrip('\n'))
+            m=re.match(r'\s*(?:@\S+(?:\([^)]*\))?\s+)*(?:pub )?(?:priv )?fn ([\w.]+)',line)
+            if m: function=m[1]
+            for m in re.finditer(r'(?<!fn )(?<!\w)(?:store|store_imm)\(',line): yield file,function,number,target(line[m.end():])
+            if 'MutPtr' in line and '.write(' in line: yield file,function,number,line.strip()
+            if 'alu_mem_imm(' in line and '.Cmp' not in line: yield file,function,number,line.strip()
+used,bad,count=set(),0,0
+for file,function,number,at in stores():
+    count+=1
+    fits=[i for i,(f,n,t,_) in enumerate(RULES) if re.fullmatch(f,file) and re.fullmatch(n,function) and re.fullmatch(t,at)]
+    used.update(fits[:1])
+    if not fits: bad+=1; print(f'FAIL: src/{file}.blood:{number}: {function} stores to {at} past set_cell and emit_set')
+for i,r in enumerate(RULES):
+    if i not in used: bad+=1; print(f'FAIL: nothing needs this line any more: {r}')
+# Without this the check would pass on sources it cannot read.
+if count<50: bad+=1; print(f'FAIL: only {count} stores found')
+print(f'stores: {count} outside set_cell and emit_set, {bad} wrong')
+sys.exit(bad>0)

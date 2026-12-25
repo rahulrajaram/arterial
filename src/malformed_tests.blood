@@ -36,6 +36,16 @@ test "at top level nothing of a form with a malformed part runs, and the report 
     } }
 }
 
+test "many malformed forms do not take longer each, the later they stand" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(if)\n(list 1)") catch { _ => { assert false; return } }
+        assert s.rt.positions.len() == 0
+        assert next_of(mut s) == "ERROR PROGRAM-ERROR"
+        // Without these the line of each report is counted from the start of the text.
+        assert s.rt.positions.len() == 1
+    } }
+}
+
 test "a macro sees the error of what it evaluates, and its own expansion may be malformed" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         assert result_of("(defmacro m (x) (handler-case (eval x) (error (c) (list 'quote (type-of c))))) (list 1 (m (dotimes 5)) (m (if)) (m (+ 1 2)))") == "M\n(1 PROGRAM-ERROR PROGRAM-ERROR 3)\n"
@@ -52,6 +62,10 @@ test "a standard macro without a grammar may be at fault itself, so what it make
         // What the program wrote inside is the program's.
         assert result_of("(handler-case (if) (error () 1)) (list 1)") == "ERROR PROGRAM-ERROR\n(1)\n"
         assert result_of("(eval '(let () (handler-case 1 (error () 1)) (if)))") == "ERROR PROGRAM-ERROR\n"
+        // The doubt covers what a macro of the program makes inside, and nothing after it.
+        for form in ["(handler-case (n) (error () 2))", "(list (handler-case (n) (error () 2)))"] { assert result_of("(defmacro n () '(if)) $form").starts_with("N\nrefused: ") }
+        assert result_of("(defmacro n () '(if)) (progn (handler-case 1 (error () 2)) (n))") == "N\nERROR PROGRAM-ERROR\n"
+        assert result_of("(defmacro n () (eval '(handler-case 1 (error () 2))) '(if)) (n) (list (n))") == "N\nERROR PROGRAM-ERROR\nERROR PROGRAM-ERROR\n"
     } }
 }
 
@@ -112,6 +126,15 @@ fn result_with_circle_of(two: str, code: str) -> str needs { Sys, execmem.Sys, s
     } catch { Refused { what, .. } => "refused: $what" }
 }
 
+test "keys that are a dotted list are an error of the program in CASE and ECASE" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for form in ["(case 1 ((1 . 2) 3))", "(ecase 1 ((a . b) 3))"] {
+            assert result_of(form) == "ERROR PROGRAM-ERROR\n"
+            assert result_of("(handler-case (eval '$form) (program-error () 'caught))") == "CAUGHT\n"
+        }
+    } }
+}
+
 test "a circular list as a form or as a part of one ends the form, not the compiler" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         for code in ["c", "(cons 'list c)", "(cons 'progn c)", "(cons 'if c)", "(list 'let c 1)", "(list 'let nil (list 'declare (cons 'optimize c)) 1)",
@@ -125,5 +148,23 @@ test "a circular list as a form or as a part of one ends the form, not the compi
         // The report of a wrong call counts its arguments.
         for code in ["(cons 'dolist c)", "(cons 'dotimes c)", "(cons 'defvar c)"] { assert "$code ${result_with_circle(code)}" == "$code ERROR PROGRAM-ERROR" }
         assert result_with_circle("(list 'car (list 'quote c))") == "A"
+    } }
+}
+
+test "patterns can be nested 1000 deep, also with a name of their own in each level" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let before = "(defun deep (n) (let ((l 'x)) (dotimes (i n) (setq l (list l))) l)) (defun keys (n) (let ((l 'x)) (dotimes (i n) (setq l (list '&key (list (list 'k l) nil)))) l))"
+        // Names of the standard that a program uses are numbered, and those of the levels must not take all the numbers.
+        let names = ""
+        for name in STANDARD_NAMES { if !name.contains("|") { names.push("|$name| ") } }
+        for (list, value) in [("(deep 1001)", "(list 'quote (deep 1001))"), ("(keys 1001)", "nil")] {
+            assert result_with("$before (consp '($names)) (eval (list 'destructuring-bind $list $value ''end))", Memory {}) == "DEEP\nKEYS\nT\nEND\n"
+            assert result_with("$before (eval (list 'defmacro 'm $list 1))", Memory {}) == "DEEP\nKEYS\nM\n"
+        }
+        for list in ["(deep 1002)", "(deep 5000)", "(deep 100000)", "(keys 1002)", "(keys 5000)"] {
+            for form in ["(eval (list 'destructuring-bind $list nil 1))", "(eval (list 'defmacro 'm $list 1))"] {
+                assert "$form ${result_with("$before $form", Memory {})}" == "$form DEEP\nKEYS\nrefused: patterns are nested more than 1000 deep"
+            }
+        }
     } }
 }
