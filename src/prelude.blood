@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 94] = [
+const LIBRARY: [Definition; 97] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -80,6 +80,12 @@ const LIBRARY: [Definition; 94] = [
     Definition { name: "STRING", text: r#"(defun string (x) (if (stringp x) x (%string x)))"# },
     Definition { name: "STRING-UPCASE", text: r#"(defun string-upcase (x &key (start 0) end) (%string-upcase (string x) start end))"# },
     // What `(funcall 'car x)` and `#'car` need. The calls inside are compiled in place.
+    // For NTH-VALUE with a number that is not known when it is compiled. CAR of a negative one is the TYPE-ERROR.
+    Definition { name: "%nth-value", text: r#"(defun %nth-value (n list)
+  (if (< n 0) (car n) nil)
+  (dolist (x list) (if (= n 0) (return x) nil) (setq n (- n 1))))"# },
+    Definition { name: "VALUES", text: r#"(defun values (&rest all) (values-list all))"# },
+    Definition { name: "VALUES-LIST", text: r#"(defun values-list (list) (%values-list list))"# },
     Definition { name: "CAR", text: r#"(defun car (x) (car x))"# },
     Definition { name: "CDR", text: r#"(defun cdr (x) (cdr x))"# },
     Definition { name: "NOT", text: r#"(defun not (x) (not x))"# },
@@ -262,8 +268,8 @@ const LIBRARY: [Definition; 94] = [
           (setq values (cons (car s) values))
           (progn (setq used (cons (car (cdr (cdr s))) used)) (setq values (cons (car (cdr (cdr s))) values)))))
     (dolist (form used)
-      (if (%names-any form bound)
-          (%refuse "the initial value of a slot names a variable of a constructor, which it cannot see:" form)))
+      (if (and bound (%names-any form bound))
+          (%refuse "the initial value of a slot names a variable of a constructor, which it cannot see, or calls a macro that might:" form)))
     `(defun ,name ,(%reverse parameters) (%make-structure ,type ,@(%reverse values)))))"# },
     // The slot that this variable of a constructor is for, or NIL.
     Definition { name: "%slot-spec", text: r#"(defun %slot-spec (variable specs)
@@ -273,14 +279,15 @@ const LIBRARY: [Definition; 94] = [
             ((not (symbolp variable)))
             ((eq (car (cdr s)) (%symbol-from 0 (list "slot " variable)))
              (%refuse "a constructor of DEFSTRUCT has a variable with the name of a slot, but from another package:" variable))))))"# },
-    // Whether one of these symbols stands in the form, except where the form quotes it.
+    // Whether one of these symbols stands in the form, except where the form quotes it. The expansion of one of
+    // the program's macros might contain any of them, so its name counts too.
     Definition { name: "%names-any", text: r#"(defun %names-any (form symbols)
   (let ((open (list form)) (x nil) (found nil))
     (tagbody next
       (when (and open (not found))
         (setq x (car open))
         (setq open (cdr open))
-        (cond ((not (consp x)) (setq found (%memq x symbols)))
+        (cond ((not (consp x)) (setq found (or (%memq x symbols) (%has-own-macro x nil))))
               ((eq (car x) 'quote))
               (t (tagbody more
                    (when (consp x) (setq open (cons (car x) open)) (setq x (cdr x)) (go more)))
@@ -494,9 +501,11 @@ const LIBRARY: [Definition; 94] = [
     // FOR variable IN or ON list, and BY function. The standard leaves open what these forms see in the variables of
     // clauses before them, so they may not name one. Their own variable they see as it is outside the LOOP.
     Definition { name: "%loop-for", text: r#"(defun %loop-for (more names)
-  (let* ((name (car more)) (word (second more)) (at (%symbol-from 0 (list "tail for " (if (symbolp name) name nil))))
-         (step nil) (bindings nil))
+  (let* ((name (car more)) (word (second more)) (at nil) (hidden nil) (step nil) (bindings nil))
     (unless (and name (symbolp name)) (%refuse "LOOP does not support this variable in FOR:" name))
+    ;; Two variables can have the same name in two packages, so the hidden ones count the clauses.
+    (dolist (other names) (setq hidden (cons "+" hidden)))
+    (setq at (%symbol-from 0 (append '("tail") hidden (list " for " name))))
     (unless (%loop-is word '("IN" "ON")) (%refuse "LOOP does not support FOR with" word))
     (setq more (cddr more))
     (unless more (%refuse "LOOP needs a form after" word))
@@ -505,7 +514,7 @@ const LIBRARY: [Definition; 94] = [
     (setq step (list 'cdr at))
     (when (%loop-is (car more) '("BY"))
       (unless (cdr more) (%refuse "LOOP needs a form after" (car more)))
-      (let ((by (%symbol-from 0 (list "step for " name))))
+      (let ((by (%symbol-from 0 (append '("step") hidden (list " for " name)))))
         (setq bindings (append bindings (list (list by (second more)))))
         (setq step (list 'funcall by at)))
       (setq more (cddr more)))
