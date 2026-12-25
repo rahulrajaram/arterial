@@ -35,7 +35,7 @@ trap 'stop; exit 130' INT TERM
 
 run build compile build build arterial.main -o arterial
 run build-stress compile stress build arterial_stress.main -o "$out/stress/arterial"
-run unit compile unit test src pkg/x64 pkg/execmem
+run unit compile unit test src pkg/x64 pkg/execmem pkg/bignum
 status=0
 while [ ${#name[@]} -gt 0 ]; do
   wait -n -p pid "${!name[@]}"; code=$?
