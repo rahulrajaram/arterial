@@ -413,6 +413,17 @@
             (cond (invalid 'unknown-name) (named 'named) (t 'single)))))
 
 ;;; Operators.
+;; The variables around the LAMBDA being checked. Using one takes a closure, which arterial refuses for now.
+(defvar *outer* '())
+(defun lambda-scoped-p (x variables)
+  "True if a LAMBDA expression written where VARIABLES are visible uses none of them, and no block or tag outside."
+  (let ((*outer* (append variables *outer*)) (own '()))
+    (flet ((ok (form) (scoped-p form '() '() own)))
+      (and (loop for spec in (flat (second x)) for (head default flag) = (if (consp spec) spec (list spec))
+                 always (ok default)
+                 unless (or (marker-p head) (eq head 'dot)) do (push (if (consp head) (second head) head) own)
+                 when flag do (push flag own))
+           (every #'ok (cddr x))))))
 (defun scoped-p (x blocks tags variables)
   "True if a form arterial's grammar accepts also keeps the rules about names in spec/forms.lisp."
   (labels ((all (xs) (every (lambda (y) (scoped-p y blocks tags variables)) xs))
@@ -420,10 +431,12 @@
              (let ((own (remove-if #'consp xs)))
                (and (= (length own) (length (remove-duplicates own)))
                     (every (lambda (y) (or (atom y) (scoped-p y blocks (append own tags) variables))) xs)))))
-    (or (atom x)
+    (if (atom x)
+        (or (not (member x *outer*)) (not (variable-p x)) (and (member x variables) t))
         (destructuring-bind (name . args) x
           (case name
             (quote t)
+            (function (or (atom (car args)) *as-supported* (lambda-scoped-p (car args) variables)))
             (block (every (lambda (y) (scoped-p y (cons (car args) blocks) tags variables)) (cdr args)))
             (return-from (and (member (car args) blocks) (all (cdr args))))
             (return (and (member nil blocks) (all args)))
