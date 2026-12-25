@@ -70,11 +70,11 @@ EVERYDAY=[
 ('`setf` of parts of strings','(let ((s (string-upcase "a"))) (setf (char s 0) #\\b))','SETF of a (CHAR ...) place'),
 ('that another condition type or a function has',READERS,'MSG cannot be a reader of B, as it is one of A already'),
 ('that another condition type or a function has','(defun msg (x) (list x)) '+READERS,'MSG cannot be a reader of A, as it is a function already'),
-('`loop` without clauses','(loop (return 1))','LOOP without clauses'),
-('`from`','(loop for i from 1 to 3 collect i)','LOOP does not support FOR with FROM'),
-('`below`','(loop for i below 3 collect i)','LOOP does not support FOR with BELOW'),
-*[('`%s`'%w,"(loop for x in '(1) %s x)"%w,'this clause of LOOP is not supported: '+w.upper()) for w in ('do','while','when','sum','count','append')],
-*[('`%s`'%w,'(loop %s x collect 1)'%w,'this clause of LOOP is not supported: '+w.upper()) for w in ('repeat','with')],
+('a list of variables after `for`',"(loop for (a b) in '((1 2)) collect a)",'LOOP does not support this variable in FOR: (A B)'),
+('types','(loop for x fixnum in nil)','LOOP does not support FOR with FIXNUM'),
+('`being`','(loop for x being the hash-keys of (make-hash-table) collect x)','LOOP does not support FOR with BEING'),
+('`and` between variables','(loop with x = 1 and y = 2 return y)','this clause of LOOP is not supported: AND'),
+('`loop-finish`','(loop (loop-finish))','LOOP-FINISH is not supported'),
 ('`~f`','(format nil "~f" 1)','FORMAT does not support this directive'),('`~t`','(format nil "~t")','FORMAT does not support this directive'),
 ('`~<`','(format nil "~<a~>")','FORMAT does not support this directive'),('`~r` without a base','(format nil "~r" 1)','only with a base'),
 ('`*print-base*`','(let ((*print-base* 2)) 1)','binding the standard variable'),('`*standard-input*`','(let ((*standard-input* 1)) 1)','binding the standard variable'),
@@ -88,7 +88,7 @@ WORKS=[
 ('by `setf`, `push` and the like, and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
 ('`defvar` and `defparameter` anywhere','(progn (defun f () 1) (defmacro m () 2)) (let ((x 3)) (defvar *a* x) (defparameter *b* x)) (list (f) (m) *a* *b*)','(1 2 3 3)'),
 ('slots of structures, `getf` and `gethash`',"(defstruct s a) (let ((l (list 1 2)) (p nil) (h (make-hash-table)) (s (make-s :a 5))) (push 0 (cadr l)) (setf (getf p :a) 2 (gethash 1 h) 3) (incf (car l)) (decf (s-a s)) (pushnew 7 p) (list (pop p) l p (gethash 1 h) (s-a s)))",'(7 (2 (0 . 2)) (:A 2) 3 4)'),
-('`collect` and `always`',"(list (loop for x in '(1 2) for y on '(3 4) collect (cons x y)) (loop for x in '(1 2) always x))",'(((1 3 4) (2 4)) T)'),
+('`loop` with or without clauses, and its other clauses',"(list (loop for x in '(1 2) for y on '(3 4) collect (cons x y)) (loop for x across \"ab\" for i from 1 below 9 always x) (loop repeat 2 for i downfrom 5 with k = 2 while i do (list i) unless nil sum (* i k) end) (loop (return 5)))",'(((1 3 4) (2 4)) T 18 5)'),
 ('`assoc-if`, `getf`',"(list (append '(1) '(2)) (reverse '(1 2)) (nreverse (list 1 2)) (mapcar #'1+ '(1)) (member 2 '(1 2)) (assoc 1 '((1 . 2))) (getf '(:a 1) :a))",'((1 2) (2 1) (2 1) (2) (2) (1 . 2) 1)'),
 ('`reduce`, `every`',"(list (length \"ab\") (subseq \"abc\" 1) (find 1 '(1)) (count 1 '(1 1)) (reduce #'+ '(1 2)) (every #'evenp '(2)))",'(2 "bc" 1 2 3 T)'),
 ('`mod`, `rem`, `min`, `max`','(list (+ 1 2) (- 1 2) (* 2 3) (mod -7 2) (rem -7 2) (min 1 2) (max 1 2))','(3 -1 6 1 -1 1 2)'),
@@ -134,7 +134,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defstruct','define-condition','let','when','setf','loop','from','below','while','sum','count','append','repeat','with','format','make-array'}
+above={'defun','defstruct','define-condition','let','when','setf','loop','for','being','and','format','make-array'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)

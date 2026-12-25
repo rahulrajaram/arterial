@@ -52,7 +52,7 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 
 - Output to the terminal and to strings: `format` with most of its directives, `princ`, `print`, `write-string` and the like.
 - Hash tables, conditions (`define-condition`, `handler-case`, `handler-bind`, `restart-case`), `setf`,
-  `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format`, `intern`, `eval-when`, and part of `loop`.
+  `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format`, `intern`, `eval-when`, and `loop`.
 
 Not yet: integers beyond 63 bits, ratios, floats, arrays with other than one dimension, CLOS, input, files, `load`,
 `macrolet`, the package functions that change a package, threads and compiled files. `spec/symbols.tsv` lists every standard name.

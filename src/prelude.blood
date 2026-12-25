@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 398] = [
+const LIBRARY: [Definition; 424] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1761,85 +1761,280 @@ const LIBRARY: [Definition; 398] = [
     Definition { name: ">", text: r#"(defun > (x &rest more) (let ((so (> x))) (dolist (y more so) (unless (> x y) (setq so nil)) (setq x y))))"# },
     Definition { name: "<=", text: r#"(defun <= (x &rest more) (let ((so (<= x))) (dolist (y more so) (unless (<= x y) (setq so nil)) (setq x y))))"# },
     Definition { name: ">=", text: r#"(defun >= (x &rest more) (let ((so (>= x))) (dolist (y more so) (unless (>= x y) (setq so nil)) (setq x y))))"# }
-    // LOOP (CLHS 6.1). Each clause is read by a function of its own. That gets the forms after the clause's first word
-    // and returns (REST NAMES BINDINGS STARTS STEPS BODY RESULT): the forms after the clause, the variables it binds, their
-    // bindings for LET*, what to do before the first round and between two rounds, what to do in each round, and what
-    // kind of result it makes. %LOOP puts the parts together, and refuses the clauses that have no function yet.
-    Definition { name: "LOOP", text: r#"(defmacro loop (&rest forms) (%loop forms))"# },
+    // LOOP (CLHS 6.1). Each clause is read by a function of its own. That gets the forms after the clause's first word and the
+    // parts of the clauses before it, and returns (REST PART...): the forms after the clause, and its own parts. A part is
+    // (FOR NAME) or (WITH NAME) for a variable, whose value only in the first case depends on the round; (BIND BINDING...) for
+    // LET*; (INITIALLY FORM...); (START FORM...) and (STEP FORM...) for what to do before the first round and between two rounds;
+    // (BODY FORM...); (FINALLY FORM...); and (RESULT KIND NAME) for what a clause gathers, in NAME or, if that is NIL, as the
+    // value of the LOOP. %LOOP puts the parts together. A clause without a function here is refused.
+    Definition { name: "LOOP", text: r#"(defmacro loop (&rest forms) (if (symbolp (car forms)) (if forms (%loop forms) '(block nil (tagbody %next (go %next)))) (%simple-loop forms)))"# },
+    Definition { name: "%simple-loop", text: r#"(defun %simple-loop (forms)
+  (dolist (form forms) (unless (consp form) (%refuse "LOOP without clauses takes only compound forms, not" form)))
+  `(block nil (tagbody %next ,@forms (go %next))))"# },
     Definition { name: "%loop", text: r#"(defun %loop (forms)
-  (let ((names nil) (bindings nil) (starts nil) (steps nil) (body nil) (result nil))
-    (unless (and forms (symbolp (car forms))) (%refuse "LOOP without clauses is not supported:" forms))
+  (let ((block nil) (parts nil) (names nil))
+    (when (%loop-is (car forms) '("NAMED"))
+      (unless (and (cdr forms) (symbolp (second forms))) (%refuse "LOOP needs a name after" (car forms)))
+      (setq block (second forms))
+      (setq forms (cddr forms)))
     (tagbody next
       (when forms
-        (let ((clause (%loop-clause (car forms) (cdr forms) body names)))
-          (setq forms (car clause))
-          (setq clause (cdr clause))
-          (dolist (name (car clause))
+        (let ((clause (%loop-clause (car forms) (cdr forms) parts block)))
+          (dolist (name (%loop-names (cdr clause)))
             (if (%memq name names) (%refuse "LOOP binds this variable twice:" name))
             (setq names (cons name names)))
-          (setq clause (cdr clause))
-          (setq bindings (append bindings (car clause)))
-          (setq clause (cdr clause))
-          (setq starts (append starts (car clause)))
-          (setq clause (cdr clause))
-          (setq steps (append steps (car clause)))
-          (setq clause (cdr clause))
-          (setq body (append body (car clause)))
-          (setq clause (car (cdr clause)))
-          (when clause
-            (if (and result (not (eq result clause))) (%refuse "a LOOP cannot have ALWAYS together with" 'collect))
-            (setq result clause)))
+          (setq parts (append parts (cdr clause)))
+          (setq forms (car clause)))
         (go next)))
-    (if (eq result 'list) (setq bindings (append '((%head (cons nil nil)) (%last %head)) bindings)))
-    `(block nil
-       (let* ,bindings
-         (tagbody ,@starts %next ,@body ,@steps (go %next) %end)
-         ,(cond ((eq result 'list) '(cdr %head)) ((eq result 'truth) t))))))"# },
+    (let ((results (%loop-results parts names)))
+      `(block ,block
+         (let* (,@(%loop-part 'bind parts) ,@(cdr results))
+           (tagbody ,@(%loop-part 'initially parts) ,@(%loop-part 'start parts)
+             %next ,@(%loop-part 'body parts) ,@(%loop-part 'step parts) (go %next)
+             %end ,@(%loop-part 'finally parts))
+           ,(car results))))))"# },
     Definition { name: "%loop-is", text: r#"(defun %loop-is (x words)
   (when (symbolp x) (dolist (word words) (if (%equal-strings (%string x) word) (return t)))))"# },
-    Definition { name: "%loop-clause", text: r#"(defun %loop-clause (word more body names)
-  (cond ((%loop-is word '("FOR" "AS"))
-         (if body (%refuse "LOOP does not support this clause after those of the body:" word))
-         (%loop-for more names))
-        ((%loop-is word '("COLLECT" "COLLECTING"))
-         (unless more (%refuse "LOOP needs a form after" word))
-         (list (cdr more) nil nil nil nil `((setq %last (%set-cdr %last (cons ,(car more) nil)))) 'list))
-        ((%loop-is word '("ALWAYS"))
-         (unless more (%refuse "LOOP needs a form after" word))
-         (list (cdr more) nil nil nil nil `((unless ,(car more) (return nil))) 'truth))
-        (t (%refuse "this clause of LOOP is not supported:" word))))"# },
-    // FOR variable IN or ON list, and BY function. The standard leaves open what these forms see in the variables of
-    // clauses before them, so they may not name one. Their own variable they see as it is outside the LOOP.
-    Definition { name: "%loop-for", text: r#"(defun %loop-for (more names)
-  (let* ((name (car more)) (word (second more)) (at nil) (hidden nil) (step nil) (bindings nil))
-    (unless (and name (symbolp name)) (%refuse "LOOP does not support this variable in FOR:" name))
-    ;; Two variables can have the same name in two packages, so the hidden ones count the clauses.
-    (dolist (other names) (setq hidden (cons "+" hidden)))
-    (setq at (%symbol-from 0 (append '("tail") hidden (list " for " name))))
-    (unless (%loop-is word '("IN" "ON")) (%refuse "LOOP does not support FOR with" word))
-    (setq more (cddr more))
-    (unless more (%refuse "LOOP needs a form after" word))
-    (setq bindings (list (list at (car more))))
+    Definition { name: "%loop-part", text: r#"(defun %loop-part (kind parts)
+  (let ((all nil)) (dolist (part parts all) (if (eq (car part) kind) (setq all (append all (cdr part)))))))"# },
+    Definition { name: "%loop-names", text: r#"(defun %loop-names (parts) (append (%loop-part 'for parts) (%loop-part 'with parts)))"# },
+    // A variable of the expansion's own. Two variables of the LOOP can have the same name in two packages, so OTHERS are counted.
+    Definition { name: "%loop-hidden", text: r#"(defun %loop-hidden (what others name)
+  (let ((parts (list " for " name)))
+    (dolist (other others) (setq parts (cons "+" parts)))
+    (%symbol-from 0 (cons what parts))))"# },
+    Definition { name: "%loop-need", text: r#"(defun %loop-need (more word)
+  (if more (car more) (%refuse "LOOP needs a form after" word)))"# },
+    // (FORM BINDING...): the value of the LOOP, and the variables that gather. The standard leaves open what MAXIMIZE gives if it
+    // has seen nothing; it is 0.
+    Definition { name: "%loop-results", text: r#"(defun %loop-results (parts names)
+  (let ((value nil) (seen nil) (intos nil) (bindings nil))
+    (dolist (part parts)
+      (when (eq (car part) 'result)
+        (let ((kind (second part)) (into (third part)))
+          (cond ((null into)
+                 (if (and value (not (eq kind value))) (%refuse "a LOOP has one kind of result, so it cannot also have that of" (third (cdr part))))
+                 (unless value
+                   (setq value kind)
+                   (setq bindings
+                     (append bindings
+                       (cond ((eq kind 'list) '((%head (cons nil nil)) (%last %head)))
+                             ((eq kind 'number) '((%sum 0)))
+                             ((eq kind 'extreme) '((%most 0) (%any nil))))))))
+                ((%memq into intos)
+                 (dolist (other seen)
+                   (if (and (eq (car other) into) (not (eq (cdr other) kind)))
+                       (%refuse "a LOOP gathers one kind of result in a variable, so it cannot also have that of" (third (cdr part))))))
+                (t
+                 (if (%memq into names) (%refuse "LOOP binds this variable twice:" into))
+                 (setq intos (cons into intos))
+                 (setq seen (cons (cons into kind) seen))
+                 (setq bindings
+                   (append bindings
+                     (cond ((eq kind 'list) (list (list into nil) (list (%loop-hidden "tail" intos into) nil)))
+                           ((eq kind 'number) (list (list into 0)))
+                           (t (list (list into 0) (list (%loop-hidden "any" intos into) nil)))))))))))
+    (cons (cond ((eq value 'list) '(cdr %head)) ((eq value 'number) '%sum) ((eq value 'extreme) '%most) ((eq value 'truth) t))
+          bindings)))"# },
+    Definition { name: "%loop-clause", text: r#"(defun %loop-clause (word more parts block)
+  (let ((action (%loop-action word more parts block nil)))
+    (cond (action (cons (car action) (cons (list 'body (second action)) (cddr action))))
+          ((%loop-is word '("FOR" "AS" "WITH" "REPEAT"))
+           (if (%loop-part 'body parts) (%refuse "LOOP does not support this clause after those of the body:" word))
+           (cond ((%loop-is word '("WITH")) (%loop-with more parts))
+                 ((%loop-is word '("REPEAT")) (%loop-repeat (%loop-need more word) (cdr more) (%loop-names parts)))
+                 (t (%loop-for more parts))))
+          ((%loop-is word '("WHILE")) (list (cdr more) `(body (unless ,(%loop-need more word) (go %end)))))
+          ((%loop-is word '("UNTIL")) (list (cdr more) `(body (when ,(%loop-need more word) (go %end)))))
+          ((%loop-is word '("ALWAYS"))
+           (list (cdr more) `(body (unless ,(%loop-need more word) (return-from ,block nil))) (list 'result 'truth nil word)))
+          ((%loop-is word '("NEVER"))
+           (list (cdr more) `(body (when ,(%loop-need more word) (return-from ,block nil))) (list 'result 'truth nil word)))
+          ((%loop-is word '("THEREIS"))
+           (list (cdr more) `(body (let ((%new ,(%loop-need more word))) (when %new (return-from ,block %new)))) (list 'result 'found nil word)))
+          ((%loop-is word '("INITIALLY"))
+           (let ((forms (%loop-forms word more))) (list (cdr forms) (cons 'initially (car forms)))))
+          ((%loop-is word '("FINALLY"))
+           (let ((forms (%loop-forms word more))) (list (cdr forms) (cons 'finally (car forms)))))
+          (t (%refuse "this clause of LOOP is not supported:" word)))))"# },
+    // ((FORM...) REST...): the compound forms after a word, which end at the next word.
+    Definition { name: "%loop-forms", text: r#"(defun %loop-forms (word more)
+  (let ((forms nil))
+    (unless (consp (car more)) (%refuse "LOOP needs a compound form after" word))
+    (tagbody next
+      (when (consp (car more))
+        (setq forms (append forms (list (car more))))
+        (setq more (cdr more))
+        (go next)))
+    (cons forms more)))"# },
+    // A clause that may stand after WHEN: (REST FORM PART...), or NIL for any other. IT is what the word IT stands for, or NIL.
+    Definition { name: "%loop-action", text: r#"(defun %loop-action (word more parts block it)
+  (cond ((%loop-is word '("DO" "DOING"))
+         (let ((forms (%loop-forms word more))) (list (cdr forms) (cons 'progn (car forms)))))
+        ((%loop-is word '("RETURN"))
+         (list (cdr more) `(return-from ,block ,(%loop-it (%loop-need more word) it))))
+        ((%loop-is word '("WHEN" "IF" "UNLESS")) (%loop-if word more parts block))
+        ((%loop-is word '("COLLECT" "COLLECTING" "APPEND" "APPENDING" "NCONC" "NCONCING" "COUNT" "COUNTING" "SUM" "SUMMING"
+                          "MAXIMIZE" "MAXIMIZING" "MINIMIZE" "MINIMIZING"))
+         (%loop-gather word (%loop-it (%loop-need more word) it) (cdr more) (%loop-intos parts)))))"# },
+    Definition { name: "%loop-it", text: r#"(defun %loop-it (form it)
+  (cond ((not (and it form (%loop-is form '("IT")))) form)
+        ((eq it 'else) (%refuse "LOOP does not support this word after ELSE:" form))
+        (t it)))"# },
+    Definition { name: "%loop-if", text: r#"(defun %loop-if (word more parts block)
+  (let* ((test (%loop-need more word)) (then (%loop-actions word (cdr more) parts block '%it)) (else nil))
+    (setq more (car then))
+    (when (%loop-is (car more) '("ELSE"))
+      (if more (setq else (%loop-actions (car more) (cdr more) (append parts (cddr then)) block 'else)))
+      (setq more (car else)))
+    (if (%loop-is (car more) '("END")) (setq more (cdr more)))
+    (cons more
+      (cons (if (%loop-is word '("UNLESS"))
+                `(let ((%it ,test)) (if %it ,(second else) ,(second then)))
+                `(let ((%it ,test)) (if %it ,(second then) ,(second else))))
+            (append (cddr then) (cddr else))))))"# },
+    // Such clauses joined by AND. Only the first may use the word IT.
+    Definition { name: "%loop-actions", text: r#"(defun %loop-actions (word more parts block it)
+  (let ((forms nil) (own nil))
+    (tagbody next
+      (%loop-need more word)
+      (let ((action (%loop-action (car more) (cdr more) (append parts own) block it)))
+        (unless action (%refuse "LOOP does not support this clause after WHEN, ELSE or AND:" (car more)))
+        (setq forms (append forms (list (second action))))
+        (setq own (append own (cddr action)))
+        (setq more (car action))
+        (when (and more (%loop-is (car more) '("AND")))
+          (setq word (car more))
+          (setq more (cdr more))
+          (setq it nil)
+          (go next))))
+    (cons more (cons (cons 'progn forms) own))))"# },
+    Definition { name: "%loop-intos", text: r#"(defun %loop-intos (parts)
+  (let ((intos nil))
+    (dolist (part parts intos)
+      (if (and (eq (car part) 'result) (third part) (not (%memq (third part) intos))) (setq intos (cons (third part) intos))))))"# },
+    // What COLLECT and the like do, with the kind of result. INTOS are the variables after INTO up to here, the newest first.
+    Definition { name: "%loop-gather", text: r#"(defun %loop-gather (word form more intos)
+  (let ((into nil) (kind nil))
+    (when (and more (%loop-is (car more) '("INTO")))
+      (setq into (second more))
+      (unless (and into (symbolp into)) (%refuse "LOOP does not support this variable in INTO:" into))
+      (setq more (cddr more))
+      (unless (%memq into intos) (setq intos (cons into intos)))
+      (setq intos (%loop-older into intos)))
+    (cond ((%loop-is word '("COLLECT" "COLLECTING"))
+           (setq kind 'list)
+           (setq form (if into (%loop-link into intos (list 'cons form nil)) `(setq %last (%set-cdr %last (cons ,form nil))))))
+          ((%loop-is word '("APPEND" "APPENDING" "NCONC" "NCONCING"))
+           (setq kind 'list)
+           (setq form (if (%loop-is word '("APPEND" "APPENDING")) (list 'copy-list form) (list '%loop-list form)))
+           (setq form (if into (%loop-link into intos form) `(setq %last (%loop-append ,form %last)))))
+          ((%loop-is word '("COUNT" "COUNTING"))
+           (setq kind 'number)
+           (setq form (if into `(when ,form (setq ,into (1+ ,into))) `(when ,form (setq %sum (1+ %sum))))))
+          ((%loop-is word '("SUM" "SUMMING"))
+           (setq kind 'number)
+           (setq form (if into `(setq ,into (+ ,into ,form)) `(setq %sum (+ %sum ,form)))))
+          (t
+           (setq kind 'extreme)
+           (let ((most (or into '%most)) (any (if into (%loop-hidden "any" intos into) '%any))
+                 (best (if (%loop-is word '("MAXIMIZE" "MAXIMIZING")) 'max 'min)))
+             (setq form `(let ((%new ,form)) (if ,any (setq ,most (,best ,most %new)) (setq ,most (,best %new))) (setq ,any t))))))
+    (list more form (list 'result kind into word))))"# },
+    Definition { name: "%loop-older", text: r#"(defun %loop-older (name names) (if (eq name (car names)) names (%loop-older name (cdr names))))"# },
+    Definition { name: "%loop-link", text: r#"(defun %loop-link (into intos form)
+  (let ((tail (%loop-hidden "tail" intos into)))
+    `(let ((%new ,form))
+       (if ,tail (%set-cdr ,tail %new) (setq ,into %new))
+       (if %new (setq ,tail (last %new))))))"# },
+    Definition { name: "%loop-list", text: r#"(defun %loop-list (x) (if (listp x) x (%wrong-type x 3 0)))"# },
+    Definition { name: "%loop-append", text: r#"(defun %loop-append (new end) (%set-cdr end new) (if new (last new) end))"# },
+    Definition { name: "%loop-with", text: r#"(defun %loop-with (more parts)
+  (let ((name (car more)) (form nil))
+    (unless (and name (symbolp name)) (%refuse "LOOP does not support this variable in WITH:" name))
     (setq more (cdr more))
-    (setq step (list 'cdr at))
-    (when (%loop-is (car more) '("BY"))
-      (unless (cdr more) (%refuse "LOOP needs a form after" (car more)))
-      (let ((by (%symbol-from 0 (append '("step") hidden (list " for " name)))))
-        (setq bindings (append bindings (list (list by (second more)))))
+    (when (and more (%loop-is (car more) '("=")))
+      (setq form (%loop-early (%loop-need (cdr more) (car more)) parts))
+      (setq more (cddr more)))
+    (list more (list 'with name) (list 'bind (list name form)))))"# },
+    // A form that is evaluated once, before the first round. The standard leaves open what it sees in the variables of FOR.
+    Definition { name: "%loop-early", text: r#"(defun %loop-early (form parts)
+  (dolist (name (%loop-part 'for parts) form)
+    (if (%names-any form (list name))
+        (%refuse "a form in a LOOP names the variable of an earlier FOR, whose value is not defined yet:" name))))"# },
+    Definition { name: "%loop-repeat", text: r#"(defun %loop-repeat (form more names)
+  (let* ((left (%loop-hidden "left" names 'repeat)) (round `((if (<= ,left 0) (go %end)) (setq ,left (1- ,left)))))
+    (list more (list 'with left) `(bind (,left (%loop-number ,form))) (cons 'start round) (cons 'step round))))"# },
+    Definition { name: "%loop-number", text: r#"(defun %loop-number (x) (if (numberp x) x (%wrong-type x 1 0)))"# },
+    Definition { name: "%loop-stride", text: r#"(defun %loop-stride (x) (if (and (numberp x) (< 0 x)) x (%wrong-type x 20 0)))"# },
+    Definition { name: "%loop-for", text: r#"(defun %loop-for (more parts)
+  (let ((name (car more)) (word (second more)))
+    (unless (and name (symbolp name)) (%refuse "LOOP does not support this variable in FOR:" name))
+    (cond ((null word) (%refuse "LOOP does not support FOR with" word))
+          ((%loop-is word '("IN" "ON")) (%loop-for-list name word (cddr more) parts))
+          ((%loop-is word '("ACROSS")) (%loop-for-across name (%loop-early (%loop-need (cddr more) word) parts) (cdr (cddr more)) parts))
+          ((%loop-is word '("="))
+           (let* ((first (%loop-need (cddr more) word)) (then first))
+             (setq more (cdr (cddr more)))
+             (when (and more (%loop-is (car more) '("THEN")))
+               (setq then (%loop-need (cdr more) (car more)))
+               (setq more (cddr more)))
+             (list more (list 'for name) `(bind (,name nil)) `(start (setq ,name ,first)) `(step (setq ,name ,then)))))
+          ((%loop-is word '("FROM" "UPFROM" "DOWNFROM" "TO" "UPTO" "DOWNTO" "BELOW" "ABOVE" "BY"))
+           (%loop-for-number name (cdr more) parts))
+          (t (%refuse "LOOP does not support FOR with" word)))))"# },
+    // IN steps before the body, ON after it. IN gives a TYPE-ERROR for the atom after a dot. The forms see the variable as it is
+    // outside the LOOP.
+    Definition { name: "%loop-for-list", text: r#"(defun %loop-for-list (name word more parts)
+  (let* ((names (%loop-names parts)) (at (%loop-hidden "tail" names name)) (step (list 'cdr at)) (bindings nil))
+    (setq bindings (list (list at (%loop-early (%loop-need more word) parts))))
+    (setq more (cdr more))
+    (when (and more (%loop-is (car more) '("BY")))
+      (let ((by (%loop-hidden "step" names name)))
+        (setq bindings (append bindings (list (list by (%loop-early (%loop-need (cdr more) (car more)) parts)))))
         (setq step (list 'funcall by at)))
       (setq more (cddr more)))
-    (dolist (binding bindings)
-      (dolist (other names)
-        (if (%names-any (second binding) (list other))
-            (%refuse "a form of FOR in a LOOP names the variable of an earlier clause, whose value is not defined yet:" other))))
-    (setq bindings (append bindings (list (list name nil))))
-    ;; IN steps before the body, ON after it. IN gives a TYPE-ERROR for the atom after a dot.
+    (setq bindings (cons 'bind (append bindings (list (list name nil)))))
     (setq step (list 'setq at step))
     (if (%loop-is word '("IN"))
         (let ((round `((if (null ,at) (go %end)) (setq ,name (car ,at)) ,step)))
-          (list more (list name) bindings round round nil nil))
+          (list more (list 'for name) bindings (cons 'start round) (cons 'step round)))
         (let ((round `((if (atom ,at) (go %end)) (setq ,name ,at))))
-          (list more (list name) bindings round (cons step round) nil nil)))))"# },
+          (list more (list 'for name) bindings (cons 'start round) (cons 'step (cons step round)))))))"# },
+    Definition { name: "%loop-for-across", text: r#"(defun %loop-for-across (name form more parts)
+  (let* ((names (%loop-names parts)) (vector (%loop-hidden "vector" names name)) (at (%loop-hidden "index" names name))
+         (end (%loop-hidden "end" names name))
+         (round `((if (>= ,at ,end) (go %end)) (setq ,name (aref ,vector ,at)) (setq ,at (1+ ,at)))))
+    (list more (list 'for name) `(bind (,vector ,form) (,at 0) (,end (%loop-length ,vector)) (,name nil))
+          (cons 'start round) (cons 'step round))))"# },
+    Definition { name: "%loop-length", text: r#"(defun %loop-length (x) (if (vectorp x) (length x) (%wrong-type x 25 0)))"# },
+    // FROM, TO and BY in any order, evaluated once each, in that order. They see the variable as it is outside the LOOP.
+    Definition { name: "%loop-for-number", text: r#"(defun %loop-for-number (name more parts)
+  (let ((names (%loop-names parts)) (seen nil) (from nil) (by 1) (test nil) (down nil) (up nil) (bindings nil))
+    (tagbody next
+      (when (and more (%loop-is (car more) '("FROM" "UPFROM" "DOWNFROM" "TO" "UPTO" "DOWNTO" "BELOW" "ABOVE" "BY")))
+        (let* ((word (car more)) (form (%loop-early (%loop-need (cdr more) word) parts))
+               (kind (cond ((%loop-is word '("FROM" "UPFROM" "DOWNFROM")) 'from) ((%loop-is word '("BY")) 'by) (t 'limit))))
+          (if (%memq kind seen) (%refuse "LOOP does not support this word here, after another of its kind:" word))
+          (setq seen (cons kind seen))
+          (unless (and (integerp form) (< 0 form))
+            (setq bindings (cons (list (%loop-hidden kind names name) (list (if (eq kind 'by) '%loop-stride '%loop-number) form)) bindings))
+            (setq form (car (car bindings))))
+          (if (%loop-is word '("DOWNFROM" "DOWNTO" "ABOVE")) (setq down word))
+          (if (%loop-is word '("UPFROM" "UPTO" "BELOW")) (setq up word))
+          (cond ((eq kind 'from) (setq from form))
+                ((eq kind 'by) (setq by form))
+                (t (setq test (list word form)))))
+        (setq more (cddr more))
+        (go next)))
+    (if (and up down) (%refuse "LOOP cannot count up and down at once:" (list up down)))
+    (if (and down (not from)) (%refuse "LOOP needs FROM to count down with" down))
+    (when test
+      (setq test
+        `((if (,(cond ((%loop-is (car test) '("BELOW")) '>=) ((%loop-is (car test) '("ABOVE")) '<=) (down '<) (t '>)) ,name ,(second test))
+              (go %end)))))
+    (list more (list 'for name) `(bind ,@(%reverse bindings) (,name ,(or from 0))) (cons 'start test)
+          `(step (setq ,name (,(if down '- '+) ,name ,by)) ,@test))))"# },
     // Hash tables: see tables.blood. A table's entries have numbers, which only adding an entry can change.
     Definition { name: "HASH-TABLE-P", text: r#"(defun hash-table-p (x) (hash-table-p x))"# },
     Definition { name: "HASH-TABLE-COUNT", text: r#"(defun hash-table-count (table) (hash-table-count table))"# },
