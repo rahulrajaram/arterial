@@ -76,7 +76,7 @@ namespace arterial
 const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
 /// What leaves its answer in the processor's flags.
-@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Oddp, SameCharacters, SameStrings, Symbolp, Stringp, Packagep, Listp, Characterp, Keywordp, HashTablep, Functionp, Structure(u32), Boundp, Constantp }
+@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Oddp, SameCharacters, SameStrings, Symbolp, Stringp, Packagep, Listp, Characterp, Keywordp, HashTablep, Functionp, Structure(u32), Boundp, Constantp, Lacking }
 
 @derive(Copy) enum Operator {
     Arithmetic(Arithmetic)
@@ -282,7 +282,7 @@ fn arity(name: str, args: Parts, n: u64) fails { Refused } {
 
 fn check_binding_name(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
     if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("cannot bind this as a variable") }
-    if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("binding the standard variable ${symbol_name(s)} is not supported") }
+    if lacks_variable(s) { fail refuse("binding the standard variable ${symbol_name(s)} is not supported") }
     if flags(s) & KEYWORD != 0 { fail refuse("a keyword cannot be a variable") }
     if flags(s) & CONSTANT != 0 { fail refuse("${symbol_name(s)} is a constant") }
     // Only those of COMMON-LISP mean something, but another one is more likely a misspelling than a variable.
@@ -314,7 +314,7 @@ fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
         t.use_variable(n.number)
         return t.add(.Variable(n.number))
     }
-    if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("${symbol_name(s)} is not supported yet") }
+    if lacks_variable(s) { fail refuse("${symbol_name(s)} is not supported yet") }
     note_use(mut rt, s, USE_VARIABLE)
     t.add(.SymbolValue(s))
 }
@@ -545,7 +545,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO", "CATCH", "THROW", "UNWIND-PROTECT"] { if name == x { return .Control } }
     if name == "PUSH" || name == "DESTRUCTURING-BIND" || name == "%handling" || name == "%top-level" { return .Composed }
     if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" || name == "%eval" { return .Values }
-    for x in ["LIST", "BIND", "SETQ", "CALL", "PROG1"] { if name == "MULTIPLE-VALUE-$x" { return .Values } }
+    for x in ["MULTIPLE-VALUE-LIST", "MULTIPLE-VALUE-BIND", "MULTIPLE-VALUE-SETQ", "MULTIPLE-VALUE-CALL", "MULTIPLE-VALUE-PROG1"] { if name == x { return .Values } }
     .Other
 }
 
@@ -620,7 +620,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
             }
         }
         .Remainder | .Modulo | .Cons | .Char => arity(name, args, 2)?
-        .Increment | .Decrement | .Car | .Cdr | .Second | .Third | .Caar | .Cddr | .ValueOf | .CharCode | .CodeChar => arity(name, args, 1)?
+        .Increment | .Decrement | .Car | .Cdr | .Second | .Third | .Caar | .Cddr | .ValueOf | .CharCode | .CodeChar | .TableCell(_) => arity(name, args, 1)?
         _ => {}
     }
     let all = read_all(mut rt, mut t, args)?
@@ -674,8 +674,9 @@ fn predicate(name: str) -> Option<Predicate> {
     if name == "HASH-TABLE-P" { return .Some(.HashTablep) }
     if name == "%functionp" { return .Some(.Functionp) }
     if name == "LISTP" { return .Some(.Listp) }
-    if name == "BOUNDP" { return .Some(.Boundp) }
+    if name == "%boundp" { return .Some(.Boundp) }
     if name == "%constantp" { return .Some(.Constantp) }
+    if name == "%lacking-variable-p" { return .Some(.Lacking) }
     .None
 }
 
@@ -862,7 +863,8 @@ fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { std.Uns
 
 /// `(setf (getf plist indicator default) form)`. The three forms are evaluated in this order, and the old list is read
 /// last. The default is of no use. The variables that keep the values have no names, so nothing can see them.
-@inline(never) fn read_put_property(mut rt: Rt, mut t: Tree, place: u64, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+/// `form` says where the form is held, because a macro in the place can make it move. So it does for GETHASH.
+@inline(never) fn read_put_property(mut rt: Rt, mut t: Tree, place: u64, form: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let args = hold(mut rt, cdr(place))?
     if args.len != 2 && args.len != 3 { fail refuse("GETF needs 2 or 3 arguments") }
     let plist = part(rt, args, 0)
@@ -872,7 +874,7 @@ fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { std.Uns
     for _ in 0..args.len { let _ = t.new_variable() }
     let value = t.variables.len() - 1
     for i in 1..args.len + 1 {
-        let x = if i < args.len { part(rt, args, i) } else { form }
+        let x = if i < args.len { part(rt, args, i) } else { part(rt, form, 0) }
         let node = read_form(mut rt, mut t, x)?
         t.waiting.push(indicator + i - 1)
         t.waiting.push(node)
@@ -896,13 +898,13 @@ fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { std.Uns
 }
 
 /// `(setf (gethash key table default) form)`: a call with these four, which are evaluated in this order.
-@inline(never) fn read_put_entry(mut rt: Rt, mut t: Tree, place: u64, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_put_entry(mut rt: Rt, mut t: Tree, place: u64, form: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let args = hold(mut rt, cdr(place))?
     if args.len != 2 && args.len != 3 { fail refuse("GETHASH needs 2 or 3 arguments") }
     let start = t.waiting.len()
     for i in 0..4u64 {
         let node = if i < args.len || i == 3 {
-            let x = if i == 3 { form } else { part(rt, args, i) }
+            let x = if i == 3 { part(rt, form, 0) } else { part(rt, args, i) }
             read_form(mut rt, mut t, x)?
         } else { t.add(.Nil) }
         t.waiting.push(node)
@@ -920,9 +922,9 @@ fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { std.Uns
         let s = part(rt, args, i * 2)
         let form = part(rt, args, i * 2 + 1)
         let node = if name == "SETF" && is_cons(s) && is_symbol(car(s)) && operator_name(rt, car(s)) == "GETF" {
-            read_put_property(mut rt, mut t, s, form)?
+            read_put_property(mut rt, mut t, s, rest_of(args, i * 2 + 1))?
         } else if name == "SETF" && is_cons(s) && is_symbol(car(s)) && operator_name(rt, car(s)) == "GETHASH" {
-            read_put_entry(mut rt, mut t, s, form)?
+            read_put_entry(mut rt, mut t, s, rest_of(args, i * 2 + 1))?
         } else if name == "SETF" && is_cons(s) && is_read_only(rt, t, car(s)) {
             let missing = missing_setter_form(mut rt, s, form)?
             read_form(mut rt, mut t, missing)?
