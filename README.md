@@ -54,7 +54,8 @@ SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 
 | `src/reader.blood` | Text to Lisp data |
 | `src/lambda_list.blood` | Lambda lists, and the core forms they turn into |
 | `src/standard.blood` | The names Common Lisp defines |
-| `src/compile.blood` | Lisp data to machine code |
+| `src/tree.blood` | Lisp data to a tree, with macros expanded and names resolved |
+| `src/compile.blood` | The tree to machine code, and evaluating top-level forms |
 | `src/asm.blood` | Register conventions and the runtime entry stubs |
 | `src/object.blood` | How values and objects are laid out |
 | `src/heap.blood` | Where they live: the heap, the symbol space and the constant table |
