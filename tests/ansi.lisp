@@ -116,7 +116,8 @@
   (sb-ext:run-program "/bin/bash"
     ;; Two processes for each test and no more, because there are 22,000. HEAD ends a program that prints without end;
     ;; the tests after it then have no result, which stops the report.
-    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout 10 \"$0\" \"$p\" 2>&1; printf '\\n=== end %s\\n' $?; done; }
+    ;; Standard error has the reports of errors too, so it counts only when arterial refused the program or crashed.
+    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout 10 \"$0\" \"$p\" 2>\"$p.err\"; s=$?; [ $s = 0 ] || printf '\\n%s' \"$(<\"$p.err\")\"; printf '\\n=== end %s\\n' $s; done; }
                 export -f run
                 find \"$1\" -name '*.lisp' -print0 | xargs -0 -P 2 -n 40 bash -c 'run \"$@\" | head -c 50000000 >\"$1.out\"' \"$0\""
           (concatenate 'string *arterial* "/arterial") *work*)
