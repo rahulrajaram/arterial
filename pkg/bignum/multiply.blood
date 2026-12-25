@@ -1,0 +1,403 @@
+/// Multiplying, dividing and greatest common divisors: the usual methods on sizes without a sign, with the signs put back at the end.
+///
+/// Inside this file a size is a run of unsigned words, lowest first, and its length counts words up to the highest one that is not zero.
+namespace bignum
+
+// ---- sizes
+
+/// The words up to the highest that is not zero.
+@inline fn trimmed(a: [u64], n: u64) -> u64 {
+    let k = n
+    while k > 0 && a[k - 1] == 0 { k -= 1 }
+    k
+}
+
+/// Writes |a| and returns its length, which is 0 for zero. It never needs more words than `a`.
+pub fn magnitude(a: [u64], mut out: [u64]) -> u64 requires is_shortest(a) && out.len() >= a.len() {
+    let flip = extension(a)
+    let carry = flip != 0
+    for i in 0..a.len() {
+        let (s, c) = (a[i] ^ flip).carrying_add(0, carry)
+        out[i] = s
+        carry = c
+    }
+    trimmed(out, a.len())
+}
+
+/// Makes an integer of the size in the first `n` words of `out`, which must have room for one more word if the top bit of the size is set.
+fn with_sign(mut out: [u64], n: u64, negative: bool) -> u64 {
+    if n == 0 {
+        out[0] = 0
+        return 1
+    }
+    let top = n
+    if out[n - 1] >> 63 == 1 {
+        if n < out.len() {
+            out[n] = 0
+            top = n + 1
+        } else {
+            // Only -2^(64n-1) fits without another word, and it is its own negation.
+            assert negative && out[n - 1] == 1u64 << 63 && trimmed(out, n - 1) == 0
+        }
+    }
+    if negative {
+        let carry = true
+        for i in 0..top {
+            let (s, c) = (~out[i]).carrying_add(0, carry)
+            out[i] = s
+            carry = c
+        }
+    }
+    shortened(out, top)
+}
+
+fn compare_sizes(a: [u64], an: u64, b: [u64], bn: u64) -> Ordering {
+    if an != bn { return an.cmp(bn) }
+    let i = an
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    .Equal
+}
+
+/// `a * b + c + d`, low word first. It cannot overflow two words.
+@inline(always) @overflow(wrap) fn multiply_add(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+    let p = std.u64.mul_wide(a, b)
+    let (s, k) = p.lo.carrying_add(c, false)
+    let (t, l) = s.carrying_add(d, false);
+    (t, p.hi + (if k { 1u64 } else { 0u64 }) + (if l { 1u64 } else { 0u64 }))
+}
+
+// ---- multiplying
+
+pub fn multiply_room(a: u64, b: u64) -> u64 { a + b }
+
+pub fn multiply(a: [u64], b: [u64], mut out: [u64]) -> u64
+    requires is_shortest(a) && is_shortest(b) && out.len() >= multiply_room(a.len(), b.len())
+{
+    let n = a.len() + b.len()
+    for i in 0..n { out[i] = 0 }
+    for i in 0..a.len() {
+        let w = a[i]
+        let carry: u64 = 0
+        for j in 0..b.len() {
+            let (lo, hi) = multiply_add(w, b[j], out[i + j], carry)
+            out[i + j] = lo
+            carry = hi
+        }
+        out[i + b.len()] = carry
+    }
+    // Read as unsigned, a negative number is 2^(64 * its length) too large.
+    if is_negative(a) { subtract_from(mut out, a.len(), b) }
+    if is_negative(b) { subtract_from(mut out, b.len(), a) }
+    shortened(out, n)
+}
+
+/// Subtracts the words of `b` from `out`, starting at word `at`. A borrow out of the last of them is dropped.
+fn subtract_from(mut out: [u64], at: u64, b: [u64]) {
+    let borrow = false
+    for i in 0..b.len() {
+        let (s, c) = out[at + i].borrowing_sub(b[i], borrow)
+        out[at + i] = s
+        borrow = c
+    }
+}
+
+// ---- dividing
+
+/// A divisor of one word with its top bit set, and floor((2^128 - 1) / d) - 2^64.
+/// Dividing by it takes multiplications only: Möller and Granlund, "Improved division by invariant integers", 2011.
+@derive(Copy) struct Reciprocal { d: u64, inverse: u64 }
+
+fn Reciprocal.of(d: u64) -> Reciprocal {
+    assert d >> 63 == 1
+    // The top word of (2^128 - 1) - 2^64 d is not d, so the quotient fits in a word.
+    let (inverse, _) = std.u64.div_rem_wide(std.u64.Wide { hi: ~d, lo: ONES }, d) ?? (0u64, 0u64)
+    Reciprocal { d: d, inverse: inverse }
+}
+
+/// The quotient and remainder of `hi * 2^64 + lo` by `d`, for `hi < d`. Their algorithm 4.
+@inline(always) @overflow(wrap) fn Reciprocal.divide(r: Reciprocal, hi: u64, lo: u64) -> (u64, u64) {
+    let p = std.u64.mul_wide(r.inverse, hi)
+    let (low, c) = p.lo.carrying_add(lo, false)
+    let q = p.hi + hi + 1 + (if c { 1u64 } else { 0u64 })
+    let rest = lo - q * r.d
+    if rest > low {
+        q -= 1
+        rest += r.d
+    }
+    if rest >= r.d {
+        q += 1
+        rest -= r.d
+    }
+    (q, rest)
+}
+
+/// Divides the size in the first `n` words of `x` by `d` in place, and returns the remainder.
+fn divide_by_word(mut x: [u64], n: u64, d: u64) -> u64 {
+    assert d != 0
+    let shift = d.leading_zeros()
+    let r = Reciprocal.of(d << shift)
+    // The remainder so far, shifted like the divisor. Each step brings down one more shifted word.
+    let rest: u64 = if n > 0 { spill(x[n - 1], shift) } else { 0 }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let below = if i > 0 { spill(x[i - 1], shift) } else { 0 }
+        let (q, left) = r.divide(rest, x[i] << shift | below)
+        x[i] = q
+        rest = left
+    }
+    rest >> shift
+}
+
+/// Divides sizes: `x`, of `xn` words, by `y`, of `yn`. Afterwards the first `yn` words of `x` hold the remainder, `y` is as before, and `q`
+/// holds the quotient, whose length is returned. `x` needs one word more than `xn`, and `q` needs `xn - yn + 1` if that is positive.
+pub fn divide_sizes(mut x: [u64], xn: u64, mut y: [u64], yn: u64, mut q: [u64]) -> u64
+    requires yn > 0 && y[yn - 1] != 0 && x.len() > xn && x.len() >= yn && (xn < yn || q.len() > xn - yn)
+{
+    if xn < yn {
+        for i in xn..yn { x[i] = 0 }
+        return 0
+    }
+    if yn == 1 {
+        let rest = divide_by_word(mut x, xn, y[0])
+        for i in 0..xn { q[i] = x[i] }
+        x[0] = rest
+        return trimmed(q, xn)
+    }
+    let shift = y[yn - 1].leading_zeros()
+    x[xn] = 0
+    scale_up(mut x, xn + 1, shift)
+    scale_up(mut y, yn, shift)
+    let r = Reciprocal.of(y[yn - 1])
+    let i = xn - yn + 1
+    while i > 0 {
+        i -= 1
+        q[i] = divide_step(mut x, i, y, yn, r)
+    }
+    scale_down(mut x, yn, shift)
+    scale_down(mut y, yn, shift)
+    trimmed(q, xn - yn + 1)
+}
+
+/// One word of the quotient: Knuth, volume 2, 4.3.1, algorithm D, steps D3 to D6. Divides words `at` to `at + n` of `x` by `y`, which has
+/// its top bit set, and leaves the remainder there.
+@overflow(wrap) fn divide_step(mut x: [u64], at: u64, y: [u64], n: u64, r: Reciprocal) -> u64 {
+    let top = x[at + n]
+    let next = x[at + n - 1]
+    let third = x[at + n - 2]
+    // D3. Guess from the top two words of `x` and one of `y`: never too small, and at most two too large.
+    let q = ONES
+    let rest = next + r.d
+    let settled = rest < next // the guess's own remainder is 2^64 or more, so the test below cannot fail
+    if top < r.d {
+        let (guess, left) = r.divide(top, next)
+        q = guess
+        rest = left
+        settled = false
+    }
+    // The second word of `y` corrects nearly all wrong guesses.
+    while !settled {
+        let p = std.u64.mul_wide(q, y[n - 2])
+        if p.hi < rest || p.hi == rest && p.lo <= third { break }
+        q -= 1
+        rest += r.d
+        settled = rest < r.d
+    }
+    // D4. Subtract q * y.
+    let carry: u64 = 0
+    let borrow = false
+    for j in 0..n {
+        let (lo, hi) = multiply_add(q, y[j], carry, 0)
+        carry = hi
+        let (s, c) = x[at + j].borrowing_sub(lo, borrow)
+        x[at + j] = s
+        borrow = c
+    }
+    let (s, short) = top.borrowing_sub(carry, borrow)
+    x[at + n] = s
+    // D6. The guess was still one too large, about twice in 2^64 for random numbers. Add one `y` back.
+    if short {
+        q -= 1
+        let c = false
+        for j in 0..n {
+            let (t, k) = x[at + j].carrying_add(y[j], c)
+            x[at + j] = t
+            c = k
+        }
+        x[at + n] += if c { 1u64 } else { 0u64 }
+    }
+    q
+}
+
+/// Shifts the first `n` words left by less than a word. Nothing may be shifted out at the top.
+fn scale_up(mut a: [u64], n: u64, shift: u64) {
+    let below: u64 = 0
+    for i in 0..n {
+        let w = a[i]
+        a[i] = w << shift | spill(below, shift)
+        below = w
+    }
+}
+
+fn scale_down(mut a: [u64], n: u64, shift: u64) {
+    for i in 0..n {
+        let above = if i + 1 < n { a[i + 1] } else { 0 }
+        a[i] = a[i] >> shift | above << 1 << 63 - shift
+    }
+}
+
+/// Which integer to take for a quotient that is not whole: the next below, the next above, the next towards zero, or the nearest, and
+/// the even one of two equally near.
+@derive(Copy, Eq, Show) pub enum Rounding { Floor, Ceiling, Truncate, Round }
+
+pub fn quotient_room(a: u64, b: u64) -> u64 { if a < b { 1 } else { a - b + 2 } }
+/// Room for `x` in `divide`: the sizes of `a` with a spare word, and of any remainder.
+pub fn divide_work_room(a: u64, b: u64) -> u64 { std.num.max(a + 1, b) }
+
+/// Writes a quotient `q` and remainder `r` with `a = q * b + r`, and returns their lengths. `r` needs as much room as `b`.
+/// `x` and `y` are work space: `x` of `divide_work_room` words, and `y` as long as `b`. Traps if `b` is zero.
+pub fn divide(a: [u64], b: [u64], how: Rounding, mut q: [u64], mut r: [u64], mut x: [u64], mut y: [u64]) -> (u64, u64)
+    requires is_shortest(a) && is_shortest(b) && (b.len() > 1 || b[0] != 0)
+    requires q.len() >= quotient_room(a.len(), b.len()) && r.len() >= b.len()
+    requires x.len() >= divide_work_room(a.len(), b.len()) && y.len() >= b.len()
+{
+    let below_zero = is_negative(a) != is_negative(b)
+    let rest_negative = is_negative(a)
+    let xn = magnitude(a, mut x)
+    let yn = magnitude(b, mut y)
+    let qn = divide_sizes(mut x, xn, mut y, yn, mut q)
+    let rn = trimmed(x, yn)
+    // Everything so far rounds towards zero. Whether to go one further from zero depends on the sign of the exact quotient.
+    let further = rn > 0 && match how {
+        .Truncate => false,
+        .Floor => below_zero,
+        .Ceiling => !below_zero,
+        .Round => match compare_double(x, y, yn) {
+            .Less => false,
+            .Greater => true,
+            .Equal => qn > 0 && q[0] & 1 == 1
+        }
+    }
+    if further {
+        qn = increment(mut q, qn)
+        // The remainder changes sides: its size becomes |b| - |r|.
+        let borrow = false
+        for i in 0..yn {
+            let (s, c) = y[i].borrowing_sub(x[i], borrow)
+            r[i] = s
+            borrow = c
+        }
+        rn = trimmed(r, yn)
+    } else {
+        for i in 0..rn { r[i] = x[i] }
+    }
+    (with_sign(mut q, qn, below_zero), with_sign(mut r, rn, rest_negative != further))
+}
+
+/// Compares `2 * x` with `y`, both of `n` words.
+fn compare_double(x: [u64], y: [u64], n: u64) -> Ordering {
+    if x[n - 1] >> 63 == 1 { return .Greater }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let w = x[i] << 1 | (if i > 0 { x[i - 1] >> 63 } else { 0 })
+        if w != y[i] { return w.cmp(y[i]) }
+    }
+    .Equal
+}
+
+/// Adds one to a size of `n` words, and returns its length.
+@overflow(wrap) fn increment(mut a: [u64], n: u64) -> u64 {
+    for i in 0..n {
+        a[i] += 1
+        if a[i] != 0 { return n }
+    }
+    a[n] = 1
+    n + 1
+}
+
+// ---- greatest common divisor
+
+pub fn gcd_room(a: u64, b: u64) -> u64 { std.num.max(a, b) + 1 }
+
+/// The greatest common divisor, never negative; `gcd(a, 0)` is `|a|`. `x` and `y` are work space, as long as `a` and `b`.
+pub fn gcd(a: [u64], b: [u64], mut out: [u64], mut x: [u64], mut y: [u64]) -> u64
+    requires is_shortest(a) && is_shortest(b) && out.len() >= gcd_room(a.len(), b.len())
+    requires x.len() >= a.len() && y.len() >= b.len()
+{
+    let xn = magnitude(a, mut x)
+    let yn = magnitude(b, mut y)
+    if xn == 0 || yn == 0 {
+        for i in 0..xn { out[i] = x[i] }
+        for i in 0..yn { out[i] = y[i] }
+        return with_sign(mut out, xn + yn, false)
+    }
+    // Take out the factors of two. From here on both are odd, and so is the larger after each step.
+    let x_twos = remove_twos(mut x, mut xn)
+    let y_twos = remove_twos(mut y, mut yn)
+    loop {
+        match compare_sizes(x, xn, y, yn) {
+            .Equal => { break }
+            .Greater => {
+                reduce(mut x, mut xn, y, yn)
+            }
+            .Less => {
+                reduce(mut y, mut yn, x, xn)
+            }
+        }
+    }
+    // Put back the twos they had in common. The result divides both, so it fits.
+    let twos = std.num.min(x_twos, y_twos)
+    let whole = twos / 64
+    let part = twos % 64
+    for i in 0..whole { out[i] = 0 }
+    let below: u64 = 0
+    for i in 0..xn {
+        out[whole + i] = x[i] << part | spill(below, part)
+        below = x[i]
+    }
+    let n = whole + xn
+    if spill(below, part) != 0 {
+        out[n] = spill(below, part)
+        n += 1
+    }
+    with_sign(mut out, n, false)
+}
+
+/// Subtracts the smaller odd size `b` from the larger odd size `a`, and halves the difference until it is odd.
+fn reduce(mut a: [u64], mut an: u64, b: [u64], bn: u64) {
+    let borrow = false
+    for i in 0..bn {
+        let (s, c) = a[i].borrowing_sub(b[i], borrow)
+        a[i] = s
+        borrow = c
+    }
+    let i = bn
+    while borrow {
+        let (s, c) = a[i].borrowing_sub(0, true)
+        a[i] = s
+        borrow = c
+        i += 1
+    }
+    an = trimmed(a, an)
+    let _ = remove_twos(mut a, mut an)
+}
+
+/// Halves a size that is not zero until it is odd, and returns how often.
+fn remove_twos(mut a: [u64], mut n: u64) -> u64 {
+    let whole: u64 = 0
+    while a[whole] == 0 { whole += 1 }
+    let part = a[whole].trailing_zeros()
+    if whole > 0 {
+        for i in whole..n { a[i - whole] = a[i] }
+        n -= whole
+    }
+    if part > 0 {
+        scale_down(mut a, n, part)
+        n = trimmed(a, n)
+    }
+    whole * 64 + part
+}
