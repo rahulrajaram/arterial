@@ -4,7 +4,11 @@ A Common Lisp compiler written in [Blood](https://github.com/anomalyco/blood). T
 near-instant edit loop and answers that are never silently wrong.
 
 It is at an early stage: a reader, macros, and a one-pass native x86-64 compiler for a small
-subset of the language. Anything outside that subset is refused with a message.
+subset of the language. Anything outside that subset is refused with a message. Known exceptions, where
+arterial gives a wrong answer without a message, are listed under
+[Known wrong answers](LIMITS.md#known-wrong-answers) in LIMITS.md.
+
+Sizes, pauses, speed and missing parts are in [LIMITS.md](LIMITS.md).
 
 ## Build and run
 
@@ -44,8 +48,11 @@ the program needs something arterial does not support. That stops the program, a
 - Special variables: `defvar`, `defparameter`, `defconstant`, `progv`, `symbol-value`, `set`, `boundp`, `makunbound`; `declaim`, `proclaim`,
   `locally` and `declare`. Of the declarations only `special` has an effect (see KNOWN-DIFFERENCES.md).
 
-Not yet: bignums, floats, `intern` and the rest of packages beyond `defpackage` and `in-package`,
-conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
+- Hash tables, conditions (`define-condition`, `handler-case`, `handler-bind`, `restart-case`), `setf` of variables
+  and `gethash`, `format` to a string, `intern`, and part of `loop`.
+
+Not yet: integers beyond 63 bits, ratios, floats, arrays, `setf` of other places, changing a cons or a string, CLOS, output to the terminal, files, `load`,
+`eval-when`, `macrolet`, the package functions that change a package, threads and compiled files. `spec/symbols.tsv` lists every standard name.
 
 ## Test
 
@@ -62,6 +69,7 @@ conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
     tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
     tests/messages.py         # that error messages are true and their advice works, over many calls; needs Python
     tests/numbers.py          # that no two constants of a family have the same number; needs Python
+    tests/limits.py           # the sizes in LIMITS.md, at the limit and beyond; needs Python and 4 GiB of memory
     tests/ansi.sh             # the ANSI suite; needs SBCL, and ANSI_TEST=/path/to/ansi-test
 
 A script that lacks a tool it needs prints SKIP and exits 77. That is not a pass.

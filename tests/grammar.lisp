@@ -261,7 +261,8 @@
     (unless (or (find-if (lambda (x) (member x '(go return return-from setq tagbody let dolist dotimes flet labels
                                                  multiple-value-setq multiple-value-bind))) (leaves items))
                 (> (count 'quote (leaves items)) 1) ; could be a pattern that binds QUOTE twice
-                (and accepted (not (distinct-p (unflat items)))) (malformed-dot-p items))
+                (and accepted (not (distinct-p (unflat items)))) (malformed-dot-p items)
+                (names-marker-p items)) ; arterial refuses #'&KEY, as the function of any standard name that is none
       (values (let ((*print-pretty* nil)) (format nil "(~(~a~) f ~:[()~;~:*~s~] 1)" operator (unflat items)))
               (cond (accepted "F") (standard "refused")
                     ;; In a macro's list, or beside a repeated or unknown name, arterial may find something it lacks first.
@@ -270,6 +271,10 @@
                     ((or (eq kind 'macro) (intersection '(defvar defparameter declare) (leaves items)) (calls-marker-p items) (member '&other (leaves items)) (not (distinct-p (unflat items)))) "rejected")
                     (t "ERROR PROGRAM-ERROR"))
               (cond (accepted 'accepted) (standard 'standard-but-refused) (t 'invalid))))))
+(defun names-marker-p (x)
+  "True if (FUNCTION &KEY), or the same with another lambda-list keyword, is inside of X."
+  (and (consp x) (or (and (eq (car x) 'function) (consp (cdr x)) (symbolp (cadr x)) (marker-p (cadr x)))
+                     (names-marker-p (car x)) (names-marker-p (cdr x)))))
 (defun calls-marker-p (x)
   "True if a list inside of X begins with a lambda-list keyword, as if it were a function."
   (and (consp x) (or (and (consp (car x)) (symbolp (caar x)) (marker-p (caar x))) (calls-marker-p (car x)) (calls-marker-p (cdr x)))))

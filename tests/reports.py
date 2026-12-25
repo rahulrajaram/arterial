@@ -59,6 +59,23 @@ def wrong_text(d,lines,source):
     if more: tail.append(f'  {more} more')
     return '' if lines[3:]==tail else f'want {tail}, got {lines[3:]}'
 
+advised=0
+def bad_advice(source,events):
+    """Follows each piece of advice on a name: with the advised text in place of the marked one, the same must not be said of it again, and arterial must not refuse the program for it."""
+    global advised
+    for g in events:
+        text=g.get('help',''); (line,column),(last,end)=g.get('start',(0,0)),g.get('end',(0,0))
+        m=re.search(r'did you mean (.+?)(?:, (?:a|the) .*)?\?$|has a (?:function|macro) of this name: (.+)$|as a value it is written (.+)$|to call the function it holds: \((funcall) ',text,re.S)
+        if not m or line!=last: continue
+        advised+=1; row=source[line-1]; old=row[column-1:end-1]; new=next(x for x in m.groups() if x)
+        changed=source[:line-1]+[row[:column-1]+(new+' '+old if new=='funcall' else new)+row[end-1:]]+source[line:]
+        if new==old: return f'advises what is there: {text}'
+        with tempfile.TemporaryDirectory() as d:
+            open(d+'/p.lisp','w').write('\n'.join(changed)); sp.run([program,'--diagnostics','out','p.lisp'],cwd=d,capture_output=True,timeout=20)
+            again=[e for e in map(json.loads,open(d+'/out')) if e.get('start')==g['start'] and e['code']==g['code'] or e.get('severity')=='refused' and not any(o.get('severity')=='refused' for o in events)]
+        if again: return f'{text!r} does not help: {again[0]["message"]}'
+    return ''
+
 def report(source,printed):
     """The reports in the notation of the cases, or None when there is none; and what was wrong with their form."""
     source=source+['']
@@ -75,6 +92,8 @@ def report(source,printed):
     for e in events[1:]:
         if e['event']=='withdrawn':
             if e['id'] not in open_: return None,f'withdraws {e["id"]}, which is not open'
+            name=open_[e['id']]['message'].removeprefix('there is no function ')
+            if e['reason']=='defined' and any(f'so {name} is not defined' in n['notes'] for n in events[1:events.index(e)] if n['event']=='diagnostic'): return None,f'says that {name} is defined, though its definition failed'
             del open_[e['id']]
         elif e['severity']=='warning': open_[e['id']]=e
     given=[e for e in events[1:] if e['event']=='diagnostic' and e['severity']!='warning']
@@ -98,6 +117,7 @@ def report(source,printed):
     if len(texts)!=len(given_text): return None,f'{len(texts)} reports as text, {len(given_text)} in the file'
     for g,t in zip(given_text,texts):
         if w:=wrong_text(g,t,source): return None,w
+    if w:=bad_advice(source,events[1:]): return None,w
     return [x for g in given for x in old_form(g)] or None,''
 
 def difference(want,got):
@@ -133,5 +153,6 @@ for mark,source,want in cases():
         if fault: bad+=1; print(f'FAIL {source[0]!r}, {by} blank lines in front: {fault}')
         elif mark: bad+=1; print('FIXED, remove `later`:',source[0])
         else: right+=1
-print(f'reports: {right} right, {later} not given yet, {bad} wrong')
+if not advised: bad+=1; print('FAIL no advice was tried')
+print(f'reports: {right} right, {advised} pieces of advice followed, {later} not given yet, {bad} wrong')
 sys.exit(bad>0 or right+later==0)

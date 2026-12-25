@@ -32,8 +32,10 @@ FILE:LINE:COLUMN: error[CODE]: message
   When a function that was given to another, such as MAPCAR, meets the value, the message names that function.
 - **A name without a meaning** is marked where it stands, if the form at fault has it as its operator or a part, or only once deeper inside; otherwise the form is. A help line
   offers the one name that is at most 2 letters away (1 if it has fewer than 5, none if fewer than 3) and nearer than every other: of the variables or local functions that the text shows
-  around that place, then of the functions that the current package can use. It also says if a variable is used as a function, a function or macro as a variable, a macro as a function, if a macro was defined
-  only after the call was compiled, or if another package has the function. Nothing is offered from outside of what EVAL runs. Without a sure advice there is none.
+  around that place, then of the functions that the package of the code can use. It also says if a variable is used as a function, a function or macro as a variable, a macro as a function, if a macro was defined
+  only after the call was compiled, or if another package has the function, or a macro that the call could mean. Nothing is offered from outside of what EVAL runs. Without a sure advice there is none.
+  A name is written as the code there must write it, with its package and `|` where needed. Of the names in one top-level form that nothing defines, only the first 10 get advice.
+  Functions are those of the package in which the form was read. After 20 million comparisons in one run (each close one counts 50) no function is offered any more.
 - **Accessors of structures** are like built-in functions: the call is at fault, not the DEFSTRUCT.
 - **Standard functions** check the number of their arguments when the call runs, like others, after the arguments are evaluated.
 - **Arguments** show what the parameters hold now. Optional parameters that got their default are shown; `&rest` arguments are written out one by one.
@@ -56,9 +58,9 @@ FILE:LINE:COLUMN: error[CODE]: message
   and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, variables that it gives to BOUNDP, SET, PROGV or a SPECIAL declaration, and
   everything if the program was refused, as the rest of it may define the names.
 - **A definition that ended in an error** has a note: `so NAME is not defined`, or `the older definition of NAME still stands`;
-  for a variable, `so NAME has no value`, or `the older value of NAME still stands`. After a PROGN, nothing is said of names that mean something, as it may have defined them. If later forms fail because exactly that name is not
-  defined, they get no report of their own, but one line for all: `FILE: N later forms failed only because NAME is not defined (see LINE:COLUMN): lines ...`.
-  The output still has the value line of each, and the file of diagnostics a record of each, with `caused_by`.
+  for a variable, `so NAME has no value`, or `the older value of NAME still stands`. After a PROGN, nothing is said of names that mean something, as it may have defined them. If the only error of a later form is that exactly that name is not
+  defined, it gets no report of its own, but all such forms get one line: `FILE: N later forms failed only because NAME is not defined (see LINE:COLUMN): lines ...`.
+  The output still has the value line of each, and the file of diagnostics a record of each, with `caused_by`. Once the program has used MAKUNBOUND or PROGV, which can take a value away again, this is no longer said of variables, only of functions.
 - **The reader** stops the program with `refused[reader]` at the character where it stopped. At the end of the file the message ends with
   `the form that began on line N is not finished`, N being the outermost one.
 
@@ -80,10 +82,10 @@ The others have `"event":"diagnostic"` and:
 | `expansion` | the macros that made the form |
 | `frames`, `more` | up to 50 of `{"call":TEXT,"at":[LINE,COLUMN],"times":M}`, with `times` if it is more than 1, and how many are left out |
 | `notes` | the other notes |
-| `caused_by` | the place of the error that left the name undefined |
+| `caused_by` | the place of the error that left the name undefined; only if this error has no report of its own in the text |
 
 Warnings are written before each form that can do more than define something, so they are there even if it never ends. A later form may settle one:
-then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, or `happened` if an error has named it. Those left at the end are the ones in the text.
+then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, also if a later form gives the name to FBOUNDP or another of those above, or `happened` if an error has named it, also as a definition that failed. Those left at the end are the ones in the text.
 
 Keys may be added. A program that reads the file should ignore keys and events that it doesn't know.
 

@@ -3,13 +3,45 @@
 namespace arterial
 
 /// A name visible at some place in the text, and what made it so.
-struct Visible { name: str, what: str }
+struct Visible { name: str, at: Span, what: str }
 
 /// A use of a name that meant nothing when it was compiled. A later form may still define it.
 struct OpenName { symbol: u64, is_function: bool, place: u64, is_written: bool = false }
 
-/// A definition that ended in an error: the names it would have defined, and where the error is.
-struct Failed { name: str, is_function: bool, place: u64 }
+/// A name that a definition defines.
+@derive(Copy) struct Defined { symbol: u64, is_function: bool }
+
+/// The most functions that all misspelt names of a run together are compared with, and what a close comparison counts.
+/// With thousands of names that mean nothing, advice would take longer than the program.
+const MAX_COMPARED: u64 = 20000000
+const COMPARED_CLOSELY: u64 = 50
+/// How many names of one top-level form get advice. Each needs a look at the whole form.
+const MOST_ADVISED: u64 = 10
+
+/// The number of the top-level form around `start`, counted from 1, or 0.
+fn top_level_number(rt: Rt, start: u64) -> u64 {
+    let low: u64 = 0
+    let high = rt.top_levels.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if rt.top_levels[middle] < start { low = middle + 1 } else { high = middle }
+    }
+    if start == 0 { 0 } else { low }
+}
+
+/// The package in which the text at `start` was read.
+fn package_at(rt: Rt, start: u64) -> u64 {
+    let n = top_level_number(rt, start)
+    if n == 0 { rt.package } else { rt.top_packages[n - 1] }
+}
+
+/// The symbol that a token means in `package`, or 0 if it can't be told: there is none, or `#:` stands before it.
+fn symbol_at(rt: Rt, s: Span, package: u64) -> u64 {
+    if s.from >= s.to || rt.source[s.from] == 35 { return 0 }
+    let home = package
+    if prefix_in(rt.source, s) is .Some(p) { home = if p == "" { KEYWORD_PACKAGE } else { find_package(rt, p) ?? return 0 } }
+    match find_entry(rt, home, name_in(rt.source, s)) ?? .Unmade { .Unmade => 0, .Symbol(bits) => entry_symbol(bits) }
+}
 
 /// Skips what may stand in front of a list or a name: quotes, commas and #'.
 fn after_prefix(text: [u8], from: u64) -> u64 {
@@ -23,23 +55,23 @@ fn after_prefix(text: [u8], from: u64) -> u64 {
     at
 }
 
-/// The names that a lambda list binds, also inside the lists of a macro's.
-fn bound_names(text: [u8], at: u64) -> Vec<str> {
-    let out: Vec<str> = []
+/// Where a lambda list has the names that it binds, also inside the lists of a macro's.
+fn bound_names(text: [u8], at: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
     let is_optional = false
     for p in parts_of(text, at) {
         if text[p.from] == 40 {
-            if !is_optional { for n in bound_names(text, p.from) { out.push(n.clone()) }; continue }
+            if !is_optional { for n in bound_names(text, p.from) { out.push(n) }; continue }
             let inner = parts_of(text, p.from)
             if inner.len() == 0 { continue }
             let pair = parts_of(text, inner[0].from)
-            out.push(name_in(text, if pair.len() > 1 { pair[1] } else { inner[0] }))
-            if inner.len() > 2 { out.push(name_in(text, inner[2])) }
+            out.push(if pair.len() > 1 { pair[1] } else { inner[0] })
+            if inner.len() > 2 { out.push(inner[2]) }
             continue
         }
         let word = name_in(text, p)
         if word == "&OPTIONAL" || word == "&KEY" || word == "&AUX" { is_optional = true }
-        if !word.starts_with("&") && word != "." { out.push(word) }
+        if !word.starts_with("&") && word != "." { out.push(p) }
     }
     out
 }
@@ -60,9 +92,9 @@ fn visible_at(text: [u8], from: u64, target: u64, is_function: bool) -> Vec<Visi
             for d in parts_of(text, parts[1].from) {
                 let own = parts_of(text, d.from)
                 if own.len() < 2 { continue }
-                if is_function { out.push(Visible { name: name_in(text, own[0]), what: "a local function" }) }
+                if is_function { out.push(Visible { name: name_in(text, own[0]), at: own[0], what: "a local function" }) }
                 else if d.from <= target && target < d.to {
-                    for n in bound_names(text, own[1].from) { out.push(Visible { name: n.clone(), what: "a parameter of ${name_in(text, own[0])}" }) }
+                    for n in bound_names(text, own[1].from) { out.push(Visible { name: name_in(text, n), at: n, what: "a parameter of ${name_in(text, own[0])}" }) }
                 }
             }
             // The list of definitions is no form, and neither is a definition.
@@ -76,16 +108,17 @@ fn visible_at(text: [u8], from: u64, target: u64, is_function: bool) -> Vec<Visi
                 let binds_parameters = list == 2 || head == "LAMBDA"
                 if binds_parameters || head == "MULTIPLE-VALUE-BIND" || head == "DESTRUCTURING-BIND" {
                     let what = if list == 2 { "a parameter of ${name_in(text, parts[1])}" } else if binds_parameters { "a parameter" } else { "a variable" }
-                    for n in bound_names(text, parts[list].from) { out.push(Visible { name: n.clone(), what: what.clone() }) }
+                    for n in bound_names(text, parts[list].from) { out.push(Visible { name: name_in(text, n), at: n, what: what.clone() }) }
                 }
                 if head == "DOLIST" || head == "DOTIMES" {
                     let own = parts_of(text, parts[1].from)
-                    if own.len() > 0 { out.push(Visible { name: name_in(text, own[0]), what: "the variable of $head" }) }
+                    if own.len() > 0 { out.push(Visible { name: name_in(text, own[0]), at: own[0], what: "the variable of $head" }) }
                 }
                 if head == "LET" || head == "LET*" || head == "DO" || head == "DO*" || head == "PROG" {
                     for b in parts_of(text, parts[1].from) {
                         let own = parts_of(text, b.from)
-                        out.push(Visible { name: name_in(text, if own.len() > 0 { own[0] } else { b }), what: "a variable of $head" })
+                        let n = if own.len() > 0 { own[0] } else { b }
+                        out.push(Visible { name: name_in(text, n), at: n, what: "a variable of $head" })
                     }
                 }
             }
@@ -101,9 +134,45 @@ fn after_body_start(text: [u8], d: Span, target: u64) -> u64 {
     target
 }
 
-/// Where `name` is written in the form at `from`: as its operator, as one of its parts, or as the only one deeper
-/// inside. `.None` if it isn't written there, or if it can't be told which one is meant.
-fn written_at(text: [u8], from: u64, name: str, is_function: bool) -> Option<Span> {
+/// Whether the name at `target` is one that the form at `from`, or one in it, binds, sets or defines there, and does not read.
+fn is_given_there(text: [u8], from: u64, target: u64) -> bool {
+    let at = after_prefix(text, from)
+    while at < target {
+        let parts = parts_of(text, at)
+        let inside = parts.len()
+        for i in 0..parts.len() { if parts[i].from <= target && target < parts[i].to { inside = i } }
+        if inside == parts.len() { return false }
+        let head = if text[parts[0].from] == 40 { "" } else { name_in(text, parts[0]) }
+        let is_direct = parts[inside].from == target
+        if is_direct && inside % 2 == 1 && is_word("SETQ SETF PSETQ PSETF", head) { return true }
+        if is_direct && inside == 1 && is_word("DEFUN DEFMACRO DEFVAR DEFPARAMETER DEFCONSTANT BLOCK RETURN-FROM GO THE", head) { return true }
+        if inside == 1 && is_word("LET LET* DO DO* PROG PROG* DOLIST DOTIMES", head) {
+            // One binding, or a list of them.
+            let bindings = parts_of(text, parts[1].from)
+            if is_word("DOLIST DOTIMES", head) { bindings = [parts[1]] }
+            for b in bindings {
+                if b.from > target || target >= b.to { continue }
+                let own = parts_of(text, b.from)
+                if own.len() == 0 || own[0].from == target { return true }
+                for p in own { if p.from <= target && target < p.to { inside = 0; at = after_prefix(text, p.from) } }
+            }
+            if inside == 0 { continue }
+            return false
+        }
+        if inside == (if is_word("DEFUN DEFMACRO", head) { 2 } else { 1 }) && is_word("DEFUN DEFMACRO LAMBDA DESTRUCTURING-BIND MULTIPLE-VALUE-BIND MULTIPLE-VALUE-SETQ", head) {
+            return bound_names(text, parts[inside].from).any(|n| n.from == target)
+        }
+        at = after_prefix(text, parts[inside].from)
+    }
+    false
+}
+
+/// Where `symbol` is written in the form at `from`: as its operator, as one of its parts, or as the only one deeper
+/// inside. `.None` if it isn't written there, or if it can't be told which one is meant. A variable that the form itself binds is another one.
+fn written_at(rt: Rt, from: u64, symbol: u64, is_function: bool) -> Option<Span> needs { std.Unsafe } {
+    let text = rt.source
+    let name = symbol_name(symbol)
+    let package = package_at(rt, from + 1)
     let start = after_prefix(text, from)
     let parts = parts_of(text, start)
     if parts.len() == 0 { return .None }
@@ -111,7 +180,7 @@ fn written_at(text: [u8], from: u64, name: str, is_function: bool) -> Option<Spa
     for i in first..parts.len() {
         let p = Span { from: after_prefix(text, parts[i].from), to: parts[i].to }
         let is_quoted = p.from != parts[i].from
-        if p.from < p.to && text[p.from] != 40 && text[p.from] != 34 && (i == 0 || is_quoted == is_function) && name_in(text, p) == name { return .Some(p) }
+        if p.from < p.to && text[p.from] != 40 && text[p.from] != 34 && (i == 0 || is_quoted == is_function) && name_in(text, p) == name && symbol_at(rt, p, package) == symbol && (is_function || is_read_there(text, start, p.from, name)) { return .Some(p) }
     }
     if is_function { return .None }
     let found: Option<Span> = .None
@@ -121,13 +190,31 @@ fn written_at(text: [u8], from: u64, name: str, is_function: bool) -> Option<Spa
         if text[at] == 40 || text[at] == 41 || text[at] == 39 || text[at] == 96 || text[at] == 44 { at += 1; continue }
         if text[at] == 34 { at = after_string(text, at); continue }
         let token = Span { from: at, to: after_token(text, at) }
-        if name_in(text, token) == name {
+        if name_in(text, token) == name && symbol_at(rt, token, package) == symbol && is_read_there(text, start, token.from, name) {
             if found is .Some(_) { return .None }
             found = .Some(token)
         }
         at = token.to
     }
     found
+}
+
+/// `symbol` as code of `package` must write it.
+fn symbol_token(rt: Rt, symbol: u64, package: u64) -> str needs { std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    print_symbol_from(rt, package, symbol, mut b)
+    b.to_str() ?? "?"
+}
+
+/// `name` as the program must write it, if its package is the current one.
+fn name_token(name: str) -> str {
+    let b = std.bytes.Bytes.new()
+    push_name(name, mut b)
+    b.to_str() ?? "?"
+}
+
+fn is_read_there(text: [u8], from: u64, target: u64, name: str) -> bool {
+    !is_given_there(text, from, target) && !visible_at(text, from, target, false).any(|v| v.name == name)
 }
 
 fn is_function_known(rt: Rt, s: u64) -> bool needs { std.Unsafe } { !is_undefined(rt, s) || macro_of(s) != 0 || is_library_function(s) || is_library_macro(s) }
@@ -137,63 +224,78 @@ fn is_macro(s: u64) -> bool needs { std.Unsafe } { macro_of(s) != 0 || is_librar
 /// Whether the variable has a value, or is one that a form may give a value while it runs.
 fn is_variable_known(rt: Rt, s: u64) -> bool needs { std.Unsafe } { flags(s) & SPECIAL != 0 || load(value_cell_of(s)) != rt.undefined }
 
-/// The names of functions that a program can use in the current package, and those of macros.
-fn known_functions(rt: Rt, with_macros: bool) -> Vec<str> needs { std.Unsafe } {
-    let out: Vec<str> = []
-    let all: Vec<u64> = [rt.package]
-    for u in rt.packages[rt.package].uses { all.push(u) }
+/// The one function that `name` may be a misspelling of, of those that a program can use in `package`.
+fn similar_function(mut rt: Rt, name: str, package: u64, with_macros: bool) -> Option<str> needs { std.Unsafe } {
+    let near = Nearest.of(name)
+    if rt.compared > MAX_COMPARED { return .None }
+    let compared: u64 = 0
+    let all: Vec<u64> = [package]
+    for u in rt.packages[package].uses { all.push(u) }
+    // What the package has itself hides what the others export.
+    let own = rt.packages[package].names
     for p in all {
-        for e in entries(rt.packages[p].names) {
-            if (p == rt.package || e.1 & EXPORTED != 0) && is_function_known(rt, entry_symbol(e.1)) && (with_macros || !is_macro(entry_symbol(e.1))) { out.push(e.0.clone()) }
+        let names = rt.packages[p].names.keys_view()
+        let found = rt.packages[p].names.values_view()
+        for i in 0..names.len() {
+            compared += 1
+            if !near.may_fit(names[i]) || p != package && found[i] & EXPORTED == 0 { continue }
+            let s = entry_symbol(found[i])
+            if own.lookup_str(names[i]) is .Some(e) && entry_symbol(e) != s { continue }
+            if is_function_known(rt, s) && (with_macros || !is_macro(s)) { near.look(names[i]); compared += COMPARED_CLOSELY }
         }
         // A standard symbol is made when a program first uses it, so most are not in the table.
-        if p == COMMON_LISP { for d in LIBRARY { if !d.name.starts_with("%") && (with_macros || !d.text.starts_with("(defmacro")) && !out.contains(d.name) { out.push(d.name.clone()) } } }
+        if p == COMMON_LISP { for d in LIBRARY { if near.may_fit(d.name) && !d.name.starts_with("%") && own.lookup_str(d.name) is .None && (with_macros || !d.text.starts_with("(defmacro")) { near.look(d.name) } } }
     }
-    out
+    rt.compared += compared
+    near.found.clone()
 }
 
 /// Names what `symbol` may have been meant to be, and marks where it is written. `place` is that of the form it is in,
 /// and `from` where the definition or top-level form around that begins, or 0.
-fn explain_name(rt: Rt, symbol: u64, is_function: bool, place: u64, from: u64, mut d: Diagnostic) needs { std.Unsafe } {
-    let name = symbol_name(symbol)
+fn explain_name(mut rt: Rt, symbol: u64, is_function: bool, place: u64, from: u64, mut d: Diagnostic) needs { std.Unsafe } {
     let target = start_of(place)
-    if target != 0 && written_at(rt.source, target - 1, name, is_function) is .Some(s) {
+    if target != 0 && written_at(rt, target - 1, symbol, is_function) is .Some(s) {
         d.start = s.from + 1
         d.end = s.to
     }
     // EVAL doesn't see the bindings around its call, and what a macro has made need not be as the text looks.
     let is_seen = from != 0 && target >= from && place >> 32 == 0
     let form: Vec<Span> = if is_seen { parts_of(rt.source, target - 1) } else { [] }
-    let is_called = form.len() > 0 && rt.source[form[0].from] != 40 && name_in(rt.source, form[0]) == name
+    // The package of the code, which need not be the one that is current now.
+    let package = package_at(rt, target)
+    let name = symbol_name(symbol)
+    let shown = symbol_token(rt, symbol, package)
+    let is_called = form.len() > 0 && rt.source[form[0].from] != 40 && symbol_at(rt, form[0], package) == symbol
     if is_macro(symbol) {
-        if is_called && is_function { d.help = "$name is a macro now, but was none when this call was compiled: define it in an earlier form" }
-        else if !is_function || is_seen { d.help = "$name is a macro, not a ${if is_function { "function" } else { "variable" }}" }
+        if is_called && is_function { d.help = "$shown is a macro now, but was none when this call was compiled: define it in an earlier form" }
+        else if !is_function || is_seen { d.help = "$shown is a macro, not a ${if is_function { "function" } else { "variable" }}" }
         return
     }
     let around: Vec<Visible> = if !is_seen { [] } else { visible_at(rt.source, from - 1, d.start - 1, is_function) }
     if is_function {
         let variables: Vec<Visible> = if !is_called { [] } else { visible_at(rt.source, from - 1, d.start - 1, false) }
-        if variables.any(|v| v.name == name) { d.help = "$name is a variable here; to call the function it holds: (funcall $name ...)"; return }
-        // A package of the program may have it.
-        for p in KEYWORD_PACKAGE + 2..rt.packages.len() {
-            if p == rt.package { continue }
-            if rt.packages[p].names.lookup_str(name) is .Some(e) && entry_symbol(e) != symbol && is_function_known(rt, entry_symbol(e)) {
-                d.help = "package ${rt.packages[p].name} has a function of this name: ${rt.packages[p].name}${if e & EXPORTED != 0 { ":" } else { "::" }}$name"
-                return
-            }
+        if variables.any(|v| symbol_at(rt, v.at, package) == symbol) { d.help = "$shown is a variable here; to call the function it holds: (funcall $shown ...)"; return }
+        // Another package may have it, Lisp itself among them.
+        for p in COMMON_LISP..rt.packages.len() {
+            if p == INTERNAL_PACKAGE { continue }
+            let other = made(mut rt, own_entry(rt, p, name) ?? continue, name) catch { _ => continue }
+            if other == symbol || !is_function_known(rt, other) || is_macro(other) && !is_called { continue }
+            d.help = "package ${rt.packages[p].name} has a ${if is_macro(other) { "macro" } else { "function" }} of this name: ${symbol_token(rt, other, package)}"
+            return
         }
     }
     let names: Vec<str> = []
-    for v in around { if v.name != name && !names.contains(v.name) { names.push(v.name.clone()) } }
+    for v in around { if v.name != name && !names.contains(v.name) && symbol_at(rt, v.at, package) != 0 { names.push(v.name.clone()) } }
     if similar(name, names) is .Some(n) {
         // The innermost binding is the one that counts.
         let what = ""
-        for v in around { if v.name == n { what = v.what.clone() } }
-        d.help = "did you mean $n, $what?"
+        let meant: u64 = 0
+        for v in around { if v.name == n { what = v.what.clone(); meant = symbol_at(rt, v.at, package) } }
+        if meant != 0 { d.help = "did you mean ${symbol_token(rt, meant, package)}, $what?" }
         return
     }
-    if is_function { if similar(name, known_functions(rt, is_called)) is .Some(n) { d.help = "did you mean $n?" }; return }
-    if is_function_known(rt, symbol) && flags(symbol) & INTERNAL == 0 { d.help = "$name is a function; as a value it is written #'$name" }
+    if is_function { if similar_function(mut rt, name, package, is_called) is .Some(n) { d.help = "did you mean ${name_token(n)}?" }; return }
+    if is_function_known(rt, symbol) && flags(symbol) & INTERNAL == 0 { d.help = "$shown is a function; as a value it is written #'$shown" }
 }
 
 /// Where the top-level form or definition begins in which `unit` was written, or 0.
@@ -205,30 +307,31 @@ fn message_for_name(rt: Rt, symbol: u64, is_function: bool) -> str needs { std.U
     if is_function { "there is no function ${one_line(b)}" } else { "the variable ${one_line(b)} has no value" }
 }
 
-fn name_key(o: OpenName) -> u64 { o.symbol * 2 + (if o.is_function { 1 } else { 0 }) }
+fn name_key(symbol: u64, is_function: bool) -> u64 { symbol * 2 + (if is_function { 1 } else { 0 }) }
 
 /// Notes a use of a name that means nothing yet.
 @inline(never) fn note_open(mut rt: Rt, symbol: u64, is_function: bool) {
-    if start_of(rt.place) != 0 { rt.open_names.push(OpenName { symbol: symbol, is_function: is_function, place: rt.place }) }
+    if start_of(rt.place) == 0 { return }
+    rt.open_names.push(OpenName { symbol: symbol, is_function: is_function, place: rt.place })
+    let key = name_key(symbol, is_function)
+    rt.open_uses.insert(key, (rt.open_uses.get(key) ?? 0) + 1)
 }
 
-/// Whether a warning about `o` still holds. An error for the same name has said it all, and a definition that failed
-/// has its own report. Names given to FBOUNDP and the like are looked up while the program runs.
-fn is_open(rt: Rt, o: OpenName) -> bool needs { std.Unsafe } {
-    if if o.is_function { is_function_known(rt, o.symbol) } else { is_variable_known(rt, o.symbol) } { return false }
-    if rt.reported.contains(o.symbol) { return false }
-    if rt.failed.len() == 0 { return true }
-    let name = symbol_name(o.symbol)
-    !rt.failed.any(|f| f.is_function == o.is_function && f.name == name)
-}
+/// Whether a warning about `o` still holds.
+fn is_open(rt: Rt, o: OpenName) -> bool needs { std.Unsafe } { !is_known(rt, o.symbol, o.is_function) && !is_settled(rt, o.symbol, o.is_function) }
 
-/// The names that the text gives, quoted, to something that looks a name up when it runs, or gives it a value.
-fn looked_up(text: [u8]) -> Set<str> {
-    let out: Set<str> = Set.new()
-    let at: u64 = 0
-    while at < text.len() {
+fn is_known(rt: Rt, symbol: u64, is_function: bool) -> bool needs { std.Unsafe } { if is_function { is_function_known(rt, symbol) } else { is_variable_known(rt, symbol) } }
+
+/// Whether an error has said it all: one for the same name, or the one that ended its definition, which has a report of its own.
+fn is_settled(rt: Rt, symbol: u64, is_function: bool) -> bool { rt.reported.contains(symbol) || rt.failed.contains(name_key(symbol, is_function)) }
+
+/// Adds to `out` the names that the text between `from` and `to` gives, quoted, to something that looks a name up when it runs, or gives it a value.
+/// The text must be whole forms that the reader has accepted.
+fn looked_up(text: [u8], from: u64, to: u64, mut out: Set<str>) {
+    let at = from
+    while at < to {
         at = after_blank(text, at)
-        if at >= text.len() { break }
+        if at >= to { break }
         let c = text[at]
         if c == 34 { at = after_string(text, at); continue }
         if c == 40 {
@@ -246,8 +349,15 @@ fn looked_up(text: [u8]) -> Set<str> {
         }
         at = if c == 41 || c == 39 || c == 96 || c == 44 { at + 1 } else { after_token(text, at) }
     }
-    out
 }
+
+/// Brings `rt.looked_up` up to what has been read.
+fn look_through(mut rt: Rt) {
+    looked_up(rt.source, rt.looked_to, rt.accepted, mut rt.looked_up)
+    rt.looked_to = rt.accepted
+}
+
+fn is_looked_up(rt: Rt, name: str) -> bool { rt.looked_up.contains(name) }
 
 /// A warning, and the name it is about.
 struct NameWarning { symbol: u64, is_function: bool, report: Diagnostic }
@@ -258,19 +368,24 @@ fn name_warnings(mut rt: Rt, first: u64) -> Vec<NameWarning> needs { std.Unsafe 
     let seen: Set<u64> = Set.new()
     if rt.open_names.len() <= first { return out }
     if rt.positions.len() == 0 { rt.positions = known_positions(rt.source) }
-    if rt.looked_up is .None { rt.looked_up = .Some(looked_up(rt.source)) }
-    let dynamic = rt.looked_up.clone() ?? Set.new()
-    let uses: Map<u64, u64> = Map.new()
-    for o in rt.open_names { uses.insert(name_key(o), (uses.get(name_key(o)) ?? 0) + 1) }
+    look_through(mut rt)
+    let form: u64 = 0 // the top-level form of the last one, and how many of its names have had advice
+    let advised: u64 = 0
+    let last: u64 = 0 // where the innermost form around the last one begins and ends
+    let end: u64 = 0
     for i in first..rt.open_names.len() {
         let o = rt.open_names[i]
-        let key = name_key(o)
-        if seen.contains(key) || !is_open(rt, o) || dynamic.contains(symbol_name(o.symbol)) { continue }
+        let key = name_key(o.symbol, o.is_function)
+        if seen.contains(key) || !is_open(rt, o) || is_looked_up(rt, symbol_name(o.symbol)) { continue }
         let _ = seen.insert(key)
-        let others = (uses.get(key) ?? 1) - 1
+        let others = (rt.open_uses.get(key) ?? 1) - 1
         let start = start_of(o.place)
-        let d = Diagnostic { code: if o.is_function { "undefined-function" } else { "unbound-variable" }, condition: "", is_warning: true, message: message_for_name(rt, o.symbol, o.is_function), start: start, form: start, end: end_of_datum(rt, start) }
-        explain_name(rt, o.symbol, o.is_function, o.place, top_level_start(rt, start), mut d)
+        if start != last { last = start; end = end_of_datum(rt, start) }
+        let d = Diagnostic { code: if o.is_function { "undefined-function" } else { "unbound-variable" }, condition: "", is_warning: true, message: message_for_name(rt, o.symbol, o.is_function), start: start, form: start, end: end }
+        let around = top_level_start(rt, start)
+        if around != form { form = around; advised = 0 }
+        advised += 1
+        if advised <= MOST_ADVISED { explain_name(mut rt, o.symbol, o.is_function, o.place, around, mut d) }
         d.help = d.help.replace("\n", "\\n")
         if o.place >> 32 != 0 { push_expansion(rt, o.place, mut d) }
         if others > 0 { d.notes.push("it is used in ${if others == 1 { "1 more place" } else { "$others more places" }}") }
@@ -281,28 +396,25 @@ fn name_warnings(mut rt: Rt, first: u64) -> Vec<NameWarning> needs { std.Unsafe 
 
 /// The place where the top-level form around `start` begins, or 0.
 fn top_level_start(rt: Rt, start: u64) -> u64 {
-    let low: u64 = 0
-    let high = rt.top_levels.len()
-    while low < high {
-        let middle = (low + high) / 2
-        if rt.top_levels[middle] < start { low = middle + 1 } else { high = middle }
-    }
-    if start == 0 || low == 0 { 0 } else { rt.top_levels[low - 1] + 1 }
+    let n = top_level_number(rt, start)
+    if n == 0 { 0 } else { rt.top_levels[n - 1] + 1 }
 }
 
-/// The names that the top-level form at `at` defines, as far as the text says so.
-fn defined_in(text: [u8], at: u64) -> Vec<Failed> {
-    let out: Vec<Failed> = []
-    let parts = parts_of(text, at)
+/// The names that the top-level form at `at`, read in `package`, defines, as far as the text says so.
+fn defined_in(rt: Rt, at: u64, package: u64) -> Vec<Defined> {
+    let out: Vec<Defined> = []
+    let parts = parts_of(rt.source, at)
     if parts.len() < 2 { return out }
-    let head = name_in(text, parts[0])
+    let head = name_in(rt.source, parts[0])
     if head == "PROGN" {
-        for p in parts { for f in defined_in(text, p.from) { out.push(Failed { name: f.name.clone(), is_function: f.is_function, place: f.place }) } }
+        for p in parts { for f in defined_in(rt, p.from, package) { out.push(f) } }
         return out
     }
-    let is_variable = head == "DEFVAR" || head == "DEFPARAMETER" || head == "DEFCONSTANT"
-    if (is_variable || head == "DEFUN" || head == "DEFMACRO" || head == "DEFGENERIC") && text[parts[1].from] != 40 {
-        out.push(Failed { name: name_in(text, parts[1]), is_function: !is_variable, place: at + 1 })
+    // Without a value DEFVAR gives none.
+    let is_variable = head == "DEFVAR" && parts.len() > 2 || head == "DEFPARAMETER" || head == "DEFCONSTANT"
+    if (is_variable || head == "DEFUN" || head == "DEFMACRO" || head == "DEFGENERIC") && rt.source[parts[1].from] != 40 {
+        let s = symbol_at(rt, parts[1], package)
+        if s != 0 { out.push(Defined { symbol: s, is_function: !is_variable }) }
     }
     out
 }
@@ -314,25 +426,23 @@ fn note_failed(mut rt: Rt, at: u64) -> Vec<str> needs { std.Unsafe } {
     let place = if rt.reports.len() > 0 { rt.reports[0].start } else { 0 }
     let parts = parts_of(rt.source, at)
     let is_whole = parts.len() > 0 && name_in(rt.source, parts[0]) != "PROGN"
-    for f in defined_in(rt.source, at) {
-        let .Some(e) = find_entry(rt, rt.package, f.name) else { continue }
-        if f.is_function && is_function_known(rt, entry_symbol(e)) {
-            if is_whole { out.push("the older definition of ${f.name} still stands") }
+    for f in defined_in(rt, at, package_at(rt, at + 1)) {
+        let name = symbol_name(f.symbol)
+        if f.is_function && is_function_known(rt, f.symbol) {
+            if is_whole { out.push("the older definition of $name still stands") }
             continue
         }
-        if !f.is_function && load(value_cell_of(entry_symbol(e))) != rt.undefined {
-            if is_whole { out.push("the older value of ${f.name} still stands") }
+        if !f.is_function && load(value_cell_of(f.symbol)) != rt.undefined {
+            if is_whole { out.push("the older value of $name still stands") }
             continue
         }
-        out.push(if f.is_function { "so ${f.name} is not defined" } else { "so ${f.name} has no value" })
-        rt.failed.push(Failed { name: f.name.clone(), is_function: f.is_function, place: place })
+        out.push(if f.is_function { "so $name is not defined" } else { "so $name has no value" })
+        let key = name_key(f.symbol, f.is_function)
+        if !rt.failed.contains(key) { rt.failed.insert(key, place) }
     }
     out
 }
 
 /// The error that the missing definition of `symbol` comes from, or 0.
-fn cause_of(rt: Rt, symbol: u64, is_function: bool) -> u64 needs { std.Unsafe } {
-    let name = symbol_name(symbol)
-    for f in rt.failed { if f.is_function == is_function && f.name == name { return f.place } }
-    0
-}
+/// A variable may have had a value since, and lost it.
+fn cause_of(rt: Rt, symbol: u64, is_function: bool) -> u64 { if !is_function && rt.can_unbind { return 0 }; rt.failed.get(name_key(symbol, is_function)) ?? 0 }
