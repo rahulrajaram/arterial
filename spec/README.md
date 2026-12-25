@@ -9,8 +9,10 @@ the code is wrong, unless an entry misstates the standard.
 | `symbols.tsv` | Every role of the 978 standard symbols, and arterial's status for it | `tests/symbols.sh` |
 | `characters.tsv` | Syntax type and constituent traits of 101 characters | `tests/grammar.sh` |
 | `macro-characters.tsv` | The standard macro characters and the characters after `#`, with examples | `tests/grammar.sh` |
+| `literals.lisp` | String and character syntax and the names from `characters.tsv` | `tests/grammar.sh` |
 | `tokens.lisp` | What a token means: number, symbol, keyword or error | `tests/grammar.sh` |
-| `lambda-lists.lisp` | The ten kinds of lambda list; two are checked so far, DEFUN's and DEFMACRO's | `tests/grammar.sh` |
+| `lambda-lists.lisp` | The ten kinds of lambda list; two are checked so far, DEFUN's (also LAMBDA's) and DEFMACRO's | `tests/grammar.sh` |
+| `calls.lisp` | FUNCALL, APPLY and direct calls of lambda expressions | `tests/grammar.sh` |
 | `forms.lisp` | Syntax and scope rules of the 25 special operators and of the macros arterial has | `tests/grammar.sh` |
 | `values.tsv` | Which values of an inner form each form passes on | `tests/values.sh` |
 | `reports.md` | What an error report looks like | `tests/reports.py` |
@@ -45,8 +47,11 @@ newline. `result` is what arterial prints, or `refused`.
 
 ## Grammars
 
-`tokens.lisp` describes a sequence of characters; `lambda-lists.lisp` and `forms.lisp` a sequence of list
-elements. The same notation serves all three, and `tests/grammar.lisp` uses it both to generate examples and to judge mutated ones.
+`tokens.lisp` and `literals.lisp` describe characters. `lambda-lists.lisp`, `calls.lisp` and `forms.lisp`
+describe list elements. `tests/grammar.lisp` uses this notation to generate examples and judge mutations.
+
+For each `call` or `literal` row, changing `refused` to `supported` checks the computed results.
+To try just those rows as supported, run `GRAMMAR_AS_SUPPORTED=1 ARTERIAL=/path/to/compiler tests/grammar.sh`.
 
 | Notation | Matches |
 | --- | --- |
