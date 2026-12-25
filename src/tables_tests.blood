@@ -42,6 +42,15 @@ test "keys that are words and keys that are not live in one table" {
     } }
 }
 
+test "structures are keys by their slots only for EQUALP" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for by in TEST_NAMES {
+            let found = if by == "EQUALP" { "(1 1 NIL)" } else { "(1 NIL NIL)" }
+            assert "$by ${result_of("(defstruct pt x y) (let ((h (make-hash-table :test '$by)) (k (make-pt :x \"ab\" :y '(1 #\\c)))) (setf (gethash k h) 1) (list (gethash k h) (gethash (make-pt :x \"AB\" :y (list 1 #\\C)) h) (gethash (make-pt :x \"AB\" :y 1) h)))")}" == "$by PT\n$found\n"
+        }
+    } }
+}
+
 test "a table that cannot grow can still be changed" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let program = "(defvar h (make-hash-table)) (dotimes (i 1000000) (setf (gethash i h) i)) (setf (gethash 5 h) 'five) (list (gethash 5 h) (gethash 0 h) (= (hash-table-count h) 1000000)) (remhash 5 h) (gethash 5 h) (hash-table-count (clrhash h)) (setf (gethash 5 h) 6)"
@@ -58,6 +67,7 @@ test "EQUALP compares what is in tables, and looks each up as it is now" {
             ("(equal (table 'eq) (table 'eq))", "NIL"), ("(let ((h (table 'eq 1 2 3 4))) (remhash 1 h) (equalp h (table 'eq 3 4)))", "T"),
             // The keys of the inner tables are found by address, and the outer one never needs to be indexed again.
             ("(let* ((k (list 1)) (a (table 'eq k 7)) (b (table 'eq k 7)) (h (table 'equalp a 42))) (list (gethash b h) (list 1) (gethash b h) (gethash (table 'eq (list 1) 7) h)))", "(42 (1) 42 NIL)"),
+            ("(let ((h (table 'equalp #\\a 1 \"é\" 2))) (list (gethash #\\A h) (gethash \"É\" h) (gethash #\\b h) (hash-table-count (progn (setf (gethash #\\A h) 3) h))))", "(1 2 NIL 2)"),
             ("(equalp (list (table 'equalp (table 'eq 1 #\\a) (list \"x\"))) (list (table 'equalp (table 'eq 1 #\\A) (list \"X\"))))", "T")
         ] { assert "$form ${result_of("$before $form")}" == "$form TABLE\n$value\n" }
         assert result_of("(defun nest (n) (let ((h (make-hash-table :test 'equalp)) (x 1)) (dotimes (i n) (setq h (make-hash-table :test 'equalp)) (setf (gethash x h) 1) (setq x h)) h)) (equalp (nest 90) (nest 90)) (equalp (nest 110) (nest 110))").contains("NEST\nT\nrefused: ")
@@ -80,5 +90,34 @@ test "wrong arguments are errors, and other tests are refused" {
         for form in ["(make-hash-table :test 'car)", "(make-hash-table :test #'car)", "(make-hash-table :test nil)", "(setf (gethash 1) 2)", "(setf (gethash 1 2 3 4) 5)", "(hash-table-size (make-hash-table))"] { assert "$form ${result_of(form)}".starts_with("$form refused: ") }
         assert result_of("(make-hash-table) (let ((h (make-hash-table :test 'equalp))) (setf (gethash 1 h) h) (list h))") == "#<HASH-TABLE :TEST EQL :COUNT 0>\n(#<HASH-TABLE :TEST EQUALP :COUNT 1>)\n"
         assert result_of("(make-hash-table :size 100000000000)") == "#<HASH-TABLE :TEST EQL :COUNT 0>\n"
+    } }
+}
+
+test "keys are compared as the test says, also when their hashes agree" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Each pair, and the first test that calls it the same: 0 to 3, or 4 for none.
+        let pairs: Vec<(str, str, u64)> = [
+            ("a", "a", 0), ("1", "1", 0), ("a", "b", 4), ("1", "2", 4), ("\"ab\"", "\"ab\"", 2), ("\"ab\"", "\"aB\"", 3), ("\"\"", "\"\"", 2), ("\"é\"", "\"É\"", 3),
+            ("\"abc\"", "\"abcd\"", 4), ("\"abcd\"", "\"abc\"", 4), ("\"a\"", "\"\"", 4), ("\"a\"", "a", 4), ("a", "\"a\"", 4), ("\"a\"", "(a)", 4),
+            ("#\\a", "#\\a", 0), ("#\\a", "#\\A", 3), ("#\\a", "#\\b", 4), ("#\\a", "\"a\"", 4), ("(1 2)", "(1 2)", 2), ("(1 2)", "(1 3)", 4), ("(1 2)", "(2 2)", 4), ("(1 2)", "(1 2 3)", 4),
+            ("(1 . 2)", "(1 . 3)", 4), ("((a) \"x\")", "((a) \"x\")", 2), ("((a) \"x\")", "((a) \"X\")", 3), ("((#\\a))", "((#\\A))", 3), ("(1)", "1", 4), ("nil", "(nil)", 4)
+        ]
+        for (a, b, first) in pairs {
+            let s = Session.new("($a $b)") catch { _ => { assert false; return } }
+            let r = Reader.new("($a $b)")
+            let both = (read(mut s.rt, mut r) catch { _ => .None }) ?? 0
+            for i in 0..4u64 {
+                let same = is_same(mut s.rt, TESTS[i], car(both), car(cdr(both)), 0) catch { _ => false }
+                assert "$a $b ${TEST_NAMES[i]} $same" == "$a $b ${TEST_NAMES[i]} ${i >= first}"
+            }
+        }
+    } }
+}
+
+test "EQUALP of tables compares whole values" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let before = "(defstruct p x) (defstruct q x) (defun same (a b) (let ((g (make-hash-table)) (h (make-hash-table))) (setf (gethash 1 g) a (gethash 1 h) b) (equalp g h)))"
+        for (form, value) in [("\"abc\" \"abcd\"", "NIL"), ("\"abcd\" \"abc\"", "NIL"), ("'(1 2) '(1 3)", "NIL"), ("(make-p :x 1) (make-q :x 1)", "NIL"), ("(make-p :x '(1 \"a\")) (make-p :x '(1 \"A\"))", "T"),
+            ("(make-p :x 1) (make-p :x 2)", "NIL"), ("(make-p :x 1) 1", "NIL"), ("1 (make-p :x 1)", "NIL")] { assert "$form ${result_of("$before (same $form)")}" == "$form P\nQ\nSAME\n$value\n" }
     } }
 }
