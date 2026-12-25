@@ -282,6 +282,63 @@ fn compare_character(mut f: Fn) {
     f.a.alu32_imm(.Cmp, .Rcx, CHARACTER.to_i64())
 }
 
+/// Pops a character and sets the flags so that Equal means it is the one in rax.
+@inline(never) fn compare_characters(mut f: Fn) {
+    compare_character(mut f)
+    trap_if(mut f, .NotEqual, ERR_TYPE)
+    pop_left(mut f)
+    f.a.mov32(.Rcx, .Rdx)
+    f.a.alu32_imm(.And, .Rcx, 255)
+    f.a.alu32_imm(.Cmp, .Rcx, CHARACTER.to_i64())
+    let l = stub(mut f, ERR_TYPE, true)
+    f.a.jump_if(.NotEqual, l)
+    f.a.alu(.Cmp, .Rdx, .Rax)
+}
+
+/// Pops a string and sets the flags so that Equal means it has the same characters as the one in rax. The library makes
+/// sure that both are strings. What follows an odd last character is always zero, so whole words can be compared.
+@inline(never) fn compare_strings(mut f: Fn) {
+    let done = f.a.new_label()
+    let next = f.a.new_label()
+    pop_left(mut f)
+    // The headers are the same if the lengths are.
+    f.a.load(.Rcx, object_cell(.Rdx, 0))
+    f.a.alu_load(.Cmp, .Rcx, object_cell(.Rax, 0))
+    f.a.jump_if(.NotEqual, done)
+    f.a.shift(.Right, .Rcx, 36)
+    f.a.alu_imm(.Add, .Rcx, 7)
+    f.a.shift(.Right, .Rcx, 3)
+    f.a.jump_if(.Equal, done)
+    // From the last word to the first, which follows the header.
+    f.a.bind(next)
+    f.a.load(.Rsi, x64.at_index(.Rdx, .Rcx, .Eight, 0 - TAG_OBJECT.to_i64()))
+    f.a.alu_load(.Cmp, .Rsi, x64.at_index(.Rax, .Rcx, .Eight, 0 - TAG_OBJECT.to_i64()))
+    f.a.jump_if(.NotEqual, done)
+    f.a.alu_imm(.Sub, .Rcx, 1)
+    f.a.jump_if(.NotEqual, next)
+    f.a.bind(done)
+}
+
+/// A cell of an object of kind "other", whose value is in `r`.
+fn object_cell(r: x64.Reg, cell: u64) -> x64.Mem { x64.at(r, cell.to_i64() - TAG_OBJECT.to_i64()) }
+
+/// The code of the character in rax, as a fixnum. The bit that becomes its lowest is 0 in the tag.
+@inline(never) fn emit_character_code(mut f: Fn) {
+    compare_character(mut f)
+    trap_if(mut f, .NotEqual, ERR_TYPE)
+    f.a.shift(.Right, .Rax, 7)
+}
+
+/// The character with the code in rax. The library leaves out the surrogates.
+@inline(never) fn emit_code_character(mut f: Fn) {
+    check_fixnum(mut f)
+    // Unsigned, so that a negative code is too large.
+    f.a.alu_imm(.Cmp, .Rax, 1114112 * 2)
+    trap_if(mut f, .AboveEqual, ERR_TYPE)
+    f.a.shift(.Left, .Rax, 7)
+    f.a.alu_imm(.Or, .Rax, CHARACTER.to_i64())
+}
+
 fn compare_keyword(mut f: Fn) {
     let done = f.a.new_label()
     compare_tag(mut f, TAG_SYMBOL)
@@ -320,12 +377,12 @@ fn emit_structure(mut f: Fn, type_: u64, n: u64) {
     f.a.bind(done)
 }
 
-/// Leaves the larger of the number on the stack and the one in rax in rax.
-@inline(never) fn emit_maximum(mut f: Fn) {
+/// Leaves the number in rax there if comparing the one on the stack with it gives `keeps`, and that one otherwise.
+@inline(never) fn emit_better(mut f: Fn, keeps: x64.Cond) {
     let done = f.a.new_label()
     fixnum_pair(mut f)
     f.a.alu(.Cmp, .Rdx, .Rax)
-    f.a.jump_if(.LessEqual, done)
+    f.a.jump_if(keeps, done)
     f.a.mov(.Rax, .Rdx)
     f.a.bind(done)
 }
@@ -802,12 +859,14 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
         }
         .Null => { gen_child(mut f, t, args, 0)?; compare_nil(mut f); .Equal }
         .Integerp => { gen_child(mut f, t, args, 0)?; f.a.test8_imm(.Rax, 1); .Equal }
-        .Evenp => {
+        .Evenp | .Oddp => {
             gen_child(mut f, t, args, 0)?
             check_fixnum(mut f)
             f.a.test8_imm(.Rax, 2)
-            .Equal
+            if predicate is .Evenp { .Equal } else { .NotEqual }
         }
+        .SameCharacters => { gen_pair(mut f, t, args)?; compare_characters(mut f); .Equal }
+        .SameStrings => { gen_pair(mut f, t, args)?; compare_strings(mut f); .Equal }
         .Symbolp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_SYMBOL); .Equal }
         .Stringp => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_STRING); .Equal }
         .Packagep => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_PACKAGE); .Equal }
@@ -1168,7 +1227,10 @@ fn emit_pop_list(mut f: Fn) {
             f.a.load(.Rax, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
             f.a.shift(.Right, .Rax, 37)
         }
-        .Maximum => { gen_pair(mut f, t, args)?; emit_maximum(mut f) }
+        .Maximum => { gen_pair(mut f, t, args)?; emit_better(mut f, .LessEqual) }
+        .Minimum => { gen_pair(mut f, t, args)?; emit_better(mut f, .GreaterEqual) }
+        .CharCode => { gen_child(mut f, t, args, 0)?; emit_character_code(mut f) }
+        .CodeChar => { gen_child(mut f, t, args, 0)?; emit_code_character(mut f) }
         .SetCar | .SetCdr => { gen_pair(mut f, t, args)?; emit_store(mut f, if operation is .SetCar { 0 } else { 8 }) }
         .ValueOf | .OldValue | .SetValue | .Unbind => gen_symbol_operation(mut f, t, operation, args)?
         .Char => {
