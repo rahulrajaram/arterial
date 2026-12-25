@@ -85,6 +85,12 @@ for role in works lacks operator variable redefine by-name; do
     [ -z "${FAILED:-}" ] || [ -e "$FAILED" ] || grep -m1 "^$role"$'\t' "$tmp/fail" | cut -f3 >"$FAILED"
     bad=$((bad + wrong)); fi
 done
+# The test of forms that move while they are read has every operator but those that evaluate no form.
+sed -n '/^const EVERY_PART/,/^"#/p' src/collector_tests.blood >"$tmp/moved"
+while read -r name; do
+  case $name in declaim|defpackage|function|in-package|quote) continue ;; esac
+  grep -qF -- "($name " "$tmp/moved" || { echo "FAIL: EVERY_PART in src/collector_tests.blood lacks $name"; bad=$((bad + 1)); }
+done < <(awk -F '\t' '($2 == "macro" || $2 == "special-operator") && $4 != "refused" { print tolower($1) }' "$tmp/rows")
 [ "${1:-}" = -v ] && sort "$tmp/fail"
 awk -F '\t' '{ if (!($1 in s)) s[$1] = $4; else if (s[$1] != $4) s[$1] = "partial"; r[$4]++ }
   END { for (n in s) c[s[n]]++
