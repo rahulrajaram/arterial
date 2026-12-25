@@ -59,7 +59,7 @@ def wrong_text(d,lines,source):
     if more: tail.append(f'  {more} more')
     return '' if lines[3:]==tail else f'want {tail}, got {lines[3:]}'
 
-def report(source):
+def report(source,printed):
     """The reports in the notation of the cases, or None when there is none; and what was wrong with their form."""
     source=source+['']
     with tempfile.TemporaryDirectory() as d:
@@ -67,6 +67,7 @@ def report(source):
         try: r=sp.run([program,'--diagnostics','out','p.lisp'],cwd=d,capture_output=True,text=True,timeout=20)
         except sp.TimeoutExpired: return None,'no end after 20 s'
         events=[json.loads(l) for l in open(d+'/out')] if os.path.exists(d+'/out') else []
+    printed.extend(r.stdout.splitlines())
     failed=any(l.startswith('ERROR ') for l in r.stdout.splitlines())
     if r.returncode!=3 and r.returncode!=failed: return None,f'exit status {r.returncode}, but {"an" if failed else "no"} error was printed'
     if not events or events[0]['event']!='run' or any(e['event'] not in('diagnostic','withdrawn') for e in events[1:]): return None,'the file of diagnostics is not as described'
@@ -90,6 +91,9 @@ def report(source):
     warned=[t for t in texts if re.match(r'p\.lisp:\d+:\d+: warning\[',t[0])]
     want=[] if r.returncode==3 else [f'p.lisp:{w["start"][0]}:{w["start"][1]}: warning[{w["code"]}]: {w["message"]}' for w in open_.values()]
     if sorted(t[0] for t in warned)!=sorted(want): return None,f'want the warnings {want}, got {warned}'
+    # The value lines still have every error.
+    for c in {g['condition'] for g in followers}:
+        if sum(l.startswith('ERROR '+c) for l in printed)<sum(g['condition']==c for g in followers): return None,f'errors that follow from others are missing in the output: {printed}'
     texts=[t for t in texts if t not in lines and t not in warned]; given_text=seen
     if len(texts)!=len(given_text): return None,f'{len(texts)} reports as text, {len(given_text)} in the file'
     for g,t in zip(given_text,texts):
@@ -115,8 +119,10 @@ def difference(want,got):
 right=later=bad=0
 for mark,source,want in cases():
     want=[] if want==['none'] else list(expand(want))
+    values=[w[7:] for w in want if w.startswith('prints ')]; want=[w for w in want if not w.startswith('prints ')]
     for by in (0,SHIFT):
-        got,fault=report(['']*by+source)
+        printed=[]; got,fault=report(['']*by+source,printed)
+        if values and not fault and printed!=values: fault=f'want the output {values}, got {printed}'
         if got is None and not fault:
             if not want: right+=1
             elif mark: later+=1

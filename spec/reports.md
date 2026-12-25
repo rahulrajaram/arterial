@@ -44,15 +44,17 @@ FILE:LINE:COLUMN: error[CODE]: message
   expansion (CLHS 3.2.5), and evaluation may share its strategy (CLHS 3.1). SBCL defines the function, and the error comes when it is called.
 - **An error in a cleanup**, after an error that ends the form, has a report of its own. The first error comes first, and the value line names it.
 - **A condition that the program signals** has the code `condition`, and its message is `NAME: REPORT`. An error while that report is made is reported
-  in its place, with the note `while reporting NAME`.
+  in its place, with the note `while reporting NAME`. Handlers and the value line still see NAME, and the exit status is 1.
 - **A redefined function** that is still running keeps its old places.
 - **A refusal** has the word `refused` in place of `error[CODE]`. No handler sees it; a note says so if the program has any there. Exit status 3, even after errors.
 - **After an error** in a top-level form the program goes on with the next form. The exit status at the end is 1, and 0 only if no form ended in an error.
-- **Warnings** come at the end of the run, on standard error: `warning[undefined-function]` and `warning[unbound-variable]` for each name that a form uses, that nothing has defined by then
-  and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, and
+- **Warnings** come at the end of the run, on standard error: `warning[undefined-function]` and `warning[unbound-variable]` for each name that a form uses, that nothing has defined, given a value or declared special by then
+  and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, variables that it gives to BOUNDP, SET or PROGV, and
   everything if the program was refused, as the rest of it may define the names.
-- **A definition that ended in an error** has a note: `so NAME is not defined`, or `the older definition of NAME still stands`. If later forms fail because exactly that name is not
+- **A definition that ended in an error** has a note: `so NAME is not defined`, or `the older definition of NAME still stands`;
+  for a variable, `so NAME has no value`, or `the older value of NAME still stands`. If later forms fail because exactly that name is not
   defined, they get no report of their own, but one line for all: `FILE: N later forms failed only because NAME is not defined (see LINE:COLUMN): lines ...`.
+  The output still has the value line of each, and the file of diagnostics a record of each, with `caused_by`.
 - **The reader** stops the program with `refused[reader]` at the character where it stopped. At the end of the file the message ends with
   `the form that began on line N is not finished`, N being the outermost one.
 
