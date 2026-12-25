@@ -70,6 +70,8 @@ const CTX_SAVED_RDI: u64 = 216
 /// Where generated code goes to have a `Request` answered, with its number in rax and the place to go on in rcx.
 const CTX_ASK: u64 = 224
 const CTX_REQUEST: u64 = 232
+/// Like CTX_ROOM, for code that has set CTX_NEEDED itself.
+const CTX_ROOM_SIZED: u64 = 240
 
 /// A definition, or a form that is running: its code, and what of the constant table was added for it.
 /// Ends are exclusive. A LAMBDA's constants are also among those of the unit it is written in.
@@ -123,7 +125,7 @@ struct Rt {
     bytes_copied: u64 = 0
     /// How many bytes had been allocated when the last collection began, not counting copies.
     allocated: u64 = 0
-    /// What was allocated of each kind of object with a header. The rest are conses.
+    /// What the host allocated of each kind of object with a header.
     made: Vec<Made> = []
     /// The function object of every symbol without a definition. It never moves.
     undefined: u64 = 0
@@ -153,6 +155,8 @@ struct Rt {
     report: str = ""
     /// What a request says about its own error.
     detail: str = ""
+    /// The types of structures, by number. There is no number 0.
+    structures: Vec<Structure> = [Structure { name: 0, slots: [], read_only: [] }]
     /// The error of a macro function, while it ends the form that is being compiled.
     expander_error: Option<Outcome> = .None
     /// Where generated code contains the address of a symbol. An image loaded elsewhere needs these.
@@ -204,6 +208,7 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     ctx_set(rt, CTX_ROOM, room_at)
     let ask_at = install(mut rt, request_stub())?
     ctx_set(rt, CTX_ASK, ask_at)
+    ctx_set(rt, CTX_ROOM_SIZED, room_at + room_sized_offset())
     rt.enter_at = install(mut rt, enter_stub())?
     rt.resume_at = install(mut rt, resume_stub())?
     rt.begin_at = install(mut rt, begin_stub())?
@@ -278,7 +283,8 @@ fn new_function(mut rt: Rt, entry: u64) -> u64 needs { std.Unsafe } fails { Refu
     at + TAG_FUNCTION
 }
 
-/// The conses allocated so far. They are not counted one by one, which would slow Lisp code down.
+/// The conses allocated so far, and the closures and boxes that Lisp code made. Those are not counted one by one,
+/// which would slow Lisp code down.
 fn conses_made(rt: Rt) -> Made needs { std.Unsafe } {
     let bytes = rt.allocated + ctx_get(rt, CTX_ALLOC) - rt.kept_end
     for m in rt.made { bytes -= m.bytes }
@@ -384,33 +390,60 @@ fn print(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } { print_
 
 /// The same, but stops soon after `limit` bytes.
 fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
-    let tails: Vec<u64> = [] // what follows each open parenthesis's current element
+    let open: Vec<Open> = []
     let at = v
     while out.len() <= limit {
         if is_cons(at) {
             out.push_str("(")
-            tails.push(cdr(at))
+            open.push(Open { rest: cdr(at), slot: 0 })
             at = car(at)
             continue
         }
-        print_atom(rt, at, mut out)
-        while tails.len() > 0 && !is_cons(tails[tails.len() - 1]) {
-            let tail = tails[tails.len() - 1]
-            tails.truncate(tails.len() - 1)
-            if tail != rt.nil {
-                out.push_str(" . ")
-                print_atom(rt, tail, mut out)
+        if is_structure(at) {
+            out.push_str("#S(")
+            print_symbol(rt, rt.structures[structure_type(at)].name, mut out)
+            open.push(Open { rest: at, slot: 1 })
+        } else { print_atom(rt, at, mut out) }
+        // Close what is complete, and find the next element.
+        let found = false
+        while !found && open.len() > 0 {
+            let last = open.len() - 1
+            let Open { rest, slot } = open[last]
+            if slot == 0 && is_cons(rest) {
+                out.push_str(" ")
+                open[last].rest = cdr(rest)
+                at = car(rest)
+                found = true
+            } else if slot > 0 && slot <= rt.structures[structure_type(rest)].slots.len() {
+                out.push_str(" :")
+                push_name(symbol_name(rt.structures[structure_type(rest)].slots[slot - 1]), mut out)
+                out.push_str(" ")
+                open[last].slot = slot + 1
+                at = slot_of(rest, slot - 1)
+                found = true
+            } else {
+                if slot == 0 && rest != rt.nil {
+                    out.push_str(" . ")
+                    if is_structure(rest) {
+                        // It is the last element of this list, after a dot.
+                        open[last].rest = rt.nil
+                        at = rest
+                        found = true
+                        continue
+                    }
+                    print_atom(rt, rest, mut out)
+                }
+                out.push_str(")")
+                open.truncate(last)
             }
-            out.push_str(")")
         }
-        if tails.len() == 0 { return }
-        let last = tails.len() - 1
-        let next = tails[last]
-        out.push_str(" ")
-        tails[last] = cdr(next)
-        at = car(next)
+        if !found { return }
     }
 }
+
+/// A list or structure that is being printed: what follows the current element, or the structure and the number
+/// of its next slot, counted from 1.
+@derive(Copy) struct Open { rest: u64, slot: u64 }
 
 fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
     if is_fixnum(v) { out.push_i64(v.to_i64() / 2); return }

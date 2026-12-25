@@ -39,18 +39,29 @@ namespace arterial
     CallValue { function: u64, args: List }
     /// The same, with the elements of the last argument as further arguments.
     Apply { function: u64, args: List }
+    /// A call of a function that FLET or LABELS named; the variable holds it.
+    CallLocal { variable: u64, args: List }
+    /// The function with this number in `Tree.functions`.
+    Closure(u64)
+    /// Pairs of a variable and the number of a function. The functions can use all of these variables.
+    Labels { functions: List, body: u64 }
 }
 @derive(Copy) struct Placed { node: Node, place: u64 }
 const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
 /// What leaves its answer in the processor's flags.
-@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Symbolp, Stringp, Packagep, Listp, Functionp, Characterp }
+@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Symbolp, Stringp, Packagep, Listp, Characterp, Keywordp, Functionp, Structure(u32) }
 
 @derive(Copy) enum Operator {
     Arithmetic(Arithmetic)
     /// A comparison of other than two numbers.
     Chain(x64.Cond)
     Increment, Decrement, Remainder, Modulo, Cons, List, ListStar, Car, Cdr, Char
+    /// The slots of a new structure of this type.
+    MakeStructure(u32)
+    /// A slot of what must be a structure: the type times `SLOTS_APART`, plus the index. These numbers have 32
+    /// bits because a larger node costs host stack at every level of nested forms.
+    Slot(u32)
     /// Of what is known to be a string.
     StringLength
     /// Of two fixnums.
@@ -63,20 +74,50 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
 /// A run of `Tree.children`.
 @derive(Copy) struct List { at: u64, len: u64 }
-@derive(Copy) struct Name { symbol: u64, number: u64 }
+@derive(Copy) struct Name { symbol: u64, number: u64, function: u64 }
 
-/// The names a LAMBDA is written among but cannot use yet: that takes a closure.
-struct Outer { variables: Vec<u64> = [], blocks: Vec<u64> = [], tags: Vec<u64> = [], nesting: u64 = 0, is_lambda: bool = false }
+/// A variable belongs to the function that binds it.
+/// If FLET or LABELS made it, `function` is the number of the function it holds.
+@derive(Copy) struct Variable { owner: u64, captured: bool = false, assigned: bool = false, function: u64 = NO_BODY }
+@derive(Copy) struct Range { from: u64 = 0, to: u64 = 0 }
+
+/// A definition, or a function written inside one.
+struct Function {
+    /// The symbol it is called by, or 0.
+    name: u64
+    /// The function it is written in. The outermost is its own.
+    parent: u64
+    place: u64
+    required: u64
+    has_rest: bool
+    parameters: Vec<Parameter>
+    /// The variable that LABELS gave this function, or `NO_BODY`, and whether its own code uses it.
+    itself: u64
+    uses_itself: bool = false
+    /// The variables of functions around it that it uses, or that functions inside it use.
+    captures: Vec<u64> = []
+    body: u64 = 0
+    /// What was numbered while it was read: its own, and those of the functions inside it.
+    variables: Range = Range {}
+    blocks: Range = Range {}
+    tags: Range = Range {}
+    /// Its code, and the constant that holds its function object if it captures nothing.
+    entry: u64 = 0
+    constant: u64 = 0
+}
 
 struct Tree {
-    outer: Outer
+    /// Each function comes after the one it is written in.
+    functions: Vec<Function> = []
+    /// The function being read.
+    current: u64 = 0
     nodes: Vec<Placed> = []
     /// The place of the form being read.
     place: u64 = 0
     children: Vec<u64> = []
     /// Nodes whose parent does not exist yet.
     waiting: Vec<u64> = []
-    variables: u64 = 0
+    variables: Vec<Variable> = []
     /// For each block, whether anything leaves it early.
     blocks: Vec<bool> = []
     tags: u64 = 0
@@ -84,6 +125,7 @@ struct Tree {
     variable_names: Vec<Name> = []
     block_names: Vec<Name> = []
     tag_names: Vec<Name> = []
+    function_names: Vec<Name> = []
     nesting: u64 = 0
 }
 
@@ -102,36 +144,50 @@ fn Tree.take(mut t: Tree, start: u64) -> List {
 
 fn Tree.declare(mut t: Tree, mut rt: Rt, symbol: u64) -> u64 needs { std.Unsafe } {
     note_use(mut rt, symbol, USE_BOUND)
-    let number = t.variables
-    t.variables += 1
-    t.variable_names.push(Name { symbol: symbol, number: number })
+    let number = t.new_variable()
+    t.variable_names.push(Name { symbol: symbol, number: number, function: t.current })
     number
 }
 
-/// The number of the innermost of these names.
-fn find_name(names: Vec<Name>, symbol: u64) -> Option<u64> {
+fn Tree.new_variable(mut t: Tree) -> u64 {
+    t.variables.push(Variable { owner: t.current })
+    t.variables.len() - 1
+}
+
+/// Whether the code of function `n` needs the function object itself, which its caller then leaves in rbx.
+fn Tree.needs_itself(t: Tree, n: u64) -> bool { t.functions[n].captures.len() > 0 || t.functions[n].uses_itself }
+
+/// Says that the current function uses `variable`. If it belongs to a function further out, every one on the way captures it.
+fn Tree.use_variable(mut t: Tree, variable: u64) {
+    let at = t.current
+    while at != t.variables[variable].owner {
+        if t.functions[at].itself == variable { t.functions[at].uses_itself = true; return }
+        if t.functions[at].captures.contains(variable) { return }
+        t.functions[at].captures.push(variable)
+        t.variables[variable].captured = true
+        at = t.functions[at].parent
+    }
+}
+
+/// Whether the variable's value is in a box. Only known when the whole tree has been read.
+fn Tree.is_boxed(t: Tree, variable: u64) -> bool { t.variables[variable].captured && t.variables[variable].assigned }
+
+/// The innermost of these names.
+fn find_name(names: Vec<Name>, symbol: u64) -> Option<Name> {
     let i = names.len()
     while i > 0 {
         i -= 1
-        if names[i].symbol == symbol { return .Some(names[i].number) }
+        if names[i].symbol == symbol { return .Some(names[i]) }
     }
     .None
 }
 
-/// What a LAMBDA written here can see.
-fn Tree.seen(t: Tree) -> Outer {
-    let out = Outer { variables: t.outer.variables.clone(), blocks: t.outer.blocks.clone(), tags: t.outer.tags.clone(), nesting: t.nesting, is_lambda: true }
-    for n in t.variable_names { out.variables.push(n.symbol) }
-    for n in t.block_names { out.blocks.push(n.symbol) }
-    for n in t.tag_names { out.tags.push(n.symbol) }
-    out
-}
-
-fn check_not_captured(rt: Rt, outer: Vec<u64>, what: str, x: u64) needs { std.Unsafe } fails { Refused } {
-    if !outer.contains(x) { return }
+/// Leaving a function for a block or tag around it takes more than a jump.
+fn check_same_function(rt: Rt, t: Tree, n: Name, what: str) needs { std.Unsafe } fails { Refused } {
+    if n.function == t.current { return }
     let name = std.bytes.Bytes.new()
-    print_atom(rt, x, mut name)
-    fail refuse("using the $what ${name.to_str() ?? "?"} from inside a LAMBDA is not supported yet")
+    print_atom(rt, n.symbol, mut name)
+    fail refuse("using the $what ${name.to_str() ?? "?"} from inside a function written in it is not supported yet")
 }
 
 /// The parts of a form, which the collector can find: a run of `rt.held`.
@@ -152,6 +208,21 @@ fn hold(mut rt: Rt, list: u64) -> Parts needs { std.Unsafe } fails { Refused } {
     Parts { at: start, len: rt.held.len() - start }
 }
 
+/// (%make-structure TYPE SLOT...), (%slot X TYPE INDEX) and (%structure-p X TYPE), with numbers that a macro wrote.
+fn read_structure_operator(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if name == "%make-structure" {
+        let type_ = part(rt, args, 0) / 2
+        let all = read_all(mut rt, mut t, rest_of(args, 1))?
+        assert all.len == rt.structures[type_].slots.len()
+        return .Some(t.add(.Operation { operation: .MakeStructure(type_.to_u32()), args: all }))
+    }
+    if name != "%slot" && name != "%structure-p" { return .None }
+    let type_ = part(rt, args, 1) / 2
+    let index = if name == "%slot" { part(rt, args, 2) / 2 } else { 0 }
+    let all = read_all(mut rt, mut t, Parts { at: args.at, len: 1 })?
+    .Some(t.add(if name == "%slot" { .Operation { operation: .Slot((type_ * SLOTS_APART + index).to_u32()), args: all } } else { .Test { predicate: .Structure(type_.to_u32()), args: all } }))
+}
+
 fn arity(name: str, args: Parts, n: u64) fails { Refused } {
     if args.len != n { fail refuse("$name needs $n argument(s), got ${args.len}") }
 }
@@ -160,7 +231,8 @@ fn check_binding_name(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
     if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("cannot bind this as a variable") }
     if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("binding the standard variable ${symbol_name(s)} is not supported") }
     if flags(s) & KEYWORD != 0 { fail refuse("a keyword cannot be a variable") }
-    if symbol_name(s).starts_with("&") { fail refuse("${symbol_name(s)} is not allowed here") }
+    // Another package's symbol with such a name is a variable like any other.
+    if operator_name(rt, s).starts_with("&") { fail refuse("${symbol_name(s)} is not allowed here") }
 }
 
 /// Adds the tree of `x` and returns its number.
@@ -177,22 +249,27 @@ fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     node
 }
 
-fn read_literal(mut rt: Rt, mut t: Tree, v: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+@inline(never) fn read_literal(mut rt: Rt, mut t: Tree, v: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     t.add(if is_symbol(v) || is_fixnum(v) || is_character(v) { .Literal(v) } else { .Constant(add_constant(mut rt, v)?) })
 }
 
-fn read_symbol(mut rt: Rt, mut t: Tree, s: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+@inline(never) fn read_symbol(mut rt: Rt, mut t: Tree, s: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     if s == rt.nil { return t.add(.Nil) }
     if s == rt.t || flags(s) & KEYWORD != 0 { return t.add(.Literal(s)) }
-    if find_name(t.variable_names, s) is .Some(v) { return t.add(.Variable(v)) }
+    if find_name(t.variable_names, s) is .Some(n) {
+        t.use_variable(n.number)
+        return t.add(.Variable(n.number))
+    }
     if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("${symbol_name(s)} is not supported yet") }
-    check_not_captured(rt, t.outer.variables, "variable", s)?
     note_use(mut rt, s, USE_VARIABLE)
     t.add(.Unbound(s))
 }
 
 fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let head = car(x)
+    if is_symbol(head) && t.function_names.len() > 0 && find_name(t.function_names, head) is .Some(n) {
+        return read_local_call(mut rt, mut t, n.number, cdr(x))?
+    }
     // Before anything holds the arguments, which are of no more use after the expansion.
     if is_symbol(head) && macro_function(mut rt, head)? != 0 {
         note_use(mut rt, head, USE_MACRO)
@@ -203,9 +280,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     let args = hold(mut rt, cdr(x))?
     if !is_symbol(head) {
         if !is_lambda(rt, head) { fail refuse("the head of a call must be a symbol or a LAMBDA expression") }
-        let function = read_lambda(mut rt, mut t, head)?
-        let all = read_all(mut rt, mut t, args)?
-        return t.add(.CallValue { function: function, args: all })
+        return read_lambda_call(mut rt, mut t, head, args)?
     }
     let name = operator_name(rt, head)
     if name == "LAMBDA" { return read_lambda(mut rt, mut t, x)? }
@@ -219,28 +294,126 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     t.add(.Call { function: head, args: all })
 }
 
+@inline(never) fn read_local_call(mut rt: Rt, mut t: Tree, variable: u64, args: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let parts = hold(mut rt, args)?
+    let all = read_all(mut rt, mut t, parts)?
+    // A function can call itself without having the object at hand.
+    if t.functions[t.current].itself != variable { t.use_variable(variable) }
+    t.add(.CallLocal { variable: variable, args: all })
+}
+
+@inline(never) fn read_lambda_call(mut rt: Rt, mut t: Tree, head: u64, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let function = read_lambda(mut rt, mut t, head)?
+    let all = read_all(mut rt, mut t, args)?
+    t.add(.CallValue { function: function, args: all })
+}
+
 fn is_lambda(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
     is_cons(x) && is_symbol(car(x)) && operator_name(rt, car(x)) == "LAMBDA"
 }
 
-/// Compiles a LAMBDA expression, below the code of the function it is written in. Since it can use no variable
-/// of that function, one function object serves every time it is evaluated.
-fn read_lambda(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+/// Reads a function that is written where the tree has got to, or the outermost, and returns its number.
+fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let index = t.functions.len()
+    let around = t.current
+    let place = t.place
+    let scope = t.variable_names.len()
+    let variables = t.variables.len()
+    let blocks = t.blocks.len()
+    let tags = t.tags
+    t.functions.push(Function {
+        name: name, parent: around, place: rt.place, required: l.required.len(), has_rest: l.rest != 0
+        parameters: l.parameters.clone(), itself: itself
+    })
+    t.current = index
+    t.place = rt.place
+    for symbol in l.required { let _ = t.declare(mut rt, symbol) }
+    if l.rest != 0 { let _ = t.declare(mut rt, l.rest) }
+    let start = rt.held.len()
+    for x in l.body { rt.held.push(x) }
+    let body = read_body(mut rt, mut t, Parts { at: start, len: l.body.len() })?
+    rt.held.truncate(start)
+    t.functions[index].body = body
+    t.functions[index].variables = Range { from: variables, to: t.variables.len() }
+    t.functions[index].blocks = Range { from: blocks, to: t.blocks.len() }
+    t.functions[index].tags = Range { from: tags, to: t.tags }
+    t.variable_names.truncate(scope)
+    t.current = around
+    t.place = place
+    index
+}
+
+@inline(never) fn read_lambda(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let before = enter_form(mut rt, x)
     let parts = elements(rt, cdr(x))?
     if parts.len() == 0 { fail refuse("LAMBDA needs a lambda list") }
     let lowered = lower_function(mut rt, parts[0], parts[1..parts.len()], 0)?
-    let entry = compile_function(mut rt, 0, lowered, t.seen())?
+    let function = read_function_body(mut rt, mut t, 0, lowered, NO_BODY)?
     rt.place = before
-    let function = new_function(mut rt, entry)?
-    t.add(.Constant(add_constant(mut rt, function)?))
+    t.add(.Closure(function))
 }
 
-fn read_named_function(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+/// FLET and LABELS. Each function is the value of a variable that has no name of its own: only calls and
+/// `#'` can find it.
+@inline(never) fn read_local_functions(mut rt: Rt, mut t: Tree, args: Parts, is_labels: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if args.len == 0 { fail refuse("FLET and LABELS need a list of functions") }
+    let definitions = hold(mut rt, part(rt, args, 0))?
+    let scope = t.function_names.len()
+    let names = local_names(rt, mut t, definitions)?
+    if is_labels { for n in names { t.function_names.push(n) } }
+    let start = t.waiting.len()
+    for i in 0..definitions.len {
+        let function = read_local_function(mut rt, mut t, part(rt, definitions, i), names[i], is_labels)?
+        t.waiting.push(names[i].number)
+        t.waiting.push(if is_labels { function } else { t.add(.Closure(function)) })
+    }
+    let all = t.take(start)
+    if !is_labels { for n in names { t.function_names.push(n) } }
+    let body = read_body(mut rt, mut t, rest_of(args, 1))?
+    t.function_names.truncate(scope)
+    t.add(if is_labels { .Labels { functions: all, body: body } } else { .Let { bindings: all, body: body } })
+}
+
+/// The variables that hold the functions of one FLET or LABELS.
+@inline(never) fn local_names(rt: Rt, mut t: Tree, definitions: Parts) -> Vec<Name> needs { std.Unsafe } fails { Refused } {
+    let names: Vec<Name> = []
+    for i in 0..definitions.len {
+        let x = part(rt, definitions, i)
+        if !is_cons(x) || !is_symbol(car(x)) { fail refuse("FLET and LABELS need functions with a symbol for a name") }
+        let s = car(x)
+        // The consequences are undefined (CLHS 11.1.2.1.2).
+        if flags(s) & STANDARD != 0 || s == rt.nil || s == rt.t { fail refuse("${symbol_name(s)} is standard and cannot name a local function") }
+        for n in names { if n.symbol == s { fail refuse("${symbol_name(s)} is defined twice in one FLET or LABELS") } }
+        names.push(Name { symbol: s, number: t.new_variable(), function: t.current })
+    }
+    names
+}
+
+/// Reads one definition of FLET or LABELS, and returns the number of the function.
+@inline(never) fn read_local_function(mut rt: Rt, mut t: Tree, x: u64, name: Name, is_labels: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let before = enter_form(mut rt, x)
+    let lowered = lower_local_function(mut rt, x, name.symbol)?
+    let function = read_function_body(mut rt, mut t, name.symbol, lowered, if is_labels { name.number } else { NO_BODY })?
+    rt.place = before
+    t.variables[name.number].function = function
+    function
+}
+
+@inline(never) fn lower_local_function(mut rt: Rt, x: u64, name: u64) -> Lowered needs { std.Unsafe } fails { Refused } {
+    let parts = elements(rt, x)?
+    if parts.len() < 2 { fail refuse("a function in FLET or LABELS needs a lambda list") }
+    lower_function(mut rt, parts[1], parts[2..parts.len()], name)?
+}
+
+@inline(never) fn read_named_function(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     arity("FUNCTION", args, 1)?
     let x = part(rt, args, 0)
     if is_lambda(rt, x) { return read_lambda(mut rt, mut t, x)? }
     if !is_symbol(x) { fail refuse("FUNCTION needs a symbol or a LAMBDA expression") }
+    if find_name(t.function_names, x) is .Some(n) {
+        t.use_variable(n.number)
+        return t.add(.Variable(n.number))
+    }
     if is_library_function(x) { compile_library(mut rt, x)? }
     if is_undefined(rt, x) && flags(x) & STANDARD != 0 { fail refuse("#'${symbol_name(x)} is not supported") }
     note_use(mut rt, x, USE_FUNCTION)
@@ -259,7 +432,7 @@ fn note_called_value(mut rt: Rt, x: u64) needs { std.Unsafe } {
 }
 
 /// FUNCALL and APPLY.
-fn read_call_of_value(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_call_of_value(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let is_apply = name == "APPLY"
     if args.len < (if is_apply { 2 } else { 1 }) { fail refuse("$name needs more arguments") }
     let first = part(rt, args, 0)
@@ -291,40 +464,63 @@ fn read_body(mut rt: Rt, mut t: Tree, forms: Parts) -> u64 needs { Sys, execmem.
 }
 
 /// Reads a form whose operator is built into the compiler, or returns `None` if `name` is no such operator.
-/// Each larger one has its own function, which also keeps the host's stack small when forms nest.
+/// Every nested form has a frame of this function on the host's stack, and in a build without optimisation each
+/// branch makes the frame larger. So a new operator goes into one of the functions below, by its kind, and has a
+/// function of its own that is not inlined. A test in nesting_tests.blood limits the stack for each level.
 fn read_operator(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    if name == "QUOTE" {
-        arity(name, args, 1)?
-        let v = part(rt, args, 0)
-        return .Some(read_literal(mut rt, mut t, v)?)
+    match operator_kind(name) {
+        .Condition => read_condition(mut rt, mut t, name, args)?
+        .Scope => read_scope(mut rt, mut t, name, args)?
+        .Control => read_control(mut rt, mut t, name, args)?
+        .Composed => read_composed(mut rt, mut t, name, args)?
+        .Other => read_function(mut rt, mut t, name, args)?
     }
-    if name == "PROGN" { return .Some(read_body(mut rt, mut t, args)?) }
-    if name == "IF" { return .Some(read_if(mut rt, mut t, args)?) }
-    if name == "WHEN" || name == "UNLESS" { return .Some(read_when(mut rt, mut t, args, name == "WHEN")?) }
-    if name == "COND" { return .Some(read_cond(mut rt, mut t, args)?) }
-    if name == "AND" || name == "OR" {
-        if args.len == 0 { return .Some(t.add(if name == "AND" { .Literal(rt.t) } else { .Nil })) }
-        let all = read_all(mut rt, mut t, args)?
-        return .Some(t.add(if name == "AND" { .And(all) } else { .Or(all) }))
-    }
-    if name == "LET" || name == "LET*" { return .Some(read_let(mut rt, mut t, args, name == "LET*")?) }
-    if name == "SETQ" || name == "SETF" { return .Some(read_setq(mut rt, mut t, name, args)?) }
-    if name == "BLOCK" { return .Some(read_block(mut rt, mut t, args)?) }
-    if name == "RETURN-FROM" || name == "RETURN" { return .Some(read_return(mut rt, mut t, name, args)?) }
-    if name == "FUNCTION" { return .Some(read_named_function(mut rt, mut t, args)?) }
-    if name == "FUNCALL" || name == "APPLY" { return .Some(read_call_of_value(mut rt, mut t, name, args)?) }
-    if name == "TAGBODY" { return .Some(read_tagbody(mut rt, mut t, args)?) }
-    if name == "GO" {
-        arity(name, args, 1)?
-        let x = part(rt, args, 0)
-        let .Some(tag) = find_name(t.tag_names, x) else {
-            check_not_captured(rt, t.outer.tags, "tag", x)?
-            fail refuse("GO: no such tag")
-        }
-        return .Some(t.add(.Go(tag)))
-    }
-    if name == "PUSH" || name == "SECOND" || name == "THIRD" || name == "CAAR" || name == "CDDR" { return read_composed(mut rt, mut t, name, args)? }
-    read_function(mut rt, mut t, name, args)?
+}
+
+enum OperatorKind { Condition, Scope, Control, Composed, Other }
+
+@inline(never) fn operator_kind(name: str) -> OperatorKind {
+    for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
+    for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS"] { if name == x { return .Scope } }
+    for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO"] { if name == x { return .Control } }
+    for x in ["PUSH", "SECOND", "THIRD", "CAAR", "CDDR"] { if name == x { return .Composed } }
+    .Other
+}
+
+@inline(never) fn read_condition(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    .Some(if name == "IF" { read_if(mut rt, mut t, args)? }
+        else if name == "COND" { read_cond(mut rt, mut t, args)? }
+        else if name == "AND" || name == "OR" { read_and_or(mut rt, mut t, args, name == "AND")? }
+        else { read_when(mut rt, mut t, args, name == "WHEN")? })
+}
+
+@inline(never) fn read_and_or(mut rt: Rt, mut t: Tree, args: Parts, is_and: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if args.len == 0 { return t.add(if is_and { .Literal(rt.t) } else { .Nil }) }
+    let all = read_all(mut rt, mut t, args)?
+    t.add(if is_and { .And(all) } else { .Or(all) })
+}
+
+@inline(never) fn read_scope(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    .Some(if name == "PROGN" { read_body(mut rt, mut t, args)? }
+        else if name == "SETQ" || name == "SETF" { read_setq(mut rt, mut t, name, args)? }
+        else if name == "LET" || name == "LET*" { read_let(mut rt, mut t, args, name == "LET*")? }
+        else { read_local_functions(mut rt, mut t, args, name == "LABELS")? })
+}
+
+@inline(never) fn read_control(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    .Some(if name == "QUOTE" { read_quote(mut rt, mut t, args)? }
+        else if name == "BLOCK" { read_block(mut rt, mut t, args)? }
+        else if name == "RETURN-FROM" || name == "RETURN" { read_return(mut rt, mut t, name, args)? }
+        else if name == "FUNCTION" { read_named_function(mut rt, mut t, args)? }
+        else if name == "TAGBODY" { read_tagbody(mut rt, mut t, args)? }
+        else if name == "GO" { read_go(rt, mut t, args)? }
+        else { read_call_of_value(mut rt, mut t, name, args)? })
+}
+
+@inline(never) fn read_quote(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { std.Unsafe } fails { Refused } {
+    arity("QUOTE", args, 1)?
+    let v = part(rt, args, 0)
+    read_literal(mut rt, mut t, v)?
 }
 
 /// Reads a form that stands for two operations. A function of its own, so that the frames above stay small.
@@ -333,7 +529,7 @@ fn read_operator(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64>
 }
 
 /// Reads a call of a function that the compiler generates code for itself.
-fn read_function(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_function(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let n = args.len
     if comparison(name) is .Some(c) {
         if n == 0 { fail refuse("$name needs an argument") }
@@ -346,7 +542,7 @@ fn read_function(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64>
         return .Some(t.add(.Test { predicate: p, args: all }))
     }
     if name == "MAX" && n != 2 { return .None } // the library's function
-    let .Some(operator) = operator_of(name) else { return .None }
+    let .Some(operator) = operator_of(name) else { return read_structure_operator(mut rt, mut t, name, args)? }
     match operator {
         .Arithmetic(a) => {
             if n == 0 {
@@ -397,9 +593,10 @@ fn predicate(name: str) -> Option<Predicate> {
     if name == "SYMBOLP" { return .Some(.Symbolp) }
     if name == "STRINGP" { return .Some(.Stringp) }
     if name == "PACKAGEP" { return .Some(.Packagep) }
-    if name == "LISTP" { return .Some(.Listp) }
-    if name == "%functionp" { return .Some(.Functionp) }
     if name == "%characterp" { return .Some(.Characterp) }
+    if name == "%keywordp" { return .Some(.Keywordp) }
+    if name == "%functionp" { return .Some(.Functionp) }
+    if name == "LISTP" { return .Some(.Listp) }
     .None
 }
 
@@ -424,6 +621,10 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%string" { return .Some(.Ask(.StringOf)) }
     if name == "%string-upcase" { return .Some(.Ask(.Upcase)) }
     if name == "%reverse-string" { return .Some(.Ask(.ReverseString)) }
+    if name == "%refuse" { return .Some(.Ask(.Refuse)) }
+    if name == "%symbol-from" { return .Some(.Ask(.SymbolFrom)) }
+    if name == "%structure-number" { return .Some(.Ask(.StructureNumber)) }
+    if name == "%define-structure" { return .Some(.Ask(.DefineStructure)) }
     if name == "%error" { return .Some(.Ask(.SignalError)) }
     if name == "%defpackage" { return .Some(.Ask(.DefinePackage)) }
     if name == "%in-package" { return .Some(.Ask(.InPackage)) }
@@ -433,7 +634,7 @@ fn operator_of(name: str) -> Option<Operator> {
     .None
 }
 
-fn read_if(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_if(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len != 2 && args.len != 3 { fail refuse("IF needs 2 or 3 arguments") }
     let first = part(rt, args, 0)
     let condition = read_form(mut rt, mut t, first)?
@@ -443,7 +644,7 @@ fn read_if(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys
     t.add(.If { condition: condition, then: then, otherwise: otherwise })
 }
 
-fn read_when(mut rt: Rt, mut t: Tree, args: Parts, is_when: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_when(mut rt: Rt, mut t: Tree, args: Parts, is_when: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len == 0 { fail refuse("WHEN and UNLESS need a test") }
     let first = part(rt, args, 0)
     let condition = read_form(mut rt, mut t, first)?
@@ -452,7 +653,7 @@ fn read_when(mut rt: Rt, mut t: Tree, args: Parts, is_when: bool) -> u64 needs {
     t.add(if is_when { .If { condition: condition, then: body, otherwise: none } } else { .If { condition: condition, then: none, otherwise: body } })
 }
 
-fn read_cond(mut rt: Rt, mut t: Tree, clauses: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_cond(mut rt: Rt, mut t: Tree, clauses: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let start = t.waiting.len()
     for i in 0..clauses.len {
         let clause = part(rt, clauses, i)
@@ -475,8 +676,11 @@ fn read_cond(mut rt: Rt, mut t: Tree, clauses: Parts) -> u64 needs { Sys, execme
         fail refuse("$name of ${if is_symbol(head) { "a (${symbol_name(head)} ...)" } else { "this" }} place is not supported yet")
     }
     check_binding_name(rt, place)?
-    if find_name(t.variable_names, place) is .Some(v) { return v }
-    check_not_captured(rt, t.outer.variables, "variable", place)?
+    if find_name(t.variable_names, place) is .Some(n) {
+        t.use_variable(n.number)
+        t.variables[n.number].assigned = true
+        return n.number
+    }
     fail refuse("$name of ${symbol_name(place)}: only lexical variables are supported")
 }
 
@@ -503,9 +707,9 @@ fn read_push(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.S
     let plist = part(rt, args, 0)
     let variable = read_place(mut rt, mut t, "SETF of GETF", plist)?
     let start = t.waiting.len()
-    let indicator = t.variables
-    t.variables += args.len
-    let value = t.variables - 1
+    let indicator = t.variables.len()
+    for _ in 0..args.len { let _ = t.new_variable() }
+    let value = t.variables.len() - 1
     for i in 1..args.len + 1 {
         let x = if i < args.len { part(rt, args, i) } else { form }
         let node = read_form(mut rt, mut t, x)?
@@ -529,7 +733,7 @@ fn read_push(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.S
 }
 
 /// SETQ and SETF.
-fn read_setq(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_setq(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len % 2 != 0 { fail refuse("odd number of arguments to $name") }
     if args.len == 0 { return t.add(.Nil) }
     let start = t.waiting.len()
@@ -550,7 +754,7 @@ fn read_setq(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys
     t.add(.Sequence(all))
 }
 
-fn read_let(mut rt: Rt, mut t: Tree, args: Parts, sequential: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_let(mut rt: Rt, mut t: Tree, args: Parts, sequential: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len == 0 { fail refuse("LET needs a list of variables") }
     let scope = t.variable_names.len()
     let start = t.waiting.len()
@@ -570,7 +774,7 @@ fn read_let(mut rt: Rt, mut t: Tree, args: Parts, sequential: bool) -> u64 needs
             // LET's variables become visible together, after the last value.
             t.variable_names.truncate(t.variable_names.len() - 1)
             for o in fresh { if o.symbol == symbol { fail refuse("variable bound twice in one LET") } }
-            fresh.push(Name { symbol: symbol, number: variable })
+            fresh.push(Name { symbol: symbol, number: variable, function: t.current })
         }
         t.waiting.push(variable)
         t.waiting.push(value)
@@ -582,38 +786,45 @@ fn read_let(mut rt: Rt, mut t: Tree, args: Parts, sequential: bool) -> u64 needs
     t.add(.Let { bindings: all, body: body })
 }
 
-fn read_block(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_block(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len == 0 || !is_symbol(part(rt, args, 0)) { fail refuse("BLOCK needs a name") }
     let block = t.blocks.len()
     t.blocks.push(false)
-    t.block_names.push(Name { symbol: part(rt, args, 0), number: block })
+    t.block_names.push(Name { symbol: part(rt, args, 0), number: block, function: t.current })
     let body = read_body(mut rt, mut t, rest_of(args, 1))?
     t.block_names.truncate(t.block_names.len() - 1)
     if t.blocks[block] { t.add(.Block { block: block, body: body }) } else { body }
 }
 
-fn read_return(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_return(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let from = name == "RETURN-FROM"
     let at: u64 = if from { 1 } else { 0 }
     if args.len < at || args.len > at + 1 { fail refuse("wrong number of arguments to $name") }
     let target = if from { part(rt, args, 0) } else { rt.nil }
-    let .Some(block) = find_name(t.block_names, target) else {
-        check_not_captured(rt, t.outer.blocks, "block", target)?
-        fail refuse("$name: no such block")
-    }
+    let found = find_name(t.block_names, target) ?? fail refuse("$name: no such block")
+    check_same_function(rt, t, found, "block")?
+    let block = found.number
     t.blocks[block] = true
     let value = read_body(mut rt, mut t, rest_of(args, at))?
     t.add(.Leave { block: block, value: value })
 }
 
-fn read_tagbody(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_go(rt: Rt, mut t: Tree, args: Parts) -> u64 needs { std.Unsafe } fails { Refused } {
+    arity("GO", args, 1)?
+    let x = part(rt, args, 0)
+    let tag = find_name(t.tag_names, x) ?? fail refuse("GO: no such tag")
+    check_same_function(rt, t, tag, "tag")?
+    t.add(.Go(tag.number))
+}
+
+@inline(never) fn read_tagbody(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let scope = t.tag_names.len()
     for i in 0..args.len {
         let x = part(rt, args, i)
         if is_cons(x) { continue }
         if !is_symbol(x) && !is_fixnum(x) { fail refuse("a TAGBODY tag must be a symbol or an integer") }
         for j in scope..t.tag_names.len() { if t.tag_names[j].symbol == x { fail refuse("duplicate TAGBODY tag") } }
-        t.tag_names.push(Name { symbol: x, number: t.tags })
+        t.tag_names.push(Name { symbol: x, number: t.tags, function: t.current })
         t.tags += 1
     }
     let start = t.waiting.len()

@@ -1,0 +1,119 @@
+/// Structures and TYPECASE. The answers for whole programs are also in tests/standard.cases.
+namespace arterial
+
+/// What `program` prints, in order, up to a refusal.
+fn all_lines(program: str, stress: Memory) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let s = Session.with(program, stress) catch { _ => { assert false; return "" } }
+    let out = ""
+    while true {
+        let r = try { s.next()? } catch { Refused { .. } => { return "$out refused" } }
+        let line = r ?? break
+        out = "$out $line"
+    }
+    out
+}
+
+test "structures of any size survive a collection at every allocation" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for n in 0..6u64 {
+            let slots = ""
+            let given = ""
+            let want = ""
+            for i in 0..n {
+                slots = "$slots (s$i (list $i))"
+                if i % 2 == 0 { given = "$given :s$i (list 'x \"é\" #\\z #'car (make-e) $i)" }
+                want = "$want :S$i ${if i % 2 == 0 { "(X \"é\" #\\z #<FUNCTION CAR> #S(E) $i)" } else { "($i)" }}"
+            }
+            let program = "(defstruct e) (defstruct p$slots) (let ((all nil)) (dotimes (i 3) (setq all (cons (copy-p (make-p$given)) all))) (list (car all) (p-p (car (cdr all)))))"
+            assert all_lines(program, STRESS) == " E P (#S(P$want) T)"
+        }
+    } }
+}
+
+test "a reader and the predicate take nothing but the right structure" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // The types have the numbers 1 to 3. The first two characters of the string are one word: 4 is type 2.
+        let before = "(defstruct a x) (defstruct b x) (defstruct c) "
+        for v in ["nil", "'b", "4", "#\\a", "'(4)", "#'car", "(lambda () 1)", "\"\"", "(string (car '(\"\u{4}\")))", "(find-package 'cl)", "(make-a :x 1)", "(make-c)", ":b"] {
+            assert "$v${all_lines("$before(b-x $v) (copy-b $v) (b-p $v)", Memory {})}" == "$v A B C ERROR TYPE-ERROR ERROR TYPE-ERROR NIL"
+            if v != "(make-c)" { assert "$v${all_lines("$before(copy-c $v) (c-p $v)", Memory {})}" == "$v A B C ERROR TYPE-ERROR NIL" }
+        }
+    } }
+}
+
+test "what DEFSTRUCT refuses, and what it leaves alone" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let cases: Vec<(str, str)> = [
+            // Again with the same slots: old objects are still good, new forms count.
+            ("(defstruct p x (y 1)) (defun old () '1) (defstruct p x (y 2)) (list (make-p :x 0) (p-p (make-p)))", " P OLD P (#S(P :X 0 :Y 2) T)"),
+            ("(defstruct p x y) (defstruct p y x)", " P refused"), ("(defstruct p x) (defstruct p)", " P refused"),
+            ("(defstruct p (x 1 :read-only t)) (defstruct p (x 1))", " P refused"), ("(defstruct p (x 1 :read-only nil)) (defstruct p (x 1))", " P P"),
+            ("(defstruct (p) x) (make-p)", " P #S(P :X NIL)"),
+            // The names of the functions. Without a prefix, the readers are the slots themselves.
+            ("(defstruct (p (:conc-name q-) (:copier dup) (:predicate nil) (:constructor new)) x) (list (q-x (dup (new :x 1)))) (p-p 1)", " P (1) ERROR UNDEFINED-FUNCTION P-P"),
+            ("(defstruct (p (:conc-name \"A\") :copier (:predicate) (:constructor)) x) (list (ax (copy-p (make-p :x 1))) (p-p 1))", " P (1 NIL)"),
+            ("(defstruct (p (:conc-name nil)) xx) (defstruct (q :conc-name) yy) (list (xx (make-p :xx 1)) (yy (make-q :yy 2)))", " P Q (1 2)"),
+            ("(defstruct (p (:constructor nil) (:copier nil)) x) (make-p)", " P ERROR UNDEFINED-FUNCTION MAKE-P"), ("(defstruct (p (:copier nil)) x) (copy-p 1)", " P ERROR UNDEFINED-FUNCTION COPY-P"),
+            ("(defstruct (p (:conc-name nil)) car)", " refused"), ("(defstruct (p (:conc-name a) (:conc-name b)) x)", " refused"), ("(defstruct (p (:copier a b)) x)", " refused"),
+            ("(defstruct (p (:constructor a) (:constructor a (x))) x)", " refused"), ("(defstruct (p (:copier p-x)) x)", " refused"), ("(defstruct (p (:constructor a (x) y)) x)", " refused"),
+            // Constructors with lambda lists.
+            ("(defstruct (p (:constructor p ()) (:constructor p1 (x)) :constructor) (x 5)) (list (p) (p1 1) (make-p :x 2))", " P (#S(P :X 5) #S(P :X 1) #S(P :X 2))"),
+            ("(defstruct (p (:constructor p (a &optional (x (list a)) &rest y &key ((:zed z)) (w 1 given) &allow-other-keys &aux (v (list given w)) u))) (x 0) y (z 'z) w v (u 9)) (list (p 1) (p 1 2 :zed 3 :w 4 :b 5))",
+             " P (#S(P :X (1) :Y NIL :Z Z :W 1 :V (NIL 1) :U NIL) #S(P :X 2 :Y (:ZED 3 :W 4 :B 5) :Z 3 :W 4 :V (T 4) :U NIL))"),
+            ("(defstruct (p (:constructor p (&optional x (y 3) (z)))) (x 5) (y 6) (z '(x y))) (list (p) (p nil) (p 1 2 3))", " P (#S(P :X 5 :Y 3 :Z (X Y)) #S(P :X NIL :Y 3 :Z (X Y)) #S(P :X 1 :Y 2 :Z 3))"),
+            ("(defstruct (p (:constructor p (x))) x (y (list x)))", " refused"), ("(defstruct (p (:constructor p (x &optional y))) x (y x))", " refused"), ("(defstruct (p (:constructor p (x &optional y))) x (y (cond (x 1))))", " refused"),
+            ("(defstruct (p (:constructor p (x &optional (z 1 y)))) x y z)", " refused"), ("(defstruct (p (:constructor p (x . y))) x y)", " refused"),
+            ("(defpackage a (:use cl)) (defstruct (p (:constructor p (a::x))) x)", " #<PACKAGE \"A\"> refused"),
+            ("(defstruct (p (:include q)) x)", " refused"), ("(defstruct (p :named) x)", " refused"), ("(defstruct p (x 1 :size 2))", " refused"), ("(defstruct p (x 1 :type))", " refused"),
+            ("(defstruct p x x)", " refused"), ("(defstruct p x :x)", " refused"), ("(defstruct p p)", " refused"), ("(defstruct make make)", " refused"), ("(defstruct p 1)", " refused"),
+            ("(defstruct nil x)", " refused"), ("(defstruct list x)", " refused"), ("(defstruct 1 x)", " refused"), ("(defun f () (defstruct p x))", " refused"),
+            // The forms see no slots, neither these nor those of the library's own functions.
+            ("(defstruct p x (y x))  (make-p :x 1)", " P ERROR UNBOUND-VARIABLE X"),
+            ("(defstruct p structure (object 2) (%key 3)) (let ((a (make-p :structure 1))) (list a (p-structure a) (p-object a) (p-%key a)))", " P (#S(P :STRUCTURE 1 :OBJECT 2 :%KEY 3) 1 2 3)"),
+            ("(defstruct p x) (list (make-p :y 1 :allow-other-keys t))", " P (#S(P :X NIL))"),
+            // Two packages, and printing from a third.
+            ("(defpackage a (:use cl)) (defpackage b (:use cl)) (in-package a) (defstruct p x) (in-package b) (defstruct p x) (list (p-x (make-p :x 'q)) (a::p-p (make-p)) (a::make-p :x 'q))", " #<PACKAGE \"A\"> #<PACKAGE \"B\"> #<PACKAGE \"A\"> P #<PACKAGE \"B\"> P (Q NIL #S(A::P :X Q))"),
+            ("(defstruct |a b| |c d| (|e| '(1 . 2))) (list 1 (|MAKE-a b|) '(3 . 4))", " |a b| (1 #S(|a b| :|c d| NIL :|e| (1 . 2)) (3 . 4))"),
+            ("(defstruct p x) (list (cons 1 (make-p :x (cons (make-p) (make-p :x '(2))))))", " P ((1 . #S(P :X (#S(P :X NIL) . #S(P :X (2))))))"),
+            ("(defstruct p x) (list (equal (make-p) (make-p)) (let ((a (make-p))) (equal (list a) (list a))))", " P (NIL T)")
+        ]
+        for (program, want) in cases { assert "$program${all_lines(program, Memory {})}" == "$program$want" }
+    } }
+}
+
+test "a structure can have 1,000 slots and no more" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let slots = ""
+        for i in 0..MAX_SLOTS { slots = "$slots s$i" }
+        assert all_lines("(defstruct p$slots) (p-s999 (copy-p (make-p :s999 7 :s0 1)))", Memory {}) == " P 7"
+        assert all_lines("(defstruct p$slots more)", Memory {}) == " refused"
+    } }
+}
+
+test "TYPECASE tells every kind of value apart" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let values = "(list nil t 'a :a 1 -1 #\\a \"a\" '(1) #'car (lambda () 1) (find-package 'cl) (make-p) (make-q))"
+        let cases: Vec<(str, str)> = [
+            ("t", "11111111111111"), ("nil", "00000000000000"), ("null", "10000000000000"), ("symbol", "11110000000000"), ("keyword", "00010000000000"),
+            ("cons", "00000000100000"), ("list", "10000000100000"), ("atom", "11111111011111"), ("integer", "00001100000000"), ("character", "00000010000000"),
+            ("string", "00000001000000"), ("function", "00000000011000"), ("package", "00000000000100"), ("p", "00000000000010"), ("q", "00000000000001"),
+            ("(or)", "00000000000000"), ("(and)", "11111111111111"), ("(member)", "00000000000000"), ("(or string p)", "00000001000010"), ("(and symbol (not null))", "01110000000000"),
+            ("(eql a)", "00100000000000"), ("(member nil 1 #\\a (1))", "10001010000000"), ("(not (or atom cons))", "00000000000000"), ("(and list (eql nil))", "10000000000000")
+        ]
+        for (type_, want) in cases {
+            let digits = ""
+            for c in std.bytes.of_str(want) { digits = "${if digits == "" { "" } else { "$digits " }}${if c == 49 { "1" } else { "0" }}" }
+            assert "$type_${all_lines("(defstruct p) (defstruct q) (mapcar (lambda (x) (typecase x ($type_ 1) (t 0))) $values)", Memory {})}" == "$type_ P Q ($digits)"
+        }
+        for type_ in ["number", "fixnum", "vector", "sequence", "real", "pathname", "nowhere", "(integer 0 1)", "(or otherwise)", "(not)", "(not a b)", "(satisfies car)", "5", "\"a\"", "(eql)"] {
+            assert "$type_${all_lines("(typecase 1 ($type_ 1))", Memory {})}" == "$type_ refused"
+        }
+        assert all_lines("(typecase (car '(1)) (symbol 1) (otherwise 2)) (typecase 1) (typecase 1 (integer)) (typecase 1 (t 1 2) (integer 3))", Memory {}) == " 2 NIL NIL 2"
+        assert all_lines("(etypecase 1 (otherwise 2))", Memory {}) == " refused"
+        assert all_lines("(typecase 1 (otherwise 2) (t 3))", Memory {}) == " refused"
+        // The key is evaluated once, before any clause.
+        assert all_lines("(let ((n 0)) (list (typecase (setq n (1+ n)) (null 1) (symbol 2) (t n)) n))", Memory {}) == " (1 1)"
+        // A TYPECASE inside another has a key of its own.
+        assert all_lines("(typecase 'a (integer 1) (symbol (list (typecase 5 (symbol 2) (integer 3)))) (t 4))", Memory {}) == " (3)"
+    } }
+}

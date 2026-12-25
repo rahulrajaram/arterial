@@ -31,12 +31,17 @@ const EXPANDER_BYTES: u64 = 268435456
 /// Where a check goes that fails. `is_left` says that the value at fault is in rdx, not rax.
 @derive(Copy) struct Stub { error: u64, label: x64.Label, is_left: bool, place: u64, ready: u64 }
 /// An allocation: `full` is where it goes without room, and `retry` where it starts again.
-@derive(Copy) struct Room { full: x64.Label, retry: x64.Label }
+@derive(Copy) struct Room { full: x64.Label, retry: x64.Label, bytes: u64 }
 
 struct Fn {
     a: x64.Asm = x64.Asm.new()
     depth: u64 = 0
-    /// Where each of the tree's variables is, counted from rbp, and where its blocks end and its tags are.
+    /// Its number in the tree, and where the function object itself is, counted from rbp.
+    function: u64
+    entry: x64.Label
+    itself: i64 = 0
+    /// Where each variable is, counted from rbp, where the blocks end and where the tags are. The first of each has
+    /// the number that the function's range starts with.
     variables: Vec<i64> = []
     blocks: Vec<x64.Label> = []
     tags: Vec<x64.Label> = []
@@ -99,22 +104,108 @@ fn reset_depth(mut f: Fn, depth: u64) {
 fn emit_nil(mut f: Fn) { f.a.mov(.Rax, NIL) }
 fn compare_nil(mut f: Fn) { f.a.alu(.Cmp, .Rax, NIL) }
 
-/// Conses rdx (car) and rax (cdr) into rax, clobbering rcx.
+/// Makes sure that `bytes` can be allocated, and leaves the address after them in rcx.
 ///
 /// The collector may run here. Then rax and rdx must hold values, and so must every word of the frame;
 /// rsi and rdi keep their contents but are not looked at.
-fn emit_cons(mut f: Fn) {
-    let room = Room { full: f.a.new_label(), retry: f.a.new_label() }
+fn emit_room(mut f: Fn, bytes: u64) {
+    let room = Room { full: f.a.new_label(), retry: f.a.new_label(), bytes: bytes }
     f.rooms.push(room)
     f.a.bind(room.retry)
     record(mut f)
-    f.a.lea(.Rcx, x64.at(ALLOC, 16))
+    f.a.lea(.Rcx, x64.at(ALLOC, bytes.to_i64()))
     f.a.alu_load(.Cmp, .Rcx, field(CTX_HEAP_LIMIT))
     f.a.jump_if(.Above, room.full)
+}
+
+/// Ends an allocation: the new object, with its tag, is in rax.
+fn emit_made(mut f: Fn, tag: u64) {
+    f.a.lea(.Rax, x64.at(ALLOC, tag.to_i64()))
+    f.a.mov(ALLOC, .Rcx)
+}
+
+/// Stores into an object that already exists. No other generated code does.
+fn emit_set(mut f: Fn, cell: x64.Mem, v: x64.Reg) { f.a.store(cell, v) }
+
+/// Replaces the value in rax by a box that holds it.
+fn emit_box(mut f: Fn) {
+    f.a.mov(.Rdx, .Rax)
+    emit_room(mut f, 16)
+    f.a.store_imm(x64.at(ALLOC, 0), header(KIND_BOX, 1, 0).to_i64())
+    f.a.store(x64.at(ALLOC, BOX_VALUE.to_i64()), .Rax)
+    emit_made(mut f, TAG_OBJECT)
+}
+
+fn box_value(r: x64.Reg) -> x64.Mem { x64.at(r, BOX_VALUE.to_i64() - TAG_OBJECT.to_i64()) }
+fn capture(function: x64.Reg, i: u64) -> x64.Mem { x64.at(function, (FUNCTION_CAPTURES + i * 8).to_i64() - TAG_FUNCTION.to_i64()) }
+
+/// Loads what stands for a variable: its box if it has one, else its value.
+fn emit_variable(mut f: Fn, t: Tree, to: x64.Reg, variable: u64) {
+    if t.variables[variable].owner == f.function { f.a.load(to, variable_slot(f, t, variable)); return }
+    f.a.load(to, x64.at(.Rbp, f.itself))
+    if t.functions[f.function].itself == variable { return }
+    let i: u64 = 0
+    while t.functions[f.function].captures[i] != variable { i += 1 }
+    f.a.load(to, capture(to, i))
+}
+
+fn variable_slot(f: Fn, t: Tree, variable: u64) -> x64.Mem { x64.at(.Rbp, f.variables[variable - t.functions[f.function].variables.from]) }
+fn set_slot(mut f: Fn, t: Tree, variable: u64, at: i64) { f.variables[variable - t.functions[f.function].variables.from] = at }
+
+/// Makes function `n` of the tree. Those of its captured variables in `later` have no value yet.
+fn emit_closure(mut f: Fn, t: Tree, n: u64, later: Range) {
+    let count = t.functions[n].captures.len()
+    if count == 0 { f.a.load_absolute(.Rax, t.functions[n].constant); return }
+    let h = header(KIND_FUNCTION, count + 1, 0)
+    emit_nil(mut f)
+    f.a.mov(.Rdx, NIL)
+    emit_room(mut f, object_size(h))
+    f.a.store_imm(x64.at(ALLOC, 0), h.to_i64())
+    f.a.lea_absolute(.Rax, t.functions[n].entry)
+    f.a.store(x64.at(ALLOC, FUNCTION_ENTRY.to_i64()), .Rax)
+    for i in 0..count {
+        let variable = t.functions[n].captures[i]
+        let cell = x64.at(ALLOC, (FUNCTION_CAPTURES + i * 8).to_i64())
+        if variable >= later.from && variable < later.to { f.a.store(cell, NIL); continue }
+        emit_variable(mut f, t, .Rdx, variable)
+        f.a.store(cell, .Rdx)
+    }
+    if count % 2 == 1 { f.a.store_imm(x64.at(ALLOC, (FUNCTION_CAPTURES + count * 8).to_i64()), 0) }
+    emit_made(mut f, TAG_FUNCTION)
+}
+
+/// Allocates every function first, then gives them each other.
+fn gen_labels(mut f: Fn, t: Tree, functions: List, body: u64) fails { Refused } {
+    let depth = f.depth
+    let n = functions.len / 2
+    // The variables were made one after another.
+    let first = if n == 0 { 0 } else { t.children[functions.at] }
+    let later = Range { from: first, to: first + n }
+    for i in 0..n {
+        emit_closure(mut f, t, t.children[functions.at + i * 2 + 1], later)
+        push_value(mut f)?
+        set_slot(mut f, t, first + i, 0 - f.depth.to_i64() * 8)
+    }
+    for i in 0..n {
+        let function = t.children[functions.at + i * 2 + 1]
+        for j in 0..t.functions[function].captures.len() {
+            let variable = t.functions[function].captures[j]
+            if variable < later.from || variable >= later.to { continue }
+            emit_variable(mut f, t, .Rax, variable)
+            emit_variable(mut f, t, .Rdx, first + i)
+            emit_set(mut f, capture(.Rdx, j), .Rax)
+        }
+    }
+    gen(mut f, t, body)?
+    reset_depth(mut f, depth)
+}
+
+/// Conses rdx (car) and rax (cdr) into rax, clobbering rcx. The collector may run here: see `emit_room`.
+fn emit_cons(mut f: Fn) {
+    emit_room(mut f, 16)
     f.a.store(x64.at(ALLOC, 0), .Rdx)
     f.a.store(x64.at(ALLOC, 8), .Rax)
-    f.a.lea(.Rax, x64.at(ALLOC, TAG_CONS.to_i64()))
-    f.a.mov(ALLOC, .Rcx)
+    emit_made(mut f, TAG_CONS)
 }
 
 fn check_fixnum(mut f: Fn) {
@@ -148,6 +239,70 @@ fn compare_kind(mut f: Fn, kind: u64) {
     f.a.bind(done)
 }
 
+/// The same for a structure of this type. The kind comes first, because other objects have no type to compare.
+fn compare_structure(mut f: Fn, type_: u64) {
+    let done = f.a.new_label()
+    compare_kind(mut f, KIND_STRUCTURE)
+    f.a.jump_if(.NotEqual, done)
+    f.a.load(.Rcx, x64.at(.Rax, STRUCTURE_TYPE.to_i64() - TAG_OBJECT.to_i64()))
+    f.a.alu_imm(.Cmp, .Rcx, (type_ * 2).to_i64())
+    f.a.bind(done)
+}
+
+fn compare_character(mut f: Fn) {
+    f.a.mov(.Rcx, .Rax)
+    f.a.alu32_imm(.And, .Rcx, 255)
+    f.a.alu32_imm(.Cmp, .Rcx, CHARACTER.to_i64())
+}
+
+fn compare_keyword(mut f: Fn) {
+    let done = f.a.new_label()
+    compare_tag(mut f, TAG_SYMBOL)
+    f.a.jump_if(.NotEqual, done)
+    f.a.load(.Rcx, x64.at(.Rax, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+    f.a.alu_imm(.And, .Rcx, KEYWORD.to_i64())
+    f.a.alu_imm(.Cmp, .Rcx, KEYWORD.to_i64())
+    f.a.bind(done)
+}
+
+/// Makes a structure of the `n` values on the stack, which are its slots. They stay there while there is no room.
+fn emit_structure(mut f: Fn, type_: u64, n: u64) {
+    let h = header(KIND_STRUCTURE, n + 1, 0)
+    emit_nil(mut f)
+    f.a.mov(.Rdx, .Rax)
+    emit_room(mut f, object_size(h))
+    f.a.store_imm(x64.at(ALLOC, 0), h.to_i64())
+    f.a.store_imm(x64.at(ALLOC, STRUCTURE_TYPE.to_i64()), (type_ * 2).to_i64())
+    let i = n
+    while i > 0 {
+        i -= 1
+        f.a.pop(.Rax)
+        f.depth -= 1
+        f.a.store(x64.at(ALLOC, (STRUCTURE_SLOTS + i * 8).to_i64()), .Rax)
+    }
+    if n % 2 != 0 { f.a.store_imm(x64.at(ALLOC, (STRUCTURE_SLOTS + n * 8).to_i64()), 0) }
+    emit_made(mut f, TAG_OBJECT)
+}
+
+/// Sets the flags so that Equal means rax is NIL or a cons. Clobbers rcx.
+@inline(never) fn compare_list(mut f: Fn) {
+    let done = f.a.new_label()
+    compare_nil(mut f)
+    f.a.jump_if(.Equal, done)
+    compare_tag(mut f, TAG_CONS)
+    f.a.bind(done)
+}
+
+/// Leaves the larger of the number on the stack and the one in rax in rax.
+@inline(never) fn emit_maximum(mut f: Fn) {
+    let done = f.a.new_label()
+    fixnum_pair(mut f)
+    f.a.alu(.Cmp, .Rdx, .Rax)
+    f.a.jump_if(.LessEqual, done)
+    f.a.mov(.Rax, .Rdx)
+    f.a.bind(done)
+}
+
 /// Loads a symbol, a fixnum or a character.
 fn emit_literal(mut f: Fn, v: u64) {
     let at = f.a.mov_imm64(.Rax, v)
@@ -167,7 +322,10 @@ fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
         .Nil => emit_nil(mut f)
         .Literal(v) => emit_literal(mut f, v)
         .Constant(at) => f.a.load_absolute(.Rax, at)
-        .Variable(v) => f.a.load(.Rax, x64.at(.Rbp, f.variables[v]))
+        .Variable(v) => {
+            emit_variable(mut f, t, .Rax, v)
+            if t.is_boxed(v) { f.a.load(.Rax, box_value(.Rax)) }
+        }
         .Unbound(s) => {
             emit_literal(mut f, s)
             let l = stub(mut f, ERR_UNBOUND, false)
@@ -175,7 +333,10 @@ fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
         }
         .Assign { variable, value } => {
             gen(mut f, t, value)?
-            f.a.store(x64.at(.Rbp, f.variables[variable]), .Rax)
+            if t.is_boxed(variable) {
+                emit_variable(mut f, t, .Rdx, variable)
+                emit_set(mut f, box_value(.Rdx), .Rax)
+            } else { f.a.store(variable_slot(f, t, variable), .Rax) }
         }
         .Sequence(all) => { for i in 0..all.len { gen(mut f, t, t.children[all.at + i])? } }
         .If { condition, then, otherwise } => gen_if(mut f, t, condition, then, otherwise)?
@@ -186,17 +347,17 @@ fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
         .Block { block, body } => {
             let depth = f.depth
             gen(mut f, t, body)?
-            f.a.bind(f.blocks[block])
+            f.a.bind(f.blocks[block - t.functions[f.function].blocks.from])
             reset_depth(mut f, depth)
         }
         .Leave { block, value } => {
             gen(mut f, t, value)?
-            f.a.jump(f.blocks[block])
+            f.a.jump(f.blocks[block - t.functions[f.function].blocks.from])
         }
         .Tagbody(all) => gen_tagbody(mut f, t, all)?
         // Only `gen_tagbody` meets these.
         .Tag(_) => assert false
-        .Go(tag) => f.a.jump(f.tags[tag])
+        .Go(tag) => f.a.jump(f.tags[tag - t.functions[f.function].tags.from])
         .Test { predicate, args } => {
             let c = gen_flags(mut f, t, predicate, args)?
             emit_nil(mut f)
@@ -231,6 +392,27 @@ fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
             reset_depth(mut f, depth)
         }
         .Apply { function, args } => gen_apply(mut f, t, function, args)?
+        .CallLocal { variable, args } => {
+            let depth = f.depth
+            gen_pushed(mut f, t, args)?
+            let n = t.variables[variable].function
+            if t.needs_itself(n) { emit_variable(mut f, t, .Rbx, variable) }
+            f.a.mov_imm(.Rcx, args.len)
+            if n == f.function {
+                f.a.call(f.entry)
+                record(mut f)
+            } else if t.functions[n].entry != 0 {
+                f.a.call_absolute(t.functions[n].entry)
+                record(mut f)
+            } else {
+                // Its code comes later than this.
+                if !t.needs_itself(n) { emit_variable(mut f, t, .Rbx, variable) }
+                emit_call(mut f)
+            }
+            f.depth = depth
+        }
+        .Closure(n) => emit_closure(mut f, t, n, Range {})
+        .Labels { functions, body } => gen_labels(mut f, t, functions, body)?
     }
 }
 
@@ -344,19 +526,13 @@ fn gen_flags(mut f: Fn, t: Tree, predicate: Predicate, args: List) -> x64.Cond f
         .Symbolp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_SYMBOL); .Equal }
         .Stringp => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_STRING); .Equal }
         .Packagep => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_PACKAGE); .Equal }
+        .Characterp => { gen_child(mut f, t, args, 0)?; compare_character(mut f); .Equal }
+        .Functionp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_FUNCTION); .Equal }
+        .Keywordp => { gen_child(mut f, t, args, 0)?; compare_keyword(mut f); .Equal }
+        .Structure(type_) => { gen_child(mut f, t, args, 0)?; compare_structure(mut f, type_.to_u64()); .Equal }
         .Consp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_CONS); .Equal }
         .Atom => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_CONS); .NotEqual }
-        .Functionp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_FUNCTION); .Equal }
-        .Characterp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, CHARACTER); .Equal }
-        .Listp => {
-            let done = f.a.new_label()
-            gen_child(mut f, t, args, 0)?
-            compare_nil(mut f)
-            f.a.jump_if(.Equal, done)
-            compare_tag(mut f, TAG_CONS)
-            f.a.bind(done)
-            .Equal
-        }
+        .Listp => { gen_child(mut f, t, args, 0)?; compare_list(mut f); .Equal }
     }
 }
 
@@ -408,9 +584,11 @@ fn gen_until(mut f: Fn, t: Tree, all: List, stop: x64.Cond) fails { Refused } {
 fn gen_let(mut f: Fn, t: Tree, bindings: List, body: u64) fails { Refused } {
     let depth = f.depth
     for i in 0..bindings.len / 2 {
+        let variable = t.children[bindings.at + i * 2]
         gen_child(mut f, t, bindings, i * 2 + 1)?
+        if t.is_boxed(variable) { emit_box(mut f) }
         push_value(mut f)?
-        f.variables[t.children[bindings.at + i * 2]] = 0 - f.depth.to_i64() * 8
+        set_slot(mut f, t, variable, 0 - f.depth.to_i64() * 8)
         if bindings.at != f.parameter_bindings { continue }
         if f.ready < f.parameters.len() && f.parameters[f.ready].holder is .Binding(b) && b == i { f.ready += 1 }
     }
@@ -422,7 +600,7 @@ fn gen_tagbody(mut f: Fn, t: Tree, all: List) fails { Refused } {
     let depth = f.depth
     for i in 0..all.len {
         if t.nodes[t.children[all.at + i]].node is .Tag(tag) {
-            f.a.bind(f.tags[tag])
+            f.a.bind(f.tags[tag - t.functions[f.function].tags.from])
             reset_depth(mut f, depth)
         } else { gen_child(mut f, t, all, i)? }
     }
@@ -480,21 +658,23 @@ fn gen_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Re
                 emit_cons(mut f)
             }
         }
+        .MakeStructure(type_) => {
+            gen_pushed(mut f, t, args)?
+            emit_structure(mut f, type_.to_u64(), args.len)
+        }
+        .Slot(slot) => {
+            gen_child(mut f, t, args, 0)?
+            compare_structure(mut f, slot.to_u64() / SLOTS_APART)
+            trap_if(mut f, .NotEqual, ERR_TYPE)
+            f.a.load(.Rax, x64.at(.Rax, (STRUCTURE_SLOTS + slot.to_u64() % SLOTS_APART * 8).to_i64() - TAG_OBJECT.to_i64()))
+        }
         .StringLength => {
             gen_child(mut f, t, args, 0)?
             // The header's upper bits are the number of bytes, 4 for each character.
             f.a.load(.Rax, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
             f.a.shift(.Right, .Rax, 37)
         }
-        .Maximum => {
-            let done = f.a.new_label()
-            gen_pair(mut f, t, args)?
-            fixnum_pair(mut f)
-            f.a.alu(.Cmp, .Rdx, .Rax)
-            f.a.jump_if(.LessEqual, done)
-            f.a.mov(.Rax, .Rdx)
-            f.a.bind(done)
-        }
+        .Maximum => { gen_pair(mut f, t, args)?; emit_maximum(mut f) }
         .SetCar => {
             gen_pair(mut f, t, args)?
             pop_left(mut f)
@@ -625,35 +805,51 @@ fn gen_chain(mut f: Fn, t: Tree, args: List, c: x64.Cond) fails { Refused } {
     reset_depth(mut f, depth)
 }
 
-/// Compiles and installs a function as a unit, and returns the address of its code. `name` is the symbol it
-/// defines, or 0. `outer` is what a LAMBDA can see but not use.
-fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+/// Compiles a function, with all that are written in it, and returns the address of its code. `name` is the
+/// symbol it defines, or 0.
+fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let constants = rt.constants
     let start_of_uses = rt.using.len()
-    let is_inner = outer.is_lambda
-    let t = Tree { nesting: outer.nesting, outer: move outer, place: rt.place }
-    for symbol in l.required { let _ = t.declare(mut rt, symbol) }
-    let has_rest = l.rest != 0
-    if has_rest { let _ = t.declare(mut rt, l.rest) }
-    let start = rt.held.len()
-    for x in l.body { rt.held.push(x) }
-    let body = read_body(mut rt, mut t, Parts { at: start, len: l.body.len() })?
-    rt.held.truncate(start)
+    let t = Tree { place: rt.place }
+    let _ = read_function_body(mut rt, mut t, name, l, NO_BODY)?
+    // From the inside out, as each function needs the addresses of those in it.
+    let n = t.functions.len()
+    while n > 0 {
+        n -= 1
+        let entry = generate(mut rt, t, n, constants, start_of_uses)?
+        t.functions[n].entry = entry
+        if n > 0 && t.functions[n].captures.len() == 0 {
+            // One object serves every time this is evaluated.
+            let function = new_function(mut rt, entry)?
+            t.functions[n].constant = add_constant(mut rt, function)?
+        }
+    }
+    t.functions[0].entry
+}
 
-    let f = Fn { place: rt.place, parameters: l.parameters.clone() }
-    if l.parameters.len() > 0 && t.nodes[body].node is .Let { bindings, .. } && l.parameters.any(|p| p.holder is .Binding(_)) { f.parameter_bindings = bindings.at }
-    for _ in 0..t.variables { f.variables.push(0) }
-    for _ in t.blocks { f.blocks.push(f.a.new_label()) }
-    for _ in 0..t.tags { f.tags.push(f.a.new_label()) }
-    let k = l.required.len()
+/// Generates and installs the code of function `n`, as a unit. Returns its address.
+fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let parameters = t.functions[n].parameters.clone()
+    let body = t.functions[n].body
+    let first = t.functions[n].variables.from
+    let has_rest = t.functions[n].has_rest
+    let k = t.functions[n].required
     if k > MAX_PARAMETERS { fail refuse("a function can have at most $MAX_PARAMETERS required parameters") }
+    let a = x64.Asm.new()
+    let entry = a.new_label()
+    let f = Fn { a: move a, entry: entry, function: n, place: t.functions[n].place, parameters: parameters.clone() }
+    if parameters.any(|p| p.holder is .Binding(_)) && t.nodes[body].node is .Let { bindings, .. } { f.parameter_bindings = bindings.at }
+    for _ in first..t.functions[n].variables.to { f.variables.push(0) }
+    for _ in t.functions[n].blocks.from..t.functions[n].blocks.to { f.blocks.push(f.a.new_label()) }
+    for _ in t.functions[n].tags.from..t.functions[n].tags.to { f.tags.push(f.a.new_label()) }
+    f.a.bind(f.entry)
     f.a.push(.Rbp)
     f.a.mov(.Rbp, .Rsp)
     // The arguments come first, so that whatever stops the function later can show them.
     f.a.alu32_imm(.Cmp, .Rcx, k.to_i64())
     trap_if(mut f, if has_rest { .Below } else { .NotEqual }, ERR_ARGUMENTS)
     let given: u64 = 0
-    for p in l.parameters { if p.holder is .Variable(v) && v < k { given += 1 } }
+    for p in parameters { if p.holder is .Variable(v) && v < k { given += 1 } }
     if !has_rest { f.ready = given }
     f.a.alu_load(.Cmp, .Rsp, field(CTX_STACK_LIMIT))
     trap_if(mut f, .Below, ERR_STACK)
@@ -661,6 +857,12 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64
         // The count, as a fixnum, for the way out.
         f.a.lea(.Rax, x64.at_index(.Rcx, .Rcx, .One, 0))
         push_value(mut f)?
+    }
+    if t.needs_itself(n) {
+        // rbx is not kept anywhere else, and the collector moves what it points to.
+        f.a.push(.Rbx)
+        f.depth += 1
+        f.itself = 0 - f.depth.to_i64() * 8
     }
     for j in 0..k {
         if has_rest {
@@ -694,6 +896,12 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64
         f.variables[k] = 0 - f.depth.to_i64() * 8
         if given < f.parameters.len() && f.parameters[given].holder is .Variable(_) { f.ready += 1 }
     }
+    for j in 0..k + (if has_rest { 1 } else { 0 }) {
+        if !t.is_boxed(first + j) { continue }
+        f.a.load(.Rax, variable_slot(f, t, first + j))
+        emit_box(mut f)
+        f.a.store(variable_slot(f, t, first + j), .Rax)
+    }
     gen(mut f, t, body)?
     // From here on nothing may touch the carry flag, which will say whether there is exactly one value.
     if has_rest {
@@ -719,16 +927,18 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64
         let room = f.rooms[i]
         f.a.bind(room.full)
         f.a.lea_label(.Rcx, room.retry)
-        f.a.jump_mem(field(CTX_ROOM))
+        if room.bytes == 16 { f.a.jump_mem(field(CTX_ROOM)); continue }
+        emit_needed(mut f.a, room.bytes)
+        f.a.jump_mem(field(CTX_ROOM_SIZED))
     }
     let table = rt.table.len()
     if !rt.loading {
         let slots: Vec<i64> = []
-        for p in l.parameters {
-            let variable = match p.holder { .Variable(v) => v, .Binding(b) => t.children[f.parameter_bindings + b * 2] }
+        for p in parameters {
+            let variable = match p.holder { .Variable(v) => v, .Binding(b) => t.children[f.parameter_bindings + b * 2] - first }
             slots.push(f.variables[variable] / 8)
         }
-        put_table(mut rt, l.parameters, slots, f.records)
+        put_table(mut rt, parameters, slots, f.records)
     }
     let Fn { a, addresses, .. } = move f
     // Macro calls inside have run and dropped code of their own, so only now is it known where this will go.
@@ -737,8 +947,8 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64
     assert entry == origin
     for offset in addresses { rt.addresses.push(entry + offset) }
     let uses = rt.uses.len()
-    if !rt.loading && !is_inner { install_uses(mut rt, start_of_uses) }
-    rt.units.push(Unit { name: name, code: entry, code_end: rt.code.next(), constants: constants, constants_end: rt.constants, table: table, table_end: rt.table.len(), uses: uses, uses_end: rt.uses.len(), is_library: rt.loading })
+    if n == 0 && !rt.loading { install_uses(mut rt, start_of_uses) }
+    rt.units.push(Unit { name: t.functions[n].name, code: entry, code_end: rt.code.next(), constants: constants, constants_end: rt.constants, table: table, table_end: rt.table.len(), uses: uses, uses_end: rt.uses.len(), is_library: rt.loading })
     entry
 }
 
@@ -809,7 +1019,7 @@ fn drop_units(mut rt: Rt, b: Begun, most: u64) {
 /// Compiles `x` as a throwaway function, runs it, and reclaims its code and what belongs to it.
 fn run_form(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let begun = begin_form(mut rt)
-    let entry = compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] }, Outer {})?
+    let entry = compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] })?
     let out = call(mut rt, entry)?
     end_form(mut rt, begun)
     out
@@ -918,12 +1128,12 @@ fn eval_entered(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execme
     let body = parts[2..parts.len()]
     if head == "DEFUN" {
         let lowered = lower_function(mut rt, parts[1], body, s)?
-        let entry = compile_function(mut rt, s, lowered, Outer {})?
+        let entry = compile_function(mut rt, s, lowered)?
         set_function(s, new_function(mut rt, entry)?)
         set_macro(s, 0)
     } else {
         let lowered = lower_macro(mut rt, parts[1], body, s)?
-        let entry = compile_function(mut rt, s, lowered, Outer {})?
+        let entry = compile_function(mut rt, s, lowered)?
         set_macro(s, new_function(mut rt, entry)?)
         set_function(s, rt.undefined)
     }

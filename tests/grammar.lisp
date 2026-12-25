@@ -418,19 +418,17 @@
             (cond (invalid 'unknown-name) (named 'named) (t 'single)))))
 
 ;;; Operators.
-;; The variables around the LAMBDA being checked. Using one takes a closure, which arterial refuses for now.
-(defvar *outer* '())
-(defun lambda-scoped-p (x variables)
-  "True if a LAMBDA expression written where VARIABLES are visible uses none of them, no block or tag outside, and
-no name twice."
-  (let ((*outer* (append variables *outer*)) (own '()))
-    (flet ((ok (form) (scoped-p form '() '() own)))
-      (and (loop for spec in (flat (second x)) for (head default flag) = (if (consp spec) spec (list spec))
+(defun function-scoped-p (x blocks variables)
+  "True if the lambda list and body in X keep the rules about names. A function can use the VARIABLES around it, but of
+blocks and tags only those inside it and BLOCKS, which holds its own name if it has one."
+  (let ((own '()))
+    (flet ((ok (form) (scoped-p form blocks '() (append own variables))))
+      (and (loop for spec in (flat (first x)) for (head default flag) = (if (consp spec) spec (list spec))
                  always (ok default)
                  unless (or (marker-p head) (eq head 'dot)) do (push (if (consp head) (second head) head) own)
                  when flag do (push flag own))
            (= (length own) (length (remove-duplicates own)))
-           (every #'ok (cddr x))))))
+           (every #'ok (cdr x))))))
 (defun scoped-p (x blocks tags variables)
   "True if a form arterial's grammar accepts also keeps the rules about names in spec/forms.lisp."
   (labels ((all (xs) (every (lambda (y) (scoped-p y blocks tags variables)) xs))
@@ -439,11 +437,18 @@ no name twice."
                (and (= (length own) (length (remove-duplicates own)))
                     (every (lambda (y) (or (atom y) (scoped-p y blocks (append own tags) variables))) xs)))))
     (if (atom x)
-        (or (not (member x *outer*)) (not (variable-p x)) (and (member x variables) t))
+        t
         (destructuring-bind (name . args) x
           (case name
             (quote t)
-            (function (or (atom (car args)) *as-supported* (lambda-scoped-p (car args) variables)))
+            (function (or (atom (car args)) *as-supported* (function-scoped-p (cdar args) '() variables)))
+            ((flet labels)
+             (let ((names (mapcar #'car (car args))))
+               (and (= (length names) (length (remove-duplicates names)))
+                    (notany (lambda (n) (gethash (symbol-name n) *names*)) names) ; undefined (11.1.2.1.2), refused
+                    (or *as-supported*
+                        (every (lambda (d) (function-scoped-p (cdr d) (list (car d)) variables)) (car args)))
+                    (all (cdr args)))))
             (block (every (lambda (y) (scoped-p y (cons (car args) blocks) tags variables)) (cdr args)))
             (return-from (and (member (car args) blocks) (all (cdr args))))
             (return (and (member nil blocks) (all args)))

@@ -9,7 +9,7 @@
 (define designator (or word-value sample (list quote (or nil :mixed |aBc|))))
 (define bounds (or (seq (? :start from) (? :end to)) (seq :end to :start from)))
 
-(program strings "16.2" required refused
+(program strings "16.2" required supported
   (or (list char nonempty letter-at)
       (list length word-value)
       (list reverse word-value)
