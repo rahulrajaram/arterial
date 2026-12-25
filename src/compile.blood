@@ -29,7 +29,7 @@ const MAX_PARAMETERS: u64 = 8191
 const EXPANDER_BYTES: u64 = 268435456
 
 /// Where a check goes that fails. `is_left` says that the value at fault is in rdx, not rax.
-@derive(Copy) struct Stub { error: u64, label: x64.Label, is_left: bool, place: u64, ready: u64 }
+@derive(Copy) struct Stub { error: u64, label: x64.Label, is_left: bool, place: u64, ready: u64, want: Want }
 /// An allocation: `full` is where it goes without room, and `retry` where it starts again.
 @derive(Copy) struct Room { full: x64.Label, retry: x64.Label, bytes: u64 }
 
@@ -63,22 +63,50 @@ struct Fn {
 fn refuse(move what: str) -> Refused { Refused { what: what } }
 
 /// The way out of the code for `error`. Neighbouring checks in one place share it.
-fn stub(mut f: Fn, error: u64, is_left: bool) -> x64.Label {
+fn stub(mut f: Fn, error: u64, is_left: bool, want: Want) -> x64.Label {
     let n = f.stubs.len()
-    if n > 0 && f.stubs[n - 1].place == f.place && f.stubs[n - 1].error == error && f.stubs[n - 1].is_left == is_left && f.stubs[n - 1].ready == f.ready {
-        return f.stubs[n - 1].label
+    if n > 0 {
+        let s = f.stubs[n - 1]
+        let is_same_want = s.want.row == want.row && s.want.argument == want.argument && s.want.detail == want.detail
+        if s.place == f.place && s.error == error && s.is_left == is_left && s.ready == f.ready && is_same_want { return s.label }
     }
     let label = f.a.new_label()
-    f.stubs.push(Stub { error: error, label: label, is_left: is_left, place: f.place, ready: f.ready })
+    f.stubs.push(Stub { error: error, label: label, is_left: is_left, place: f.place, ready: f.ready, want: want })
     label
 }
 
 /// Says that the address reached is one that a backtrace may ask about.
 fn record(mut f: Fn) { f.records.add(Record { offset: f.a.len(), place: f.place, ready: f.ready }) }
 
+@inline(never) fn plain_stub(mut f: Fn, error: u64) -> x64.Label { stub(mut f, error, false, Want { row: 0, argument: 0 }) }
+
 fn trap_if(mut f: Fn, c: x64.Cond, error: u64) {
-    let l = stub(mut f, error, false)
+    let l = plain_stub(mut f, error)
     f.a.jump_if(c, l)
+}
+
+/// Stops with a TYPE-ERROR for the value in rax.
+@inline(never) fn trap_type(mut f: Fn, c: x64.Cond, want: Want) {
+    let l = stub(mut f, ERR_TYPE, false, want)
+    f.a.jump_if(c, l)
+}
+
+/// Stops with a TYPE-ERROR for the value in rax, that of child `i`. A function of its own, because every value made in
+/// `gen_operation` would make its frame larger, and there is one for each level of nested forms.
+@inline(never) fn trap_child(mut f: Fn, t: Tree, args: List, i: u64, c: x64.Cond, row: u64, detail: u64) {
+    trap_type(mut f, c, Want { row: row, argument: argument_of(f, t, args, i), detail: detail })
+}
+
+/// Which argument child `i` of `args` is, for a check of its value, or 0. In a program they are those of the form at
+/// `f.place`, unless one form became two operations. In the library only the function's own parameters mean something
+/// to its caller.
+@inline(never) fn argument_of(f: Fn, t: Tree, args: List, i: u64) -> u64 {
+    let child = t.nodes[t.children[args.at + i]]
+    if i >= 255 { return 0 }
+    if !t.is_library { return if child.node is .Operation { .. } && child.place == f.place { 0 } else { i + 1 } }
+    let .Variable(v) = child.node else { return 0 }
+    let own = t.functions[f.function]
+    if v < own.variables.from || v >= own.variables.from + own.required || t.variables[v].assigned { 0 } else { v - own.variables.from + 1 }
 }
 
 fn push_value(mut f: Fn) fails { Refused } {
@@ -208,17 +236,17 @@ fn emit_cons(mut f: Fn) {
     emit_made(mut f, TAG_CONS)
 }
 
-fn check_fixnum(mut f: Fn) {
+@inline(never) fn check_fixnum(mut f: Fn, t: Tree, args: List, i: u64, row: u64) {
     f.a.test8_imm(.Rax, 1)
-    trap_if(mut f, .NotEqual, ERR_TYPE)
+    trap_child(mut f, t, args, i, .NotEqual, row, 0)
 }
 
 /// Pops the left operand into rdx and requires fixnums in rdx and rax.
-fn fixnum_pair(mut f: Fn) {
+@inline(never) fn fixnum_pair(mut f: Fn, t: Tree, args: List) {
     pop_left(mut f)
-    check_fixnum(mut f)
+    check_fixnum(mut f, t, args, 1, A_NUMBER)
     f.a.test8_imm(.Rdx, 1)
-    let l = stub(mut f, ERR_TYPE, true)
+    let l = stub(mut f, ERR_TYPE, true, Want { row: A_NUMBER, argument: argument_of(f, t, args, 0) })
     f.a.jump_if(.NotEqual, l)
 }
 
@@ -309,7 +337,7 @@ fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
         }
         .Unbound(s) => {
             emit_literal(mut f, s)
-            let l = stub(mut f, ERR_UNBOUND, false)
+            let l = plain_stub(mut f, ERR_UNBOUND)
             f.a.jump(l)
         }
         .Assign { variable, value } => {
@@ -367,7 +395,7 @@ fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
             push_value(mut f)?
             gen_pushed(mut f, t, args)?
             f.a.load(.Rax, slot(depth + 1))
-            emit_designated(mut f)
+            emit_designated(mut f, function_argument(t, f, function))
             f.a.mov_imm(.Rcx, args.len)
             emit_call(mut f)
             reset_depth(mut f, depth)
@@ -397,6 +425,14 @@ fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
     }
 }
 
+/// Like `argument_of`, for what FUNCALL and APPLY call.
+@inline(never) fn function_argument(t: Tree, f: Fn, function: u64) -> u64 {
+    if !t.is_library { return 1 }
+    let .Variable(v) = t.nodes[function].node else { return 0 }
+    let own = t.functions[f.function]
+    if v < own.variables.from || v >= own.variables.from + own.required || t.variables[v].assigned { 0 } else { v - own.variables.from + 1 }
+}
+
 /// The function cell of the symbol in rax.
 const SYMBOL_FUNCTION_CELL: x64.Mem = x64.at(.Rax, SYMBOL_FUNCTION.to_i64() - TAG_SYMBOL.to_i64())
 
@@ -408,13 +444,13 @@ fn emit_call(mut f: Fn) {
 
 /// Puts the function object that rax designates in rbx (CLHS 1.4.1.5): a function, or a symbol's global one.
 /// Leaves rax alone, so that a symbol without a function can be reported. Clobbers rcx.
-fn emit_designated(mut f: Fn) {
+fn emit_designated(mut f: Fn, argument: u64) {
     let ready = f.a.new_label()
     f.a.mov(.Rbx, .Rax)
     compare_tag(mut f, TAG_FUNCTION)
     f.a.jump_if(.Equal, ready)
     f.a.alu32_imm(.Cmp, .Rcx, TAG_SYMBOL.to_i64())
-    trap_if(mut f, .NotEqual, ERR_TYPE)
+    trap_type(mut f, .NotEqual, Want { row: A_FUNCTION, argument: argument })
     f.a.load(.Rbx, SYMBOL_FUNCTION_CELL)
     f.a.bind(ready)
 }
@@ -433,7 +469,8 @@ fn gen_apply(mut f: Fn, t: Tree, function: u64, args: List) fails { Refused } {
     compare_nil(mut f)
     f.a.jump_if(.Equal, done)
     compare_tag(mut f, TAG_CONS)
-    trap_if(mut f, .NotEqual, ERR_TYPE)
+    // This may be the end of a dotted list, not the argument.
+    trap_type(mut f, .NotEqual, Want { row: A_PROPER_LIST, argument: 0 })
     f.a.alu_load(.Cmp, .Rsp, field(CTX_STACK_LIMIT))
     trap_if(mut f, .Below, ERR_STACK)
     f.a.push_mem(x64.at(.Rax, 0 - TAG_CONS.to_i64()))
@@ -442,7 +479,7 @@ fn gen_apply(mut f: Fn, t: Tree, function: u64, args: List) fails { Refused } {
     f.a.jump(again)
     f.a.bind(done)
     f.a.load(.Rax, slot(depth + 1))
-    emit_designated(mut f)
+    emit_designated(mut f, function_argument(t, f, function))
     f.a.mov32(.Rcx, .Rdi)
     emit_call(mut f)
     reset_depth(mut f, depth)
@@ -486,7 +523,7 @@ fn gen_flags(mut f: Fn, t: Tree, predicate: Predicate, args: List) -> x64.Cond f
     match predicate {
         .Compare(c) => {
             gen_pair(mut f, t, args)?
-            fixnum_pair(mut f)
+            fixnum_pair(mut f, t, args)
             f.a.alu(.Cmp, .Rdx, .Rax)
             c
         }
@@ -500,7 +537,7 @@ fn gen_flags(mut f: Fn, t: Tree, predicate: Predicate, args: List) -> x64.Cond f
         .Integerp => { gen_child(mut f, t, args, 0)?; f.a.test8_imm(.Rax, 1); .Equal }
         .Evenp => {
             gen_child(mut f, t, args, 0)?
-            check_fixnum(mut f)
+            check_fixnum(mut f, t, args, 0, AN_INTEGER)
             f.a.test8_imm(.Rax, 2)
             .Equal
         }
@@ -593,12 +630,12 @@ fn gen_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Re
             if args.len > 2 { gen_sum(mut f, t, a, args)?; return }
             if args.len == 2 {
                 gen_pair(mut f, t, args)?
-                fixnum_pair(mut f)
+                fixnum_pair(mut f, t, args)
                 emit_arithmetic(mut f, a)
                 return
             }
             gen_child(mut f, t, args, 0)?
-            check_fixnum(mut f)
+            check_fixnum(mut f, t, args, 0, A_NUMBER)
             if a == Arithmetic.Subtract {
                 f.a.unary(.Neg, .Rax)
                 trap_if(mut f, .Overflow, ERR_BIGNUM)
@@ -607,13 +644,13 @@ fn gen_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Re
         .Chain(c) => gen_chain(mut f, t, args, c)?
         .Increment | .Decrement => {
             gen_child(mut f, t, args, 0)?
-            check_fixnum(mut f)
+            check_fixnum(mut f, t, args, 0, A_NUMBER)
             f.a.alu_imm(if operation is .Increment { .Add } else { .Sub }, .Rax, 2)
             trap_if(mut f, .Overflow, ERR_BIGNUM)
         }
         .Remainder | .Modulo => {
             gen_pair(mut f, t, args)?
-            emit_division(mut f, operation is .Modulo)
+            emit_division(mut f, t, args, operation is .Modulo)
         }
         .Cons => {
             gen_pair(mut f, t, args)?
@@ -645,7 +682,7 @@ fn gen_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Re
         .Slot(slot) => {
             gen_child(mut f, t, args, 0)?
             compare_structure(mut f, slot.to_u64() / SLOTS_APART)
-            trap_if(mut f, .NotEqual, ERR_TYPE)
+            trap_child(mut f, t, args, 0, .NotEqual, A_STRUCTURE, slot.to_u64() / SLOTS_APART)
             f.a.load(.Rax, x64.at(.Rax, (STRUCTURE_SLOTS + slot.to_u64() % SLOTS_APART * 8).to_i64() - TAG_OBJECT.to_i64()))
         }
         .StringLength => {
@@ -666,15 +703,15 @@ fn gen_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Re
             f.a.pop(.Rax)
             f.depth -= 1
             compare_kind(mut f, KIND_STRING)
-            trap_if(mut f, .NotEqual, ERR_TYPE)
+            trap_child(mut f, t, args, 0, .NotEqual, A_STRING, 0)
             f.a.mov(.Rdx, .Rax)
             f.a.mov(.Rax, .Rsi)
-            check_fixnum(mut f)
+            check_fixnum(mut f, t, args, 1, AN_INTEGER)
             f.a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
             f.a.shift(.Right, .Rcx, 37)
             // Unsigned, so that a negative index is too large.
             f.a.alu(.Cmp, .Rax, .Rcx)
-            trap_if(mut f, .AboveEqual, ERR_TYPE)
+            trap_child(mut f, t, args, 1, .AboveEqual, AN_INDEX, 0)
             f.a.load32(.Rax, x64.at_index(.Rdx, .Rax, .Two, 8 - TAG_OBJECT.to_i64()))
             f.a.shift(.Left, .Rax, 8)
             f.a.alu_imm(.Or, .Rax, CHARACTER.to_i64())
@@ -696,7 +733,7 @@ fn gen_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Re
             compare_nil(mut f)
             f.a.jump_if(.Equal, done)
             compare_tag(mut f, TAG_CONS)
-            trap_if(mut f, .NotEqual, ERR_TYPE)
+            trap_child(mut f, t, args, 0, .NotEqual, A_LIST, 0)
             f.a.load(.Rax, x64.at(.Rax, (if operation is .Car { 0 } else { 8 }) - TAG_CONS.to_i64()))
             f.a.bind(done)
         }
@@ -704,8 +741,8 @@ fn gen_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Re
 }
 
 /// rax = the pushed value divided by rax: the remainder, or the modulus, for fixnums.
-fn emit_division(mut f: Fn, is_modulus: bool) {
-    fixnum_pair(mut f)
+@inline(never) fn emit_division(mut f: Fn, t: Tree, args: List, is_modulus: bool) {
+    fixnum_pair(mut f, t, args)
     f.a.test(.Rax, .Rax)
     trap_if(mut f, .Equal, ERR_DIVISION)
     // Untagged operands fit in 63 bits, so idiv cannot overflow.
@@ -744,11 +781,11 @@ fn gen_sum(mut f: Fn, t: Tree, a: Arithmetic, args: List) fails { Refused } {
     let depth = f.depth
     gen_pushed(mut f, t, args)?
     f.a.load(.Rax, slot(depth + 1))
-    check_fixnum(mut f)
+    check_fixnum(mut f, t, args, 0, A_NUMBER)
     for i in 1..args.len {
         f.a.mov(.Rdx, .Rax)
         f.a.load(.Rax, slot(depth + i + 1))
-        check_fixnum(mut f)
+        check_fixnum(mut f, t, args, i, A_NUMBER)
         emit_arithmetic(mut f, a)
     }
     reset_depth(mut f, depth)
@@ -761,7 +798,7 @@ fn gen_chain(mut f: Fn, t: Tree, args: List, c: x64.Cond) fails { Refused } {
     gen_pushed(mut f, t, args)?
     for i in 0..n {
         f.a.load(.Rax, slot(depth + i + 1))
-        check_fixnum(mut f)
+        check_fixnum(mut f, t, args, i, A_NUMBER)
     }
     let no = f.a.new_label()
     let end = f.a.new_label()
@@ -784,7 +821,7 @@ fn gen_chain(mut f: Fn, t: Tree, args: List, c: x64.Cond) fails { Refused } {
 fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let constants = rt.constants
     let start_of_uses = rt.using.len()
-    let t = Tree { place: rt.place }
+    let t = Tree { place: rt.place, is_library: rt.loading }
     let _ = read_function_body(mut rt, mut t, name, l, NO_BODY)?
     // From the inside out, as each function needs the addresses of those in it.
     let n = t.functions.len()
@@ -896,8 +933,10 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         if s.is_left { f.a.mov(.Rax, .Rdx) }
         // How many there were, as a fixnum. The collector sees this value.
         if s.error == ERR_ARGUMENTS { f.a.lea(.Rax, x64.at_index(.Rcx, .Rcx, .One, 0)) }
+        if s.want.row == AN_INDEX { f.a.store(field(CTX_LENGTH), .Rcx) }
         f.a.call_mem(field(CTX_EXITS + s.error * 8))
         f.records.add(Record { offset: f.a.len(), place: s.place, ready: s.ready })
+        if s.error == ERR_TYPE { push_want(mut f.a, s.want) }
     }
     for i in 0..f.rooms.len() {
         let room = f.rooms[i]
@@ -955,7 +994,11 @@ fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe 
         } else { break }
     }
     let code = ctx_get(rt, CTX_ERROR)
-    if code != 0 { return stop(mut rt, code, ctx_get(rt, CTX_DATUM), load(ctx_get(rt, CTX_SAVED_RSP)))? }
+    if code != 0 {
+        let address = load(ctx_get(rt, CTX_SAVED_RSP))
+        if code == ERR_TYPE { rt.wanted = .Some(want_at(rt, address)) }
+        return stop(mut rt, code, ctx_get(rt, CTX_DATUM), address)?
+    }
     Outcome.Value(v)
 }
 

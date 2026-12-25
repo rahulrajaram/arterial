@@ -30,7 +30,7 @@ def moved(w,by):
 
 def old_form(d):
     """One diagnostic in the notation of the cases."""
-    line=d['start'][0] if 'start' in d else 0
+    line=d.get('form',d.get('start',[0]))[0]
     if d['code']=='reader':
         e=re.search(r'the form that began on line (\d+) is not finished$',d['message'])
         return [('head',f'eof {e[1]}' if e else f'{line}:{d["start"][1]} reader','')]
@@ -54,8 +54,8 @@ def wrong_text(d,lines,source):
     if row and len(row)<=120 and '\t' not in row and lines[1:3]!=[f'  {line} | {row}',f'  {" "*len(str(line))} | {marks}']: return f'wrong excerpt: {lines[1:3]}'
     tail=[f'  help: {d["help"]}'] if 'help' in d else []
     tail+=[f'  note: found in the expansion of {m}' for m in d['expansion']]+[f'  note: {n}' for n in d['notes']]
-    tail+=[f'  in {f["call"]}, called at '+':'.join(map(str,f['at'])) for f in d['frames'][:3]]
-    more=d['more']+max(len(d['frames'])-3,0)
+    tail+=[f'  in {f["call"]}, called at '+':'.join(map(str,f['at']))+(f', {f["times"]} times in a row' if 'times' in f else '') for f in d['frames'][:3]]
+    more=d['more']+sum(f.get('times',1) for f in d['frames'][3:])
     if more: tail.append(f'  {more} more')
     return '' if lines[3:]==tail else f'want {tail}, got {lines[3:]}'
 

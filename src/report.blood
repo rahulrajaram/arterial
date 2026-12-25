@@ -5,6 +5,8 @@
 namespace arterial
 
 const MAX_FRAMES: u64 = 50
+/// How many are looked at for repetitions.
+const MAX_FRAMES_READ: u64 = 1000
 /// The most characters written of one value.
 const MAX_SHOWN: u64 = 200
 
@@ -64,16 +66,26 @@ fn report(rt: Rt, code: u64, datum: u64, address: u64, refusal: str) -> Diagnost
         mistake = .Some(mistake_of(rt, f, at, datum))
         innermost = caller_of(rt, at)
     }
+    let accessor: Option<Unit> = .None
+    if code == ERR_TYPE && rt.wanted is .Some(w) && w.row == A_STRUCTURE && innermost is .Some(f) && !is_outermost(f) && f.unit.name != 0 && !f.unit.is_library {
+        let maker = place_of(rt, f) >> 32
+        if maker != 0 && symbol_name(numbered_symbol(rt, maker)) == "DEFSTRUCT" {
+            accessor = .Some(f.unit)
+            innermost = caller_of(rt, f)
+        }
+    }
+    let checked = innermost
     if innermost is .Some(f) { innermost = skip_library(rt, f) }
     let place = rt.place
     if innermost is .Some(f) { place = place_of(rt, f) }
     let start = start_of(place)
-    let d = Diagnostic { code: "", condition: "", message: refusal.clone(), start: start, end: end_of_datum(rt, start) }
+    let d = Diagnostic { code: "", condition: "", message: refusal.clone(), start: start, form: start, end: end_of_datum(rt, start) }
     if refusal == "" {
         d.code = code_of(rt, code)
         d.condition = error_name(code)
         d.message = message_of(rt, code, datum)
         if mistake is .Some(m) { explain_arguments(rt, m, place, mut d) }
+        if code == ERR_TYPE && rt.detail == "" && rt.wanted is .Some(w) { explain_type(rt, w, accessor, datum, checked, place, mut d) }
     }
     if place >> 32 != 0 {
         let b = std.bytes.Bytes.new()
@@ -121,10 +133,13 @@ fn place_of(rt: Rt, f: Frame) -> u64 {
 }
 
 /// Adds the calls that had not returned, innermost first, each with the place it was made from. The form itself is
-/// no call, so its place is that of the last one.
+/// no call, so its place is that of the last one. The same call many times in a row is shown once.
 fn add_frames(rt: Rt, innermost: Option<Frame>, mut d: Diagnostic) needs { std.Unsafe } {
     let at = innermost
     let waiting = false // for the place of the last call
+    let last: u64 = 0 // the address in the last call shown
+    let last_unit: u64 = 0
+    let read: u64 = 0
     while true {
         let .Some(f) = at else {
             d.notes.push("the rest of the stack cannot be read")
@@ -134,11 +149,23 @@ fn add_frames(rt: Rt, innermost: Option<Frame>, mut d: Diagnostic) needs { std.U
             if waiting { d.frames[d.frames.len() - 1].at = start_of(place_of(rt, f)) }
             waiting = false
             if !is_outermost(f) {
-                if d.frames.len() == MAX_FRAMES { d.more += 1 } else {
+                read += 1
+                if d.more > 0 || read > MAX_FRAMES_READ { d.more += 1 } else {
                     let line = std.bytes.Bytes.new()
                     push_call(rt, f, mut line)
-                    d.frames.push(Called { call: one_line(line), at: 0 })
-                    waiting = true
+                    let call = one_line(line)
+                    let n = d.frames.len()
+                    if n > 0 && (f.address == last || n == 1 && d.frames[0].times == 1 && f.unit.code == last_unit) && d.frames[n - 1].call == call {
+                        d.frames[n - 1].times += 1
+                        last = f.address
+                    }
+                    else if n == MAX_FRAMES { d.more += 1 }
+                    else {
+                        d.frames.push(Called { call: move call, at: 0 })
+                        waiting = true
+                        last = f.address
+                        last_unit = f.unit.code
+                    }
                 }
             }
         }
