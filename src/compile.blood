@@ -253,7 +253,7 @@ fn gen_as(mut f: Fn, t: Tree, n: u64, all: bool) fails { Refused } {
 fn hands_on(n: Node) -> bool {
     match n {
         .Sequence(_) | .If { .. } | .Cond(_) | .And(_) | .Or(_) | .Let { .. } | .Block { .. } | .Labels { .. } | .BindValues { .. } => true
-        .Call { .. } | .CallValue { .. } | .Apply { .. } | .CallLocal { .. } | .Values(_) | .ValuesList(_) => true
+        .Call { .. } | .CallValue { .. } | .Apply { .. } | .CallLocal { .. } | .Values(_) | .ValuesList(_) | .CallWithValues { .. } => true
         .Leave { .. } | .Go(_) | .Unbound(_) => true
         _ => false
     }
@@ -288,6 +288,13 @@ fn gen_node(mut f: Fn, t: Tree, n: u64, wants_all: bool) fails { Refused } {
         .Let { bindings, body } => gen_let(mut f, t, bindings, body, wants_all)?
         .Values(all) => gen_values(mut f, t, all, wants_all)?
         .ValuesList(list) => gen_values_list(mut f, t, list)?
+        .ListOfValues(form) => gen_list_of_values(mut f, t, form)?
+        .NthValue { index, form } => {
+            gen_as(mut f, t, form, true)?
+            emit_count(mut f)
+            emit_value(mut f, index)
+        }
+        .CallWithValues { function, form } => gen_call_with_values(mut f, t, function, form)?
         .BindValues { variables, form, body } => gen_bind_values(mut f, t, variables, form, body, wants_all)?
         .Block { block, body } => {
             let depth = f.depth
@@ -604,17 +611,66 @@ fn emit_count(mut f: Fn) {
     f.a.bind(counted)
 }
 
+/// rax = value `i`, which is not the first, or NIL if there are not that many. Needs their number in ecx.
+fn emit_value(mut f: Fn, i: u64) {
+    emit_nil(mut f)
+    f.a.alu32_imm(.Cmp, .Rcx, i.to_i64())
+    f.a.load_if(.Above, .Rax, value_cell(i))
+}
+
+/// Pushes all the values of `form`, and leaves their number in edi. The compiler does not know how many there
+/// are, so whoever calls this resets the depth, or pops them, before anything uses it.
+fn gen_pushed_values(mut f: Fn, t: Tree, form: u64) fails { Refused } {
+    gen_as(mut f, t, form, true)?
+    emit_count(mut f)
+    f.a.store(value_cell(0), .Rax)
+    f.a.mov32(.Rdi, .Rcx)
+    f.a.mov_imm(.Rsi, 0)
+    let again = f.a.new_label()
+    let done = f.a.new_label()
+    f.a.bind(again)
+    f.a.alu32(.Cmp, .Rsi, .Rdi)
+    f.a.jump_if(.Equal, done)
+    f.a.push_mem(x64.at_index(CONTEXT, .Rsi, .Eight, CTX_VALUES.to_i64()))
+    f.a.alu32_imm(.Add, .Rsi, 1)
+    f.a.jump(again)
+    f.a.bind(done)
+}
+
+fn gen_list_of_values(mut f: Fn, t: Tree, form: u64) fails { Refused } {
+    gen_pushed_values(mut f, t, form)?
+    emit_nil(mut f)
+    let again = f.a.new_label()
+    let done = f.a.new_label()
+    f.a.bind(again)
+    f.a.test32(.Rdi, .Rdi)
+    f.a.jump_if(.Equal, done)
+    f.a.pop(.Rdx)
+    emit_cons(mut f)
+    f.a.alu32_imm(.Sub, .Rdi, 1)
+    f.a.jump(again)
+    f.a.bind(done)
+}
+
+fn gen_call_with_values(mut f: Fn, t: Tree, function: u64, form: u64) fails { Refused } {
+    let depth = f.depth
+    gen(mut f, t, function)?
+    push_value(mut f)?
+    gen_pushed_values(mut f, t, form)?
+    f.a.load(.Rax, slot(depth + 1))
+    emit_designated(mut f)
+    f.a.mov32(.Rcx, .Rdi)
+    emit_call(mut f)
+    reset_depth(mut f, depth)
+}
+
 fn gen_bind_values(mut f: Fn, t: Tree, variables: List, form: u64, body: u64, wants_all: bool) fails { Refused } {
     let depth = f.depth
     gen_as(mut f, t, form, true)?
     emit_count(mut f)
     // All of them leave their cells before anything can allocate.
     for i in 0..variables.len {
-        if i > 0 {
-            emit_nil(mut f)
-            f.a.alu32_imm(.Cmp, .Rcx, i.to_i64())
-            f.a.load_if(.Above, .Rax, value_cell(i))
-        }
+        if i > 0 { emit_value(mut f, i) }
         push_value(mut f)?
         set_slot(mut f, t, t.children[variables.at + i], 0 - f.depth.to_i64() * 8)
     }
