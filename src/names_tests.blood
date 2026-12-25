@@ -65,7 +65,9 @@ test "warnings are about names that nothing defines by the end, one for each" {
 }
 
 test "names that a program looks up while it runs give no warning" {
-    let names = looked_up(std.bytes.of_str("(if (fboundp 'one) (one)) \"(fboundp 'two)\" ; (fboundp 'three)\n(symbol-function 'four) (boundp x)"))
+    let names: Set<str> = Set.new()
+    let text = std.bytes.of_str("(if (fboundp 'one) (one)) \"(fboundp 'two)\" ; (fboundp 'three)\n(symbol-function 'four) (boundp x)")
+    looked_up(text, 0, text.len(), mut names)
     assert names.len() == 2 && names.contains("ONE") && names.contains("FOUR")
 }
 
@@ -229,5 +231,61 @@ test "advice stops when a run has compared too many names" {
         let t = Session.new("(lits 3)") catch { _ => { assert false; return } }
         let _ = t.next() catch { _ => .None }
         assert t.rt.compared > 0 && t.rt.compared < MAX_COMPARED && t.rt.reports[0].help == "did you mean LIST?"
+    } }
+}
+
+test "advice is what the reader takes for the function that is meant" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("(defpackage b (:use cl) (:shadow reduce)) (in-package b)\n(reduce 1)", "help: package COMMON-LISP has a function of this name: COMMON-LISP:REDUCE"),
+            ("(defpackage b (:use cl) (:shadow reduce)) (in-package b)\n(lits 1)", "help: did you mean LIST?"),
+            ("(defun helper () 1) (defpackage b (:use cl)) (in-package b)\n(helper)", "help: package COMMON-LISP-USER has a function of this name: COMMON-LISP-USER::HELPER"),
+            ("(defun |helper| () 1)\n(|helpr|)", "help: did you mean |helper|?"),
+            ("(defpackage a (:use cl)) (defun f (a::value) (list a::valu))\n(f 1)", "help: did you mean A::VALUE, a parameter of F?"),
+            ("(defpackage a (:use cl)) (in-package a) (defun one () 1) (in-package cl-user)\n(list a::one)", "help: A::ONE is a function; as a value it is written #'A::ONE"),
+        ] { assert "$program ${last_report(program)}".contains(want) }
+        // One that the package hides, and one that failed itself.
+        assert !last_report("(defpackage b (:use cl) (:shadow reduce)) (in-package b)\n(reduc 1)").contains("help")
+        assert !last_report("(defun g (&key ((mine x) 1)) x)\n(g :mine 2)").contains("help")
+        // The call is found by its symbol, however it is written.
+        assert last_report("(defpackage lib (:use cl)) (in-package lib) (defun f (a) a) (in-package cl-user)\n(lib::f 1 2)").starts_with("-:2:11: ")
+    } }
+}
+
+test "a variable that had a value after its definition failed is not missing because of that" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, follows) in [("(defvar *x* (car 5)) (list *x*)", true), ("(defvar *x* (car 5)) (setq *x* 1) (makunbound '*x*) (list *x*)", false), ("(defvar *x* (car 5)) (progv '(*x*) nil *x*)", false), ("(defun g () (if)) (defvar *x* 1) (makunbound '*x*) (g)", true)] {
+            let s = Session.new(program) catch { _ => { assert false; return } }
+            let last = false
+            while true {
+                let _ = (s.next() catch { _ => .None }) ?? break
+                if newest_report(s.rt) is .Some(d) { last = d.caused_by != 0 }
+            }
+            assert "$program $last" == "$program $follows"
+        }
+    } }
+}
+
+test "warnings look only at text that the reader has accepted, and at most ten in a form get advice" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for rest in ["(", "(boundp ')", "\"", "(a \"b", ")))", "(fboundp '", "#\\"] {
+            let s = Session.new("(defun f () (g)) $rest") catch { _ => { assert false; return } }
+            let _ = s.next() catch { _ => .None }
+            assert name_warnings(mut s.rt, 0).len() == 1
+            let _ = s.next() catch { _ => .None }
+            assert "$rest ${name_warnings(mut s.rt, 0).len()}" == "$rest 1"
+        }
+        // What is looked up later settles the warning then.
+        let s = Session.new("(defun f () (g)) (fboundp 'g)") catch { _ => { assert false; return } }
+        let _ = s.next() catch { _ => .None }
+        assert name_warnings(mut s.rt, 0).len() == 1
+        let _ = s.next_form() catch { _ => .None }
+        assert name_warnings(mut s.rt, 0).len() == 0
+        let found = warnings_of("(defun f () (list (reduc0) (reduc1) (reduc2) (reduc3) (reduc4) (reduc5) (reduc6) (reduc7) (reduc8) (reduc9) (reduca) (reducb)))\n(defun h () (reducc))")
+        let advised: u64 = 0
+        for w in found { if w.contains("did you mean") { advised += 1 } }
+        assert "${found.len()} $advised" == "13 11"
+        // The others are marked as a whole.
+        assert found[10].contains("| ") && found[10].contains(" ^^^^^^^^") && found[11].contains(" ^^^^^^^^")
     } }
 }
