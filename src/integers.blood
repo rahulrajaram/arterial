@@ -4,14 +4,16 @@
 /// equal exactly if their headers and words are, and a fixnum never equals one of them.
 namespace arterial
 
-/// The most words an integer can have. A product of two such numbers takes about a second.
+/// The most words an integer can have. Printing such a number takes about a second.
 const MAX_WORDS: u64 = 16384
+
+fn too_large() -> Refused { refuse("an integer can have at most ${MAX_WORDS * 64} bits") }
 
 /// The integer with these words, in shortest form. Nothing is collected: the caller has made room.
 fn integer_of(mut rt: Rt, words: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
     assert bignum.is_shortest(words)
     if words.len() == 1 && fits_fixnum(words[0]) { return words[0] << 1 }
-    if words.len() > MAX_WORDS { fail refuse("an integer can have at most ${MAX_WORDS * 64} bits") }
+    if words.len() > MAX_WORDS { fail too_large() }
     let at = alloc_object(mut rt, KIND_INTEGER, 0, words.len() * 8)?
     for i in 0..words.len() { store(at + 8 + i * 8, words[i]) }
     at + TAG_OBJECT
@@ -20,7 +22,9 @@ fn integer_of(mut rt: Rt, words: [u64]) -> u64 needs { std.Unsafe } fails { Refu
 /// Whether a fixnum can have this value: the two highest bits are the same.
 fn fits_fixnum(word: u64) -> bool { word >> 62 == 0 || word >> 62 == 3 }
 
+/// The words of an integer, fixnums included.
 fn words_of(v: u64) -> Vec<u64> needs { std.Unsafe } {
+    if is_fixnum(v) { return [(v.to_i64() >> 1).to_u64()] }
     let out: Vec<u64> = []
     for i in 0..header_bytes(load(v - TAG_OBJECT)) / 8 { out.push(load(v - TAG_OBJECT + 8 + i * 8)) }
     out
@@ -45,19 +49,121 @@ fn integer_from(mut rt: Rt, text: str) -> u64 needs { std.Unsafe } fails { Refus
     let n = digits.len()
     if n > 0 && digits[n - 1] == 46 { n -= 1 }
     // No number that fits has more digits, so that a longer text is not worth reading.
-    if n > MAX_WORDS * 20 { fail refuse("an integer can have at most ${MAX_WORDS * 64} bits") }
+    if n > MAX_WORDS * 20 { fail too_large() }
     let words = zeros(bignum.read_room(n, 10))
     let used = bignum.read(digits[0..n], 10, mut words) catch { _ => fail refuse("reader: malformed integer $text") }
     integer_of(mut rt, words[0..used])?
 }
 
-fn print_integer(v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
-    let words = words_of(v)
+/// The digits in base `radix`, behind a minus if it is negative.
+fn number_text(words: [u64], radix: u64) -> Vec<u8> {
     let text: Vec<u8> = []
-    for _ in 0..bignum.print_room(words.len(), 10) { text.push(0) }
+    for _ in 0..bignum.print_room(words.len(), radix) { text.push(0) }
     let work = zeros(words.len())
-    let used = bignum.print(words, 10, mut text, mut work)
-    for i in 0..used { out.push_byte(text[i]) }
+    text.truncate(bignum.print(words, radix, mut text, mut work))
+    text
+}
+
+fn print_integer(v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    for c in number_text(words_of(v), 10) { out.push_byte(c) }
+}
+
+/// What compiled code leaves to the host when fixnums don't suffice. `Order` says how two numbers compare, `LowBit`
+/// whether one is odd, and `Chain` whether each of any number compares so with the next.
+@derive(Copy, Eq) enum Calculation { Add, Subtract, Multiply, Increment, Decrement, Maximum, Minimum, Order, LowBit, Chain(x64.Cond) }
+
+const CALCULATIONS: [Calculation; 14] = [.Add, .Subtract, .Multiply, .Increment, .Decrement, .Maximum, .Minimum, .Order, .LowBit, .Chain(.Equal), .Chain(.Less), .Chain(.LessEqual), .Chain(.Greater), .Chain(.GreaterEqual)]
+/// The place of a calculation in the list. Written out, because the compiler asks for it at each place with arithmetic.
+fn Calculation.number(c: Calculation) -> u64 {
+    match c {
+        .Add => 0, .Subtract => 1, .Multiply => 2, .Increment => 3, .Decrement => 4, .Maximum => 5, .Minimum => 6, .Order => 7, .LowBit => 8
+        .Chain(.Equal) => 9, .Chain(.Less) => 10, .Chain(.LessEqual) => 11, .Chain(.Greater) => 12, .Chain(_) => 13
+    }
+}
+
+fn Calculation.can_overflow(c: Calculation) -> bool { c.number() < 5 }
+
+fn Arithmetic.calculation(a: Arithmetic) -> Calculation { match a { .Add => .Add, .Subtract => .Subtract, .Multiply => .Multiply } }
+
+/// -1 as a fixnum.
+const MINUS_ONE: u64 = 0xffff_ffff_ffff_fffe
+
+/// Whether two numbers that compare like this fulfil the condition.
+fn fulfils(o: Ordering, c: x64.Cond) -> bool {
+    match c {
+        .Equal => o is .Equal
+        .Less => o is .Less
+        .LessEqual => !(o is .Greater)
+        .Greater => o is .Greater
+        .GreaterEqual => !(o is .Less)
+        _ => { assert false; false }
+    }
+}
+
+/// a OP b.
+fn combined(a: [u64], b: [u64], c: Calculation) -> Vec<u64> fails { Refused } {
+    let room = if c is .Multiply { bignum.multiply_room(a.len(), b.len()) } else { bignum.add_room(a.len(), b.len()) }
+    // A product has at most two words less than there is room for, so this one is too large. What is less is seen at the end.
+    if room > MAX_WORDS + 2 { fail too_large() }
+    let out = zeros(room)
+    out.truncate(match c {
+        .Multiply => bignum.multiply(a, b, mut out)
+        .Subtract => bignum.subtract(a, b, mut out)
+        _ => bignum.add(a, b, mut out)
+    })
+    out
+}
+
+/// Added to the number of a calculation if its operands are on the stack only for the host, which drops them.
+const PUSHED_HERE: u64 = 128
+
+/// Does the calculation that the bytes behind the call say: see `emit_slow_ways`.
+fn calculate(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let at = ctx_get(rt, CTX_RESUME)
+    let n = byte_at(at + 1) | byte_at(at + 2) << 8
+    // A report may ask about this address, and the code goes on there.
+    ctx_set(rt, CTX_RESUME, at + 3 + n)
+    let result = calculated(mut rt, CALCULATIONS[byte_at(at) % PUSHED_HERE], n, at + 3)?
+    if result is .Value(_) && byte_at(at) >= PUSHED_HERE { ctx_set(rt, CTX_SAVED_RSP, ctx_get(rt, CTX_SAVED_RSP) + n * 8) }
+    result
+}
+
+/// The result of a calculation with the `n` arguments on the stack. The numbers that they have in reports are at `numbers`.
+fn calculated(mut rt: Rt, c: Calculation, n: u64, numbers: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    for i in 0..n {
+        let x = argument(rt, n, i)
+        if is_fixnum(x) || is_big(x) { continue }
+        rt.wanted = .Some(Want { row: if c is .LowBit { AN_INTEGER } else { A_NUMBER }, argument: byte_at(numbers + i) })
+        return .Error { code: ERR_TYPE, datum: x }
+    }
+    let first = argument(rt, n, 0)
+    let value = words_of(first)
+    match c {
+        .LowBit => return .Value((value[0] & 1) << 1)
+        .Order => return .Value(match bignum.compare(value, words_of(argument(rt, n, 1))) { .Less => MINUS_ONE, .Equal => 0, .Greater => 2 })
+        .Maximum | .Minimum => {
+            let second = argument(rt, n, 1)
+            let is_less = bignum.compare(value, words_of(second)) is .Less
+            return .Value(if is_less == (c is .Maximum) { second } else { first })
+        }
+        .Chain(condition) => {
+            for i in 1..n {
+                let next = words_of(argument(rt, n, i))
+                if !fulfils(bignum.compare(value, next), condition) { return .Value(rt.nil) }
+                value = move next
+            }
+            return .Value(rt.t)
+        }
+        .Increment => { value = combined(value, [1u64], .Add)? }
+        .Decrement => { value = combined(value, [1u64], .Subtract)? }
+        .Add | .Subtract | .Multiply => {
+            if n == 1 && c is .Subtract { value = combined([0u64], value, .Subtract)? }
+            for i in 1..n { value = combined(value, words_of(argument(rt, n, i)), c)? }
+        }
+    }
+    // The arguments may move now, but none is needed any more.
+    if !has_room(mut rt, object_size(header(KIND_INTEGER, 0, value.len() * 8))) { return heap_error(rt) }
+    .Value(integer_of(mut rt, value)?)
 }
 
 /// An error that names a big integer as the object of a wrong type: most often it is not wrong, but arithmetic with
