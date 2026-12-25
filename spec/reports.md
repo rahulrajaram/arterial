@@ -44,6 +44,8 @@ FILE:LINE:COLUMN: error[CODE]: message
 - **While a macro runs**, its frame is the last, called at the macro call. Its error ends the top-level form that contains the call, even if the call
   would never have run or stands inside a `defun`, which then defines nothing. The standard permits this: the compiler may signal errors from macro
   expansion (CLHS 3.2.5), and evaluation may share its strategy (CLHS 3.1). SBCL defines the function, and the error comes when it is called.
+- **A malformed form**, one that no Lisp allows, is a `program-error` at the innermost form that is wrong, and nothing of the top-level form
+  around it has run. If a standard macro made the wrong form and arterial cannot be sure that the program is at fault, it is a refusal.
 - **An error in a cleanup**, after an error that ends the form, has a report of its own. The first error comes first, and the value line names it.
 - **A condition that the program signals** has the code `condition` (`control-error` or `program-error` if it is of exactly that type), and its message is `NAME: REPORT`. An error while that report is made is reported
   in its place, with the note `while reporting NAME`. Handlers and the value line still see NAME, and the exit status is 1.

@@ -27,21 +27,24 @@ struct Entry {
     place: u64
     nesting: u64
     handling: u64
+    is_doubtful: bool
     /// The form that is being compiled, or running if `is_running`.
     part: Option<Begun> = .None
     is_running: bool = false
+    /// Whether it runs a standard macro, whose errors go no further.
+    keeps_errors: bool = false
 }
 
 @derive(Copy) enum Left { One, List, Nothing }
 
 /// Forms still to be evaluated, in `rt.held[at]`: one, or a list of them.
-struct Work { at: u64, left: Left, place: u64, nesting: u64, using: u64 }
+struct Work { at: u64, left: Left, place: u64, nesting: u64, using: u64, is_doubtful: bool }
 
 /// The error that ends the current top-level form, while cleanups run. `rt.reports` begins with its report. The object it is about is in a constant.
 /// `last` and `last_name` are of the newest error, which may be one in a cleanup.
 struct Failing { code: u64, unhandled: str, last: u64, last_name: str }
 
-enum Step { Enter(u64), Done, Crossed }
+enum Step { Enter(u64), Done, Crossed, Malformed(str) }
 
 /// A stretch of the stack with the frames of code that has stopped.
 @derive(Copy) struct Segment { rsp: u64, rbp: u64, top: u64 }
@@ -58,13 +61,13 @@ fn open(mut rt: Rt, waits: bool, evaluates: bool) -> bool needs { std.Unsafe } {
     rt.entries.push(Entry {
         waits: waits, rsp: ctx_get(rt, CTX_SAVED_RSP), rbp: ctx_get(rt, CTX_SAVED_RBP), resume: ctx_get(rt, CTX_RESUME)
         top: top, record: record, begun: begun, held: rt.held.len(), work: rt.work.len()
-        using: rt.using.len(), using_base: rt.using_base, place: rt.place, nesting: rt.nesting, handling: rt.handling
+        using: rt.using.len(), using_base: rt.using_base, place: rt.place, nesting: rt.nesting, handling: rt.handling, is_doubtful: rt.is_doubtful
     })
     if evaluates { rt.using_base = rt.using.len() }
     store(record, ctx_get(rt, CTX_CHAIN))
     store(record + RECORD_KIND, RECORD_ENTRY)
     store(record + RECORD_FIRST, 0)
-    store(record + RECORD_SECOND, 0)
+    store(record + RECORD_SECOND, rt.stop_at)
     ctx_set(rt, CTX_CHAIN, record)
     ctx_set(rt, CTX_STACK_TOP, record)
     true
@@ -83,6 +86,7 @@ fn close(mut rt: Rt) -> bool needs { std.Unsafe } {
     rt.place = e.place
     rt.nesting = e.nesting
     rt.handling = e.handling
+    rt.is_doubtful = e.is_doubtful
     ctx_set(rt, CTX_CHAIN, load(e.record))
     ctx_set(rt, CTX_STACK_TOP, e.top)
     ctx_set(rt, CTX_SAVED_RSP, e.rsp)
@@ -128,7 +132,7 @@ fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe 
 fn drive(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let below = rt.entries.len() - 1
     try { go(mut rt, first)? } catch {
-        Refused { what } => {
+        Refused { what, .. } => {
             let place = rt.place
             let handling = rt.handling
             while rt.entries.len() > below { let _ = close(mut rt) }
@@ -151,10 +155,12 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
     while true {
         if is_working {
             let step = try { advance(mut rt)? } catch {
-                Refused { what } => {
-                    if !rt.crossing { fail Refused { what: move what } }
-                    rt.crossing = false
-                    Step.Crossed
+                Refused { what, is_error } => {
+                    if rt.crossing {
+                        rt.crossing = false
+                        Step.Crossed
+                    } else if is_error && !(rt.is_doubtful && rt.place >> 32 != 0) { Step.Malformed(move what) }
+                    else { fail Refused { what: move what } }
                 }
             }
             is_working = false
@@ -169,6 +175,16 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
                 .Crossed => {
                     if !close(mut rt) { return .Exit }
                     v = enter(rt, rt.go_on_at, 0)
+                }
+                // None of the form has run. The error is one of the call of EVAL, if there is one.
+                .Malformed(what) => {
+                    let place = rt.place
+                    if !close(mut rt) {
+                        rt.reports.push(malformed_report(rt, place, what))
+                        return .Error { code: ERR_ARGUMENTS, datum: rt.nil }
+                    }
+                    rt.detail = move what
+                    v = raise(mut rt, ERR_ARGUMENTS, rt.nil, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))?
                 }
             }
             continue
@@ -191,6 +207,7 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
                     v = enter(rt, rt.resume_at, 0)
                 } else if open(mut rt, true, true) {
                     let place = made_by(rt, place_of_waiting(rt), rt.eval)
+                    rt.is_doubtful = false
                     add_work(mut rt, x, .One, place, 0)
                     is_working = true
                 } else { v = raise(mut rt, ERR_STACK, rt.nil, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))? }
@@ -241,7 +258,17 @@ fn raise(mut rt: Rt, code: u64, datum: u64, address: u64, rsp: u64) -> u64 needs
         }
     }
     rt.unhandled = ""
+    let to = error_target(rt, found.code)
+    ctx_set(rt, CTX_SAVED_RDX, to)
     enter(rt, rt.unwind_at, 0)
+}
+
+/// What an error undoes: all, or if a standard macro has met it, what that has done. The forms around the call can then
+/// still be left in other ways. No macro can go on without memory, so that is an error of the whole form.
+fn error_target(rt: Rt, code: u64) -> u64 {
+    if code == ERR_HEAP { return 0 }
+    for e in rt.entries { if e.keeps_errors { return e.record } }
+    0
 }
 
 /// Everything is undone: what the form ends with.
@@ -256,7 +283,7 @@ fn end_failing(mut rt: Rt) -> Outcome needs { std.Unsafe } {
 fn add_work(mut rt: Rt, x: u64, left: Left, place: u64, nesting: u64) {
     let using = rt.using.len()
     rt.held.push(x)
-    rt.work.push(Work { at: rt.held.len() - 1, left: left, place: place, nesting: nesting, using: using })
+    rt.work.push(Work { at: rt.held.len() - 1, left: left, place: place, nesting: nesting, using: using, is_doubtful: rt.is_doubtful })
 }
 
 /// Goes on with the work of the newest entry until there is code to run, or nothing left.
@@ -282,6 +309,7 @@ fn advance(mut rt: Rt) -> Step needs { Sys, execmem.Sys, std.Unsafe } fails { Re
             }
         }
         rt.place = rt.work[i].place
+        rt.is_doubtful = rt.work[i].is_doubtful
         let _ = enter_form(mut rt, x)
         let nesting = rt.work[i].nesting
         // What waits for this counts too: a macro function may evaluate a call of itself.
@@ -297,6 +325,7 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
     if macro_function(mut rt, head)? != 0 {
         let expansion = expand(mut rt, x, 0)?
         let place = made_by(rt, rt.place, head)
+        rt.is_doubtful = rt.is_doubtful || !is_sure(head)
         add_work(mut rt, expansion, .One, place, nesting + 1)
         // Every definition in the expansion uses the macro, and nothing after it does.
         note_use(mut rt, head, USE_MACRO)
@@ -333,8 +362,9 @@ fn compile_part(mut rt: Rt, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe 
 /// Evaluates (DEFUN ...) or (DEFMACRO ...) at top level, and returns the name.
 fn define(mut rt: Rt, head: str, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let parts = elements(rt, cdr(x))?
-    if parts.len() < 2 { fail refuse("$head needs a name and a lambda list") }
+    if parts.len() < 2 { fail malformed("$head needs a name and a lambda list") }
     let s = parts[0]
+    if !is_symbol(s) && !(head == "DEFUN" && names_function(rt, s)) { fail malformed("$head needs a symbol to define") }
     if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("$head needs a symbol to define") }
     if flags(s) & STANDARD != 0 && !rt.loading { fail refuse("${symbol_name(s)} is standard and cannot be redefined") }
     let body = parts[2..parts.len()]
@@ -352,6 +382,10 @@ fn define(mut rt: Rt, head: str, x: u64) -> u64 needs { Sys, execmem.Sys, std.Un
     s
 }
 
+/// Whether a malformed form that `macro` makes is the fault of the program: it is a macro of the program, or one that
+/// has been checked.
+fn is_sure(macro: u64) -> bool needs { std.Unsafe } { flags(macro) & STANDARD == 0 || flags(macro) & HAS_GRAMMAR != 0 }
+
 /// Expands the macro call `form` once, for a compiler that is `nesting` forms deep. The caller may hold no value that
 /// can move, except in `rt.held`: the macro function runs like any other code, so the collector does too.
 fn expand(mut rt: Rt, form: u64, nesting: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
@@ -366,7 +400,9 @@ fn expand(mut rt: Rt, form: u64, nesting: u64) -> u64 needs { Sys, execmem.Sys, 
     if is_standard { set_cell(handlers, rt.nil) }
     let reports = rt.reports.len()
     let before = rt.failing.clone()
-    let outcome = call(mut rt, rt.expand_at)?
+    let _ = open(mut rt, false, false)
+    rt.entries[rt.entries.len() - 1].keeps_errors = is_standard
+    let outcome = drive(mut rt, rt.expand_at)?
     let last = rt.held.len() - 1
     if is_standard { set_cell(handlers, rt.held[last]) }
     rt.held.truncate(last)
@@ -376,8 +412,13 @@ fn expand(mut rt: Rt, form: u64, nesting: u64) -> u64 needs { Sys, execmem.Sys, 
     let .Value(expansion) = outcome else {
         if is_standard && rt.failing is .Some(f) && f.last != ERR_HEAP {
             let what = f.last_name.clone()
+            let last = f.last
+            let said = rt.reports[rt.reports.len() - 1].message.clone()
             rt.failing = move before
             rt.reports.truncate(reports)
+            // Its own checks say what is wrong. Anything else means that it met an argument of the wrong kind.
+            if is_sure(macro) && last == ERR_SIMPLE { fail malformed(said) }
+            if is_sure(macro) && (what == "PROGRAM-ERROR" || last == ERR_TYPE) { fail malformed("this is not how ${symbol_name(macro)} is called") }
             fail refuse("expanding ${symbol_name(macro)} signalled $what")
         }
         // The compiler gives up, and `go` goes on with the exit.

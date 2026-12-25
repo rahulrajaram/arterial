@@ -20,7 +20,10 @@ check() {
     got=$(timeout 10 "$ARTERIAL" "$p" 2>/dev/null); status=$?
     expected=$(<"$want")
     judge $status "$got"
-    if [ "$got" = "$expected" ]; then
+    # `rejected` stands for an error or a refusal.
+    if [ "$expected" = rejected ] && [ "$got" = "ERROR PROGRAM-ERROR" ]; then
+      echo ok; echo error
+    elif [ "$got" = "$expected" ] || [ "$expected $got" = "rejected refused" ]; then
       echo ok
     else
       printf 'FAIL %s\n  want %s\n  got  %s (status %s)\n' "$(<"$p")" "$expected" "$got" "$status" >&2
@@ -33,7 +36,9 @@ find "$tmp" -name '*.want' -print0 |
   xargs -0 -P 16 -n 25 bash -c 'check "$@"' _ >"$tmp/results" 2>"$tmp/errors"
 all=$(find "$tmp" -name '*.want' | wc -l) ok=$(grep -c '^ok$' "$tmp/results")
 head -"${SHOW:-30}" "$tmp/errors"
-echo "grammar: $ok of $all as the grammars say"
+either=$(find "$tmp" -name '*.want' -print0 | xargs -0 grep -lx rejected | wc -l) errors=$(grep -c '^error$' "$tmp/results")
+echo "grammar: $ok of $all as the grammars say; $errors of $either forms that may be either are errors, the others refused"
 minimum=$((count * 14 + 1))
 if [ "${GRAMMAR_AS_SUPPORTED:-0}" = 1 ]; then minimum=$((count * 9)); fi
-[ "$ok" = "$all" ] && [ "$all" -ge "$minimum" ]
+# Half of them were errors with the seeds tried. Far fewer would mean that arterial has stopped looking.
+[ "$ok" = "$all" ] && [ "$all" -ge "$minimum" ] && [ $((errors * 3)) -ge "$either" ]

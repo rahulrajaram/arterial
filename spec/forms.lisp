@@ -3,7 +3,8 @@
 ;;; `form` is an atom, a call whose arguments are forms, or a use of an operator below;
 ;;; `compound` is a form that is a list; `object` is anything; `symbol` is any symbol; `string` is a string;
 ;;; `var` is a symbol that may be bound; `tag` is a symbol or an integer.
-;;; These must also be visible where they stand, and arterial refuses them if not (the standard leaves that undefined):
+;;; These must also be visible where they stand. The standard leaves it undefined if not: arterial refuses a `lexical` then,
+;;; and calls the others a program-error.
 ;;; `block-name` names an enclosing block, `go-tag` a tag of an enclosing TAGBODY, `lexical` a lexical variable.
 ;;; `case-key` is an atom other than T and OTHERWISE.
 

@@ -74,7 +74,7 @@ with the same expected answers (CLHS 3.8). Literal rows keep their original sour
 | `(or X ...)` | any one X |
 | `(all X ...)` | the whole input, which every X must match |
 | `(list X ...)` | one element that is a list matching the sequence |
-| `(refused X)` | standard syntax that arterial refuses |
+| `(refused X)` | standard syntax that arterial refuses. What the grammar rejects is a `program-error` |
 | `(at-most-once K X)` | X, if K occurs at most once |
 | `dot` | the dot of a dotted list |
 | `"."` | that character, unescaped |

@@ -259,7 +259,10 @@
                 (> (count 'quote (leaves items)) 1) ; could be a pattern that binds QUOTE twice
                 (and accepted (not (distinct-p (unflat items)))) (malformed-dot-p items))
       (values (let ((*print-pretty* nil)) (format nil "(~(~a~) f ~:[()~;~:*~s~] 1)" operator (unflat items)))
-              (if accepted "F" "refused")
+              (cond (accepted "F") (standard "refused")
+                    ;; In a macro's list, or beside a repeated or unknown name, arterial may find something it lacks first.
+                    ((or (eq kind 'macro) (member '&other (leaves items)) (not (distinct-p (unflat items)))) "rejected")
+                    (t "ERROR PROGRAM-ERROR"))
               (cond (accepted 'accepted) (standard 'standard-but-refused) (t 'invalid))))))
 (defun malformed-dot-p (items)
   "True if a mutation left a DOT that no text can express."
@@ -366,7 +369,8 @@
           (setf items (append (subseq items 0 i) (list (pick '(&rest &optional &key &body 7))) (nthcdr i items)))
           (when (fits 'ordinary items) (throw 'retry nil))))
       (values (call-text shape items args (when (listp bindings) (mapcar #'car bindings)))
-              (cond ((or invalid (not (supported-p rule))) "refused")
+              (cond (invalid (format nil "ERROR PROGRAM-ERROR~:[~;~%ERROR UNDEFINED-FUNCTION F~]" (member 'named shape)))
+                    ((not (supported-p rule)) "refused")
                     (t (let ((*print-pretty* nil))
                          (format nil "~:[~;F~%~]~a" (member 'named shape)
                                  (if (listp bindings) (prin1-to-string (mapcar #'cdr bindings))
@@ -508,7 +512,10 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
     (unless (malformed-dot-p items)
       (values (let ((*print-pretty* nil))
                 (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))" whole))
-              (if accepted "F" "refused")
+              ;; An exit without its target is an error by arterial's choice, so what has exits may be either.
+              (cond (accepted "F")
+                    ((and standard (not (intersection '(go return return-from) (leaves whole)))) "refused")
+                    (t "rejected"))
               (cond (accepted 'accepted) ((not standard) 'invalid) (t 'refused-or-undefined))))))
 (defun each-operator (names)
   "A function that makes a case for each of NAMES in turn, first without arguments."
