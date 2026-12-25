@@ -9,17 +9,20 @@ db=${BLOOD_DB:-.blood-quick}
 rm -rf "$out"; mkdir -p "$out/stress" "$db"/{build,stress,unit}
 # The checks run ./arterial from the directory above their own, so this one gives them the stress build.
 ln -s "$PWD/tests" "$PWD/spec" "$out/stress/"
+# The checks write thousands of small files, which on a busy disk takes most of their time. What Blood writes is large, and stays there.
+disk=${TMPDIR:-/tmp} memory=$(mktemp -d /dev/shm/arterial-quick.XXXXXX 2>/dev/null) || memory=
+trap '[ -z "$memory" ] || rm -rf "$memory"' EXIT
 seconds() { printf '%d.%d' $(($1 / 1000000)) $(($1 / 100000 % 10)); }
 since() { seconds $((${EPOCHREALTIME/./} - start)); }
 
 declare -A name=() began=()
 slowest= longest=0
 run() { # name, command...: starts a check
-  FAILED=$PWD/$out/$1.lisp "${@:2}" >"$out/$1.log" 2>&1 &
+  TMPDIR=${memory:-$disk} FAILED=$PWD/$out/$1.lisp "${@:2}" >"$out/$1.log" 2>&1 &
   name[$!]=$1 began[$1]=${EPOCHREALTIME/./}
 }
 # One database each, because two builds in one cancel each other. --foreground keeps Blood in the group.
-compile() { timeout --foreground 100 blood --db "$db/$1" "${@:2}"; }
+compile() { TMPDIR=$disk timeout --foreground 100 blood --db "$db/$1" "${@:2}"; }
 # The test programs that Blood starts are in groups of their own and outlive it, so find them while it still runs.
 below() { # pid...: every process they started
   ps -eo pid=,ppid= | awk -v roots="$*" '{ parent[$1] = $2 } END { n = split(roots, r); for (i = 1; i <= n; i++) root[r[i]] = 1
@@ -61,7 +64,7 @@ while [ ${#name[@]} -gt 0 ]; do
       run memory-map tests/memory-map.sh
       run function-values tests/function-values.sh 200
       run reports tests/reports.py
-      run messages tests/messages.py
+      SAMPLE=1 run messages tests/messages.py
       run numbers tests/numbers.py
       run compare tests/compare.sh 4 300
       run grammar tests/grammar.sh 200 ;;
@@ -72,5 +75,5 @@ while [ ${#name[@]} -gt 0 ]; do
   esac
 done
 echo "quick: $(since) s; slowest part: $slowest, $(seconds $longest) s."
-echo "Left out: grammar.sh and function-values.sh past 200 cases, three of four names in symbols.sh, compare.sh past 4 seeds, the rest of stress.sh, unit tests tagged \"full\", ansi.sh, benchmarks."
+echo "Left out: grammar.sh and function-values.sh past 200 cases, three of four names in symbols.sh, two of three calls in messages.py, compare.sh past 4 seeds, the rest of stress.sh, unit tests tagged \"full\", ansi.sh, benchmarks."
 exit $status
