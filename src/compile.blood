@@ -29,13 +29,13 @@ const LAST_ERROR: u64 = 14
 const WANTS_ROOM: u64 = 255
 /// Lisp code wants a request answered.
 const WANTS_ANSWER: u64 = 254
+/// The unwinder has come to an entry, which the host has to close.
+const WANTS_CROSSING: u64 = 253
 
 /// Keeps every frame inside STACK_MARGIN.
 const MAX_DEPTH: u64 = 4000
 /// What `ret n` can pop.
 const MAX_PARAMETERS: u64 = 8191
-/// What the macro expanders for one top-level form may allocate between them. Nothing is collected until they end.
-const EXPANDER_BYTES: u64 = 268435456
 
 /// Where a check goes that fails. `is_left` says that the value at fault is in rdx, not rax.
 @derive(Copy) struct Stub { error: u64, label: x64.Label, is_left: bool, place: u64, ready: u64 }
@@ -80,7 +80,7 @@ struct Fn {
 /// the record was pushed.
 @derive(Copy) struct Bound { kind: u64, symbol: u64, depth: u64 }
 
-@derive(Copy) pub enum Outcome { Value(u64), Error { code: u64, datum: u64 } }
+@derive(Copy) pub enum Outcome { Value(u64), Error { code: u64, datum: u64 }, Exit }
 
 fn refuse(move what: str) -> Refused { Refused { what: what } }
 
@@ -365,6 +365,8 @@ const RECORD_EXIT: u64 = 6
 const RECORD_CATCH: u64 = 8
 /// An UNWIND-PROTECT: `VALUES_LOST` or 0, and the address of its cleanup.
 const RECORD_PROTECT: u64 = 10
+/// The start of an entry: see entries.blood.
+const RECORD_ENTRY: u64 = 12
 const RECORD_KIND: u64 = 8
 const RECORD_FIRST: u64 = 16
 const RECORD_SECOND: u64 = 24
@@ -460,7 +462,7 @@ fn gen_as(mut f: Fn, t: Tree, n: u64, all: bool) fails { Refused } {
 fn hands_on(n: Node) -> bool {
     match n {
         .Sequence(_) | .If { .. } | .Cond(_) | .And(_) | .Or(_) | .Let { .. } | .Block { .. } | .Labels { .. } | .BindValues { .. } => true
-        .Call { .. } | .CallValue { .. } | .Apply { .. } | .CallLocal { .. } | .Values(_) | .ValuesList(_) | .CallWithValues { .. } => true
+        .Call { .. } | .CallValue { .. } | .Apply { .. } | .CallLocal { .. } | .Eval(_) | .Values(_) | .ValuesList(_) | .CallWithValues { .. } => true
         .Rebind { .. } | .Leave { .. } | .Go(_) | .LeaveOut { .. } | .GoOut { .. } | .Throw { .. } | .Catch { .. } | .Protect { .. } => true
         _ => false
     }
@@ -483,7 +485,7 @@ enum NodeKind { Leaf, Call, Values, Other }
     match n {
         .Nil | .Literal(_) | .Constant(_) | .Variable(_) | .SymbolValue(_) | .Function(_) | .Closure(_) | .Go(_) | .Tag(_) => .Leaf
         .Call { .. } | .CallValue { .. } | .CallLocal { .. } | .Apply { .. } => .Call
-        .Values(_) | .ValuesList(_) | .ListOfValues(_) | .NthValue { .. } | .CallWithValues { .. } | .BindValues { .. } => .Values
+        .Eval(_) | .Values(_) | .ValuesList(_) | .ListOfValues(_) | .NthValue { .. } | .CallWithValues { .. } | .BindValues { .. } => .Values
         _ => .Other
     }
 }
@@ -534,6 +536,7 @@ enum NodeKind { Leaf, Call, Values, Other }
     match t.nodes[n].node {
         .Values(all) => gen_values(mut f, t, all, wants_all)?
         .ValuesList(list) => gen_values_list(mut f, t, list)?
+        .Eval(form) => gen_eval(mut f, t, form, wants_all)?
         .ListOfValues(form) => gen_list_of_values(mut f, t, form)?
         .NthValue { index, form } => gen_nth_value(mut f, t, index, form)?
         .CallWithValues { function, form } => gen_call_with_values(mut f, t, function, form)?
@@ -924,6 +927,22 @@ fn value_cell(i: u64) -> x64.Mem { field(CTX_VALUES + i * 8) }
     if !wants_all { return }
     f.a.mov_imm(.Rcx, all.len)
     f.a.set_carry()
+}
+
+/// Has the host evaluate the value of `form`.
+@inline(never) fn gen_eval(mut f: Fn, t: Tree, form: u64, wants_all: bool) fails { Refused } {
+    let depth = f.depth
+    gen(mut f, t, form)?
+    push_value(mut f)?
+    let answered = f.a.new_label()
+    f.a.mov_imm(.Rax, EVAL_REQUEST)
+    f.a.lea_label(.Rcx, answered)
+    f.a.jump_mem(field(CTX_ASK))
+    f.a.bind(answered)
+    record(mut f)
+    f.a.load(.Rcx, field(CTX_COUNT))
+    if wants_all { emit_count_as_carry(mut f) }
+    reset_depth(mut f, depth)
 }
 
 @inline(never) fn gen_values_list(mut f: Fn, t: Tree, list: u64) fails { Refused } {
@@ -1481,91 +1500,6 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
     entry
 }
 
-/// Prepares to enter or resume Lisp code. The only place that sets the limit it checks.
-fn before_lisp(rt: Rt) needs { std.Unsafe } {
-    ctx_set(rt, CTX_ERROR, 0)
-    ctx_set(rt, CTX_HEAP_LIMIT, if rt.holding == 0 { rt.collect_at } else { rt.expander_limit })
-}
-
-/// Runs the Lisp function at `entry` without arguments. If it ends in an error, cleanups run and special variables
-/// get their old values back. Code that called for this while it was running keeps its bindings, whose chain waits here.
-fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let chain = ctx_get(rt, CTX_CHAIN)
-    ctx_set(rt, CTX_CHAIN, 0)
-    before_lisp(rt)
-    let v = execmem.call(rt.enter_at, entry, rt.ctx, 0)
-    let out = run_until_done(mut rt, v)?
-    if out is .Error { code, datum } && ctx_get(rt, CTX_CHAIN) != 0 { out = undo_all(mut rt, code, datum)? }
-    assert ctx_get(rt, CTX_CHAIN) == 0
-    ctx_set(rt, CTX_CHAIN, chain)
-    out
-}
-
-/// Undoes everything on the chain after an error, which has been reported. An error in a cleanup ends that cleanup,
-/// and is reported too, but what the form ends with is the first.
-@inline(never) fn undo_all(mut rt: Rt, code: u64, datum: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let reports = rt.report.clone()
-    let unhandled = rt.unhandled.clone()
-    // A cleanup can make the collector run.
-    rt.held.push(datum)
-    let at = rt.held.len() - 1
-    while ctx_get(rt, CTX_CHAIN) != 0 {
-        rt.unhandled = ""
-        rt.report = ""
-        before_lisp(rt)
-        let v = execmem.call(rt.unwind_at, 0, rt.ctx, 0)
-        let next = try { run_until_done(mut rt, v)? } catch {
-            Refused { what } => {
-                rt.report = "$reports\n${rt.report}"
-                fail Refused { what: move what }
-            }
-        }
-        if next is .Error { .. } { reports = "$reports\n${rt.report}" }
-    }
-    rt.report = reports
-    rt.unhandled = unhandled
-    let first = rt.held[at]
-    rt.held.truncate(at)
-    .Error { code: code, datum: first }
-}
-
-/// Answers whatever Lisp code stops for, until it has returned `v` or ends in an error.
-fn run_until_done(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let v = first
-    while true {
-        let stopped = ctx_get(rt, CTX_ERROR)
-        if stopped == WANTS_ROOM {
-            if !make_room(mut rt) { return stop(mut rt, ERR_HEAP, rt.nil, ctx_get(rt, CTX_RESUME))? }
-            before_lisp(rt)
-            v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
-        } else if stopped == WANTS_ANSWER {
-            if answer(mut rt)? is .Error { code, datum } {
-                if error_found(mut rt, code, datum, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))? is .Some(end) { return end }
-                v = begin_library(rt)
-                continue
-            }
-            before_lisp(rt)
-            v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
-        } else if stopped == ERR_UNDEFINED && is_library_function(ctx_get(rt, CTX_DATUM)) {
-            let error = first_call(mut rt, ctx_get(rt, CTX_DATUM))?
-            if error != 0 { return stop(mut rt, error, rt.nil, load(ctx_get(rt, CTX_SAVED_RSP)))? }
-            v = begin_library(rt)
-        } else if stopped == 0 { return .Value(v) } else {
-            let datum = ctx_get(rt, CTX_DATUM)
-            let rsp = ctx_get(rt, CTX_SAVED_RSP)
-            if error_found(mut rt, stopped, datum, load(rsp), rsp + 8)? is .Some(end) { return end }
-            v = begin_library(rt)
-        }
-    }
-    .Value(v)
-}
-
-/// Starts the library function that `first_call` or `error_found` has prepared.
-fn begin_library(rt: Rt) -> u64 needs { execmem.Sys, std.Unsafe } {
-    before_lisp(rt)
-    execmem.call(rt.begin_at, 0, rt.ctx, 0)
-}
-
 /// Lisp code stopped at `address` with an error, which is one of the program or a limit of arterial.
 fn stop(mut rt: Rt, code: u64, datum: u64, address: u64) -> Outcome needs { std.Unsafe } fails { Refused } {
     let limit = if code == ERR_BIGNUM { "integer result needs a bignum" }
@@ -1607,137 +1541,6 @@ fn drop_units(mut rt: Rt, b: Begun, most: u64) {
     rt.addresses.truncate(b.addresses)
     rt.table.truncate(b.table)
     rt.uses.truncate(b.uses)
-}
-
-/// Compiles `x` as a throwaway function, runs it, and reclaims its code and what belongs to it.
-fn run_form(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let begun = begin_form(mut rt)
-    let entry = compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] })?
-    let out = call(mut rt, entry)?
-    end_form(mut rt, begun)
-    out
-}
-
-/// Calls the macro function in the first constant. Whatever asked for that may hold values, other than in `rt.held`,
-/// that the collector could not find or move, so nothing is collected.
-fn call_expander(mut rt: Rt) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    rt.holding += 1
-    defer { rt.holding -= 1 }
-    // The handlers of a program that is running are not for errors in its macros.
-    let handlers = load(value_cell_of(rt.handlers))
-    set_cell(value_cell_of(rt.handlers), rt.nil)
-    let out = call(mut rt, rt.expand_at)?
-    set_cell(value_cell_of(rt.handlers), handlers)
-    out
-}
-
-/// Expands the macro call `form` once. The caller may hold no value that can move, except in `rt.held`.
-fn expand(mut rt: Rt, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let macro = car(form)
-    store(constant_at(rt, 0), macro_of(macro))
-    store(constant_at(rt, 1), form)
-    let before = ctx_get(rt, CTX_ALLOC)
-    rt.expander_limit = std.num.min(rt.heap_end, before + EXPANDER_BYTES - rt.expanders_used)
-    let outcome = call_expander(mut rt)?
-    rt.expanders_used += ctx_get(rt, CTX_ALLOC) - before
-    store(constant_at(rt, 0), rt.nil)
-    store(constant_at(rt, 1), rt.nil)
-    let .Value(expansion) = outcome else {
-        if flags(macro) & STANDARD == 0 && !(outcome is .Error { code, .. } && code == ERR_HEAP) { rt.expander_error = .Some(outcome) }
-        else { rt.report = "" }
-        let what = if outcome is .Error { code, .. } { if code == ERR_CONDITION { rt.unhandled.clone() } else { error_name(code) } } else { "" }
-        fail refuse("expanding ${symbol_name(macro)} signalled $what")
-    }
-    if !rt.stress || rt.holding > 0 { return expansion }
-    // Nothing is collected while an expander runs, but the compiler has to be ready for it.
-    rt.held.push(expansion)
-    let _ = collect(mut rt, false, 0)
-    rt.held.pop() ?? expansion
-}
-
-/// Evaluates one top-level form. PROGN and macro calls pass their top-level status on (CLHS 3.2.3.1).
-///
-/// An error in a macro function ends the form that contains the call.
-pub fn eval(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let begun = begin_form(mut rt)
-    let held = rt.held.len()
-    let base = rt.using_base
-    rt.using_base = rt.using.len()
-    defer {
-        rt.using.truncate(rt.using_base)
-        rt.using_base = base
-    }
-    let out = try { eval_nested(mut rt, x, 0)? } catch {
-        Refused { what } => {
-            let .Some(error) = rt.expander_error else { fail Refused { what: move what } }
-            rt.expander_error = .None
-            rt.held.truncate(held)
-            drop_units(mut rt, begun, 0)
-            return error
-        }
-    }
-    rt.code.keep(begun.code)
-    out
-}
-
-fn eval_nested(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let before = enter_form(mut rt, x)
-    let out = eval_entered(mut rt, x, nesting)?
-    rt.place = before
-    out
-}
-
-fn eval_entered(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    if nesting > MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
-    if nesting == 0 { rt.expanders_used = 0 }
-    if !is_cons(x) || !is_symbol(car(x)) { return run_form(mut rt, x)? }
-    if macro_function(mut rt, car(x))? != 0 {
-        let macro = car(x)
-        let expansion = expand(mut rt, x)?
-        rt.place = made_by(rt, rt.place, macro)
-        // Every definition in the expansion uses the macro.
-        let start = rt.using.len()
-        note_use(mut rt, macro, USE_MACRO)
-        let out = eval_nested(mut rt, expansion, nesting + 1)?
-        rt.using.truncate(start)
-        return out
-    }
-    let head = operator_name(rt, car(x))
-    if head == "PROGN" {
-        let _ = elements(rt, cdr(x))? // refuses a dotted list before anything runs
-        let last = Outcome.Value(rt.nil)
-        let at = rt.held.len()
-        rt.held.push(cdr(x))
-        while is_cons(rt.held[at]) && last is .Value(_) {
-            let y = car(rt.held[at])
-            rt.held[at] = cdr(rt.held[at])
-            rt.expanders_used = 0
-            last = eval_nested(mut rt, y, nesting + 1)?
-        }
-        rt.held.truncate(at)
-        return last
-    }
-    // See read_top_level: here is where the form is right.
-    if head == "%top-level" { return .Value(rt.nil) }
-    if head != "DEFUN" && head != "DEFMACRO" { return run_form(mut rt, x)? }
-    let parts = elements(rt, cdr(x))?
-    if parts.len() < 2 { fail refuse("$head needs a name and a lambda list") }
-    let s = parts[0]
-    if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("$head needs a symbol to define") }
-    if flags(s) & STANDARD != 0 && !rt.loading { fail refuse("${symbol_name(s)} is standard and cannot be redefined") }
-    let body = parts[2..parts.len()]
-    if head == "DEFUN" {
-        let lowered = lower_function(mut rt, parts[1], body, s)?
-        let entry = compile_function(mut rt, s, lowered)?
-        set_function(s, new_function(mut rt, entry)?)
-        set_macro(s, 0)
-    } else {
-        let lowered = lower_macro(mut rt, parts[1], body, s)?
-        let entry = compile_function(mut rt, s, lowered)?
-        set_macro(s, new_function(mut rt, entry)?)
-        set_function(s, rt.undefined)
-    }
-    Outcome.Value(s)
 }
 
 pub fn error_name(code: u64) -> str {

@@ -23,4 +23,4 @@
       (list flet (list (list jump (list) inside)) (list jump))))
 
 ;; (program NAME SECTION LEVEL ARTERIAL GRAMMAR)
-(program exits "5.2" required refused departure)
+(program exits "5.2" required supported departure)
