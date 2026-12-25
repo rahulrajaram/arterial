@@ -1,0 +1,72 @@
+/// SETF of places, and PUSH, PUSHNEW, POP, INCF and DECF (CLHS 5.1).
+namespace arterial
+
+test "every kind of place can be read and stored into" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let before = "(defstruct s a (b 1)) (defvar *v* 1) (defmacro head (x) (list 'car x)) (defmacro same (x) x)"
+        let places = ["x", "*v*", "(symbol-value '*v*)", "(car l)", "(cdr l)", "(first l)", "(rest l)", "(second l)", "(third l)", "(caar k)", "(cddr l)",
+            "(nth 0 l)", "(nth 2 l)", "(s-a s)", "(s-b s)", "(gethash 'k h)", "(gethash 'k h 7)", "(getf x 'k)", "(getf x 'k 7)", "(getf (car l) 'k)", "(getf (getf (s-a s) 'i) 'k)",
+            "(head l)", "(same x)", "(same (head (same l)))", "(getf (head l) 'k)", "(getf (gethash 'k h) 'k)"]
+        let out = ""
+        for p in places {
+            let form = "(let ((x nil) (l (list nil 2 3)) (k (list (list 1))) (s (make-s)) (h (make-hash-table))) (list (setf $p (list 5 6)) $p (push 4 $p) $p (pop $p) $p (pushnew 5 $p) (pushnew '(5) $p :key 'identity :test 'equal) $p (setf $p 1) (incf $p) (incf $p 5) (decf $p) (decf $p 2) $p))"
+            let got = all_lines("$before $form", Memory {})
+            if got != " S *V* HEAD SAME ((5 6) (5 6) (4 5 6) (4 5 6) 4 (5 6) (5 6) ((5) 5 6) ((5) 5 6) 1 2 7 6 4 4)" { out = "$out\n$p: $got" }
+        }
+        assert out == ""
+    } }
+}
+
+test "subforms of a place are evaluated once, from left to right, and the value after them" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let before = "(defvar *n* nil) (defun note (x y) (push x *n*) y) (defstruct s a) (defun seen (x) (let ((n *n*)) (setq *n* nil) (list x (reverse n))))"
+        for (form, want) in [
+            ("(let ((l (list 1 2))) (seen (setf (nth (note 'n 1) (note 'l l)) (note 'v 3))))", "(3 (N L V))"),
+            ("(let ((s (make-s))) (seen (setf (s-a (note 's s)) (note 'v 3))))", "(3 (S V))"),
+            ("(let ((l (list 1))) (seen (incf (car (note 'l l)) (note 'd 3))))", "(4 (L D))"),
+            ("(let ((l (list 1))) (seen (push (note 'i 0) (car (note 'l l)))))", "((0 . 1) (I L))"),
+            ("(let ((h (make-hash-table))) (seen (incf (gethash (note 'k 1) (note 'h h) (note 'd 5)) (note 'v 1))))", "(6 (K H D V))"),
+            ("(let ((l (list nil))) (seen (setf (getf (car (note 'l l)) (note 'k 1) (note 'd 5)) (note 'v 1))))", "(1 (L K D V))"),
+            ("(let ((l (list 1))) (seen (pushnew (note 'i 1) (cdr (note 'l l)) :test (note 't #'eql) :key (note 'k #'identity))))", "((1) (I L T K))"),
+            // What a subform changes is seen by the read, which comes last.
+            ("(let ((x 1)) (incf x (progn (setq x 5) 1)))", "6"),
+            // The names of one rewriting must not hide those of another around it.
+            ("(let ((p (list 'a (list 'b 1)))) (push (note 'i 0) (getf (getf p (note 'x 'a)) (note 'y 'b))) p)", "(A (B (0 . 1)))"),
+            ("(let ((x (list 1 2)) (y nil)) (setf (nth (incf (car x) 0) x) (push (pop x) y)) (list x y))", "(((1)) (1))"),
+        ] { assert "$form${all_lines("$before $form", Memory {})}" == "$form *N* NOTE S SEEN $want" }
+    } }
+}
+
+test "a store into what is no such object is a TYPE-ERROR, and changes nothing" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for form in ["(setf (car nil) 1)", "(setf (cdr 5) 1)", "(setf (nth 1 (list 1)) 2)", "(setf (nth -1 (list 1)) 2)", "(setf (nth 'a (list 1)) 2)", "(setf (second (list 1)) 2)", "(setf (caar (list 1)) 2)",
+            "(setf (s-a 1) 2)", "(setf (s-a (make-z)) 2)", "(setf (gethash 1 2) 3)", "(incf (car (list 'a)))", "(pop (car (list 1)))", "(setf (symbol-value 1) 2)"] {
+            assert "$form${all_lines("(defstruct s a) (defstruct z a) $form", Memory {})}" == "$form S Z ERROR TYPE-ERROR"
+        }
+    } }
+}
+
+test "places that are not supported are refused" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for form in ["(setf (foo 1) 2)", "(setf ((lambda (x) x) 1) 2)", "(setf 5 2)", "(setf \"a\" 2)", "(setf (car) 2)", "(setf (car 1 2) 3)", "(setf (nth 1) 2)", "(setf (gethash 1) 2)", "(setf (s-a) 2)", "(setf (car . 1) 2)",
+            "(flet ((car (x) x)) 1)", "(flet ((s-a (x) x)) (setf (s-a 1) 2))", "(setf (car (list 1)))", "(push 1)", "(pop)", "(pop x y)", "(incf)", "(let ((x 1)) (incf x 1 2))", "(push 1 x 2)", "(incf nil)", "(pop t)", "(push 1 :k)"] {
+            assert "$form${all_lines("(defstruct s a) $form", Memory {})}" == "$form S refused"
+        }
+    } }
+}
+
+test "a list made circular ends in a refusal where the compiler or the printer would go round" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let before = "(defvar *c* (list 1 2)) (progn (setf (cdr (cdr *c*)) *c*) 1)"
+        for form in ["*c*", "(princ-to-string *c*)", "(eval *c*)", "(eval (cons 'list *c*))", "(eval (cons 'let *c*))", "(let ((l (list 1))) (setf (car l) l))"] {
+            assert "$form${all_lines("$before $form", Memory {})}" == "$form *C* 1 refused"
+        }
+        assert all_lines("$before (nth 1001 *c*) (eval (list 'car (list 'quote *c*)))", Memory {}) == " *C* 1 2 1"
+    } }
+}
+
+test "a constant can be changed, and a collection keeps what was stored" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert all_lines("(defun f () '(1 2)) (setf (car (f)) (list 7 8)) (defun churn (n) (let ((l nil)) (dotimes (i n) (setq l (list i))) nil)) (churn 1000000) (f)", Memory { bytes: 4194304 }).ends_with(" ((7 8) 2)")
+    } }
+}
