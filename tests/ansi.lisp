@@ -17,7 +17,7 @@
           ((and (eql (search "DEF" (symbol-name (car form))) 0) (consp (cdr form))
                 (not (string= (car form) "DEFTEST")) (not (string= (car form) "DEFPACKAGE"))
                 ;; The next function notes structures.
-                (not (string= (car form) "DEFSTRUCT")) (not (string= (car form) "DEFSTRUCT-WITH-TESTS"))
+                (not (member (symbol-name (car form)) '("DEFSTRUCT" "DEFSTRUCT*" "DEFSTRUCT-WITH-TESTS") :test #'string=))
                 ;; The suite wraps two standard macros under their own names; programs use the standard ones.
                 (not (member (princ-to-string (second form)) '("HANDLER-CASE" "HANDLER-BIND") :test #'string=)))
            (let ((name (if (consp (second form)) (car (last (second form))) (second form))))
@@ -52,7 +52,8 @@
                (handler-case (handler-bind ((warning #'muffle-warning)) (eval form))
                  (error (e) (push (list (file-namestring path) form e) *broken*)))
                (cond ((atom form))
-                     ((eq (car form) 'defstruct) (note-structure form))
+                     ((and (symbolp (car form)) (member (symbol-name (car form)) '("DEFSTRUCT" "DEFSTRUCT*") :test #'string=))
+                      (note-structure (cons 'defstruct (cdr form))))
                      ((and (symbolp (car form)) (string= (car form) "DEFSTRUCT-WITH-TESTS"))
                       (note-structure (cons 'defstruct (cdr form))))))))
   t)
@@ -106,6 +107,17 @@
                        do (setf (gethash entry seen) t) (push entry found) (visit (cdr entry)))))
       (visit form))
     (mapcar #'cdr (sort found #'< :key #'car))))
+(defun packages-of (forms &aux (found '()))
+  "A DEFPACKAGE for each package that the suite made and that the symbols of FORMS belong to."
+  (unless (circular-p forms)
+    (map-symbols (lambda (s operator)
+                   (declare (ignore operator))
+                   (let ((p (symbol-package s)))
+                     (when (and p (not (sb-ext:package-locked-p p))
+                                (not (member (package-name p) '("CL-TEST" "KEYWORD" "COMMON-LISP" "COMMON-LISP-USER") :test #'string=)))
+                       (pushnew (package-name p) found :test #'string=))))
+                 forms))
+  (mapcar (lambda (name) `(defpackage ,name (:use))) found))
 (defmacro with-suite-syntax (&body body)
   `(with-standard-io-syntax
      (let ((*package* (find-package :cl-test)) (*print-readably* nil) (*print-pretty* t) (*print-right-margin* 100000))
@@ -123,7 +135,7 @@
     `(handler-case (progn ,form nil)
        (,error-name (c)
          ,(cond ((eq error-name 'type-error) '(if (typep (type-error-datum c) (type-error-expected-type c)) nil (printable-p c)))
-                ((and name-p (member error-name '(undefined-function unbound-variable)))
+                ((and name-p (or (eq error-name 'undefined-function) (eq error-name 'unbound-variable)))
                  `(if (eq (cell-error-name c) ',name) (printable-p c) nil))
                 (t '(printable-p c))))))"
  "(defmacro signals-type-error (var datum-form form &key safety inline)
@@ -220,7 +232,8 @@
   "Writes and runs the programs of ENTRIES, a list of (id . entry), and returns their (id verdict name line)."
   (flet ((get-it (slot entry) (funcall (find-symbol slot :rt) entry)))
     (let* ((tests (loop for (id . entry) in entries
-                        collect (let ((definitions (needed (get-it "FORM" entry))))
+                        collect (let* ((own (needed (get-it "FORM" entry)))
+                                       (definitions (append (packages-of (cons (get-it "FORM" entry) own)) own)))
                                   (write-program id (one-value (get-it "FORM" entry) (get-it "VALS" entry)) definitions)
                                   (list id (get-it "NAME" entry) (length definitions) (get-it "VALS" entry)))))
            (results (run-programs *work*)))
