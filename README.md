@@ -63,6 +63,19 @@ A script that lacks a tool it needs prints SKIP and exits 77. That is not a pass
 `compare.sh` runs `tests/programs` and freshly generated random programs through both arterial and
 SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 300 forms.
 
+## Forms to avoid in Blood code
+
+Blood 0.0.22 accepts these, in every kind of build, but the result is not what the code says. `blood check` is silent.
+
+| Don't write | What happens | Write | Upstream |
+| --- | --- | --- | --- |
+| `f(v, g(mut v))`, `v` being a `Vec`, a `str` or a struct that owns memory | `f` sees `v` after `g` changed it | `let n = g(mut v)` first, or pass `v.clone()` | [#917](https://github.com/anomalyco/blood/issues/917) |
+| `x += f(mut x)`, also for a field or an element | what `f` wrote to `x` is lost | `let n = f(mut x)`, then `x += n` | [#1215](https://github.com/anomalyco/blood/issues/1215) |
+| `f({ => v.len() }, g(mut v))`, `f` being `@inline` | the closure sees the changed `v` | `let n = g(mut v)` first | [#1765](https://github.com/anomalyco/blood/issues/1765) |
+
+`v.push(g(mut v))` is fine: a method takes its receiver after its arguments. `let p = v[i]` is a copy as soon as `p` is
+changed; write `v[i].x = 1` to change the element.
+
 ## Layout
 
 | Path | Contents |
