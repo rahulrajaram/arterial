@@ -20,7 +20,17 @@ run() { # name, command...: starts a check
 }
 # One database each, because two builds in one cancel each other. --foreground keeps Blood in the group.
 compile() { timeout --foreground 100 blood --db "$db/$1" "${@:2}"; }
-stop() { for pid in "${!name[@]}"; do kill -- "-$pid" 2>/dev/null; done; wait 2>/dev/null; }
+# The test programs that Blood starts are in groups of their own and outlive it, so find them while it still runs.
+below() { # pid...: every process they started
+  ps -eo pid=,ppid= | awk -v roots="$*" '{ parent[$1] = $2 } END { n = split(roots, r); for (i = 1; i <= n; i++) root[r[i]] = 1
+    for (p in parent) for (q = parent[p]; q in parent; q = parent[q]) if (q in root) { print p; break } }'
+}
+stop() {
+  local all; all=$(below "${!name[@]}")
+  for pid in "${!name[@]}"; do kill -- "-$pid" 2>/dev/null; done
+  [ -z "$all" ] || kill -KILL $all 2>/dev/null
+  wait 2>/dev/null
+}
 trap 'stop; exit 130' INT TERM
 
 run build compile build build arterial.main -o arterial
