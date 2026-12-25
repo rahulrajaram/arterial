@@ -43,7 +43,7 @@
 
 (program places "5.1.1.1" required supported
   (or (list modification location update)
-      (refused (list branch dispatch test-key))
+      (list branch dispatch test-key)
       (list predicate comparison)))
 
 ;; Argument grammars for the generated subset (5.3, 12.2).
@@ -53,8 +53,10 @@
 (operator pop "14.2" refused target-place)
 (operator incf "12.2" refused (seq target-place (? form)))
 (operator decf "12.2" refused (seq target-place (? form)))
-(operator case "5.3" refused (seq form (* (list object (* form)))))
-(operator ecase "5.3" refused (seq form (* (list object (* form)))))
+;; In CASE, T and OTHERWISE by themselves only begin the last clause. In ECASE they would be keys like any other; refused.
+(define case-keys (or case-key (list (* object))))
+(operator case "5.3" supported (seq form (* (list case-keys (* form))) (? (list (or t otherwise) (* form)))))
+(operator ecase "5.3" supported (seq form (* (list (or case-keys (refused (or t otherwise))) (* form)))))
 (operator eql "5.3" supported (seq form form))
 (operator evenp "12.2" supported form)
 (operator oddp "12.2" refused form)
