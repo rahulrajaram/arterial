@@ -371,8 +371,14 @@ fn compare_character(mut f: Fn) {
 /// sure that both are strings. What follows an odd last character is always zero, so whole words can be compared.
 @inline(never) fn compare_strings(mut f: Fn) {
     let done = f.a.new_label()
-    let next = f.a.new_label()
     pop_left(mut f)
+    compare_words(mut f, done)
+    f.a.bind(done)
+}
+
+/// Compares the headers and raw bytes of the objects in rdx and rax, which have no values. Goes on, or to `done`, with the answer in the flags.
+fn compare_words(mut f: Fn, done: x64.Label) {
+    let next = f.a.new_label()
     // The headers are the same if the lengths are.
     f.a.load(.Rcx, object_cell(.Rdx, 0))
     f.a.alu_load(.Cmp, .Rcx, object_cell(.Rax, 0))
@@ -388,7 +394,6 @@ fn compare_character(mut f: Fn) {
     f.a.jump_if(.NotEqual, done)
     f.a.alu_imm(.Sub, .Rcx, 1)
     f.a.jump_if(.NotEqual, next)
-    f.a.bind(done)
 }
 
 /// A cell of an object of kind "other", whose value is in `r`.
@@ -931,6 +936,31 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
     f.a.alu32_imm(.And, .Rcx, marks.to_i64())
 }
 
+/// Whether an argument is known to be no integer but a fixnum.
+fn is_no_big(t: Tree, args: List, i: u64) -> bool {
+    let node = t.nodes[t.children[args.at + i]].node
+    node is .Literal(_) || node is .Nil
+}
+
+/// The flags say Equal if rdx and rax are the same word. Makes that so too for two integers with the same digits.
+@inline(never) fn compare_integers(mut f: Fn) {
+    let done = f.a.new_label()
+    f.a.jump_if(.Equal, done)
+    // The tag, in the fewest instructions: most values that differ end here.
+    f.a.lea(.Rcx, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+    f.a.test8_imm(.Rcx, 15)
+    f.a.jump_if(.NotEqual, done)
+    f.a.load8(.Rcx, x64.at(.Rcx, 0))
+    f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    f.a.jump_if(.NotEqual, done)
+    f.a.mov32(.Rcx, .Rdx)
+    f.a.alu32_imm(.And, .Rcx, 15)
+    f.a.alu32_imm(.Cmp, .Rcx, TAG_OBJECT.to_i64())
+    f.a.jump_if(.NotEqual, done)
+    compare_words(mut f, done)
+    f.a.bind(done)
+}
+
 /// Leaves the answer in the flags and returns the condition for true.
 @inline(never) fn gen_flags(mut f: Fn, t: Tree, predicate: Predicate, args: List) -> x64.Cond fails { Refused } {
     match predicate {
@@ -947,7 +977,24 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
             .Equal
         }
         .Null => { gen_child(mut f, t, args, 0)?; compare_nil(mut f); .Equal }
-        .Integerp => { gen_child(mut f, t, args, 0)?; f.a.test8_imm(.Rax, 1); .Equal }
+        .Eql => {
+            gen_pair(mut f, t, args)?
+            pop_left(mut f)
+            f.a.alu(.Cmp, .Rdx, .Rax)
+            // Only two integers that are no fixnums can be EQL without being EQ.
+            if !is_no_big(t, args, 0) && !is_no_big(t, args, 1) { compare_integers(mut f) }
+            .Equal
+        }
+        .Fixnump => { gen_child(mut f, t, args, 0)?; f.a.test8_imm(.Rax, 1); .Equal }
+        .Integerp => {
+            gen_child(mut f, t, args, 0)?
+            let done = f.a.new_label()
+            f.a.test8_imm(.Rax, 1)
+            f.a.jump_if(.Equal, done)
+            compare_kind(mut f, KIND_INTEGER)
+            f.a.bind(done)
+            .Equal
+        }
         .Evenp | .Oddp => {
             gen_child(mut f, t, args, 0)?
             check_fixnum(mut f, t, args, 0, AN_INTEGER)
@@ -1564,17 +1611,27 @@ fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
     f.a.jump_if(.NotEqual, slow)
     f.a.mov(.R8, .Rax)
     f.a.load(.R9, slot(f.depth - 2))
-    // EQ and EQL compare any key as a word; EQUAL and EQUALP only fixnums and symbols.
+    // EQ compares any key as a word, EQL all but big integers, EQUAL and EQUALP only fixnums and symbols.
     let is_word = f.a.new_label()
     f.a.load(.Rcx, object_cell(.R8, TABLE_TEST))
+    let is_eql = f.a.new_label()
     f.a.alu_imm(.Cmp, .Rcx, 2)
-    f.a.jump_if(.BelowEqual, is_word)
+    f.a.jump_if(.Below, is_word)
     f.a.mov32(.Rcx, .R9)
+    f.a.jump_if(.Equal, is_eql)
     f.a.alu32_imm(.And, .Rcx, 15)
     f.a.alu32_imm(.Cmp, .Rcx, TAG_SYMBOL.to_i64())
     f.a.jump_if(.Equal, is_word)
     f.a.alu32_imm(.And, .Rcx, 1)
     f.a.jump_if(.NotEqual, slow)
+    f.a.jump(is_word)
+    f.a.bind(is_eql)
+    f.a.alu32_imm(.And, .Rcx, 15)
+    f.a.alu32_imm(.Cmp, .Rcx, TAG_OBJECT.to_i64())
+    f.a.jump_if(.NotEqual, is_word)
+    f.a.load8(.Rcx, object_cell(.R9, 0))
+    f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    f.a.jump_if(.Equal, slow)
     f.a.bind(is_word)
     // The index is good if no hash depends on an address, or if nothing has moved since.
     let is_current = f.a.new_label()
@@ -1948,6 +2005,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
 /// Lisp code stopped at `address` with an error, which is one of the program or a limit of arterial.
 fn stop(mut rt: Rt, code: u64, datum: u64, address: u64) -> Outcome needs { std.Unsafe } fails { Refused } {
     let limit = if code == ERR_BIGNUM { "integer result needs a bignum" }
+        else if lacks_arithmetic(code, datum) { "this operation on an integer beyond the fixnums is not supported" }
         else if code == ERR_UNDEFINED && may_lack_function(datum) { "the function ${symbol_name(datum)} is not supported" }
         else if code == ERR_UNBOUND && lacks_variable(datum) { "the variable ${symbol_name(datum)} is not supported" }
         else if (code == ERR_HEAP || code == ERR_STACK) && takes_storage(rt) { "no ${if code == ERR_HEAP { "memory" } else { "stack" }} is left, and a handler that would take this is not supported" }
