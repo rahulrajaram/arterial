@@ -14,16 +14,28 @@ const ACTION_FLAGS: u64 = 136
 /// SA_SIGINFO | SA_ONSTACK. Not SA_RESETHAND: that puts the default action back before the signal is blocked, and one more in between ends the
 /// program at once.
 const HANDLER_FLAGS: u64 = 0x08000004
-/// The most that the handler writes at once. A pipe that says it has room takes this much without waiting, and a terminal one byte.
-const PIECE: u64 = 4096
-/// How long, in milliseconds, the handler waits for room before each piece. Then it gives up, so that nothing can keep the program from ending.
-const PATIENCE: u64 = 1000
+/// Where the handler has what it gives to the system, behind the buffer and the context block: a request to wait for room, the description of a
+/// timer, its number, the time until it ends the program, and no time, which stops it.
+const HANDLER_DATA: i64 = (PAGE + OUTPUT_BUFFER).to_i64() + 64
+const POLL_REQUEST: i64 = 0
+const TIMER_EVENT: i64 = 8
+const TIMER_NUMBER: i64 = 72
+const TIMER_LIMIT: i64 = 80
+const TIMER_OFF: i64 = 112
+/// Seconds that the handler has. If the reader of a pipe or terminal takes nothing, the program ends by the signal KILL then: nothing blocks that,
+/// and it also ends a program that is stopped.
+const PATIENCE: u64 = 2
+const KILL_SIGNAL: u64 = 9
+/// The signal by which a terminal stops a program in the background that writes to it. If it is blocked, the program may write.
+const BACKGROUND_WRITE: u64 = 22
 const SIGNAL_IGNORED: u64 = 1
 
 const WRITE_CALL: u64 = 1
 const POLL_CALL: u64 = 7
 const ACTION_CALL: u64 = 13
 const MASK_CALL: u64 = 14
+const NEW_TIMER_CALL: u64 = 222
+const SET_TIMER_CALL: u64 = 223
 const GETPID_CALL: u64 = 39
 const KILL_CALL: u64 = 62
 /// What the system gives for a call that a signal interrupted, and for one that would have to wait: -EINTR and -EAGAIN.
@@ -35,9 +47,18 @@ fn emit_system_call(mut a: x64.Asm, number: u64) {
     a.raw([0x0fu8, 0x05])
 }
 
+/// Starts the timer that ends the program, or stops it. r8 is the context block.
+fn emit_timer(mut a: x64.Asm, time: i64) {
+    a.load(.Rdi, x64.at(.R8, HANDLER_DATA + TIMER_NUMBER))
+    a.mov_imm(.Rsi, 0)
+    a.lea(.Rdx, x64.at(.R8, HANDLER_DATA + time))
+    a.mov_imm(.R10, 0)
+    emit_system_call(mut a, SET_TIMER_CALL)
+}
+
 /// The handler: rdi is the signal, and rsi and rdx are for the handler that was there before. The other signals wait until it has written:
 /// `timeout`, for example, sends its signal twice.
-fn signal_stub(ctx: u64, piece: u64) -> Vec<u8> {
+fn signal_stub(ctx: u64) -> Vec<u8> {
     let a = x64.Asm.new()
     a.push(.Rdi)
     a.push(.Rsi)
@@ -45,38 +66,43 @@ fn signal_stub(ctx: u64, piece: u64) -> Vec<u8> {
     let _ = a.mov_imm64(.R8, ctx)
     a.load(.R9, x64.at(.R8, CTX_WAITING.to_i64()))
     a.store_imm(x64.at(.R8, CTX_WAITING.to_i64()), 0)
-    a.lea(.R10, x64.at(.R8, PAGE.to_i64()))
     let next = a.new_label()
+    let has_room = a.new_label()
+    let written = a.new_label()
     let done = a.new_label()
-    a.bind(next)
     a.test(.R9, .R9)
     a.jump_if(.Equal, done)
-    a.mov_imm(.Rax, STANDARD_OUTPUT | POLL_OUT << 32)
-    a.push(.Rax)
-    a.mov(.Rdi, .Rsp)
-    a.mov_imm(.Rsi, 1)
-    a.mov_imm(.Rdx, PATIENCE)
-    emit_system_call(mut a, POLL_CALL)
-    a.pop(.Rdx)
-    a.alu_imm(.Cmp, .Rax, INTERRUPTED)
-    a.jump_if(.Equal, next)
-    a.alu_imm(.Cmp, .Rax, 0)
-    a.jump_if(.LessEqual, done)
+    // Nothing is written if there can be no timer.
+    a.mov_imm(.Rdi, 1) // CLOCK_MONOTONIC
+    a.lea(.Rsi, x64.at(.R8, HANDLER_DATA + TIMER_EVENT))
+    a.lea(.Rdx, x64.at(.R8, HANDLER_DATA + TIMER_NUMBER))
+    emit_system_call(mut a, NEW_TIMER_CALL)
+    a.test(.Rax, .Rax)
+    a.jump_if(.NotEqual, done)
+    emit_timer(mut a, TIMER_LIMIT)
+    a.lea(.R10, x64.at(.R8, PAGE.to_i64()))
+    a.bind(next)
     a.mov_imm(.Rdi, STANDARD_OUTPUT)
     a.mov(.Rsi, .R10)
-    a.mov_imm(.Rdx, piece)
-    a.alu(.Cmp, .Rdx, .R9)
-    a.move_if(.Above, .Rdx, .R9)
+    a.mov(.Rdx, .R9)
     emit_system_call(mut a, WRITE_CALL)
-    for again in [INTERRUPTED, WOULD_WAIT] {
-        a.alu_imm(.Cmp, .Rax, again)
-        a.jump_if(.Equal, next)
-    }
+    a.alu_imm(.Cmp, .Rax, INTERRUPTED)
+    a.jump_if(.Equal, next)
+    a.alu_imm(.Cmp, .Rax, WOULD_WAIT)
+    a.jump_if(.NotEqual, has_room)
+    a.lea(.Rdi, x64.at(.R8, HANDLER_DATA + POLL_REQUEST))
+    a.mov_imm(.Rsi, 1)
+    a.mov_imm(.Rdx, std.u64.MAX)
+    emit_system_call(mut a, POLL_CALL)
+    a.jump(next)
+    a.bind(has_room)
     a.alu_imm(.Cmp, .Rax, 0)
-    a.jump_if(.LessEqual, done)
+    a.jump_if(.LessEqual, written)
     a.alu(.Add, .R10, .Rax)
     a.alu(.Sub, .R9, .Rax)
-    a.jump(next)
+    a.jump_if(.NotEqual, next)
+    a.bind(written)
+    emit_timer(mut a, TIMER_OFF)
     a.bind(done)
     // The default action again: the system's own form of it is four words of 0.
     a.load(.Rdi, x64.at(.Rsp, 16))
@@ -120,15 +146,19 @@ fn signal_stub(ctx: u64, piece: u64) -> Vec<u8> {
 
 /// Installs the handler for each of them that isn't ignored. Nothing may be waiting: the buffer holds the actions meanwhile.
 fn handle_signals(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let handler = install(mut rt, signal_stub(rt.ctx, if rt.is_terminal { 1 } else { PIECE }))?
+    let handler = install(mut rt, signal_stub(rt.ctx))?
     let own = rt.ctx + PAGE
     let old = own + ACTION_BYTES
     for i in 0..ACTION_BYTES / 8 { store(own + i * 8, 0) }
     store(own, handler)
-    let blocked: u64 = 0
+    let blocked: u64 = 1 << BACKGROUND_WRITE - 1
     for signal in ENDING_SIGNALS { blocked |= 1 << signal - 1 }
     store(own + 8, blocked)
     store(own + ACTION_FLAGS, HANDLER_FLAGS)
+    let data = rt.ctx + HANDLER_DATA.to_u64()
+    store(data + POLL_REQUEST.to_u64(), STANDARD_OUTPUT | POLL_OUT << 32)
+    store(data + TIMER_EVENT.to_u64() + 8, KILL_SIGNAL)
+    store(data + TIMER_LIMIT.to_u64() + 16, PATIENCE)
     for signal in ENDING_SIGNALS {
         if Sys.action(signal.to_i32(), 0, old) != 0 { continue }
         let before = load(old)

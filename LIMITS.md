@@ -10,8 +10,9 @@ How a limit shows:
 What a program writes to standard output waits in a buffer of 64 KiB while its own code runs. It is written before a report, at the end of each
 top-level form, by `finish-output` and `force-output`, for each line on a terminal, and also when the program fails or a signal ends it. The last text, at most 64 KiB, is lost only
 - if the signal is KILL, which no program can handle, or a real-time signal;
-- if a signal ends the program while the reader of a pipe or terminal takes nothing for a second;
-- if another signal comes just while the buffer is being written: then what is not yet written is lost, rather than some of it written twice;
+- if a signal ends the program while the reader of a pipe or terminal takes nothing for two seconds; then the exit status is that of KILL;
+- if a signal ends the program and the system gives it no timer for that limit;
+- if a signal comes just while the program itself writes the buffer: then what is not yet written is lost, rather than some of it written twice;
 - if arterial itself breaks (`blood trap`) while it makes the text of a number, a name or a string.
 
 ## Sizes

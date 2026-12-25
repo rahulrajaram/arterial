@@ -139,13 +139,15 @@ os.execv(sys.argv[1],sys.argv[1:])' "$program" loop.lisp >out 2>err & pid=$!
   check "the signal $signal" $((128 + $(kill -l $signal))) 'beforeé' ''
 done
 # `timeout` signals the program and then its group, so the second comes while the handler writes.
-wrong=0; for _ in {1..20}; do : >out; timeout 0.15 "$program" loop.lisp >out 2>err; code=$?; [ "$code $(cat out err)" = "124 beforeé" ] || wrong=$((wrong + 1)); done
-count=$((count + 1)); [ $wrong = 0 ] || { bad=$((bad + 1)); echo "FAIL timeout: $wrong of 20 runs lose text"; }
+wrong=0; for n in {1..30}; do : >out; timeout -s "$([ $n -gt 20 ] && echo ALRM || echo TERM)" 0.15 "$program" loop.lisp >out 2>err; code=$?; [ "$code $(cat out err)" = "124 beforeé" ] || wrong=$((wrong + 1)); done
+count=$((count + 1)); [ $wrong = 0 ] || { bad=$((bad + 1)); echo "FAIL timeout: $wrong of 30 runs lose text"; }
+# Without a timer the handler does not write, as it could hang. Here no signal may be pending, and a timer needs one.
+(ulimit -i 0; exec "$program" loop.lisp >out 2>err) & pid=$!
+until_waiting $pid; kill -TERM $pid; { wait $pid; code=$?; } 2>/dev/null; check "no timer" 143 '' ''
 # An ignored signal stays ignored.
 (trap '' HUP; exec "$program" loop.lisp >out 2>err) & pid=$!
 until_waiting $pid; kill -HUP $pid; sleep 0.1; kill -TERM $pid; { wait $pid; code=$?; } 2>/dev/null; check "an ignored signal" 143 'beforeé' ''
-# A pipe that is full, and takes no more: a program waits for room, whether or not the pipe makes it wait, and a second signal ends one that
-# waits to write its last text.
+# Pipes that are full, and terminals. A program waits for room, whether or not the pipe makes it wait.
 python3 - "$program" <<'P' || bad=$((bad + 1))
 import fcntl,os,signal,subprocess as sp,sys,time
 bad=0
@@ -158,7 +160,7 @@ r,w=os.pipe(); fcntl.fcntl(w,fcntl.F_SETFL,os.O_NONBLOCK)
 p=sp.Popen([sys.argv[1],'lines.lisp'],stdout=w); os.close(w); time.sleep(.3); got=b''
 while b:=os.read(r,65536): got+=b
 if (p.wait(20),got)!=(0,b'a line\n'*50000): fail('a pipe that does not wait',(p.returncode,len(got)))
-# One that a signal ends waits a second for room, and gets it or gives up. The status is that of the first signal.
+# One that a signal ends waits two seconds for room, and gets it or is killed. If it gets it, the status is that of the first signal.
 for waits in (True,False):
     for reads in (True,False):
         r,w=os.pipe(); full=fcntl.fcntl(w,1032); os.write(w,b'x'*full) # F_GETPIPE_SZ
@@ -167,7 +169,7 @@ for waits in (True,False):
         got=b''
         if not reads: p.wait(20)
         while b:=os.read(r,65536): got+=b
-        if (p.wait(20),got[full:])!=(-signal.SIGTERM,'beforeé'.encode() if reads else b''): fail('a full pipe',(waits,reads,p.returncode,got[full:]))
+        if (p.wait(20),got[full:])!=((-signal.SIGTERM,'beforeé'.encode()) if reads else (-signal.SIGKILL,b'')): fail('a full pipe',(waits,reads,p.returncode,got[full:]))
         os.close(r)
 # On a terminal each line comes at once, and the rest when the program asks for it.
 import pty
@@ -181,8 +183,22 @@ for name,want in (('t.lisp',b'one\r\n'),('f.lisp',b'one')):
 # A terminal whose reader takes nothing does not keep the program from ending, however long the line is.
 open('w.lisp','w').write('(let ((x 1)) (dotimes (i 60000) (princ "x")) (tagbody again (setq x (- x)) (go again)))')
 m,s=pty.openpty(); p=sp.Popen([sys.argv[1],'w.lisp'],stdout=s); os.close(s); runs(p); p.terminate()
-try: p.wait(20)
+try:
+    if p.wait(20)!=-signal.SIGKILL: fail('a terminal that takes nothing',p.returncode)
 except sp.TimeoutExpired: fail('a terminal that takes nothing','no end'); p.kill()
+# A terminal can stop a program in the background that writes. Its last text comes all the same.
+import termios
+pid,m=pty.fork()
+if pid==0:
+    a=termios.tcgetattr(1); a[3]|=termios.TOSTOP; termios.tcsetattr(1,termios.TCSANOW,a)
+    p=sp.Popen([sys.argv[1],'loop.lisp'],preexec_fn=os.setpgrp); runs(p); p.terminate()
+    try: p.wait(10)
+    except sp.TimeoutExpired: p.kill()
+    os._exit(-p.returncode if p.returncode else 99)
+status=os.waitstatus_to_exitcode(os.waitpid(pid,0)[1]); os.set_blocking(m,False)
+try: got=os.read(m,999)
+except OSError: got=b'' # nothing was written
+if (status,got)!=(signal.SIGTERM,'beforeé'.encode()): fail('a terminal that stops the program',(status,got))
 sys.exit(bad)
 P
 count=$((count + 1))
