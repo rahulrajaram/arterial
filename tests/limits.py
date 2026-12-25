@@ -74,6 +74,7 @@ EVERYDAY=[
 ('types','(loop for x fixnum in nil)','LOOP does not support FOR with FIXNUM'),
 ('`being`','(loop for x being the hash-keys of (make-hash-table) collect x)','LOOP does not support FOR with BEING'),
 ('`and` between variables','(loop with x = 1 and y = 2 return y)','this clause of LOOP is not supported: AND'),
+('that comes before the first round','(loop for x in nil for y in (list x) collect y)','uses its variable X before the first round'),
 ('`loop-finish`','(loop (loop-finish))','LOOP-FINISH is not supported'),
 ('`~f`','(format nil "~f" 1)','FORMAT does not support this directive'),('`~t`','(format nil "~t")','FORMAT does not support this directive'),
 ('`~<`','(format nil "~<a~>")','FORMAT does not support this directive'),('`~r` without a base','(format nil "~r" 1)','only with a base'),

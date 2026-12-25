@@ -84,7 +84,7 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
     Bits(x64.Alu)
     /// A comparison of other than two numbers.
     Chain(x64.Cond)
-    Increment, Decrement, Remainder, Modulo, Quotient, Cons, List, ListStar, Car, Cdr, Second, Third, Caar, Cddr, Char, Svref, SetSvref, Aref, SetAref
+    Increment, Decrement, Remainder, Modulo, Quotient, Cons, List, ListStar, Car, Cdr, Second, Third, Fourth, Caar, Cddr, Char, Svref, SetSvref, Aref, SetAref
     /// The slots of a new structure of this type.
     MakeStructure(u32)
     /// A slot of what must be a structure: the type times `SLOTS_APART`, plus the index. These numbers have 32
@@ -123,6 +123,8 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 @derive(Copy) struct Variable { owner: u64, captured: bool = false, assigned: bool = false, function: u64 = NO_BODY, special: u64 = 0 }
 /// The number under which `Tree.variable_names` has a name that is special here.
 const SPECIAL_HERE: u64 = 0xffff_ffff_ffff_fffe
+/// The same for a variable of LOOP that has no value yet.
+const UNSET_HERE: u64 = 0xffff_ffff_ffff_fffd
 @derive(Copy) struct Range { from: u64 = 0, to: u64 = 0 }
 
 /// A definition, or a function written inside one.
@@ -331,6 +333,7 @@ fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     if s == rt.t || flags(s) & KEYWORD != 0 { return t.add(.Literal(s)) }
     let found = find_name(t.variable_names, s)
     if found is .Some(n) && n.number != SPECIAL_HERE {
+        check_set(rt, n)?
         t.use_variable(n.number)
         return t.add(.Variable(n.number))
     }
@@ -606,7 +609,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "LOCALLY", "PROGV", "EVAL-WHEN"] { if name == x { return .Scope } }
     for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO", "CATCH", "THROW", "UNWIND-PROTECT"] { if name == x { return .Control } }
     for x in ["PUSH", "PUSHNEW", "POP", "INCF", "DECF"] { if name == x { return .Composed } }
-    if name == "DESTRUCTURING-BIND" || name == "DEFUN" || name == "DEFMACRO" || name == "%handling" || name == "%together" { return .Composed }
+    if name == "DESTRUCTURING-BIND" || name == "DEFUN" || name == "DEFMACRO" || name == "%handling" || name == "%together" || name == "%before-loop" { return .Composed }
     if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" || name == "%eval" { return .Values }
     for x in ["MULTIPLE-VALUE-LIST", "MULTIPLE-VALUE-BIND", "MULTIPLE-VALUE-SETQ", "MULTIPLE-VALUE-CALL", "MULTIPLE-VALUE-PROG1"] { if name == x { return .Values } }
     .Other
@@ -658,6 +661,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
 @inline(never) fn read_composed(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     .Some(if name == "DESTRUCTURING-BIND" { read_destructuring(mut rt, mut t, args)? }
         else if name == "%handling" { read_handling(mut rt, mut t, args)? }
+        else if name == "%before-loop" { read_before_loop(mut rt, mut t, args)? }
         else if name == "DEFUN" || name == "DEFMACRO" { read_definition(mut rt, mut t, name, args)? }
         else if name == "%together" { read_together(rt, args)? }
         else { read_modification(mut rt, mut t, name, args)? })
@@ -692,7 +696,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         // With another number of arguments it is a function of the library, which says what is wrong.
         .Remainder | .Modulo | .Quotient | .Bits(_) | .Cons | .Char | .Svref | .Aref => { if n != 2 { return .None } }
         .Ask(.Proclaim) | .Ask(.DefineConstant) | .Ask(.DraftSpecial) => check_defined(rt, part(rt, args, 0))?
-        .Increment | .Decrement | .Car | .Cdr | .Second | .Third | .Caar | .Cddr | .ValueOf | .CharCode | .CodeChar | .TableCell(_) => { if n != 1 { return .None } }
+        .Increment | .Decrement | .Car | .Cdr | .Second | .Third | .Fourth | .Caar | .Cddr | .ValueOf | .CharCode | .CodeChar | .TableCell(_) => { if n != 1 { return .None } }
         _ => {}
     }
     let all = read_all(mut rt, mut t, args)?
@@ -771,8 +775,9 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%list*" { return .Some(.ListStar) }
     if name == "CAR" || name == "FIRST" { return .Some(.Car) }
     if name == "CDR" || name == "REST" { return .Some(.Cdr) }
-    if name == "SECOND" { return .Some(.Second) }
-    if name == "THIRD" { return .Some(.Third) }
+    if name == "SECOND" || name == "CADR" { return .Some(.Second) }
+    if name == "THIRD" || name == "CADDR" { return .Some(.Third) }
+    if name == "FOURTH" { return .Some(.Fourth) }
     if name == "CAAR" { return .Some(.Caar) }
     if name == "CDDR" { return .Some(.Cddr) }
     if name == "CHAR" { return .Some(.Char) }
@@ -892,6 +897,25 @@ fn operator_of(name: str) -> Option<Operator> {
     t.add(.Cond(all))
 }
 
+/// (%before-loop NAMES FORM) is FORM, which is evaluated before these variables of a LOOP have their first values. The standard
+/// leaves open what it would see in them.
+@inline(never) fn read_before_loop(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let scope = t.variable_names.len()
+    let names = part(rt, args, 0)
+    while is_cons(names) {
+        t.variable_names.push(Name { symbol: car(names), number: UNSET_HERE, function: t.current })
+        names = cdr(names)
+    }
+    let form = part(rt, args, 1)
+    let node = read_form(mut rt, mut t, form)?
+    t.variable_names.truncate(scope)
+    node
+}
+
+fn check_set(rt: Rt, n: Name) needs { std.Unsafe } fails { Refused } {
+    if n.number == UNSET_HERE { fail refuse("a LOOP uses its variable ${shown(rt, n.symbol)} before the first round, where the standard gives it no value") }
+}
+
 /// The number of the variable that `name` sets, or `SPECIAL_HERE`.
 @inline(never) fn read_place(mut rt: Rt, mut t: Tree, name: str, place: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     if name != "SETQ" && is_cons(place) {
@@ -900,6 +924,7 @@ fn operator_of(name: str) -> Option<Operator> {
     }
     check_binding_name(rt, place)?
     if find_name(t.variable_names, place) is .Some(n) && n.number != SPECIAL_HERE {
+        check_set(rt, n)?
         t.use_variable(n.number)
         t.variables[n.number].assigned = true
         return n.number
