@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 208] = [
+const LIBRARY: [Definition; 243] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -29,21 +29,30 @@ const LIBRARY: [Definition; 208] = [
        (when (eq x (car list)) (return-from %memq t))
        (setq list (cdr list))
        (go again))))"# },
-    Definition { name: "%check-keys", text: r#"(defun %check-keys (args keys allow)
+    Definition { name: "%check-keys", text: r#"(defun %check-keys (args keys allow) (if (%has-bad-key args keys allow) (%wrong-arguments args) nil))"# },
+    // Whether ARGS is no list of keys and values, or has a key that is not allowed.
+    Definition { name: "%has-bad-key", text: r#"(defun %has-bad-key (args keys allow)
   (let ((at args))
     (tagbody
      again
        (when at
-         (unless (and (consp at) (consp (cdr at))) (%wrong-arguments at))
+         (unless (and (consp at) (consp (cdr at))) (return-from %has-bad-key t))
          (setq at (cdr (cdr at)))
          (go again))))
   (unless (or allow (car (%find-key args :allow-other-keys)))
     (tagbody
      again
        (when args
-         (unless (or (eq (car args) :allow-other-keys) (%memq (car args) keys)) (%wrong-arguments args))
+         (unless (or (eq (car args) :allow-other-keys) (%memq (car args) keys)) (return-from %has-bad-key t))
          (setq args (cdr (cdr args)))
          (go again)))))"# },
+    // The same for what DESTRUCTURING-BIND takes apart.
+    Definition { name: "%part-required", text: r#"(defun %part-required (list) (if (consp list) (car list) (%mismatch list)))"# },
+    Definition { name: "%part-no-more", text: r#"(defun %part-no-more (list) (if list (%mismatch list) nil))"# },
+    Definition { name: "%part-more", text: r#"(defun %part-more (list) (if (consp list) t (if list (%mismatch list) nil)))"# },
+    Definition { name: "%part-check-keys", text: r#"(defun %part-check-keys (list keys allow) (if (%has-bad-key list keys allow) (%mismatch list) nil))"# },
+    Definition { name: "%mismatch", text: r#"(defun %mismatch (rest)
+  (%fail 'program-error (if rest (format nil "the list does not match its lambda list, from here on: ~S" rest) "the list is too short for its lambda list")))"# },
     // DOLIST calls these two, so they must not use it. The first puts the declarations before `forms`, in any order.
     // Splicing them in would take APPEND, which uses DOLIST too. They are called only if there is a declaration, so
     // that other programs need not compile them.
@@ -73,6 +82,7 @@ const LIBRARY: [Definition; 208] = [
   (if (stringp documentation) nil (error "the documentation must be a string:" documentation)))"# },
     Definition { name: "DEFVAR", text: r#"(defmacro defvar (name &optional (value nil given) (documentation ""))
   (%check-definition name documentation)
+  (if (%constantp name) (%refuse "DEFVAR cannot make a variable of the constant" name))
   `(progn (%proclaim '(special ,name)) ,(if given `(if (boundp ',name) nil (%set-value ',name ,value)) nil) ',name))"# },
     Definition { name: "DEFPARAMETER", text: r#"(defmacro defparameter (name value &optional (documentation ""))
   (%check-definition name documentation)
@@ -297,6 +307,125 @@ const LIBRARY: [Definition; 208] = [
            ,@(%reverse places))))))"# },
     Definition { name: "IGNORE-ERRORS", text: r#"(defmacro ignore-errors (&rest forms)
   `(handler-case (progn ,@forms) (error (%c) (values nil %c))))"# },
+    // Restarts (CLHS 9.1.4.2). Each clause is run like one of HANDLER-CASE, after the exit.
+    Definition { name: "RESTART-CASE", text: r#"(defmacro restart-case (form &rest clauses)
+  (let ((entries nil) (places nil) (i 0))
+    (dolist (c clauses)
+      (unless (and (consp c) (symbolp (car c)) (consp (cdr c)) (listp (car (cdr c)))) (%refuse "malformed clause in RESTART-CASE:" c))
+      (let ((place (%symbol-from 0 (list "restart " (%digits i 10)))) (rest (cdr (cdr c))) (report nil) (test nil))
+        (setq i (1+ i))
+        (tagbody next
+          (when (and (consp rest) (consp (cdr rest)) (%memq (car rest) '(:report :test :interactive)))
+            (let ((value (car (cdr rest))))
+              (cond ((eq (car rest) :report)
+                     (setq report `(function ,(if (stringp value) `(lambda (%s) (write-string ,value %s)) value))))
+                    ((eq (car rest) :test) (setq test (list 'function value)))))
+            (setq rest (cdr (cdr rest)))
+            (go next)))
+        (setq entries (cons `(%make-restart ',(car c) (function (lambda (&rest %a) (setq %arguments %a) (go ,place))) ,report ,test) entries))
+        (setq places (cons `(return-from %case (apply (function (lambda ,(car (cdr c)) ,@rest)) %arguments))
+                           (cons place places)))))
+    `(block %case
+       (let ((%arguments nil))
+         (declare (ignorable %arguments))
+         (tagbody
+           (return-from %case (let ((%restarts (%list* ,@(%reverse entries) %restarts))) ,(%associating form i)))
+           ,@(%reverse places))))))"# },
+    // The function's own arguments decide. :INTERACTIVE is for INVOKE-RESTART-INTERACTIVELY, which is not supported.
+    Definition { name: "RESTART-BIND", text: r#"(defmacro restart-bind (bindings &rest forms)
+  (let ((entries nil))
+    (dolist (b bindings)
+      (unless (and (consp b) (symbolp (car b)) (consp (cdr b))) (%refuse "malformed binding in RESTART-BIND:" b))
+      (setq entries (cons `(%bound-restart ',(car b) ,@(cdr b)) entries)))
+    `(let ((%restarts (%list* ,@(%reverse entries) %restarts))) (progn ,@forms))))"# },
+    Definition { name: "%bound-restart", text: r#"(defun %bound-restart (name function &key interactive-function report-function test-function)
+  (%make-restart name function report-function test-function))"# },
+    Definition { name: "%make-restart", text: r#"(defun %make-restart (name function report test) (%make-structure 2 name function report test))"# },
+    // CLHS RESTART-CASE: if the form signals by itself, the restarts belong to that condition only. A macro of the
+    // program could expand into such a form.
+    Definition { name: "%associating", text: r#"(defun %associating (form count)
+  (cond ((not (consp form)) form)
+        ((%memq (car form) '(error signal warn)) `(%signal-with ,count ',(car form) nil ,@(cdr form)))
+        ((eq (car form) 'cerror) `(%signal-with ,count 'cerror ,@(cdr form)))
+        ((%has-own-macro (car form) nil) (%refuse "RESTART-CASE around a macro of the program is not supported:" form))
+        (t form)))"# },
+    Definition { name: "%signal-with", text: r#"(defun %signal-with (count name control datum &rest arguments)
+  (let ((condition (%to-condition datum (cond ((eq name 'signal) 'simple-condition) ((eq name 'warn) 'simple-warning) (t 'simple-error))
+                                   (if (and (eq name 'cerror) (%is-condition datum (%condition-number 'condition))) nil arguments)))
+        (own nil) (all %restarts))
+    (dotimes (i count) (setq own (cons (car all) own)) (setq all (cdr all)))
+    (let ((%associated (cons (cons condition own) %associated)))
+      (if (eq name 'cerror) (apply name control condition arguments) (funcall name condition)))))"# },
+    Definition { name: "WITH-CONDITION-RESTARTS", text: r#"(defmacro with-condition-restarts (condition restarts &rest forms)
+  `(let ((%associated (cons (cons ,condition ,restarts) %associated))) (progn ,@forms)))"# },
+    Definition { name: "WITH-SIMPLE-RESTART", text: r#"(defmacro with-simple-restart ((name control &rest arguments) &rest forms)
+  `(restart-case ,(if (and forms (null (cdr forms))) (car forms) (cons 'progn forms))
+     (,name () :report (lambda (%s) (format %s ,control ,@arguments)) (values nil t))))"# },
+    Definition { name: "%applies", text: r#"(defun %applies (restart condition)
+  (and (or (null condition)
+           (let ((elsewhere nil))
+             (dolist (a %associated (not elsewhere))
+               (if (%memq restart (cdr a)) (if (eq (car a) condition) (return t) (setq elsewhere t))))))
+       (or (null (%slot restart 2 3)) (funcall (%slot restart 2 3) condition))))"# },
+    Definition { name: "COMPUTE-RESTARTS", text: r#"(defun compute-restarts (&optional condition)
+  (let ((out nil)) (dolist (r %restarts (%reverse out)) (if (%applies r condition) (setq out (cons r out))))))"# },
+    Definition { name: "FIND-RESTART", text: r#"(defun find-restart (identifier &optional condition)
+  (if (null identifier) (%refuse "FIND-RESTART is not supported for" identifier))
+  (unless (or (symbolp identifier) (%structure-p identifier 2)) (%slot identifier 0 0))
+  (dolist (r %restarts nil)
+    (if (and (or (eq r identifier) (eq (%slot r 2 0) identifier)) (%applies r condition)) (return r))))"# },
+    Definition { name: "RESTART-NAME", text: r#"(defun restart-name (restart) (%slot restart 2 0))"# },
+    Definition { name: "INVOKE-RESTART", text: r#"(defun invoke-restart (restart &rest arguments)
+  (apply (%slot (%active-restart restart nil) 2 1) arguments))"# },
+    Definition { name: "%active-restart", text: r#"(defun %active-restart (restart condition)
+  (let ((found (find-restart restart condition)))
+    (if found found
+      (%fail 'control-error (format nil "no restart ~S is active" restart)))))"# },
+    // An error of the program with a report that its condition does not have.
+    Definition { name: "%fail", text: r#"(defun %fail (type text)
+  (let ((error (make-condition type)))
+    (%signal error)
+    (let ((%handlers nil) (%reporting error)) (%end-report text))))"# },
+    Definition { name: "ABORT", text: r#"(defun abort (&optional condition) (invoke-restart (%active-restart 'abort condition)))"# },
+    Definition { name: "MUFFLE-WARNING", text: r#"(defun muffle-warning (&optional condition) (invoke-restart (%active-restart 'muffle-warning condition)))"# },
+    Definition { name: "CONTINUE", text: r#"(defun continue (&optional condition)
+  (let ((r (find-restart 'continue condition))) (if r (invoke-restart r) nil)))"# },
+    Definition { name: "STORE-VALUE", text: r#"(defun store-value (value &optional condition)
+  (let ((r (find-restart 'store-value condition))) (if r (invoke-restart r value) nil)))"# },
+    Definition { name: "USE-VALUE", text: r#"(defun use-value (value &optional condition)
+  (let ((r (find-restart 'use-value condition))) (if r (invoke-restart r value) nil)))"# },
+    Definition { name: "WARN", text: r#"(defun warn (datum &rest arguments)
+  (let ((condition (%to-condition datum 'simple-warning arguments)))
+    (unless (%is-condition condition (%condition-number 'warning)) (%condition-slot condition 'warning nil))
+    (restart-case (signal condition) (muffle-warning () (return-from warn nil)))
+    (let ((text (let ((%handlers nil)) (%report-text condition)))) (%warning (if text text (%print condition t))))
+    nil))"# },
+    Definition { name: "CERROR", text: r#"(defun cerror (control datum &rest arguments)
+  (let ((condition (%to-condition datum 'simple-error (if (%is-condition datum (%condition-number 'condition)) nil arguments))))
+    (restart-case (error condition)
+      (continue () :report (lambda (s) (apply (function format) s control arguments)) nil))))"# },
+    // A new value may be of a wrong type too, so the place is read again.
+    Definition { name: "CHECK-TYPE", text: r#"(defmacro check-type (place type &optional string)
+  `(tagbody %again
+     (let ((%key ,place))
+       (unless ,(%type-test type)
+         (setf ,place (%check-type-failed %key ',place ',type ,string))
+         (go %again)))))"# },
+    Definition { name: "%check-type-failed", text: r#"(defun %check-type-failed (value place type string)
+  (restart-case (error 'simple-type-error :datum value :expected-type type
+                       :format-control (if string "The value of ~S is ~S, which is not ~A." "The value of ~S is ~S, which is not of type ~S.")
+                       :format-arguments (list place value (if string string type)))
+    (store-value (new) :report "Supply a new value." new)))"# },
+    Definition { name: "ASSERT", text: r#"(defmacro assert (test &optional places &rest arguments)
+  `(tagbody %again
+     (unless ,test
+       (%assert-failed ,(if arguments (cons 'list arguments) nil) ',test)
+       ,@(if places `((%refuse "new values for the places of an ASSERT are not supported:" ',places)) nil)
+       (go %again))))"# },
+    Definition { name: "%assert-failed", text: r#"(defun %assert-failed (arguments test)
+  (restart-case (error (if arguments (%to-condition (car arguments) 'simple-error (cdr arguments))
+                           (%to-condition "The assertion ~S failed." 'simple-error (list test))))
+    (continue () :report "Test the assertion again." nil)))"# },
     Definition { name: "TYPE-ERROR-DATUM", text: r#"(defun type-error-datum (condition) (%condition-slot condition 'type-error :datum))"# },
     Definition { name: "TYPE-ERROR-EXPECTED-TYPE", text: r#"(defun type-error-expected-type (condition) (%condition-slot condition 'type-error :expected-type))"# },
     Definition { name: "CELL-ERROR-NAME", text: r#"(defun cell-error-name (condition) (%condition-slot condition 'cell-error :name))"# },
@@ -488,6 +617,10 @@ const LIBRARY: [Definition; 208] = [
         ((%is-condition object (%condition-number 'condition))
          (let ((text (%report-text object)))
            (if text text (%refuse "PRINC of a condition without a report of its own is not supported:" object))))
+        ((%structure-p object 2)
+         (cond ((%slot object 2 2) (let ((stream (%string-stream))) (funcall (%slot object 2 2) stream) (%stream-text stream)))
+               ((%slot object 2 0) (%shown (%slot object 2 0) nil))
+               (t (%print object nil))))
         (t (%print object nil))))"# },
     // A state is (STREAM ARGUMENTS-LEFT . ALL-ARGUMENTS), where STREAM is the cons with the parts written so far.
     Definition { name: "FORMAT", text: r#"(defun format (destination control &rest arguments)
@@ -936,7 +1069,6 @@ const LIBRARY: [Definition; 208] = [
     (%reverse out)))"# },
     // A form that tells whether the value of %KEY is of this type (CLHS 4.2.3). Types that will have more kinds
     // of objects than there are now, such as NUMBER and VECTOR, are refused, or old answers would become wrong.
-    // EQ is EQL as long as there are no other numbers than fixnums.
     Definition { name: "%type-test", text: r#"(defun %type-test (type)
   (cond ((eq type t) t)
         ((null type) nil)
@@ -953,18 +1085,81 @@ const LIBRARY: [Definition; 208] = [
                ((eq type 'function) '(%functionp %key))
                ((eq type 'package) '(packagep %key))
                ((eq type 'hash-table) '(hash-table-p %key))
+               ((eq type 'restart) '(%structure-p %key 2))
                ((%condition-number type) (list '%is-condition '%key (%condition-number type)))
                ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
+               ((%memq type '(fixnum bit unsigned-byte boolean)) (list 'typep '%key (list 'quote type)))
                (t (%refuse "this type is not supported here, or not defined yet:" type))))
         ((not (consp type)) (%refuse "malformed type:" type))
         ((or (eq (car type) 'or) (eq (car type) 'and))
          (let ((tests nil)) (dolist (x (cdr type) (cons (car type) (%reverse tests))) (setq tests (cons (%type-test x) tests)))))
         ((eq (car type) 'member)
-         (let ((tests nil)) (dolist (x (cdr type) (cons 'or tests)) (setq tests (cons (list 'eq '%key (list 'quote x)) tests)))))
+         (let ((tests nil)) (dolist (x (cdr type) (cons 'or tests)) (setq tests (cons (list 'eql '%key (list 'quote x)) tests)))))
+        ((%memq (car type) '(integer cons satisfies)) (list 'typep '%key (list 'quote type)))
         ((or (not (consp (cdr type))) (cdr (cdr type))) (%refuse "this type is not supported here:" type))
         ((eq (car type) 'not) (list 'not (%type-test (car (cdr type)))))
-        ((eq (car type) 'eql) (list 'eq '%key (list 'quote (car (cdr type)))))
+        ((eq (car type) 'eql) (list 'eql '%key (list 'quote (car (cdr type)))))
         (t (%refuse "this type is not supported here:" type))))"# },
+    // The same as %TYPE-TEST, for a type that is known only when the program runs.
+    Definition { name: "TYPEP", text: r#"(defun typep (object type &optional environment)
+  (if environment (%refuse "TYPEP with an environment is not supported:" environment))
+  (cond ((eq type t) t)
+        ((null type) nil)
+        ((symbolp type)
+         (cond ((eq type 'null) (null object))
+               ((eq type 'symbol) (symbolp object))
+               ((eq type 'cons) (consp object))
+               ((eq type 'list) (or (null object) (consp object)))
+               ((eq type 'atom) (atom object))
+               ((eq type 'string) (stringp object))
+               ((or (eq type 'integer) (eq type 'fixnum)) (integerp object))
+               ((eq type 'character) (%characterp object))
+               ((eq type 'keyword) (%keywordp object))
+               ((eq type 'function) (%functionp object))
+               ((eq type 'package) (packagep object))
+               ((eq type 'hash-table) (hash-table-p object))
+               ((eq type 'restart) (%structure-p object 2))
+               ((eq type 'boolean) (or (null object) (eq object t)))
+               ((eq type 'bit) (or (eql object 0) (eql object 1)))
+               ((eq type 'unsigned-byte) (and (integerp object) (<= 0 object)))
+               ((%condition-number type) (if (%is-condition object (%condition-number type)) t nil))
+               ((%structure-number type nil) (eql (%structure-type object) (%structure-number type nil)))
+               (t (%refuse "this type is not supported here, or not defined yet:" type))))
+        ((or (not (consp type)) (not (listp (cdr type)))) (%refuse "malformed type:" type))
+        (t (%is-of-compound-type object (car type) (cdr type) type))))"# },
+    Definition { name: "%is-of-compound-type", text: r#"(defun %is-of-compound-type (object kind arguments type)
+  (cond ((eq kind 'or) (dolist (x arguments nil) (if (typep object x) (return t))))
+        ((eq kind 'and) (dolist (x arguments t) (unless (typep object x) (return nil))))
+        ((eq kind 'member) (dolist (x arguments nil) (if (eql object x) (return t))))
+        ((and (eq kind 'integer) (null (cdr (cdr arguments))))
+         (let ((low (if arguments (car arguments) '*)) (high (if (cdr arguments) (car (cdr arguments)) '*)))
+           (and (integerp object)
+                (or (eq low '*) (if (consp low) (< (car low) object) (<= low object)))
+                (or (eq high '*) (if (consp high) (< object (car high)) (<= object high))))))
+        ((and (eq kind 'cons) (null (cdr (cdr arguments))))
+         (and (consp object)
+              (or (null arguments) (eq (car arguments) '*) (typep (car object) (car arguments)))
+              (or (null (cdr arguments)) (eq (car (cdr arguments)) '*) (typep (cdr object) (car (cdr arguments))))))
+        ((or (null arguments) (cdr arguments)) (%refuse "this type is not supported here:" type))
+        ((eq kind 'not) (not (typep object (car arguments))))
+        ((eq kind 'eql) (eql object (car arguments)))
+        ((and (eq kind 'satisfies) (car arguments) (symbolp (car arguments))) (if (funcall (car arguments) object) t nil))
+        (t (%refuse "this type is not supported here:" type))))"# },
+    Definition { name: "TYPE-OF", text: r#"(defun type-of (object)
+  (cond ((null object) 'null)
+        ((eq object t) 'boolean)
+        ((%keywordp object) 'keyword)
+        ((symbolp object) 'symbol)
+        ((consp object) 'cons)
+        ((stringp object) 'string)
+        ((integerp object) 'integer)
+        ((%characterp object) 'character)
+        ((%functionp object) 'function)
+        ((packagep object) 'package)
+        ((hash-table-p object) 'hash-table)
+        ((%structure-name object))
+        ((%structure-p object 2) 'restart)
+        (t (%refuse "TYPE-OF is not supported for" object))))"# },
     // Keys are not evaluated (CLHS CASE). NIL alone stands for no keys; T and OTHERWISE alone may only be last.
     Definition { name: "CASE", text: r#"(defmacro case (key &rest clauses)
   `(let ((%key ,key)) (cond ,@(%case-clauses clauses t))))"# },
