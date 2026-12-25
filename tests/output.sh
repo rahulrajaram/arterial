@@ -25,6 +25,10 @@ report='p.lisp:1:40: error[type-error/argument]: argument 1 of CAR must be a lis
 run p.lisp; check "without values" 1 'ab' "WARNING: w\n$report"
 run --print-values p.lisp; check "with values" 1 'a\n"a"\n(1 2)\nNIL\nERROR TYPE-ERROR\nb\n"b"\n' "WARNING: w\n$report"
 
+# Large integers and vectors.
+printf '%s' '(princ (expt 2 100)) (terpri) (format t "~D ~S~%" (- (expt 10 20)) (vector "a" (expt 2 64))) (princ (vector "a" #\b))' >big.lisp
+run big.lisp; check "large integers and vectors" 0 '1267650600228229401496703205376\n-100000000000000000000 #("a" 18446744073709551616)\n#(a b)' ''
+
 # A report begins a line of its own, and a refusal keeps what was written before it.
 printf '%s' "(princ \"e\" *error-output*) (car 5)" >p.lisp
 run p.lisp; check "report after an open line" 1 '' 'e
