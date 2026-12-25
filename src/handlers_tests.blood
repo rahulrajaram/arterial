@@ -14,6 +14,7 @@ test "handlers take what the program and arterial signal, also with a collection
             ("(handler-case (in-package nowhere) (package-error () 1))", " 1"),
             ("(defconstant k 1) (handler-case (defconstant k 2) (type-error () 1) (error () 2))", " K 2"),
             ("(define-condition e (error) ((x :reader ex))) (handler-case (ex (make-condition 'e)) (unbound-slot (c) (cell-error-name c)))", " E X"),
+            ("(defun f (x) x) (defun g (h l) (list (handler-case (apply h l) (program-error () 1)) (handler-case (multiple-value-call h (values-list l)) (program-error () 2)) (handler-case (funcall h) (program-error () 3)) (handler-case (apply h 1 2 l) (program-error () 4)))) (list (g #'f '(1 2 3)) (g 'f nil) (g #'cons '(1 2 3)) (g 'car nil) (g (lambda (x y) x) '(1)))", " F G ((1 2 3 4) (1 2 3 4) (1 2 3 4) (1 2 3 4) (1 2 3 4))"),
             // Each handler runs with only those outside its cluster.
             ("(let ((l nil)) (handler-case (handler-bind ((error (lambda (c) (push 'a l))) (error (lambda (c) (push 'b l)))) (handler-bind ((type-error (lambda (c) (push 'c l) (error \"new\"))) (error (lambda (c) (push 'd l)))) (car 1))) (simple-error () (push 'e l))) l)", " (E B A C)"),
             ("(let ((l nil)) (handler-bind ((error (lambda (c) (push 1 l) (handler-case (car 2) (error () (push 2 l)))))) (handler-case (car 1) (error () (push 3 l)))) l)", " (3)"),
@@ -56,6 +57,10 @@ test "a handler that would take an exhausted stack or heap is refused, and other
             let want = if takes { "refused" } else { "ERROR STACK-EXHAUSTED" }
             assert "$type_${all_lines("(defun f (n) (+ 1 (f n))) (handler-case (f 1) ($type_ () 'caught))", Memory {})}" == "$type_ F $want"
         }
+        // Also one that is not the innermost, or not the first.
+        for form in ["(handler-case (handler-case (f 1) (type-error () 1)) (storage-condition () 2))", "(handler-case (f 1) (type-error () 1) (t () 2))"] {
+            assert "$form${all_lines("(defun f (n) (+ 1 (f n))) $form", Memory {})}" == "$form F refused"
+        }
     } }
 }
 
@@ -71,6 +76,8 @@ test "near the end of the stack an error is caught, or the stack is exhausted" {
             }
         }
         assert caught > 0 && exhausted > 0
+        // Also when what makes the condition is compiled already: there has to be room for all that it may call.
+        assert result_with_stack("(ignore-errors (car 1)) (defun f (n) (if (= n 0) (car 2) (+ 1 (f (- n 1))))) (list (ignore-errors (f 5000)))", 3 * LIBRARY_STACK) == "NIL\nF\nERROR STACK-EXHAUSTED\n"
     } }
 }
 
@@ -83,6 +90,48 @@ test "a refusal says that handlers are not for it, but only where there are any"
             let _ = s.next() catch { Refused { .. } => { refused = true; .None } }
             assert refused
             assert "$program${refusal_note(s.rt) != ""}" == "$program$noted"
+        }
+    } }
+}
+
+test "IGNORE-ERRORS returns the condition too, and a report runs without the handlers that did not take it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("(multiple-value-bind (a b) (ignore-errors (car 1)) (list a (typecase b (type-error t))))", " (NIL T)"),
+            ("(define-condition a (error) () (:report (lambda (c s) (car 1)))) (handler-case (error 'a) (type-error () 'seen))", " A ERROR A"),
+        ] {
+            assert "$program${all_lines(program, Memory {})}" == "$program$want"
+            assert "$program${all_lines(program, STRESS)}" == "$program$want"
+        }
+    } }
+}
+
+test "a handler that takes no error leaves its report as it was, and the next error is a new one" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defun g (x)
+  (list
+    (car x)))
+(handler-bind ((error (lambda (c) c)))
+  (g 5))
+(handler-case (car 1) (error () 3))
+(handler-bind ((error (lambda (c)
+                        (car 2))))
+  (g 5))
+(defun p ()
+  (find-symbol \"A\" \"NOWHERE\"))
+(handler-bind ((error (lambda (c) c)))
+  (p))
+(handler-case (p) (package-error () (car 7)))
+(defvar *n* 0)
+(defun count-errors (f) (setq *n* 0) (handler-bind ((error (lambda (c) (setq *n* (+ *n* 1))))) (funcall f)))
+(count-errors (lambda () (error \"x\")))
+*n*"
+        let (results, reports) = results_and_reports(program, Memory {})
+        assert results == "G\nERROR TYPE-ERROR\n3\nERROR TYPE-ERROR\nP\nERROR PACKAGE-ERROR\nERROR TYPE-ERROR\n*N*\nCOUNT-ERRORS\nERROR SIMPLE-ERROR\n1\n"
+        for part in ["-:3: TYPE-ERROR: 5 has the wrong type\n  -:3: (G 5)\n  -:5: top level",
+            "-:8: TYPE-ERROR: 2 has the wrong type\n  -:8: (LAMBDA #<TYPE-ERROR>)\n  -:3: (G 5)\n  -:9: top level",
+            "-:11: PACKAGE-ERROR: there is no package NOWHERE\n  -:11: (P)\n  -:13: top level", "-:14: TYPE-ERROR: 7 has the wrong type"] {
+            assert reports.contains(part)
         }
     } }
 }
