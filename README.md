@@ -44,8 +44,11 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
 - Special variables: `defvar`, `defparameter`, `defconstant`, `progv`, `symbol-value`, `set`, `boundp`, `makunbound`; `declaim`, `proclaim`,
   `locally` and `declare`. Of the declarations only `special` has an effect (see KNOWN-DIFFERENCES.md).
 
-Not yet: bignums, floats, `intern` and the rest of packages beyond `defpackage` and `in-package`,
-conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
+- Hash tables, conditions (`define-condition`, `handler-case`, `handler-bind`, `restart-case`), `setf` of variables
+  and `gethash`, `format` to a string, `intern`, and part of `loop`.
+
+Not yet: integers beyond 63 bits, ratios, floats, arrays, `setf` of other places, changing a cons or a string, CLOS, output to the terminal, files, `load`,
+`eval-when`, `macrolet`, the package functions that change a package, threads and compiled files. `spec/symbols.tsv` lists every standard name.
 
 ## Test
 

@@ -51,7 +51,7 @@ such a case; the standard allows it. A way to stop a running form is planned.
 | Strings of 262,144 characters, 100 MiB | 26 ms | 37 ms |
 | Hash table with 4 million integers, 128 MiB | 43 ms | 74 ms |
 
-The longest pauses come while the data is still growing. Single pauses over 100 ms begin at about 75 MiB of lists. No change is planned until a real program suffers from them.
+The longest pauses come while the data is still growing. Single pauses over 100 ms begin at about 75 MiB of lists. We mean to shorten them.
 
 **Slower than SBCL** (2.2.9, the version we compare with), in nanoseconds for one operation:
 
