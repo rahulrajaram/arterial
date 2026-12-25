@@ -1,0 +1,107 @@
+/// Packages: reading and printing symbols. DEFPACKAGE's own rules are tested by programs (tests/standard.cases).
+namespace arterial
+
+/// What reading and printing `text` gives, or the refusal.
+fn read_back(mut rt: Rt, text: str) -> str needs { std.Unsafe } {
+    try {
+        let x = read_one(mut rt, text)?
+        let out = std.bytes.Bytes.new()
+        print(rt, x, mut out)
+        out.to_str() ?? "?"
+    } catch { Refused { what } => "refused" }
+}
+
+/// Two packages: B uses A and COMMON-LISP. A exports ONE, has TWO, and shadows CAR; B has its own TWO.
+fn two_packages(mut rt: Rt) -> (u64, u64) needs { std.Unsafe } {
+    let a = rt.packages.len()
+    let b = a + 1
+    rt.packages.push(Package { name: "A", nicknames: ["ALPHA", "a b"] })
+    rt.packages.push(Package { name: "x:y", nicknames: ["B"], uses: [COMMON_LISP, a] })
+    try {
+        let _ = add_symbol(mut rt, a, "ONE", 0, EXPORTED)?
+        let _ = add_symbol(mut rt, a, "TWO", 0, 0)?
+        let _ = add_symbol(mut rt, a, "CAR", 0, SHADOWING)?
+        let _ = add_symbol(mut rt, b, "TWO", 0, 0)?
+    } catch { _ => { assert false } }
+    (a, b)
+}
+
+test "a prefix says which package a name is looked up in" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.new("") catch { _ => { assert false; return } }
+        let (a, b) = two_packages(mut rt)
+        let cases: Vec<(str, str)> = [
+            ("a:one", "A:ONE"), ("alpha:one", "A:ONE"), ("a::one", "A:ONE"), ("|a b|:one", "A:ONE"), ("a::two", "A::TWO"), ("a::car", "A::CAR"),
+            ("a::|x y|", "A::|x y|"), ("b::two", "|x:y|::TWO"), ("b::one", "A:ONE"), ("b::car", "CAR"), ("cl:car", "CAR"), ("common-lisp::car", "CAR"),
+            ("cl-user::zed", "ZED"), ("keyword::zed", ":ZED"), ("keyword:zed", ":ZED"), (":|a:b|", ":|a:b|"), ("a::|12|", "A::|12|"), ("(a:one . b::two)", "(A:ONE . |x:y|::TWO)"),
+            ("a:two", "refused"), ("a:car", "refused"), ("a:three", "refused"), ("b:one", "refused"), ("c:one", "refused"), ("c::one", "refused"),
+            ("cl::zed", "refused"), ("cl:zed", "refused"), ("a:one:two", "refused"), ("a:::one", "refused"), ("a:", "refused"), ("a::", "refused"), ("::one", "refused"),
+            ("a::12", "refused"), ("a::1.5", "refused"), ("|a|::12", "refused"), ("a:: one", "refused"), ("||::one", "refused"), ("a::..", "refused"), (":a:b", "refused"),
+            ("#:one", "#:ONE"), ("#:|x y|", "#:|x y|"), ("#:12", "refused"), ("#:|12|", "#:|12|"), ("#:", "refused"), ("#:a:b", "refused"), ("#: a", "refused")
+        ]
+        for (text, want) in cases { assert "$text ${read_back(mut rt, text)}" == "$text $want" }
+        rt.package = b
+        let inside: Vec<(str, str)> = [("one", "A:ONE"), ("two", "TWO"), ("a::two", "A::TWO"), ("car", "CAR"), ("a::car", "A::CAR"), ("nil", "NIL"), ("cl-user::zed", "COMMON-LISP-USER::ZED")]
+        for (text, want) in inside { assert "$text ${read_back(mut rt, text)}" == "$text ${if text == "one" { "ONE" } else { want }}" }
+        rt.package = a
+        // A uses nothing, not even COMMON-LISP. What the reader makes itself is standard all the same.
+        for (text, want) in [("car", "CAR"), ("cl:car", "COMMON-LISP:CAR"), ("nil", "NIL"), ("cl:nil", "COMMON-LISP:NIL"), ("'x", "(COMMON-LISP:QUOTE X)"), ("#'x", "(COMMON-LISP:FUNCTION X)"), ("()", "COMMON-LISP:NIL")] {
+            assert "$text ${read_back(mut rt, text)}" == "$text $want"
+        }
+        let own = intern(mut rt, "NIL") catch { _ => 0 }
+        assert own != rt.nil && own != 0
+        // Each #:NAME is a symbol of its own.
+        let x = read_one(mut rt, "(#:u . #:u)") catch { _ => 0 }
+        assert car(x) != cdr(x) && home_of(car(x)) == 0
+    } }
+}
+
+test "what is printed in a package reads back there as the same symbol" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.new("") catch { _ => { assert false; return } }
+        let r = Random { state: 5 }
+        let names = ["A", "B", "CAR", "a", "x y", "1", "", ".", "P:Q", "|", "NIL"]
+        let packages = ["P", "p", "my-pkg", "a:b", "1", "", ".", "Q"]
+        let first = rt.packages.len()
+        for p in packages {
+            let uses: Vec<u64> = []
+            // A package uses only earlier ones, and what two of them export under one name it shadows.
+            if r.below(3) > 0 { uses.push(COMMON_LISP) }
+            for q in first..rt.packages.len() { if r.below(2) == 0 { uses.push(q) } }
+            rt.packages.push(Package { name: p.clone(), uses: move uses })
+            let n = rt.packages.len() - 1
+            for name in names { if r.below(2) == 0 { let _ = add_symbol(mut rt, n, name, 0, if r.below(2) == 0 { EXPORTED | SHADOWING } else { SHADOWING }) catch { _ => 0 } } }
+        }
+        let checked: u64 = 0
+        for home in COMMON_LISP..rt.packages.len() {
+            if home == INTERNAL_PACKAGE { continue }
+            for name in names {
+                let e = rt.packages[home].names.lookup_str(name) ?? continue
+                for current in COMMON_LISP..rt.packages.len() {
+                    if current == INTERNAL_PACKAGE { continue }
+                    rt.package = current
+                    let out = std.bytes.Bytes.new()
+                    print(rt, entry_symbol(e), mut out)
+                    let text = out.to_str() ?? "?"
+                    assert (read_one(mut rt, text) catch { _ => 0 }) == entry_symbol(e)
+                    checked += 1
+                }
+            }
+        }
+        assert checked > 300
+    } }
+}
+
+test "a symbol's flags hold its operator and its home package apart" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.new("") catch { _ => { assert false; return } }
+        compile_whole_library(mut rt)
+        for name in std.text.split_whitespace(STANDARD_NAMES) {
+            let s = standard_symbol(rt, name)
+            assert operator_name(rt, s) == name && home_of(s) == COMMON_LISP && flags(s) & STANDARD != 0 && flags(s) % 2 == 0
+        }
+        while rt.packages.len() < MAX_PACKAGES { rt.packages.push(Package { name: "P${rt.packages.len()}" }) }
+        let s = intern_in(mut rt, MAX_PACKAGES - 1, "X") catch { _ => 0 }
+        assert home_of(s) == MAX_PACKAGES - 1 && operator_name(rt, s) == "" && flags(s) & 255 == 0 && read_back(mut rt, "p4095::x") == "P4095::X"
+    } }
+}

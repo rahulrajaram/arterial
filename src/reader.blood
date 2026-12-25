@@ -114,7 +114,7 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
 }
 
 fn wrap(mut rt: Rt, head: str, x: u64) -> u64 needs { std.Unsafe } fails { Refused } {
-    let h = intern(mut rt, head)?
+    let h = standard_symbol(rt, head)
     list_of(rt, [h, x])?
 }
 
@@ -154,8 +154,18 @@ fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
 fn is_sign(c: u8) -> bool { c == 43 || c == 45 }
 fn is_letter(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
 
-/// A token (CLHS 2.2, steps 5 to 9). `escaped` means some character was escaped, which rules out a number.
-struct Token { text: std.bytes.Bytes, escaped: bool = false, colons: u64 = 0, leading_colon: bool = false }
+/// A token (CLHS 2.2, steps 5 to 9). `escaped` means some character of the name was escaped, which rules out a number.
+struct Token {
+    text: std.bytes.Bytes
+    escaped: bool = false
+    /// What stands before the first colon, if there is one.
+    prefix: str = ""
+    colons: u64 = 0
+    leading_colon: bool = false
+    /// Where the last colon ended, and whether they stand apart.
+    colon_end: u64 = 0
+    apart: bool = false
+}
 
 fn read_token(mut r: Reader) -> Token fails { Refused } {
     let t = Token { text: std.bytes.Bytes.new() }
@@ -175,8 +185,14 @@ fn read_token(mut r: Reader) -> Token fails { Refused } {
         } else if multiple {
             t.text.push_byte(plain_character(mut r)?)
         } else if c == 58 {
+            if t.colons == 0 {
+                t.leading_colon = r.at == from
+                t.prefix = t.text.to_str() ?? "?"
+                t.text = std.bytes.Bytes.new()
+                t.escaped = false
+            } else if r.at != t.colon_end { t.apart = true }
             t.colons += 1
-            if r.at == from { t.leading_colon = true }
+            t.colon_end = r.at + 1
         } else {
             let p = plain_character(mut r)?
             t.text.push_byte(if p >= 97 && p <= 122 && !keep_case { p - 32 } else { p })
@@ -268,15 +284,12 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     let c = r.text[r.at]
     if c == 34 { return read_string(mut rt, mut r)? }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 92 { return read_character(mut r)? }
+    if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 58 { return read_uninterned(mut rt, mut r)? }
     if c == 35 { fail refuse_at(r, "this reader macro starting with # is not supported") }
     let is_internal = r.internal && c == 37
     let t = read_token(mut r)?
     let text = t.text.to_str() ?? fail refuse_at(r, "bad symbol")
-    if t.colons > 0 {
-        if t.colons != 1 || !t.leading_colon { fail refuse_at(r, "package prefixes are not supported") }
-        if text == "" && !t.escaped { fail refuse_at(r, "a colon needs a name") }
-        return intern_keyword(mut rt, text)?
-    }
+    if t.colons > 0 { return read_prefixed(mut rt, r, t, text)? }
     if is_internal { return internal(mut rt, text)? }
     if t.escaped { return intern(mut rt, text)? }
     match numeric_syntax(text) {
@@ -286,6 +299,28 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     }
     if is_only_dots(text) { fail refuse_at(r, "a dot is not allowed here") }
     intern(mut rt, text)?
+}
+
+/// CLHS 2.3.5. What it leaves undefined is refused.
+fn read_prefixed(mut rt: Rt, r: Reader, t: Token, text: str) -> u64 needs { std.Unsafe } fails { Refused } {
+    if text == "" && !t.escaped { fail refuse_at(r, "a colon needs a name") }
+    if t.apart || t.colons > (if t.leading_colon { 1 } else { 2 }) { fail refuse_at(r, "misplaced colon") }
+    if t.leading_colon { return intern_keyword(mut rt, text)? }
+    if !t.escaped && (numeric_syntax(text) != Numeric.None || is_only_dots(text)) { fail refuse_at(r, "$text cannot follow a package prefix") }
+    let p = find_package(rt, t.prefix) ?? fail refuse_at(r, "there is no package ${t.prefix}")
+    if t.colons == 2 { return intern_in(mut rt, p, text) catch { Refused { what } => { fail refuse_at(r, what) } } }
+    let e = rt.packages[p].names.lookup_str(text) ?? 0
+    if e & EXPORTED == 0 { fail refuse_at(r, "$text is not an exported symbol of ${t.prefix}") }
+    entry_symbol(e)
+}
+
+/// The reader is at `#:`. Each time it is a new symbol, of no package.
+fn read_uninterned(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+    r.at += 2
+    let t = read_token(mut r)?
+    let text = t.text.to_str() ?? fail refuse_at(r, "bad symbol")
+    if t.colons > 0 || !t.escaped && (text == "" || numeric_syntax(text) != Numeric.None || is_only_dots(text)) { fail refuse_at(r, "#: needs the name of a symbol") }
+    new_symbol(mut rt, text, 0)?
 }
 
 fn is_only_dots(text: str) -> bool {

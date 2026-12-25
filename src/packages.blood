@@ -1,0 +1,105 @@
+/// Packages (CLHS 11). Lisp sees a package as its number in an object; the rest is kept here.
+namespace arterial
+
+struct Package {
+    name: str
+    nicknames: Vec<str> = []
+    /// The packages whose exported symbols are accessible here, by number.
+    uses: Vec<u64> = []
+    /// The symbols present in the package. An entry is a symbol's address with the bits below for its tag.
+    names: Map<str, u64> = Map.new()
+}
+const EXPORTED: u64 = 1
+/// DEFPACKAGE named it in :SHADOW, so it may differ from what a used package exports.
+const SHADOWING: u64 = 2
+const ENTRY_BITS: u64 = 15
+
+/// The packages there are from the start. Number 0 stands for no package.
+const COMMON_LISP: u64 = 1
+const COMMON_LISP_USER: u64 = 2
+const KEYWORD_PACKAGE: u64 = 3
+/// Where the names are that arterial uses itself, and the library's variables. Programs cannot name it.
+const INTERNAL_PACKAGE: u64 = 4
+/// The number has 12 bits in a symbol's flags.
+const MAX_PACKAGES: u64 = 4096
+
+fn first_packages() -> Vec<Package> {
+    [
+        Package { name: "" }
+        Package { name: "COMMON-LISP", nicknames: ["CL"] }
+        Package { name: "COMMON-LISP-USER", nicknames: ["CL-USER"], uses: [COMMON_LISP] }
+        Package { name: "KEYWORD" }
+        Package { name: "", uses: [COMMON_LISP] }
+    ]
+}
+
+/// The number of the symbol's home package, or 0.
+fn home_of(s: u64) -> u64 needs { std.Unsafe } { flags(s) >> PACKAGE_SHIFT }
+
+/// The number of the package with this name or nickname.
+fn find_package(rt: Rt, name: str) -> Option<u64> {
+    for i in COMMON_LISP..rt.packages.len() {
+        if i != INTERNAL_PACKAGE && (rt.packages[i].name == name || rt.packages[i].nicknames.contains(name)) { return .Some(i) }
+    }
+    .None
+}
+
+/// The entry of the symbol that `name` finds in package `p`. An inherited one has the bits of its own package.
+fn find_entry(rt: Rt, p: u64, name: str) -> Option<u64> {
+    if rt.packages[p].names.lookup_str(name) is .Some(e) { return .Some(e) }
+    for u in rt.packages[p].uses {
+        if rt.packages[u].names.lookup_str(name) is .Some(e) && e & EXPORTED != 0 { return .Some(e) }
+    }
+    .None
+}
+
+fn entry_symbol(e: u64) -> u64 { e & ~ENTRY_BITS | TAG_SYMBOL }
+
+/// Makes the symbol `name` of package `p`, which has none.
+fn add_symbol(mut rt: Rt, p: u64, name: str, marks: u64, entry: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let s = new_symbol(mut rt, name, marks | p << PACKAGE_SHIFT)?
+    rt.packages[p].names.insert(name.clone(), s & ~ENTRY_BITS | entry)
+    s
+}
+
+/// The symbol that `name` finds in package `p`, made there if it finds none.
+fn intern_in(mut rt: Rt, p: u64, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
+    if find_entry(rt, p, name) is .Some(e) { return entry_symbol(e) }
+    if p == COMMON_LISP { fail refuse("COMMON-LISP has no symbol $name, and no new one can be made there") }
+    add_symbol(mut rt, p, name, if p == KEYWORD_PACKAGE { KEYWORD } else if p == INTERNAL_PACKAGE { INTERNAL } else { 0 }, if p == KEYWORD_PACKAGE { EXPORTED } else { 0 })?
+}
+
+/// The symbol a program means by `name` where it stands.
+fn intern(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } { intern_in(mut rt, rt.package, name)? }
+
+fn intern_keyword(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } { intern_in(mut rt, KEYWORD_PACKAGE, name)? }
+
+/// The standard symbol `name`, whatever the program calls by that name.
+fn standard_symbol(rt: Rt, name: str) -> u64 {
+    let .Some(e) = rt.packages[COMMON_LISP].names.lookup_str(name) else { assert false; return 0 }
+    entry_symbol(e)
+}
+
+fn print_symbol(rt: Rt, s: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    let name = symbol_name(s)
+    let home = home_of(s)
+    if flags(s) & KEYWORD != 0 { out.push_str(":") }
+    else if home == 0 || home == INTERNAL_PACKAGE { out.push_str("#:") }
+    else if entry_symbol(find_entry(rt, rt.package, name) ?? 0) != s {
+        push_name(rt.packages[home].name, mut out)
+        let e = rt.packages[home].names.lookup_str(name) ?? 0
+        out.push_str(if e & EXPORTED != 0 { ":" } else { "::" })
+    }
+    push_name(name, mut out)
+}
+
+/// Appends the name of a symbol or package, escaped if it has to be.
+fn push_name(name: str, mut out: std.bytes.Bytes) {
+    if !needs_escape(name) { out.push_str(name); return }
+    out.push_str("|")
+    for c in std.bytes.of_str(name) {
+        if c == 124 || c == 92 { out.push_byte(92) }
+        out.push_byte(c)
+    }
+    out.push_str("|")
+}
