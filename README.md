@@ -36,6 +36,7 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
 - `defstruct` with the options `:constructor`, `:copier`, `:predicate` and `:conc-name`; the types of slots are accepted but not checked. `typecase` and `etypecase`.
 - `first`, `rest`, `equal`, `mapcar`, `reduce`, and `error`.
 - `eval`, with exits, handlers and all values through it. Macro functions can do anything other functions can.
+- `read-from-string`, for the syntax that a file can have. A mistake in the text is a `reader-error` or an `end-of-file`.
 - functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`, and closures; `flet` and `labels`;
   `return-from` and `go` out of closures, `catch`, `throw` and `unwind-protect`. Cleanups also run after an error that ends a top-level form
 - Special variables: `defvar`, `defparameter`, `defconstant`, `progv`, `symbol-value`, `set`, `boundp`, `makunbound`; `declaim`, `proclaim`,
@@ -69,6 +70,7 @@ SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 
 | Path | Contents |
 | --- | --- |
 | `src/reader.blood` | Text to Lisp data |
+| `src/reading.blood` | `read-from-string` |
 | `src/lambda_list.blood` | Lambda lists, and the core forms they turn into |
 | `src/standard.blood` | The names Common Lisp defines |
 | `src/tree.blood` | Lisp data to a tree, with macros expanded and names resolved |
