@@ -40,6 +40,7 @@ namespace arterial
     /// The same, with the elements of the last argument as further arguments.
     Apply { function: u64, args: List }
 }
+@derive(Copy) struct Placed { node: Node, place: u64 }
 const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
 /// What leaves its answer in the processor's flags.
@@ -62,7 +63,9 @@ struct Outer { variables: Vec<u64> = [], blocks: Vec<u64> = [], tags: Vec<u64> =
 
 struct Tree {
     outer: Outer
-    nodes: Vec<Node> = []
+    nodes: Vec<Placed> = []
+    /// The place of the form being read.
+    place: u64 = 0
     children: Vec<u64> = []
     /// Nodes whose parent does not exist yet.
     waiting: Vec<u64> = []
@@ -78,7 +81,7 @@ struct Tree {
 }
 
 fn Tree.add(mut t: Tree, n: Node) -> u64 {
-    t.nodes.push(n)
+    t.nodes.push(Placed { node: n, place: t.place })
     t.nodes.len() - 1
 }
 
@@ -157,8 +160,12 @@ fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     // Macros can nest without end even though the reader cannot.
     if t.nesting >= MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
     t.nesting += 1
+    let before = enter_form(mut rt, x)
+    t.place = rt.place
     let node = if is_cons(x) { read_call(mut rt, mut t, x)? } else if is_symbol(x) { read_symbol(rt, mut t, x)? } else { read_literal(mut rt, mut t, x)? }
     t.nesting -= 1
+    rt.place = before
+    t.place = before
     node
 }
 
@@ -177,6 +184,12 @@ fn read_symbol(rt: Rt, mut t: Tree, s: u64) -> u64 needs { std.Unsafe } fails { 
 
 fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let head = car(x)
+    // Before anything holds the arguments, which are of no more use after the expansion.
+    if is_symbol(head) && macro_function(mut rt, head)? != 0 {
+        let expansion = expand(mut rt, x)?
+        rt.place = made_by(rt, rt.place, head)
+        return read_form(mut rt, mut t, expansion)?
+    }
     let args = hold(mut rt, cdr(x))?
     if !is_symbol(head) {
         if !is_lambda(rt, head) { fail refuse("the head of a call must be a symbol or a LAMBDA expression") }
@@ -190,10 +203,6 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
         let node = read_operator(mut rt, mut t, name, args)?
         if node is .Some(n) { return n }
     }
-    if macro_function(mut rt, head)? != 0 {
-        let expansion = expand(mut rt, x)?
-        return read_form(mut rt, mut t, expansion)?
-    }
     if flags(head) & STANDARD != 0 && is_undefined(rt, head) && !is_library_function(head) { fail refuse("$name is not supported here") }
     let all = read_all(mut rt, mut t, args)?
     t.add(.Call { function: head, args: all })
@@ -206,10 +215,12 @@ fn is_lambda(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
 /// Compiles a LAMBDA expression, below the code of the function it is written in. Since it can use no variable
 /// of that function, one function object serves every time it is evaluated.
 fn read_lambda(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let before = enter_form(mut rt, x)
     let parts = elements(rt, cdr(x))?
     if parts.len() == 0 { fail refuse("LAMBDA needs a lambda list") }
     let lowered = lower_function(mut rt, parts[0], parts[1..parts.len()], 0)?
     let entry = compile_function(mut rt, 0, lowered, t.seen())?
+    rt.place = before
     let function = new_function(mut rt, entry)?
     t.add(.Constant(add_constant(mut rt, function)?))
 }
