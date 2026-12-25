@@ -111,23 +111,27 @@
                    line))
           ((matches line values) :pass)
           (t (values :fail line)))))
-(defun run-programs ()
+(defun run-programs (*work*)
   "Runs every program and returns a table from its number to (status . output lines)."
   (sb-ext:run-program "/bin/bash"
-    (list "-c" "run() { for p; do out=$(timeout 10 \"$0\" \"$p\" 2>&1 | head -c 100000; exit ${PIPESTATUS[0]}); s=$?
-                  printf '=== %s %s\\n%s\\n' \"$(basename \"$p\" .lisp)\" $s \"$out\"; done; }
+    ;; Two processes for each test and no more, because there are 22,000. HEAD ends a program that prints without end;
+    ;; the tests after it then have no result, which stops the report.
+    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout 10 \"$0\" \"$p\" 2>&1; printf '\\n=== end %s\\n' $?; done; }
                 export -f run
-                find \"$1\" -name '*.lisp' -print0 | xargs -0 -P 12 -n 40 bash -c 'run \"$@\" >\"$1.out\"' \"$0\""
+                find \"$1\" -name '*.lisp' -print0 | xargs -0 -P 2 -n 40 bash -c 'run \"$@\" | head -c 50000000 >\"$1.out\"' \"$0\""
           (concatenate 'string *arterial* "/arterial") *work*)
     :output nil :error *error-output*)
   (let ((table (make-hash-table)) (id nil))
     (dolist (file (directory (concatenate 'string *work* "/*.out")) table)
       (with-open-file (in file :external-format :latin-1)
-        (loop for line = (read-line in nil) while line
-              do (if (starts-with "=== " line)
-                     (multiple-value-bind (n end) (parse-integer line :start 4 :junk-allowed t)
-                       (setf id n (gethash id table) (list (parse-integer line :start end))))
-                     (setf (gethash id table) (append (gethash id table) (list line)))))))))
+        ;; Each result: === ID, the output, a line break and === end STATUS.
+        (loop with lines for line = (read-line in nil) while line
+              do (cond ((starts-with "=== end " line)
+                        ;; The added line break makes an empty line when the output already ended in one.
+                        (when (equal (car lines) "") (pop lines))
+                        (setf (gethash id table) (cons (parse-integer line :start 8) (or (nreverse lines) (list "")))))
+                       ((starts-with "=== " line) (setf id (parse-integer line :start 4) lines '()))
+                       (t (push line lines))))))))
 
 (defun report (verdicts)
   "VERDICTS: a list of (verdict name line)."
@@ -147,15 +151,45 @@
             (length verdicts) (length *broken*))
     (if (or (those :fail) (those :crashed)) 1 0)))
 
+;;; Several processes, because one takes 20 s to write the programs alone. Each does every Nth test from start to end.
+(defun verdicts (entries)
+  "Writes and runs the programs of ENTRIES, a list of (id . entry), and returns their (id verdict name line)."
+  (flet ((get-it (slot entry) (funcall (find-symbol slot :rt) entry)))
+    (let* ((tests (loop for (id . entry) in entries
+                        collect (let ((definitions (needed (get-it "FORM" entry))))
+                                  (write-program id (get-it "FORM" entry) definitions)
+                                  (list id (get-it "NAME" entry) (length definitions) (get-it "VALS" entry)))))
+           (results (run-programs *work*)))
+      (loop for (id name definitions values) in tests
+            collect (destructuring-bind (status . output) (or (gethash id results) (error "no result for ~a" name))
+                      (multiple-value-bind (verdict line) (judge status output definitions values)
+                        ;; As text, so that the parent needs no package to read it.
+                        (list id verdict (princ-to-string name) line)))))))
+(defun share (entries n of)
+  "Runs in a process of its own: the verdicts on every OFth entry from N on, written to a file."
+  (setf *work* (format nil "~a/~d" *work* n))
+  (ensure-directories-exist (concatenate 'string *work* "/"))
+  (let ((mine (verdicts (loop for e in entries for i from 0 when (= (mod i of) n) collect e))))
+    (with-open-file (out (concatenate 'string *work* "/verdicts") :direction :output :external-format :utf-8)
+      (with-standard-io-syntax (prin1 mine out)))))
+
 (load-suite)
-(let* ((tests (loop for entry in (cdr (symbol-value (find-symbol "*ENTRIES*" :rt))) for id from 1
-                    collect (flet ((get-it (slot) (funcall (find-symbol slot :rt) entry)))
-                              (let ((definitions (needed (get-it "FORM"))))
-                                (write-program id (get-it "FORM") definitions)
-                                (list id (get-it "NAME") (length definitions) (get-it "VALS"))))))
-       (results (run-programs)))
-  (when (null tests) (error "the suite defined no tests: ~s" *broken*))
-  (sb-ext:exit :code (report (loop for (id name definitions values) in tests
-                                   collect (destructuring-bind (status . output) (or (gethash id results) (error "no result for ~a" name))
-                                             (multiple-value-bind (verdict line) (judge status output definitions values)
-                                               (list verdict name line)))))))
+(require :sb-posix)
+(let* ((entries (loop for entry in (cdr (symbol-value (find-symbol "*ENTRIES*" :rt))) for id from 1 collect (cons id entry)))
+       (processes 12)
+       (children (loop for n below processes
+                       collect (let ((pid (sb-posix:fork)))
+                                 (when (zerop pid)
+                                   (handler-case (progn (share entries n processes) (sb-ext:exit :code 0 :abort t))
+                                     (error (e) (format *error-output* "~a~%" e) (finish-output *error-output*)
+                                       (sb-ext:exit :code 1 :abort t))))
+                                 pid))))
+  (when (null entries) (error "the suite defined no tests: ~s" *broken*))
+  (dolist (pid children)
+    (unless (eql (nth-value 1 (sb-posix:waitpid pid 0)) 0) (error "a process that runs tests failed")))
+  (let ((all (sort (loop for n below processes
+                         append (with-open-file (in (format nil "~a/~d/verdicts" *work* n) :external-format :utf-8)
+                                  (with-standard-io-syntax (read in))))
+                   #'< :key #'car)))
+    (unless (equal (mapcar #'car all) (mapcar #'car entries)) (error "some tests have no verdict"))
+    (sb-ext:exit :code (report (mapcar #'cdr all)))))

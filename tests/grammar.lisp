@@ -17,7 +17,7 @@
                  (define (setf (gethash (second x) *definitions*) (third x)))
                  (chars (setf (gethash (second x) *chars*) (third x)))
                  (operator (setf (gethash (second x) *operators*) (cddr x)))
-                 ((token lambda-list call literal)
+                 ((token lambda-list call literal program)
                   (when (eq (car x) 'lambda-list) (setf (gethash (second x) *definitions*) (sixth x)))
                   (push (cdr x) *rules*))))))
   (setf *rules* (nreverse *rules*)))
@@ -320,12 +320,14 @@
                (when flag (push (cons flag (not (null given))) env))
                (when (member part '(nil &optional)) (pop args))))))
     (if (and args (not (intersection items '(&rest &key)))) 'too-many (nreverse env))))
+(defvar *in-eval* (equal (sb-ext:posix-getenv "GRAMMAR_IN_EVAL") "1"))
+(defun top-level (text)
+  (if *in-eval* (format nil "(eval '~a)" text) text))
 (defun call-text (shape items args variables)
   (let* ((*print-pretty* nil)
          (split (if (member 'final-list shape) (random (1+ (length args))) (length args)))
          (body (format nil "(~{~s~^ ~}) (list~{ ~s~})" items variables)))
-    (with-output-to-string (out)
-      (when (member 'named shape) (format out "(defun f ~a)~%" body))
+    (let ((out (make-string-output-stream)))
       (write-char #\( out)
       (dolist (x shape)
         (ecase x
@@ -338,7 +340,10 @@
                            do (format out " ~:[~;'~]~s" (variable-p a) a)))
           (final-list (format out " (list~{ ~s~})"
                               (mapcar (lambda (a) (if (variable-p a) (list 'quote a) a)) (nthcdr split args))))))
-      (write-char #\) out))))
+      (write-char #\) out)
+      (format nil "~@[~a~%~]~a"
+              (when (member 'named shape) (top-level (format nil "(defun f ~a)" body)))
+              (top-level (get-output-stream-string out))))))
 (defvar *as-supported* (equal (sb-ext:posix-getenv "GRAMMAR_AS_SUPPORTED") "1"))
 (defun supported-p (rule)
   (or (eq (fourth rule) 'supported) *as-supported*))
@@ -364,6 +369,8 @@
                                  (if (listp bindings) (prin1-to-string (mapcar #'cdr bindings))
                                      "ERROR PROGRAM-ERROR")))))
               kind))))
+
+(load "tests/model.lisp")
 
 ;;; String and character literals.
 (defun load-literals ()
@@ -411,6 +418,19 @@
             (cond (invalid 'unknown-name) (named 'named) (t 'single)))))
 
 ;;; Operators.
+;; The variables around the LAMBDA being checked. Using one takes a closure, which arterial refuses for now.
+(defvar *outer* '())
+(defun lambda-scoped-p (x variables)
+  "True if a LAMBDA expression written where VARIABLES are visible uses none of them, no block or tag outside, and
+no name twice."
+  (let ((*outer* (append variables *outer*)) (own '()))
+    (flet ((ok (form) (scoped-p form '() '() own)))
+      (and (loop for spec in (flat (second x)) for (head default flag) = (if (consp spec) spec (list spec))
+                 always (ok default)
+                 unless (or (marker-p head) (eq head 'dot)) do (push (if (consp head) (second head) head) own)
+                 when flag do (push flag own))
+           (= (length own) (length (remove-duplicates own)))
+           (every #'ok (cddr x))))))
 (defun scoped-p (x blocks tags variables)
   "True if a form arterial's grammar accepts also keeps the rules about names in spec/forms.lisp."
   (labels ((all (xs) (every (lambda (y) (scoped-p y blocks tags variables)) xs))
@@ -418,10 +438,12 @@
              (let ((own (remove-if #'consp xs)))
                (and (= (length own) (length (remove-duplicates own)))
                     (every (lambda (y) (or (atom y) (scoped-p y blocks (append own tags) variables))) xs)))))
-    (or (atom x)
+    (if (atom x)
+        (or (not (member x *outer*)) (not (variable-p x)) (and (member x variables) t))
         (destructuring-bind (name . args) x
           (case name
             (quote t)
+            (function (or (atom (car args)) *as-supported* (lambda-scoped-p (car args) variables)))
             (block (every (lambda (y) (scoped-p y (cons (car args) blocks) tags variables)) (cdr args)))
             (return-from (and (member (car args) blocks) (all (cdr args))))
             (return (and (member nil blocks) (all args)))
@@ -482,7 +504,7 @@
     (labels ((write-case (label n program result)
                (loop for (type text) in `(("lisp" ,program) ("want" ,result))
                      do (with-open-file (out (format nil "~a/~a-~d.~a" directory label n type)
-                                             :direction :output :external-format :latin-1)
+                                             :direction :output :external-format :utf-8)
                           (write-string text out))))
              (write-cases (label maker)
                (loop with n = 0 while (< n count)
@@ -518,4 +540,16 @@
       (write-cases "calls" #'call-case)
       (load-literals)
       (write-cases "strings" #'string-case)
-      (write-cases "characters" #'literal-character-case))))
+      (write-cases "characters" #'literal-character-case)
+      (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/exits.lisp")
+      (write-cases "exits" #'exit-case)
+      (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/multiple-values.lisp")
+      (write-cases "multiple-values" #'multiple-values-case)
+      (load-grammar "spec/forms.lisp" "spec/strings.lisp")
+      (write-cases "string-operations" #'string-operation-case)
+      (load-grammar "spec/forms.lisp" "spec/packages.lisp")
+      (write-cases "packages" #'package-case)
+      (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/eval.lisp")
+      (write-cases "eval" #'evaluation-case)
+      (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/eval.lisp" "spec/places.lisp")
+      (write-cases "places" #'place-case))))

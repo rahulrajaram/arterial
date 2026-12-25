@@ -14,8 +14,12 @@ FILE:LINE: TYPE: message
 - **Frames**, innermost first. Each has the line of the call it is making; the first has the line of the error. Built-in functions have no frame.
   An error in the number of arguments belongs to the caller.
 - **Arguments** show what the parameters hold now. Optional parameters that got their default are shown; `&rest` arguments are written out one by one.
+  With both `&rest` and `&key`, only the `&rest` elements are shown, as they include the keys. A function without a name shows as `(LAMBDA ARG...)`.
 - **Length.** At most 50 frames, then `  N more`. A newline inside a printed object is shown as `\n`, so each frame is one line.
-- **While a macro runs**, its frame is followed by `top level` with the line of the macro call.
+  Each printed value stops after 200 characters, followed by `...`, and printing really stops there, so a circular list cannot run on.
+- **While a macro runs**, its frame is followed by `top level` with the line of the macro call. Its error ends the top-level form that contains the call, even if the call
+  would never have run or stands inside a `defun`, which then defines nothing. The standard permits this: the compiler may signal errors from macro
+  expansion (CLHS 3.2.5), and evaluation may share its strategy (CLHS 3.1). SBCL defines the function, and the error comes when it is called.
 - **A redefined function** that is still running keeps its old lines.
 - **A refusal** looks the same with the word `refused` in place of the type: `FILE:LINE: refused: message`. No handler sees it. Exit status 3.
 - **The reader**: `FILE:LINE:COLUMN: reader: message`, columns from 1. At the end of the file the message ends with
