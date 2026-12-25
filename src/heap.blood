@@ -60,17 +60,20 @@ const CTX_SAVED_RDI: u64 = 120
 const CTX_SAVED_RSP: u64 = 128
 const CTX_SAVED_RBP: u64 = 136
 const CTX_NEEDED: u64 = 144
+const CTX_UNDEFINED: u64 = 152
 
 /// A definition, or a form that is running: its code, and what of the constant table was added for it.
-/// Ends are exclusive.
+/// Ends are exclusive. A LAMBDA's constants are also among those of the unit it is written in.
 @derive(Copy) struct Unit {
-    /// The symbol it defines, or 0 for a form.
+    /// The symbol it defines, or 0 for a form or a LAMBDA.
     name: u64
     code: u64
     code_end: u64
     constants: u64
     constants_end: u64
 }
+
+@derive(Copy, Eq, Show) struct Made { objects: u64 = 0, bytes: u64 = 0 }
 
 struct Rt {
     ctx: u64
@@ -99,7 +102,12 @@ struct Rt {
     expander_limit: u64 = 0
     collections: u64 = 0
     bytes_copied: u64 = 0
-    undefined_at: u64 = 0
+    /// How many bytes had been allocated when the last collection began, not counting copies.
+    allocated: u64 = 0
+    /// What was allocated of each kind of object with a header. The rest are conses.
+    made: Vec<Made> = []
+    /// The function object of every symbol without a definition. It never moves.
+    undefined: u64 = 0
     symbols: Map<str, u64> = Map.new()
     keywords: Map<str, u64> = Map.new()
     internals: Map<str, u64> = Map.new()
@@ -157,7 +165,14 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     ctx_set(rt, CTX_ROOM, room_at)
     rt.enter_at = install(mut rt, enter_stub())?
     rt.resume_at = install(mut rt, resume_stub())?
-    rt.undefined_at = install(mut rt, undefined_stub())?
+    for _ in 0..16 { rt.made.push(Made {}) }
+    let undefined_at = install(mut rt, undefined_stub())?
+    let first = header(KIND_FUNCTION, 1, 0)
+    store(symbol_space, first)
+    store(symbol_space + FUNCTION_ENTRY, undefined_at)
+    rt.symbol_bytes_used = object_size(first)
+    rt.undefined = symbol_space + TAG_FUNCTION
+    ctx_set(rt, CTX_UNDEFINED, rt.undefined)
     rt.nil = intern(mut rt, "NIL")?
     rt.t = intern(mut rt, "T")?
     ctx_set(rt, CTX_NIL, rt.nil)
@@ -176,6 +191,31 @@ fn install(mut rt: Rt, code: Vec<u8>) -> u64 needs { Sys, execmem.Sys, std.Unsaf
     if at + bytes > rt.heap_end { fail Refused { what: "heap exhausted while reading" } }
     ctx_set(rt, CTX_ALLOC, at + bytes)
     at
+}
+
+/// A new object whose values are NIL and whose raw bytes are zero. The address has no tag.
+fn alloc_object(mut rt: Rt, kind: u64, values: u64, bytes: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let h = header(kind, values, bytes)
+    let size = object_size(h)
+    let at = alloc(rt, size)?
+    store(at, h)
+    for i in 1..size / 8 { store(at + i * 8, if i <= values { rt.nil } else { 0 }) }
+    let made = rt.made[kind]
+    rt.made[kind] = Made { objects: made.objects + 1, bytes: made.bytes + size }
+    at
+}
+
+fn new_function(mut rt: Rt, entry: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let at = alloc_object(mut rt, KIND_FUNCTION, 1, 0)?
+    store(at + FUNCTION_ENTRY, entry)
+    at + TAG_FUNCTION
+}
+
+/// The conses allocated so far. They are not counted one by one, which would slow Lisp code down.
+fn conses_made(rt: Rt) -> Made needs { std.Unsafe } {
+    let bytes = rt.allocated + ctx_get(rt, CTX_ALLOC) - rt.kept_end
+    for m in rt.made { bytes -= m.bytes }
+    Made { objects: bytes / 16, bytes: bytes }
 }
 
 @inline(always) fn cons(rt: Rt, a: u64, d: u64) -> u64 needs { std.Unsafe } fails { Refused } {
@@ -198,7 +238,7 @@ fn new_symbol(mut rt: Rt, name: str, flags: u64) -> u64 needs { std.Unsafe } fai
     store(at, h)
     store(at + SYMBOL_NAME, name_at + TAG_OBJECT)
     let s = at + TAG_SYMBOL
-    set_function(s, rt.undefined_at)
+    set_function(s, rt.undefined)
     set_macro(s, 0)
     set_flags(s, flags)
     s
@@ -248,7 +288,7 @@ fn add_operator(mut rt: Rt, s: u64, name: str) needs { std.Unsafe } {
 /// The name of a standard or internal symbol, and "" for one that belongs to the program.
 fn operator_name(rt: Rt, s: u64) -> str needs { std.Unsafe } { rt.operators[flags(s) >> OPERATOR_SHIFT].clone() }
 
-fn is_undefined(rt: Rt, s: u64) -> bool needs { std.Unsafe } { function_entry(s) == rt.undefined_at }
+fn is_undefined(rt: Rt, s: u64) -> bool needs { std.Unsafe } { function_of(s) == rt.undefined }
 
 /// The elements of a proper list.
 fn elements(rt: Rt, list: u64) -> Vec<u64> needs { std.Unsafe } fails { Refused } {
@@ -304,6 +344,14 @@ fn print(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
 
 fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
     if is_fixnum(v) { out.push_i64(v.to_i64() / 2); return }
+    if is_function(v) {
+        out.push_str("#<FUNCTION")
+        for u in rt.units {
+            if u.code == entry_of(v) && u.name != 0 { out.push_str(" "); print_atom(rt, u.name, mut out) }
+        }
+        out.push_str(">")
+        return
+    }
     if flags(v) & KEYWORD != 0 { out.push_str(":") }
     if flags(v) & INTERNAL != 0 { out.push_str("#:") }
     let name = symbol_name(v)

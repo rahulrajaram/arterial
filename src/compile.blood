@@ -2,7 +2,7 @@
 ///
 /// A function's frame holds its variables and temporaries at depths known while
 /// compiling, so non-local jumps only reset rsp. Arguments are pushed left to
-/// right, ecx holds their count, and the caller pops them.
+/// right, ecx holds their count, and the function called pops them. The caller also puts the function object in rbx.
 namespace arterial
 
 const ERR_TYPE: u64 = 1
@@ -18,6 +18,8 @@ const WANTS_ROOM: u64 = 255
 
 /// Keeps every frame inside STACK_MARGIN.
 const MAX_DEPTH: u64 = 4000
+/// What `ret n` can pop.
+const MAX_PARAMETERS: u64 = 8191
 /// What the macro expanders for one top-level form may allocate between them. Nothing is collected until they end.
 const EXPANDER_BYTES: u64 = 268435456
 
@@ -168,11 +170,78 @@ fn gen(mut f: Fn, t: Tree, n: u64) fails { Refused } {
             gen_pushed(mut f, t, args)?
             f.a.mov_imm(.Rcx, args.len)
             emit_literal(mut f, function)
-            f.a.call_mem(x64.at(.Rax, SYMBOL_ENTRY.to_i64() - TAG_SYMBOL.to_i64()))
-            if args.len > 0 { f.a.alu_imm(.Add, .Rsp, args.len.to_i64() * 8) }
+            f.a.load(.Rbx, SYMBOL_FUNCTION_CELL)
+            emit_call(mut f)
             f.depth = depth
         }
+        .Function(s) => {
+            emit_literal(mut f, s)
+            f.a.load(.Rdx, SYMBOL_FUNCTION_CELL)
+            f.a.alu_load(.Cmp, .Rdx, field(CTX_UNDEFINED))
+            trap_if(mut f, .Equal, ERR_UNDEFINED)
+            f.a.mov(.Rax, .Rdx)
+        }
+        .CallValue { function, args } => {
+            let depth = f.depth
+            gen(mut f, t, function)?
+            push_value(mut f)?
+            gen_pushed(mut f, t, args)?
+            f.a.load(.Rax, slot(depth + 1))
+            emit_designated(mut f)
+            f.a.mov_imm(.Rcx, args.len)
+            emit_call(mut f)
+            reset_depth(mut f, depth)
+        }
+        .Apply { function, args } => gen_apply(mut f, t, function, args)?
     }
+}
+
+/// The function cell of the symbol in rax.
+const SYMBOL_FUNCTION_CELL: x64.Mem = x64.at(.Rax, SYMBOL_FUNCTION.to_i64() - TAG_SYMBOL.to_i64())
+
+/// Calls the function object in rbx. ecx holds the number of arguments, which are gone from the stack afterwards.
+fn emit_call(mut f: Fn) { f.a.call_mem(x64.at(.Rbx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64())) }
+
+/// Puts the function object that rax designates in rbx (CLHS 1.4.1.5): a function, or a symbol's global one.
+/// Leaves rax alone, so that a symbol without a function can be reported. Clobbers rcx.
+fn emit_designated(mut f: Fn) {
+    let ready = f.a.new_label()
+    f.a.mov(.Rbx, .Rax)
+    compare_tag(mut f, TAG_FUNCTION)
+    f.a.jump_if(.Equal, ready)
+    f.a.alu32_imm(.Cmp, .Rcx, TAG_SYMBOL.to_i64())
+    trap_if(mut f, .NotEqual, ERR_TYPE)
+    f.a.load(.Rbx, SYMBOL_FUNCTION_CELL)
+    f.a.bind(ready)
+}
+
+/// Like `CallValue`, but pushes the elements of the last argument one by one, counting in edi.
+fn gen_apply(mut f: Fn, t: Tree, function: u64, args: List) fails { Refused } {
+    let depth = f.depth
+    gen(mut f, t, function)?
+    push_value(mut f)?
+    gen_pushed(mut f, t, List { at: args.at, len: args.len - 1 })?
+    gen_child(mut f, t, args, args.len - 1)?
+    f.a.mov_imm(.Rdi, args.len - 1)
+    let again = f.a.new_label()
+    let done = f.a.new_label()
+    f.a.bind(again)
+    compare_nil(mut f)
+    f.a.jump_if(.Equal, done)
+    compare_tag(mut f, TAG_CONS)
+    trap_if(mut f, .NotEqual, ERR_TYPE)
+    f.a.alu_load(.Cmp, .Rsp, field(CTX_STACK_LIMIT))
+    trap_if(mut f, .Below, ERR_STACK)
+    f.a.push_mem(x64.at(.Rax, 0 - TAG_CONS.to_i64()))
+    f.a.load(.Rax, x64.at(.Rax, 8 - TAG_CONS.to_i64()))
+    f.a.alu32_imm(.Add, .Rdi, 1)
+    f.a.jump(again)
+    f.a.bind(done)
+    f.a.load(.Rax, slot(depth + 1))
+    emit_designated(mut f)
+    f.a.mov32(.Rcx, .Rdi)
+    emit_call(mut f)
+    reset_depth(mut f, depth)
 }
 
 /// Compiles child `i` of `all`.
@@ -435,10 +504,11 @@ fn gen_chain(mut f: Fn, t: Tree, args: List, c: x64.Cond) fails { Refused } {
     reset_depth(mut f, depth)
 }
 
-/// Compiles and installs a function as a unit. `name` is the symbol it defines, or 0.
-fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+/// Compiles and installs a function as a unit, and returns the address of its code. `name` is the symbol it
+/// defines, or 0. `outer` is what a LAMBDA can see but not use.
+fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let constants = rt.constants
-    let t = Tree {}
+    let t = Tree { nesting: outer.nesting, outer: move outer }
     for symbol in l.required { let _ = t.declare(symbol) }
     let has_rest = l.rest != 0
     if has_rest { let _ = t.declare(l.rest) }
@@ -452,12 +522,18 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execm
     for _ in t.blocks { f.blocks.push(f.a.new_label()) }
     for _ in 0..t.tags { f.tags.push(f.a.new_label()) }
     let k = l.required.len()
+    if k > MAX_PARAMETERS { fail refuse("a function can have at most $MAX_PARAMETERS required parameters") }
     f.a.push(.Rbp)
     f.a.mov(.Rbp, .Rsp)
     f.a.alu_load(.Cmp, .Rsp, field(CTX_STACK_LIMIT))
     trap_if(mut f, .Below, ERR_STACK)
     f.a.alu32_imm(.Cmp, .Rcx, k.to_i64())
     trap_if(mut f, if has_rest { .Below } else { .NotEqual }, ERR_ARGUMENTS)
+    if has_rest {
+        // The count, as a fixnum, for the way out.
+        f.a.lea(.Rax, x64.at_index(.Rcx, .Rcx, .One, 0))
+        push_value(mut f)?
+    }
     for j in 0..k {
         if has_rest {
             // Offsets depend on the actual count, so copy the required arguments down.
@@ -489,8 +565,19 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execm
         f.variables[k] = 0 - f.depth.to_i64() * 8
     }
     gen(mut f, t, body)?
-    f.a.leave()
-    f.a.ret()
+    // From here on nothing may touch the carry flag, which will say whether there is exactly one value.
+    if has_rest {
+        // Moves the return address up over the arguments. r10 is twice their number.
+        f.a.load(.R10, slot(1))
+        f.a.leave()
+        f.a.pop(.R11)
+        f.a.store(x64.at_index(.Rsp, .R10, .Four, -8), .R11)
+        f.a.lea(.Rsp, x64.at_index(.Rsp, .R10, .Four, -8))
+        f.a.ret()
+    } else {
+        f.a.leave()
+        if k == 0 { f.a.ret() } else { f.a.ret_pop((k * 8).to_u16()) }
+    }
     for i in 0..f.stubs.len() {
         let s = f.stubs[i]
         f.a.bind(s.label)
@@ -518,7 +605,7 @@ fn before_lisp(rt: Rt) needs { std.Unsafe } {
     ctx_set(rt, CTX_HEAP_LIMIT, if rt.holding == 0 { rt.collect_at } else { rt.expander_limit })
 }
 
-fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } {
+fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     before_lisp(rt)
     let v = execmem.call(rt.enter_at, entry, rt.ctx, 0)
     while ctx_get(rt, CTX_ERROR) == WANTS_ROOM {
@@ -527,7 +614,11 @@ fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe 
         v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
     }
     let code = ctx_get(rt, CTX_ERROR)
-    if code != 0 { return Outcome.Error { code: code, datum: ctx_get(rt, CTX_DATUM) } }
+    if code != 0 {
+        let datum = ctx_get(rt, CTX_DATUM)
+        if code == ERR_UNDEFINED && may_lack_function(datum) { fail refuse("the function ${symbol_name(datum)} is not supported") }
+        return Outcome.Error { code: code, datum: datum }
+    }
     Outcome.Value(v)
 }
 
@@ -556,8 +647,8 @@ fn run_form(mut rt: Rt, x: u64, holds: bool) -> Outcome needs { Sys, execmem.Sys
     if holds { rt.holding += 1 }
     defer { if holds { rt.holding -= 1 } }
     let begun = begin_form(mut rt)
-    let entry = compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] })?
-    let out = call(mut rt, entry)
+    let entry = compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] }, Outer {})?
+    let out = call(mut rt, entry)?
     end_form(mut rt, begun)
     out
 }
@@ -567,7 +658,7 @@ fn expand(mut rt: Rt, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } f
     // The macro function is called through a private symbol, on the quoted form.
     let macro = car(form)
     let expander = internal(mut rt, "%expander")?
-    set_function(expander, macro_entry(macro))
+    set_function(expander, macro_of(macro))
     let quoted = wrap(mut rt, "QUOTE", form)?
     let call_form = list_of(rt, [expander, quoted])?
     let before = ctx_get(rt, CTX_ALLOC)
@@ -592,7 +683,7 @@ fn eval_nested(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem
     if nesting > MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
     if nesting == 0 { rt.expanders_used = 0 }
     if !is_cons(x) || !is_symbol(car(x)) { return run_form(mut rt, x, false)? }
-    if macro_entry(car(x)) != 0 {
+    if macro_of(car(x)) != 0 {
         let expansion = expand(mut rt, x)?
         return eval_nested(mut rt, expansion, nesting + 1)?
     }
@@ -620,14 +711,14 @@ fn eval_nested(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem
     let body = parts[2..parts.len()]
     if head == "DEFUN" {
         let lowered = lower_function(mut rt, parts[1], body, s)?
-        let entry = compile_function(mut rt, s, lowered)?
-        set_function(s, entry)
+        let entry = compile_function(mut rt, s, lowered, Outer {})?
+        set_function(s, new_function(mut rt, entry)?)
         set_macro(s, 0)
     } else {
         let lowered = lower_macro(mut rt, parts[1], body, s)?
-        let entry = compile_function(mut rt, s, lowered)?
-        set_macro(s, entry)
-        set_function(s, rt.undefined_at)
+        let entry = compile_function(mut rt, s, lowered, Outer {})?
+        set_macro(s, new_function(mut rt, entry)?)
+        set_function(s, rt.undefined)
     }
     Outcome.Value(s)
 }
