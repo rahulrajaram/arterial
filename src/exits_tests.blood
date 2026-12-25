@@ -1,0 +1,67 @@
+/// RETURN-FROM and GO out of closures (CLHS 5.2, BLOCK, TAGBODY).
+namespace arterial
+
+test "a closure can leave a block or go to a tag of the functions around it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, value) in [
+            ("(block b (funcall (lambda () (return-from b 1))) 2)", "1"), ("(+ 1 (block b (list 5 6 (funcall (lambda () (return-from b 1))))))", "2"),
+            ("(dolist (y '(1 2 3)) (funcall (lambda () (if (eql y 2) (return y)))))", "2"), ("(block nil (lambda () (return 1)) 3)", "3"),
+            ("(block a (block b (funcall (lambda () (funcall (lambda () (return-from a 1)))))) 2)", "1"), ("(block b (block b (funcall (lambda () (return-from b 1)))) 2)", "2"),
+            ("(let ((x 1)) (block b (funcall (lambda () (setq x (list x)) (return-from b)))) x)", "(1)"),
+            ("(block b (return-from b (funcall (lambda () (return-from b 1)))))", "1"), ("(block b (flet ((f (x) (return-from b x))) (list (f 1) (f 2))))", "1"),
+            ("(let ((l nil)) (tagbody (funcall (lambda () (go b))) a (setq l (cons 'a l)) b (setq l (cons 'b l))) l)", "(B)"),
+            ("(let ((n 0)) (tagbody a (setq n (+ n 1)) (list 1 (funcall (lambda () (if (< n 9) (go a)))))) n)", "9"),
+            ("(let ((n 0)) (tagbody a (setq n (+ n 1)) (list 1 2 (if (< n 9) (go a) (funcall (lambda () (go c))))) c (if (< n 12) (funcall (lambda () (go a))))) n)", "12"),
+            ("(let ((l nil)) (tagbody 1 (tagbody 2 (setq l (cons 1 l)) (funcall (lambda () (if (< (length l) 3) (go 1) (go 3)))) 3) (setq l (cons 4 l))) l)", "(4 1 1 1)"),
+            // Each entry has an exit of its own.
+            ("(let ((k nil)) (flet ((f (n g) (block b (if g (funcall g) (setq k (lambda () (return-from b n)))) (list n)))) (f 1 nil) (f 2 (lambda () 3))))", "(2)"),
+            ("(labels ((f (n g) (block b (if (= n 0) (funcall g) (f (- n 1) (if (= n 2) (lambda () (return-from b 'two)) g))) n))) (f 4 nil))", "4"),
+            ("(labels ((f (n g) (if (= n 0) (funcall g) (list n (block b (f (- n 1) (if (= n 2) (lambda () (return-from b 'two)) g))))))) (f 4 nil))", "(4 (3 (2 TWO)))"),
+        ] { assert result_of(form) == "$value\n" }
+    } }
+}
+
+test "values pass through an exit, however many" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, value) in [("(values)", "NIL"), ("1", "(1)"), ("(values nil)", "(NIL)"), ("(values 1 2)", "(1 2)"), ("(values (list 1) (list 2) (list 3))", "((1) (2) (3))"), ("(car '(1))", "(1)")] {
+            assert result_of("(multiple-value-list (block b (funcall (lambda () (return-from b $form)))))") == "$value\n"
+            assert result_of("(defvar *v* 1) (multiple-value-list (block b (let ((*v* 2)) (progv '(*v* a) '(3 4) (funcall (lambda () (return-from b $form))))))) *v*") == "*V*\n$value\n1\n"
+        }
+        assert result_of("(list (block b (funcall (lambda () (return-from b (values)))))) (list (block b (funcall (lambda () (return-from b (values 1 2))))))") == "(NIL)\n(1)\n"
+    } }
+}
+
+test "an exit puts the values of special variables back" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let before = "(defvar *v* 1) (defvar *w* 1) (defun call (f) (let ((*v* 7) (*w* 8)) (funcall f)))"
+        for (form, value) in [
+            ("(block b (let ((*v* 2)) (call (lambda () (return-from b (list *v* *w*))))))", "(7 8)"), ("(let ((*v* 2)) (block b (call (lambda () (return-from b 1)))) (list *v* *w*))", "(2 1)"),
+            ("(let ((n 0) (l nil)) (tagbody a (setq l (cons *v* l)) (setq n (+ n 1)) (let ((*v* n)) (if (< n 3) (call (lambda () (go a)))))) l)", "(1 1 1)"),
+            ("(let ((*v* 2)) (progv '(*v* *w*) '(3 4) (block b (progv '(*v* *w* *v*) '(5 6 7) (call (lambda () (return-from b 1))))) (list *v* *w*)))", "(3 4)"),
+        ] { assert result_of("$before $form (list *v* *w*)") == "*V*\n*W*\nCALL\n$value\n(1 1)\n" }
+    } }
+}
+
+test "an exit to what has ended is an error that undoes nothing by itself" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (keep, dead) in [
+            ("(block b (setq *f* (lambda () (return-from b 1))) 5)", "5"), ("(tagbody a (setq *f* (lambda () (go a))))", "NIL"), ("(block b (setq *f* (lambda () (return-from b 1))) (return-from b 6))", "6"),
+            ("(block b (setq *f* (lambda () (return-from b 1))) (funcall *f*))", "1"), ("(block b (setq *f* (lambda () (return-from b 1))) (car 5))", "ERROR TYPE-ERROR"),
+            ("(block a (block b (setq *f* (lambda () (return-from b 1))) (return-from a 7)))", "7"), ("(block a (block b (setq *f* (lambda () (return-from b 1))) (funcall (lambda () (return-from a 8)))))", "8"),
+            ("(block a (tagbody (tagbody b (setq *f* (lambda () (go b))) (go c)) c))", "NIL"),
+        ] { assert result_of("(defvar *f* nil) (defvar *v* 1) $keep (let ((*v* 2)) (funcall *f*)) *v* (funcall *f*)") == "*F*\n*V*\n$dead\nERROR CONTROL-ERROR\n1\nERROR CONTROL-ERROR\n" }
+        let (_, report) = results_and_reports("(defvar *f* nil) (block b (setq *f* (lambda (x) (return-from b x))) nil) (defun g (y) (funcall *f* y)) (g 5)", Memory {})
+        assert report.contains("an exit to a block or tag that has ended already") && report.contains("(LAMBDA 5)") && report.contains("(G 5)")
+        // A macro function that a running form calls for cannot leave that form.
+        assert result_of("(defvar *f* nil) (defmacro m () (funcall *f*)) (block b (setq *f* (lambda () (return-from b 1))) (list 2))") == "*F*\nM\n(2)\n"
+    } }
+}
+
+test "exits survive collections, and a full heap is noticed" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(defun f (l) (block b (let ((x (list 1))) (mapcar (lambda (y) (list y) (if (eql y 3) (return-from b (values (list x y) (list l))) (list y))) l)))) (multiple-value-list (f (list 1 2 3 4)))")
+            == "F\n(((1) 3) ((1 2 3 4)))\n"
+        let (out, _) = results_and_reports("(defun f (n l) (block b (setq l (cons (lambda () (return-from b 1)) l)) (f (+ n 1) l))) (f 0 nil) (block b (funcall (lambda () (return-from b 1))))", Memory { bytes: 1048576 })
+        assert out == "F\nERROR HEAP-EXHAUSTED\n1\n" || out == "F\nERROR STACK-EXHAUSTED\n1\n"
+    } }
+}

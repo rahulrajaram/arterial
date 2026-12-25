@@ -1,0 +1,153 @@
+/// Exits that leave functions: RETURN-FROM and GO out of a closure.
+///
+/// A block or tagbody that a closure leaves makes an exit object, which the closure captures, and a record on the
+/// chain at CTX_CHAIN (see `emit_record`). The object holds the address of the record, or 0 once the form has
+/// ended. Everything on the chain before the record is undone on the way there.
+namespace arterial
+
+/// The variable of a block or tagbody that needs no exit object.
+const NO_EXIT: u64 = 0xffff_ffff_ffff_ffff
+
+/// What comes to a form through the chain goes on at `finish`, or at the tag whose number is in rax.
+struct Landing { label: x64.Label, finish: x64.Label, depth: u64, wants_all: bool, tags: Range }
+
+fn exit_target(object: x64.Reg) -> x64.Mem { x64.at(object, EXIT_TARGET.to_i64() - TAG_OBJECT.to_i64()) }
+
+/// The variable that holds the exit object, which belongs to the function around the form.
+fn Tree.exit_variable(mut t: Tree, before: u64, owner: u64) -> u64 {
+    if before != NO_EXIT { return before }
+    t.variables.push(Variable { owner: owner })
+    t.variables.len() - 1
+}
+
+/// Makes the exit object and the record of a form. Clobbers rax and rdx.
+@inline(never) fn open_exit(mut f: Fn, t: Tree, variable: u64, landing: x64.Label) fails { Refused } {
+    if f.depth + 1 + RECORD_WORDS > MAX_DEPTH { fail refuse("a function needs too large a frame") }
+    emit_nil(mut f)
+    f.a.mov(.Rdx, .Rax)
+    emit_room(mut f, 16)
+    f.a.store_imm(x64.at(ALLOC, 0), header(KIND_EXIT, 1, 0).to_i64())
+    f.a.store_imm(x64.at(ALLOC, EXIT_TARGET.to_i64()), 0)
+    emit_made(mut f, TAG_OBJECT)
+    push_value(mut f)?
+    set_slot(mut f, t, variable, 0 - f.depth.to_i64() * 8)
+    f.a.lea_label(.Rdx, landing)
+    f.a.push(.Rdx)
+    f.a.push(.Rax)
+    emit_record(mut f, RECORD_EXIT)
+    f.bound.push(Bound { kind: RECORD_EXIT, symbol: 0, depth: f.depth })
+    emit_set(mut f, exit_target(.Rax), .Rsp)
+}
+
+/// Goes to a block or tag of a function around this one, with values as for `emit_count`.
+@inline(never) fn gen_leave_out(mut f: Fn, t: Tree, variable: u64, value: u64) fails { Refused } {
+    gen_as(mut f, t, value, true)?
+    emit_count(mut f)
+    emit_go_out(mut f, t, variable)
+}
+
+@inline(never) fn gen_go_out(mut f: Fn, t: Tree, variable: u64, tag: u64) {
+    f.a.mov_imm(.Rax, tag * 2)
+    f.a.mov_imm(.Rcx, 1)
+    emit_go_out(mut f, t, variable)
+}
+
+fn emit_go_out(mut f: Fn, t: Tree, variable: u64) {
+    emit_variable(mut f, t, .Rdx, variable)
+    f.a.load(.Rdx, exit_target(.Rdx))
+    // It never returns. The return address says where an exit to nowhere was.
+    f.a.call_mem(field(CTX_UNWIND))
+    record(mut f)
+}
+
+/// The code for all landings of a function. rdx is the address of the record.
+fn emit_landings(mut f: Fn) {
+    for i in 0..f.landings.len() {
+        let l = f.landings[i]
+        // The collector must be able to take the address for a fixnum.
+        if f.a.len() % 2 != 0 { f.a.raw([0x90u8]) }
+        f.a.bind(l.label)
+        f.a.lea(.Rbp, x64.at(.Rdx, l.depth.to_i64() * 8))
+        f.a.mov(.Rsp, .Rdx)
+        for tag in l.tags.from..l.tags.to {
+            f.a.alu_imm(.Cmp, .Rax, tag.to_i64() * 2)
+            f.a.jump_if(.Equal, f.tags[tag - f.first_tag])
+        }
+        if l.wants_all {
+            // The carry flag: whether there is another number of values than one.
+            f.a.mov_imm(.Rsi, 0)
+            f.a.alu32_imm(.Cmp, .Rcx, 1)
+            f.a.set_if(.NotEqual, .Rsi)
+            f.a.shift(.Right, .Rsi, 1)
+        }
+        f.a.jump(l.finish)
+    }
+}
+
+/// Goes to the landing of the record at rdx, and undoes what the chain has before it. If rdx is 0 or the record is
+/// not on the chain, that is an error, and nothing has been undone. The values are in rax, ecx and the value cells.
+/// Called, but does not return. Clobbers rsi, r10 and r11.
+fn unwind_stub() -> Vec<u8> {
+    let a = x64.Asm.new()
+    let nowhere = a.new_label()
+    let search = a.new_label()
+    let found = a.new_label()
+    let mark = a.new_label()
+    let marked = a.new_label()
+    let undo = a.new_label()
+    let bind = a.new_label()
+    let next = a.new_label()
+    let land = a.new_label()
+    a.test(.Rdx, .Rdx)
+    a.jump_if(.Equal, nowhere)
+    a.load(.R10, field(CTX_CHAIN))
+    a.bind(search)
+    a.alu(.Cmp, .R10, .Rdx)
+    a.jump_if(.Equal, found)
+    a.test(.R10, .R10)
+    a.jump_if(.Equal, nowhere)
+    a.load(.R10, x64.at(.R10, 0))
+    a.jump(search)
+    a.bind(nowhere)
+    a.jump_mem(field(exit_cell(ERR_CONTROL)))
+    // What is passed can no more be a target, not even while the rest is undone.
+    a.bind(found)
+    a.load(.R10, field(CTX_CHAIN))
+    a.bind(mark)
+    a.alu(.Cmp, .R10, .Rdx)
+    a.jump_if(.Equal, undo)
+    a.alu_mem_imm(.Cmp, x64.at(.R10, RECORD_KIND.to_i64()), RECORD_EXIT.to_i64())
+    a.jump_if(.NotEqual, marked)
+    a.load(.R11, x64.at(.R10, RECORD_FIRST.to_i64()))
+    a.store_imm(exit_target(.R11), 0)
+    a.bind(marked)
+    a.load(.R10, x64.at(.R10, 0))
+    a.jump(mark)
+    a.bind(undo)
+    a.load(.R10, field(CTX_CHAIN))
+    a.alu(.Cmp, .R10, .Rdx)
+    a.jump_if(.Equal, land)
+    a.load(.R11, x64.at(.R10, 0))
+    a.store(field(CTX_CHAIN), .R11)
+    a.load(.R11, x64.at(.R10, RECORD_FIRST.to_i64()))
+    a.alu_mem_imm(.Cmp, x64.at(.R10, RECORD_KIND.to_i64()), RECORD_BIND.to_i64())
+    a.jump_if(.Equal, bind)
+    a.alu_mem_imm(.Cmp, x64.at(.R10, RECORD_KIND.to_i64()), RECORD_REBIND.to_i64())
+    a.jump_if(.NotEqual, undo)
+    a.bind(next)
+    a.alu(.Cmp, .R11, NIL)
+    a.jump_if(.Equal, undo)
+    a.load(.R10, x64.at(.R11, 0 - TAG_CONS.to_i64()))
+    a.load(.Rsi, x64.at(.R10, 8 - TAG_CONS.to_i64()))
+    a.load(.R10, x64.at(.R10, 0 - TAG_CONS.to_i64()))
+    a.store(symbol_value(.R10), .Rsi)
+    a.load(.R11, x64.at(.R11, 8 - TAG_CONS.to_i64()))
+    a.jump(next)
+    a.bind(bind)
+    a.load(.R10, x64.at(.R10, RECORD_SECOND.to_i64()))
+    a.store(symbol_value(.R11), .R10)
+    a.jump(undo)
+    a.bind(land)
+    a.jump_mem(x64.at(.Rdx, RECORD_SECOND.to_i64()))
+    a.finish()
+}
