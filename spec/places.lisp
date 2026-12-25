@@ -54,15 +54,17 @@
 (operator incf "12.2" supported (seq target-place (? form)))
 (operator decf "12.2" supported (seq target-place (? form)))
 ;; The functions that are places above, as a mutation can put a place where a form belongs.
-(operator car "14.2" supported form)
-(operator cdr "14.2" supported form)
-(operator nth "14.2" supported (* form)) ; a wrong number of arguments is an error only when it runs
+;; A wrong number of arguments is an error only when it runs.
+(operator car "14.2" supported (* form))
+(operator cdr "14.2" supported (* form))
+(operator nth "14.2" supported (* form))
 ;; In CASE, T and OTHERWISE by themselves only begin the last clause. In ECASE they would be keys like any other; refused.
 (define case-keys (or case-key (list (* object))))
 (operator case "5.3" supported (seq form (* (list case-keys (* form))) (? (list (or t otherwise) (* form)))))
 (operator ecase "5.3" supported (seq form (* (list (or case-keys (refused (or t otherwise))) (* form)))))
-(operator eql "5.3" supported (seq form form))
-(operator evenp "12.2" supported form)
-(operator oddp "12.2" supported form)
-(operator max "12.2" supported (* form)) ; without arguments it is an error only when it runs
-(operator min "12.2" supported (* form)) ; the same
+;; Functions check the number of their arguments when the call runs (CLHS 3.5.1), so any number may be compiled.
+(operator eql "5.3" supported (* form))
+(operator evenp "12.2" supported (* form))
+(operator oddp "12.2" supported (* form))
+(operator max "12.2" supported (* form))
+(operator min "12.2" supported (* form))

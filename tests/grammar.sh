@@ -7,6 +7,7 @@
 # FAILED=FILE saves the first failing program there.
 set -u
 cd "$(dirname "$0")/.."
+. tests/answer.sh
 sbcl=${SBCL:-sbcl} count=${1:-1000}
 if ! command -v "$sbcl" >/dev/null; then echo "SKIP: no SBCL found (set SBCL=/path/to/sbcl)"; exit 77; fi
 export ARTERIAL=${ARTERIAL:-./arterial}
@@ -18,8 +19,11 @@ check() {
     p=${want%.want}.lisp
     got=$(timeout 10 "$ARTERIAL" --print-values "$p" 2>/dev/null); status=$?
     expected=$(<"$want")
-    if { [ "$status" = 3 ] && [ "$expected" = refused ]; } ||
-       { [ "$status" = 0 ] && [ "$expected" != refused ] && [ "$got" = "$expected" ]; }; then
+    judge $status "$got"
+    # `rejected` stands for an error or a refusal.
+    if [ "$expected" = rejected ] && [ "$got" = "ERROR PROGRAM-ERROR" ]; then
+      echo ok; echo error
+    elif [ "$got" = "$expected" ] || [ "$expected $got" = "rejected refused" ]; then
       echo ok
     else
       printf 'FAIL %s\n  want %s\n  got  %s (status %s)\n' "$(<"$p")" "$expected" "$got" "$status" >&2
@@ -32,7 +36,9 @@ find "$tmp" -name '*.want' -print0 |
   xargs -0 -P 16 -n 25 bash -c 'check "$@"' _ >"$tmp/results" 2>"$tmp/errors"
 all=$(find "$tmp" -name '*.want' | wc -l) ok=$(grep -c '^ok$' "$tmp/results")
 head -"${SHOW:-30}" "$tmp/errors"
-echo "grammar: $ok of $all as the grammars say"
+either=$(find "$tmp" -name '*.want' -print0 | xargs -0 grep -lx rejected | wc -l) errors=$(grep -c '^error$' "$tmp/results")
+echo "grammar: $ok of $all as the grammars say; $errors of $either forms that may be either are errors, the others refused"
 minimum=$((count * 14 + 1))
 if [ "${GRAMMAR_AS_SUPPORTED:-0}" = 1 ]; then minimum=$((count * 9)); fi
-[ "$ok" = "$all" ] && [ "$all" -ge "$minimum" ]
+# Half of them were errors with the seeds tried. Far fewer would mean that arterial has stopped looking.
+[ "$ok" = "$all" ] && [ "$all" -ge "$minimum" ] && [ $((errors * 3)) -ge "$either" ]

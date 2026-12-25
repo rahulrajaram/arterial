@@ -19,22 +19,49 @@ check() {
 run() { : >out; : >err; timeout 20 "$program" "$@" >out 2>err; code=$?; }
 
 printf '%s' '(princ "a") (list 1 2) (warn "w") (car 5) (princ "b")' >p.lisp
-report='p.lisp:1: TYPE-ERROR: 5 has the wrong type\n  p.lisp:1: top level\n'
-run p.lisp; check "without values" 0 'ab' "WARNING: w\n$report"
-run --print-values p.lisp; check "with values" 0 'a\n"a"\n(1 2)\nNIL\nERROR TYPE-ERROR\nb\n"b"\n' "WARNING: w\n$report"
+report='p.lisp:1:40: error[type-error/argument]: argument 1 of CAR must be a list, got 5
+  1 | (princ "a") (list 1 2) (warn "w") (car 5) (princ "b")
+    |                                        ^\n'
+run p.lisp; check "without values" 1 'ab' "WARNING: w\n$report"
+run --print-values p.lisp; check "with values" 1 'a\n"a"\n(1 2)\nNIL\nERROR TYPE-ERROR\nb\n"b"\n' "WARNING: w\n$report"
 
 # A report begins a line of its own, and a refusal keeps what was written before it.
 printf '%s' "(princ \"e\" *error-output*) (car 5)" >p.lisp
-run p.lisp; check "report after an open line" 0 '' "e\n$report"
+run p.lisp; check "report after an open line" 1 '' 'e
+p.lisp:1:33: error[type-error/argument]: argument 1 of CAR must be a list, got 5
+  1 | (princ "e" *error-output*) (car 5)
+    |                                 ^\n'
 printf '%s' "(princ \"a\") (find-class 'x)" >r.lisp
-run r.lisp; check "refusal" 3 'a' 'r.lisp:1: refused: FIND-CLASS is not supported here\n'
+run r.lisp; check "refusal" 3 'a' "r.lisp:1:13: refused: FIND-CLASS is not supported here
+  1 | (princ \"a\") (find-class 'x)
+    |             ^^^^^^^^^^^^^^^\n"
+# So do the lines about a definition that failed, and the warnings at the end.
+printf '%s\n' '(defun g () (if))' '(princ "x" *error-output*)' '(g)' '(defun h () (nowhere))' '(princ "y" *error-output*)' >g.lisp
+run g.lisp; check "later errors and warnings" 1 '' 'g.lisp:1:13: error[program-error]: IF needs 2 or 3 arguments
+  1 | (defun g () (if))
+    |             ^^^^
+  note: so G is not defined
+xy
+g.lisp: 1 later form failed only because G is not defined (see 1:13): line 3
+g.lisp:4:14: warning[undefined-function]: there is no function NOWHERE
+  4 | (defun h () (nowhere))
+    |              ^^^^^^^\n'
 
-usage='usage: arterial [--print-values] FILE\n'
+usage='usage: arterial [--print-values] [--diagnostics OUT] FILE, or arterial --explain CODE\n'
 run; check "no file" 2 '' "$usage"
 run --print-values; check "an option alone" 2 '' "$usage"
 run --values r.lisp; check "an unknown option" 2 '' "$usage"
 run -x; check "an unknown option alone" 2 '' "$usage"
 run r.lisp --print-values; check "an option behind the file" 2 '' "$usage"
+run --print-values --print-values r.lisp; check "an option twice" 2 '' "$usage"
+run --diagnostics d.json; check "diagnostics without a program" 2 '' "$usage"
+[ ! -e d.json ] || { bad=$((bad + 1)); echo "FAIL bad usage writes a file"; }
+# The two options go together in either order. The file of diagnostics has the error, and never what the program writes.
+echo '(princ "a") (car 5)' >b.lisp
+for order in "--print-values --diagnostics d.json" "--diagnostics d.json --print-values"; do
+  rm -f d.json; run $order b.lisp; : >err; check "both options: $order" 1 'a\n"a"\nERROR TYPE-ERROR\n' ''
+  [ "$(grep -c '"event":"diagnostic"' d.json)$(wc -l <d.json)" = 12 ] || { bad=$((bad + 1)); echo "FAIL the diagnostics of $order"; }
+done
 run nothing.lisp; check "no such file" 2 '' 'arterial: cannot read nothing.lisp\n'
 
 # Output that cannot be written ends the program at once.

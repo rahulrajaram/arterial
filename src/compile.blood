@@ -5,30 +5,70 @@
 /// right, ecx holds their count, and the function called pops them. The caller also puts the function object in rbx.
 namespace arterial
 
-const ERR_TYPE: u64 = 1
-const ERR_BIGNUM: u64 = 2
-const ERR_HEAP: u64 = 3
-const ERR_ARGUMENTS: u64 = 4
-const ERR_UNDEFINED: u64 = 5
-const ERR_UNBOUND: u64 = 6
-const ERR_DIVISION: u64 = 7
-const ERR_STACK: u64 = 8
+/// The errors that end a form. The code of each is its place in `FAULTS`, so that no two can share one.
+@derive(Copy, Eq) enum Fault {
+    None, Type, Bignum, Heap, Arguments, Undefined, Unbound, Division, Stack, Package, Simple, Values, UnboundSlot, Condition, Control, End, Reader
+}
+struct FaultName { fault: Fault, name: str }
+const FAULTS: [FaultName; 17] = [
+    FaultName { fault: .None, name: "" }
+    FaultName { fault: .Type, name: "TYPE-ERROR" }
+    FaultName { fault: .Bignum, name: "NEEDS-BIGNUM" }
+    FaultName { fault: .Heap, name: "HEAP-EXHAUSTED" }
+    FaultName { fault: .Arguments, name: "PROGRAM-ERROR" }
+    FaultName { fault: .Undefined, name: "UNDEFINED-FUNCTION" }
+    FaultName { fault: .Unbound, name: "UNBOUND-VARIABLE" }
+    FaultName { fault: .Division, name: "DIVISION-BY-ZERO" }
+    FaultName { fault: .Stack, name: "STACK-EXHAUSTED" }
+    FaultName { fault: .Package, name: "PACKAGE-ERROR" }
+    FaultName { fault: .Simple, name: "SIMPLE-ERROR" }
+    FaultName { fault: .Values, name: "PROGRAM-ERROR" }
+    FaultName { fault: .UnboundSlot, name: "UNBOUND-SLOT" }
+    FaultName { fault: .Condition, name: "CONDITION" }
+    FaultName { fault: .Control, name: "CONTROL-ERROR" }
+    // Only the host raises these.
+    FaultName { fault: .End, name: "END-OF-FILE" }
+    FaultName { fault: .Reader, name: "READER-ERROR" }
+]
+fn code_for(fault: Fault) -> u64 {
+    let found = FAULTS.len()
+    for i in 0..FAULTS.len() {
+        if FAULTS[i].fault == fault {
+            assert found == FAULTS.len() // no error has two places
+            found = i
+        }
+    }
+    assert found < FAULTS.len() && FAULTS.len() <= WANTS_CROSSING
+    found
+}
+
+const ERR_TYPE: u64 = code_for(.Type)
+const ERR_BIGNUM: u64 = code_for(.Bignum)
+const ERR_HEAP: u64 = code_for(.Heap)
+const ERR_ARGUMENTS: u64 = code_for(.Arguments)
+const ERR_UNDEFINED: u64 = code_for(.Undefined)
+const ERR_UNBOUND: u64 = code_for(.Unbound)
+const ERR_DIVISION: u64 = code_for(.Division)
+const ERR_STACK: u64 = code_for(.Stack)
 /// Only requests end in these.
-const ERR_PACKAGE: u64 = 9
-const ERR_SIMPLE: u64 = 10
+const ERR_PACKAGE: u64 = code_for(.Package)
+const ERR_SIMPLE: u64 = code_for(.Simple)
 /// More values than there is room for.
-const ERR_VALUES: u64 = 11
-fn exit_cell(error: u64) -> u64 { if error <= 8 { CTX_EXITS + error * 8 } else { CTX_MORE_EXITS + (error - 9) * 8 } }
-const ERR_UNBOUND_SLOT: u64 = 12
+const ERR_VALUES: u64 = code_for(.Values)
+const ERR_UNBOUND_SLOT: u64 = code_for(.UnboundSlot)
 /// ERROR with a condition that the program made. `rt.unhandled` is what the value line says.
-const ERR_CONDITION: u64 = 13
+const ERR_CONDITION: u64 = code_for(.Condition)
 /// An exit to something that has ended.
-const ERR_CONTROL: u64 = 14
-/// The last one that code signals; the others come from the host.
-const LAST_ERROR: u64 = 14
+const ERR_CONTROL: u64 = code_for(.Control)
+/// The last one that has an exit in generated code.
+const LAST_ERROR: u64 = ERR_END - 1
 /// READ-FROM-STRING came to the end of the text, or found a mistake in it.
-const ERR_END: u64 = 15
-const ERR_READER: u64 = 16
+const ERR_END: u64 = code_for(.End)
+const ERR_READER: u64 = code_for(.Reader)
+fn exit_cell(error: u64) -> u64 {
+    assert error > 0 && error <= NEAR_EXITS + FAR_EXITS
+    if error <= NEAR_EXITS { CTX_EXITS + (error - 1) * 8 } else { CTX_MORE_EXITS + (error - NEAR_EXITS - 1) * 8 }
+}
 /// Not an error: Lisp code has stopped until there is room.
 const WANTS_ROOM: u64 = 255
 /// Lisp code wants a request answered.
@@ -42,7 +82,7 @@ const MAX_DEPTH: u64 = 4000
 const MAX_PARAMETERS: u64 = 8191
 
 /// Where a check goes that fails. `is_left` says that the value at fault is in rdx, not rax.
-@derive(Copy) struct Stub { error: u64, label: x64.Label, is_left: bool, place: u64, ready: u64 }
+@derive(Copy) struct Stub { error: u64, label: x64.Label, is_left: bool, place: u64, ready: u64, want: u64 }
 /// An allocation: `full` is where it goes without room, and `retry` where it starts again.
 @derive(Copy) struct Room { full: x64.Label, retry: x64.Label, bytes: u64 }
 
@@ -87,24 +127,52 @@ struct Fn {
 @derive(Copy) pub enum Outcome { Value(u64), Error { code: u64, datum: u64 }, Exit }
 
 fn refuse(move what: str) -> Refused { Refused { what: what } }
+/// The form that is being read cannot be one, whatever arterial supports.
+fn malformed(move what: str) -> Refused { Refused { what: what, is_error: true } }
 
 /// The way out of the code for `error`. Neighbouring checks in one place share it.
-fn stub(mut f: Fn, error: u64, is_left: bool) -> x64.Label {
+fn stub(mut f: Fn, error: u64, is_left: bool, want: u64) -> x64.Label {
     let n = f.stubs.len()
-    if n > 0 && f.stubs[n - 1].place == f.place && f.stubs[n - 1].error == error && f.stubs[n - 1].is_left == is_left && f.stubs[n - 1].ready == f.ready {
-        return f.stubs[n - 1].label
+    if n > 0 {
+        let s = f.stubs[n - 1]
+        if s.place == f.place && s.error == error && s.is_left == is_left && s.ready == f.ready && s.want == want { return s.label }
     }
     let label = f.a.new_label()
-    f.stubs.push(Stub { error: error, label: label, is_left: is_left, place: f.place, ready: f.ready })
+    f.stubs.push(Stub { error: error, label: label, is_left: is_left, place: f.place, ready: f.ready, want: want })
     label
 }
 
 /// Says that the address reached is one that a backtrace may ask about.
 fn record(mut f: Fn) { f.records.add(Record { offset: f.a.len(), place: f.place, ready: f.ready }) }
 
+@inline(never) fn plain_stub(mut f: Fn, error: u64) -> x64.Label { stub(mut f, error, false, 0) }
+
 fn trap_if(mut f: Fn, c: x64.Cond, error: u64) {
-    let l = stub(mut f, error, false)
+    let l = plain_stub(mut f, error)
     f.a.jump_if(c, l)
+}
+
+/// Stops with a TYPE-ERROR for the value in rax.
+@inline(never) fn trap_type(mut f: Fn, c: x64.Cond, want: u64) {
+    let l = stub(mut f, ERR_TYPE, false, want)
+    f.a.jump_if(c, l)
+}
+
+/// Stops with a TYPE-ERROR for the value in rax, that of child `i`. A function of its own, because every value made in
+/// `gen_operation` would make its frame larger, and there is one for each level of nested forms.
+@inline(never) fn trap_child(mut f: Fn, t: Tree, args: List, i: u64, c: x64.Cond, row: u64, detail: u64) {
+    trap_type(mut f, c, packed_want(row, argument_of(f, t, args, i), detail))
+}
+
+/// Which argument child `i` of `args` is, for a check of its value, or 0. In a program they are those of the form at
+/// `f.place`, unless one form became two operations. In the library only the function's own parameters mean something
+/// to its caller.
+@inline(never) fn argument_of(f: Fn, t: Tree, args: List, i: u64) -> u64 {
+    let child = t.nodes[t.children[args.at + i]]
+    if i >= 255 { return 0 }
+    if !t.is_library { return if child.node is .Operation { .. } && child.place == f.place { 0 } else { i + 1 } }
+    let .Variable(v) = child.node else { return 0 }
+    parameter_number(t, f, v)
 }
 
 fn push_value(mut f: Fn) fails { Refused } {
@@ -234,22 +302,22 @@ fn emit_cons(mut f: Fn) {
     emit_made(mut f, TAG_CONS)
 }
 
-fn check_symbol(mut f: Fn) {
+@inline(never) fn check_symbol(mut f: Fn, t: Tree, args: List) {
     compare_tag(mut f, TAG_SYMBOL)
-    trap_if(mut f, .NotEqual, ERR_TYPE)
+    trap_child(mut f, t, args, 0, .NotEqual, A_SYMBOL, 0)
 }
 
-fn check_fixnum(mut f: Fn) {
+@inline(never) fn check_fixnum(mut f: Fn, t: Tree, args: List, i: u64, row: u64) {
     f.a.test8_imm(.Rax, 1)
-    trap_if(mut f, .NotEqual, ERR_TYPE)
+    trap_child(mut f, t, args, i, .NotEqual, row, 0)
 }
 
 /// Pops the left operand into rdx and requires fixnums in rdx and rax.
-fn fixnum_pair(mut f: Fn) {
+@inline(never) fn fixnum_pair(mut f: Fn, t: Tree, args: List) {
     pop_left(mut f)
-    check_fixnum(mut f)
+    check_fixnum(mut f, t, args, 1, A_NUMBER)
     f.a.test8_imm(.Rdx, 1)
-    let l = stub(mut f, ERR_TYPE, true)
+    let l = stub(mut f, ERR_TYPE, true, packed_want(A_NUMBER, argument_of(f, t, args, 0), 0))
     f.a.jump_if(.NotEqual, l)
 }
 
@@ -287,14 +355,14 @@ fn compare_character(mut f: Fn) {
 }
 
 /// Pops a character and sets the flags so that Equal means it is the one in rax.
-@inline(never) fn compare_characters(mut f: Fn) {
+@inline(never) fn compare_characters(mut f: Fn, t: Tree, args: List) {
     compare_character(mut f)
-    trap_if(mut f, .NotEqual, ERR_TYPE)
+    trap_child(mut f, t, args, 1, .NotEqual, A_CHARACTER, 0)
     pop_left(mut f)
     f.a.mov32(.Rcx, .Rdx)
     f.a.alu32_imm(.And, .Rcx, 255)
     f.a.alu32_imm(.Cmp, .Rcx, CHARACTER.to_i64())
-    let l = stub(mut f, ERR_TYPE, true)
+    let l = stub(mut f, ERR_TYPE, true, packed_want(A_CHARACTER, argument_of(f, t, args, 0), 0))
     f.a.jump_if(.NotEqual, l)
     f.a.alu(.Cmp, .Rdx, .Rax)
 }
@@ -327,18 +395,18 @@ fn compare_character(mut f: Fn) {
 fn object_cell(r: x64.Reg, cell: u64) -> x64.Mem { x64.at(r, cell.to_i64() - TAG_OBJECT.to_i64()) }
 
 /// The code of the character in rax, as a fixnum. The bit that becomes its lowest is 0 in the tag.
-@inline(never) fn emit_character_code(mut f: Fn) {
+@inline(never) fn emit_character_code(mut f: Fn, t: Tree, args: List) {
     compare_character(mut f)
-    trap_if(mut f, .NotEqual, ERR_TYPE)
+    trap_child(mut f, t, args, 0, .NotEqual, A_CHARACTER, 0)
     f.a.shift(.Right, .Rax, 7)
 }
 
 /// The character with the code in rax. The library leaves out the surrogates.
-@inline(never) fn emit_code_character(mut f: Fn) {
-    check_fixnum(mut f)
+@inline(never) fn emit_code_character(mut f: Fn, t: Tree, args: List) {
+    check_fixnum(mut f, t, args, 0, A_CHARACTER_CODE)
     // Unsigned, so that a negative code is too large.
     f.a.alu_imm(.Cmp, .Rax, 1114112 * 2)
-    trap_if(mut f, .AboveEqual, ERR_TYPE)
+    trap_child(mut f, t, args, 0, .AboveEqual, A_CHARACTER_CODE, 0)
     f.a.shift(.Left, .Rax, 7)
     f.a.alu_imm(.Or, .Rax, CHARACTER.to_i64())
 }
@@ -382,9 +450,9 @@ fn emit_structure(mut f: Fn, type_: u64, n: u64) {
 }
 
 /// Leaves the number in rax there if comparing the one on the stack with it gives `keeps`, and that one otherwise.
-@inline(never) fn emit_better(mut f: Fn, keeps: x64.Cond) {
+@inline(never) fn emit_better(mut f: Fn, t: Tree, args: List, keeps: x64.Cond) {
     let done = f.a.new_label()
-    fixnum_pair(mut f)
+    fixnum_pair(mut f, t, args)
     f.a.alu(.Cmp, .Rdx, .Rax)
     f.a.jump_if(keeps, done)
     f.a.mov(.Rax, .Rdx)
@@ -426,7 +494,7 @@ const RECORD_EXIT: u64 = 6
 const RECORD_CATCH: u64 = 8
 /// An UNWIND-PROTECT: `VALUES_LOST` or 0, and the address of its cleanup.
 const RECORD_PROTECT: u64 = 10
-/// The start of an entry: see entries.blood.
+/// The start of an entry, see entries.blood: 0, and where an exit to it lands.
 const RECORD_ENTRY: u64 = 12
 const RECORD_KIND: u64 = 8
 const RECORD_FIRST: u64 = 16
@@ -583,6 +651,19 @@ enum NodeKind { Leaf, Call, Values, Other }
     }
 }
 
+/// Which required parameter of the function being compiled the variable is, from 1, or 0 if it is none or can have changed.
+fn parameter_number(t: Tree, f: Fn, v: u64) -> u64 {
+    let own = t.functions[f.function]
+    if v < own.variables.from || v >= own.variables.from + own.required || t.variables[v].assigned { 0 } else { v - own.variables.from + 1 }
+}
+
+/// Like `argument_of`, for what FUNCALL and APPLY call.
+@inline(never) fn function_argument(t: Tree, f: Fn, function: u64) -> u64 {
+    if !t.is_library { return 1 }
+    let .Variable(v) = t.nodes[function].node else { return 0 }
+    parameter_number(t, f, v)
+}
+
 @inline(never) fn gen_any_call(mut f: Fn, t: Tree, n: u64) fails { Refused } {
     match t.nodes[n].node {
         .Call { function, args } => gen_call(mut f, t, function, args)?
@@ -717,7 +798,7 @@ fn end_bindings(mut f: Fn, keep: u64) {
     push_value(mut f)?
     gen_pushed(mut f, t, args)?
     f.a.load(.Rax, slot(depth + 1))
-    emit_designated(mut f)
+    emit_designated(mut f, function_argument(t, f, function))
     f.a.mov_imm(.Rcx, args.len)
     emit_call(mut f)
     reset_depth(mut f, depth)
@@ -764,13 +845,13 @@ fn emit_call(mut f: Fn) {
 
 /// Puts the function object that rax designates in rbx (CLHS 1.4.1.5): a function, or a symbol's global one.
 /// Leaves rax alone, so that a symbol without a function can be reported. Clobbers rcx.
-fn emit_designated(mut f: Fn) {
+fn emit_designated(mut f: Fn, argument: u64) {
     let ready = f.a.new_label()
     f.a.mov(.Rbx, .Rax)
     compare_tag(mut f, TAG_FUNCTION)
     f.a.jump_if(.Equal, ready)
     f.a.alu32_imm(.Cmp, .Rcx, TAG_SYMBOL.to_i64())
-    trap_if(mut f, .NotEqual, ERR_TYPE)
+    trap_type(mut f, .NotEqual, packed_want(A_FUNCTION, argument, 0))
     f.a.load(.Rbx, SYMBOL_FUNCTION_CELL)
     f.a.bind(ready)
 }
@@ -789,7 +870,8 @@ fn emit_designated(mut f: Fn) {
     compare_nil(mut f)
     f.a.jump_if(.Equal, done)
     compare_tag(mut f, TAG_CONS)
-    trap_if(mut f, .NotEqual, ERR_TYPE)
+    // This may be the end of a dotted list, not the argument.
+    trap_type(mut f, .NotEqual, packed_want(A_PROPER_LIST, 0, 0))
     f.a.alu_load(.Cmp, .Rsp, field(CTX_STACK_LIMIT))
     trap_if(mut f, .Below, ERR_STACK)
     f.a.push_mem(x64.at(.Rax, 0 - TAG_CONS.to_i64()))
@@ -798,7 +880,7 @@ fn emit_designated(mut f: Fn) {
     f.a.jump(again)
     f.a.bind(done)
     f.a.load(.Rax, slot(depth + 1))
-    emit_designated(mut f)
+    emit_designated(mut f, function_argument(t, f, function))
     f.a.mov32(.Rcx, .Rdi)
     emit_call(mut f)
     reset_depth(mut f, depth)
@@ -838,8 +920,8 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
 }
 
 /// Sets the flags so that NotEqual means that the symbol in rax has a value, or that it is a constant.
-@inline(never) fn compare_symbol(mut f: Fn, marks: u64) {
-    check_symbol(mut f)
+@inline(never) fn compare_symbol(mut f: Fn, t: Tree, args: List, marks: u64) {
+    check_symbol(mut f, t, args)
     if marks == 0 {
         f.a.load(.Rdx, symbol_value(.Rax))
         f.a.alu_load(.Cmp, .Rdx, field(CTX_UNDEFINED))
@@ -854,7 +936,7 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
     match predicate {
         .Compare(c) => {
             gen_pair(mut f, t, args)?
-            fixnum_pair(mut f)
+            fixnum_pair(mut f, t, args)
             f.a.alu(.Cmp, .Rdx, .Rax)
             c
         }
@@ -868,11 +950,11 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
         .Integerp => { gen_child(mut f, t, args, 0)?; f.a.test8_imm(.Rax, 1); .Equal }
         .Evenp | .Oddp => {
             gen_child(mut f, t, args, 0)?
-            check_fixnum(mut f)
+            check_fixnum(mut f, t, args, 0, AN_INTEGER)
             f.a.test8_imm(.Rax, 2)
             if predicate is .Evenp { .Equal } else { .NotEqual }
         }
-        .SameCharacters => { gen_pair(mut f, t, args)?; compare_characters(mut f); .Equal }
+        .SameCharacters => { gen_pair(mut f, t, args)?; compare_characters(mut f, t, args); .Equal }
         .SameStrings => { gen_pair(mut f, t, args)?; compare_strings(mut f); .Equal }
         .Symbolp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_SYMBOL); .Equal }
         .Stringp => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_STRING); .Equal }
@@ -882,9 +964,9 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
         .HashTablep => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_TABLE); .Equal }
         .Keywordp => { gen_child(mut f, t, args, 0)?; compare_keyword(mut f); .Equal }
         .Structure(type_) => { gen_child(mut f, t, args, 0)?; compare_structure(mut f, type_.to_u64()); .Equal }
-        .Constantp => { gen_child(mut f, t, args, 0)?; compare_symbol(mut f, CONSTANT | KEYWORD); .NotEqual }
-        .Boundp => { gen_child(mut f, t, args, 0)?; compare_symbol(mut f, 0); .NotEqual }
-        .Lacking => { gen_child(mut f, t, args, 0)?; compare_symbol(mut f, STANDARD_VARIABLE); .NotEqual }
+        .Constantp => { gen_child(mut f, t, args, 0)?; compare_symbol(mut f, t, args, CONSTANT | KEYWORD); .NotEqual }
+        .Boundp => { gen_child(mut f, t, args, 0)?; compare_symbol(mut f, t, args, 0); .NotEqual }
+        .Lacking => { gen_child(mut f, t, args, 0)?; compare_symbol(mut f, t, args, STANDARD_VARIABLE); .NotEqual }
         .Consp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_CONS); .Equal }
         .Atom => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_CONS); .NotEqual }
         .Listp => { gen_child(mut f, t, args, 0)?; compare_list(mut f); .Equal }
@@ -1026,7 +1108,7 @@ fn emit_spread(mut f: Fn, is_known: bool) {
     compare_nil(mut f)
     f.a.jump_if(.Equal, done)
     compare_tag(mut f, TAG_CONS)
-    trap_if(mut f, .NotEqual, ERR_TYPE)
+    trap_type(mut f, .NotEqual, packed_want(A_PROPER_LIST, 0, 0))
     let long = f.a.new_label()
     if !is_known {
         f.a.alu32_imm(.Cmp, .Rdi, MAX_VALUES.to_i64())
@@ -1059,11 +1141,11 @@ fn emit_long_list(mut f: Fn) {
         compare_nil(mut f)
         trap_if(mut f, .Equal, ERR_VALUES)
         compare_tag(mut f, TAG_CONS)
-        trap_if(mut f, .NotEqual, ERR_TYPE)
+        trap_type(mut f, .NotEqual, packed_want(A_PROPER_LIST, 0, 0))
     }
     f.a.load(.Rdx, x64.at(.Rdx, 8 - TAG_CONS.to_i64()))
     f.a.alu(.Cmp, .Rax, .Rdx)
-    trap_if(mut f, .Equal, ERR_TYPE)
+    trap_type(mut f, .Equal, packed_want(A_PROPER_LIST, 0, 0))
     f.a.jump(next)
 }
 
@@ -1132,7 +1214,7 @@ fn emit_pop_list(mut f: Fn) {
     push_value(mut f)?
     gen_pushed_values(mut f, t, form)?
     f.a.load(.Rax, slot(depth + 1))
-    emit_designated(mut f)
+    emit_designated(mut f, function_argument(t, f, function))
     f.a.mov32(.Rcx, .Rdi)
     emit_call(mut f)
     reset_depth(mut f, depth)
@@ -1188,7 +1270,7 @@ fn emit_pop_list(mut f: Fn) {
     match operation {
         .ValueOf => {
             gen_child(mut f, t, args, 0)?
-            check_symbol(mut f)
+            check_symbol(mut f, t, args)
             emit_symbol_value(mut f)
         }
         .OldValue => {
@@ -1216,12 +1298,12 @@ fn emit_pop_list(mut f: Fn) {
             if args.len > 2 { gen_sum(mut f, t, a, args)?; return }
             if args.len == 2 {
                 gen_pair(mut f, t, args)?
-                fixnum_pair(mut f)
+                fixnum_pair(mut f, t, args)
                 emit_arithmetic(mut f, a)
                 return
             }
             gen_child(mut f, t, args, 0)?
-            check_fixnum(mut f)
+            check_fixnum(mut f, t, args, 0, A_NUMBER)
             if a == Arithmetic.Subtract {
                 f.a.unary(.Neg, .Rax)
                 trap_if(mut f, .Overflow, ERR_BIGNUM)
@@ -1230,13 +1312,13 @@ fn emit_pop_list(mut f: Fn) {
         .Chain(c) => gen_chain(mut f, t, args, c)?
         .Increment | .Decrement => {
             gen_child(mut f, t, args, 0)?
-            check_fixnum(mut f)
+            check_fixnum(mut f, t, args, 0, A_NUMBER)
             f.a.alu_imm(if operation is .Increment { .Add } else { .Sub }, .Rax, 2)
             trap_if(mut f, .Overflow, ERR_BIGNUM)
         }
         .Remainder | .Modulo => {
             gen_pair(mut f, t, args)?
-            emit_division(mut f, operation is .Modulo)
+            emit_division(mut f, t, args, operation is .Modulo)
         }
         .Cons => {
             gen_pair(mut f, t, args)?
@@ -1268,21 +1350,22 @@ fn emit_pop_list(mut f: Fn) {
         .Slot(slot) => {
             gen_child(mut f, t, args, 0)?
             compare_structure(mut f, slot.to_u64() / SLOTS_APART)
-            trap_if(mut f, .NotEqual, ERR_TYPE)
+            trap_child(mut f, t, args, 0, .NotEqual, A_STRUCTURE, slot.to_u64() / SLOTS_APART)
             f.a.load(.Rax, x64.at(.Rax, (STRUCTURE_SLOTS + slot.to_u64() % SLOTS_APART * 8).to_i64() - TAG_OBJECT.to_i64()))
         }
         .SetSlot(slot) => {
             gen_pair(mut f, t, args)?
-            // As for .Char: whatever is wrong has to be in rax.
-            f.a.mov(.Rsi, .Rax)
+            // As for .Char: whatever is wrong has to be in rax. The value waits in rdx, where the collector looks.
+            f.a.mov(.Rdx, .Rax)
             f.a.pop(.Rax)
             f.depth -= 1
             compare_structure(mut f, slot.to_u64() / SLOTS_APART)
-            trap_if(mut f, .NotEqual, ERR_TYPE)
-            emit_set(mut f, x64.at(.Rax, (STRUCTURE_SLOTS + slot.to_u64() % SLOTS_APART * 8).to_i64() - TAG_OBJECT.to_i64()), .Rsi)
-            f.a.mov(.Rax, .Rsi)
+            // The structure is no argument of the SETF form, so the report doesn't number it.
+            trap_type(mut f, .NotEqual, packed_want(A_STRUCTURE, 0, slot.to_u64() / SLOTS_APART))
+            emit_set(mut f, x64.at(.Rax, (STRUCTURE_SLOTS + slot.to_u64() % SLOTS_APART * 8).to_i64() - TAG_OBJECT.to_i64()), .Rdx)
+            f.a.mov(.Rax, .Rdx)
         }
-        .TableCell(cell) => { gen_child(mut f, t, args, 0)?; emit_table_cell(mut f, cell.to_u64()) }
+        .TableCell(cell) => { gen_child(mut f, t, args, 0)?; emit_table_cell(mut f, t, args, cell.to_u64()) }
         .Entry(part) => { gen_pair(mut f, t, args)?; emit_entry(mut f, part.to_u64()) }
         .StringLength => {
             gen_child(mut f, t, args, 0)?
@@ -1290,10 +1373,10 @@ fn emit_pop_list(mut f: Fn) {
             f.a.load(.Rax, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
             f.a.shift(.Right, .Rax, 37)
         }
-        .Maximum => { gen_pair(mut f, t, args)?; emit_better(mut f, .LessEqual) }
-        .Minimum => { gen_pair(mut f, t, args)?; emit_better(mut f, .GreaterEqual) }
-        .CharCode => { gen_child(mut f, t, args, 0)?; emit_character_code(mut f) }
-        .CodeChar => { gen_child(mut f, t, args, 0)?; emit_code_character(mut f) }
+        .Maximum => { gen_pair(mut f, t, args)?; emit_better(mut f, t, args, .LessEqual) }
+        .Minimum => { gen_pair(mut f, t, args)?; emit_better(mut f, t, args, .GreaterEqual) }
+        .CharCode => { gen_child(mut f, t, args, 0)?; emit_character_code(mut f, t, args) }
+        .CodeChar => { gen_child(mut f, t, args, 0)?; emit_code_character(mut f, t, args) }
         .SetCar | .SetCdr => { gen_pair(mut f, t, args)?; emit_store(mut f, if operation is .SetCar { 0 } else { 8 }) }
         .ValueOf | .OldValue | .SetValue | .Unbind => gen_symbol_operation(mut f, t, operation, args)?
         .Char => {
@@ -1303,15 +1386,15 @@ fn emit_pop_list(mut f: Fn) {
             f.a.pop(.Rax)
             f.depth -= 1
             compare_kind(mut f, KIND_STRING)
-            trap_if(mut f, .NotEqual, ERR_TYPE)
+            trap_child(mut f, t, args, 0, .NotEqual, A_STRING, 0)
             f.a.mov(.Rdx, .Rax)
             f.a.mov(.Rax, .Rsi)
-            check_fixnum(mut f)
+            check_fixnum(mut f, t, args, 1, AN_INTEGER)
             f.a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
             f.a.shift(.Right, .Rcx, 37)
             // Unsigned, so that a negative index is too large.
             f.a.alu(.Cmp, .Rax, .Rcx)
-            trap_if(mut f, .AboveEqual, ERR_TYPE)
+            trap_child(mut f, t, args, 1, .AboveEqual, AN_INDEX, 0)
             f.a.load32(.Rax, x64.at_index(.Rdx, .Rax, .Two, 8 - TAG_OBJECT.to_i64()))
             f.a.shift(.Left, .Rax, 8)
             f.a.alu_imm(.Or, .Rax, CHARACTER.to_i64())
@@ -1329,7 +1412,7 @@ fn emit_pop_list(mut f: Fn) {
         }
         .Car | .Cdr | .Second | .Third | .Caar | .Cddr => {
             gen_child(mut f, t, args, 0)?
-            emit_steps(mut f, operation)
+            emit_steps(mut f, t, args, operation)
         }
     }
 }
@@ -1341,9 +1424,9 @@ fn emit_pop_list(mut f: Fn) {
 }
 
 /// Leaves what a cell of the hash table in rax holds in rax. Anything else is a TYPE-ERROR.
-@inline(never) fn emit_table_cell(mut f: Fn, cell: u64) {
+@inline(never) fn emit_table_cell(mut f: Fn, t: Tree, args: List, cell: u64) {
     compare_kind(mut f, KIND_TABLE)
-    trap_if(mut f, .NotEqual, ERR_TYPE)
+    trap_child(mut f, t, args, 0, .NotEqual, A_TABLE, 0)
     f.a.load(.Rax, x64.at(.Rax, cell.to_i64() - TAG_OBJECT.to_i64()))
 }
 
@@ -1361,21 +1444,24 @@ fn steps_of(operation: Operator) -> Vec<i64> {
 }
 
 /// Goes from the list in rax to the part of it that `operation` gives. NIL has only itself as parts, so there it ends.
-@inline(never) fn emit_steps(mut f: Fn, operation: Operator) {
+@inline(never) fn emit_steps(mut f: Fn, t: Tree, args: List, operation: Operator) {
     let done = f.a.new_label()
+    // After the first step it is a part of the argument.
+    let argument = argument_of(f, t, args, 0)
     for step in steps_of(operation) {
         compare_nil(mut f)
         f.a.jump_if(.Equal, done)
         compare_tag(mut f, TAG_CONS)
-        trap_if(mut f, .NotEqual, ERR_TYPE)
+        trap_type(mut f, .NotEqual, packed_want(A_LIST, argument, 0))
+        argument = 0
         f.a.load(.Rax, x64.at(.Rax, step - TAG_CONS.to_i64()))
     }
     f.a.bind(done)
 }
 
 /// rax = the pushed value divided by rax: the remainder, or the modulus, for fixnums.
-fn emit_division(mut f: Fn, is_modulus: bool) {
-    fixnum_pair(mut f)
+@inline(never) fn emit_division(mut f: Fn, t: Tree, args: List, is_modulus: bool) {
+    fixnum_pair(mut f, t, args)
     f.a.test(.Rax, .Rax)
     trap_if(mut f, .Equal, ERR_DIVISION)
     // Untagged operands fit in 63 bits, so idiv cannot overflow.
@@ -1414,11 +1500,11 @@ fn gen_sum(mut f: Fn, t: Tree, a: Arithmetic, args: List) fails { Refused } {
     let depth = f.depth
     gen_pushed(mut f, t, args)?
     f.a.load(.Rax, slot(depth + 1))
-    check_fixnum(mut f)
+    check_fixnum(mut f, t, args, 0, A_NUMBER)
     for i in 1..args.len {
         f.a.mov(.Rdx, .Rax)
         f.a.load(.Rax, slot(depth + i + 1))
-        check_fixnum(mut f)
+        check_fixnum(mut f, t, args, i, A_NUMBER)
         emit_arithmetic(mut f, a)
     }
     reset_depth(mut f, depth)
@@ -1431,7 +1517,7 @@ fn gen_chain(mut f: Fn, t: Tree, args: List, c: x64.Cond) fails { Refused } {
     gen_pushed(mut f, t, args)?
     for i in 0..n {
         f.a.load(.Rax, slot(depth + i + 1))
-        check_fixnum(mut f)
+        check_fixnum(mut f, t, args, i, A_NUMBER)
     }
     let no = f.a.new_label()
     let end = f.a.new_label()
@@ -1454,7 +1540,7 @@ fn gen_chain(mut f: Fn, t: Tree, args: List, c: x64.Cond) fails { Refused } {
 fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let constants = rt.constants
     let start_of_uses = rt.using.len()
-    let t = Tree { place: rt.place }
+    let t = Tree { place: rt.place, is_library: rt.loading }
     let _ = read_function_body(mut rt, mut t, name, l, NO_BODY)?
     // From the inside out, as each function needs the addresses of those in it.
     let n = t.functions.len()
@@ -1572,8 +1658,12 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         let s = f.stubs[i]
         f.a.bind(s.label)
         if s.is_left { f.a.mov(.Rax, .Rdx) }
+        // How many there were, as a fixnum. The collector sees this value.
+        if s.error == ERR_ARGUMENTS { f.a.lea(.Rax, x64.at_index(.Rcx, .Rcx, .One, 0)) }
+        if s.want & 255 == AN_INDEX { f.a.store(field(CTX_LENGTH), .Rcx) }
         f.a.call_mem(field(exit_cell(s.error)))
         f.records.add(Record { offset: f.a.len(), place: s.place, ready: s.ready })
+        if s.error == ERR_TYPE { push_want(mut f.a, s.want) }
     }
     emit_landings(mut f)
     emit_protect_landings(mut f)
@@ -1602,7 +1692,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
     for offset in addresses { rt.addresses.push(entry + offset) }
     let uses = rt.uses.len()
     if n == 0 && !rt.loading { install_uses(mut rt, start_of_uses) }
-    rt.units.push(Unit { name: t.functions[n].name, code: entry, code_end: rt.code.next(), constants: constants, constants_end: rt.constants, table: table, table_end: rt.table.len(), uses: uses, uses_end: rt.uses.len(), is_library: rt.loading })
+    rt.units.push(Unit { name: t.functions[n].name, code: entry, code_end: rt.code.next(), constants: constants, constants_end: rt.constants, table: table, table_end: rt.table.len(), uses: uses, uses_end: rt.uses.len(), place: t.functions[n].place, is_library: rt.loading })
     entry
 }
 
@@ -1613,17 +1703,23 @@ fn stop(mut rt: Rt, code: u64, datum: u64, address: u64) -> Outcome needs { std.
         else if code == ERR_UNBOUND && lacks_variable(datum) { "the variable ${symbol_name(datum)} is not supported" }
         else if (code == ERR_HEAP || code == ERR_STACK) && takes_storage(rt) { "no ${if code == ERR_HEAP { "memory" } else { "stack" }} is left, and a handler that would take this is not supported" }
         else { "" }
+    know_positions(mut rt)
     // A report that fails must not hide the condition that it was for.
     let reporting = load(value_cell_of(rt.reporting))
     if reporting != rt.nil { rt.unhandled = value_line(rt, reporting) }
     if reporting != rt.nil && code != ERR_CONDITION && limit == "" {
-        let failed = rt.unhandled.clone()
-        rt.report = "${report(rt, code, datum, address, limit)}\n  while reporting $failed"
+        let d = report(mut rt, code, datum, address, limit)
+        d.notes.push("while reporting ${rt.unhandled}")
+        // The form ended by that condition, whatever is wrong with the report.
+        d.caused_by = 0
+        rt.reports.push(d)
         rt.detail = ""
         return Outcome.Error { code: ERR_CONDITION, datum: rt.nil }
     }
-    rt.report = report(rt, code, datum, address, limit)
+    let d = report(mut rt, code, datum, address, limit)
+    rt.reports.push(d)
     rt.detail = ""
+    if code == ERR_UNDEFINED || code == ERR_UNBOUND { let _ = rt.reported.insert(datum) }
     if limit != "" { fail refuse(limit) }
     Outcome.Error { code: code, datum: datum }
 }
@@ -1650,8 +1746,4 @@ fn drop_units(mut rt: Rt, b: Begun, most: u64) {
     rt.uses.truncate(b.uses)
 }
 
-pub fn error_name(code: u64) -> str {
-    let names: Vec<str> = ["", "TYPE-ERROR", "NEEDS-BIGNUM", "HEAP-EXHAUSTED", "PROGRAM-ERROR", "UNDEFINED-FUNCTION",
-        "UNBOUND-VARIABLE", "DIVISION-BY-ZERO", "STACK-EXHAUSTED", "PACKAGE-ERROR", "SIMPLE-ERROR", "PROGRAM-ERROR", "UNBOUND-SLOT", "CONDITION", "CONTROL-ERROR", "END-OF-FILE", "READER-ERROR"]
-    names[code].clone()
-}
+pub fn error_name(code: u64) -> str { FAULTS[code].name.clone() }

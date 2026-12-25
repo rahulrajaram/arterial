@@ -1,0 +1,170 @@
+/// Forms that no Lisp allows: they are errors of the program, and not refusals, which are for what arterial lacks.
+namespace arterial
+
+test "EVAL signals a PROGRAM-ERROR for a malformed form, and the program goes on" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for form in ["(if)", "(let ((x 1 2)) x)", "(dotimes 5)", "(list (dolist (x)))", "(case)", "(go nowhere)", "(progn 1 . 2)", "((lambda (&rest) 1))", "(let (x) (declare (type)) x)", "(list 1 (quote))"] {
+            assert "$form ${result_of("(list (handler-case (eval '$form) (program-error (c) (type-of c))) (ignore-errors (eval '$form)))")}" == "$form (PROGRAM-ERROR NIL)\n"
+            // Nothing around the call has ended.
+            let program = "(defvar *v* 1) (list (block b (catch 'a (let ((*v* 2)) (tagbody (handler-case (eval '$form) (error () (go on))) on) (handler-case (eval '$form) (error () (throw 'a (return-from b *v*))))))) *v*)"
+            assert "$form ${result_of(program)}" == "$form *V*\n(2 1)\n"
+            assert "$form ${result_of("(defun f (n) (if (= n 0) (eval '$form) (list (f (- n 1))))) (handler-case (f 50) (error () 'deep)) (f 3) (list 1)")}" == "$form F\nDEEP\nERROR PROGRAM-ERROR\n(1)\n"
+        }
+    } }
+}
+
+test "a malformed form in a cleanup or while an error is reported does not hide the first error" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, what) in [("(if)", "IF needs 2 or 3 arguments"), ("(dotimes 5)", "this is not how DOTIMES is called")] {
+            let (out, reports) = results_and_reports("(unwind-protect (car 1) (eval '$form)) (list 'next)", Memory {})
+            assert "$form $out" == "$form ERROR TYPE-ERROR\n(NEXT)\n"
+            assert reports.contains("argument 1 of CAR") && reports.contains(what)
+            let (shown, notes) = results_and_reports("(define-condition my (error) () (:report (lambda (c s) (eval '$form) (princ \"x\" s)))) (error 'my) (list 'next)", Memory {})
+            assert "$form $shown" == "$form MY\nERROR MY\n(NEXT)\n"
+            assert notes.contains(what) && notes.contains("while reporting MY")
+        }
+    } }
+}
+
+test "at top level nothing of a form with a malformed part runs, and the report has the place of that part" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let (out, reports) = results_and_reports("(defvar *v* 1)\n(list (setq *v* 2)\n  (let ((:k 1)) 2))\n*v* (defun f () 1) (defun f () (quote)) (f) (progn (setq *v* 3) (if)) *v*", Memory {})
+        assert out == "*V*\nERROR PROGRAM-ERROR\n1\nF\nERROR PROGRAM-ERROR\n1\nERROR PROGRAM-ERROR\n3\n"
+        assert reports.contains("3:3: error[program-error]: a keyword cannot be a variable") && reports.contains("the older definition of F still stands")
+        let (_, expanded) = results_and_reports("(defmacro m () '(if))\n (m)", Memory {})
+        assert expanded.contains("2:2: error[program-error]: IF needs 2 or 3 arguments") && expanded.contains("found in the expansion of M")
+    } }
+}
+
+test "many malformed forms do not take longer each, the later they stand" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(if)\n(list 1)") catch { _ => { assert false; return } }
+        assert s.rt.positions.len() == 0
+        assert next_of(mut s) == "ERROR PROGRAM-ERROR"
+        // Without these the line of each report is counted from the start of the text.
+        assert s.rt.positions.len() == 1
+    } }
+}
+
+test "a macro sees the error of what it evaluates, and its own expansion may be malformed" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(defmacro m (x) (handler-case (eval x) (error (c) (list 'quote (type-of c))))) (list 1 (m (dotimes 5)) (m (if)) (m (+ 1 2)))") == "M\n(1 PROGRAM-ERROR PROGRAM-ERROR 3)\n"
+        assert result_of("(defmacro m (x) `(let ((,x 1)) ,x)) (m y) (m 5) (list (ignore-errors (eval '(m 5))))") == "M\n1\nERROR PROGRAM-ERROR\n(NIL)\n"
+    } }
+}
+
+test "a standard macro without a grammar may be at fault itself, so what it makes is refused" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for form in ["(with-output-to-string (5) 1)", "(handler-case 1 (error (5) 1))", "(let () (handler-case 1 (error (5) 1)))", "(progn (handler-case 1 (error (:c) 1)))"] {
+            assert "$form ${result_of(form)}".starts_with("$form refused: ")
+            assert "$form ${result_of("(ignore-errors (eval '$form))")}".starts_with("$form refused: ")
+        }
+        // What the program wrote inside is the program's.
+        assert result_of("(handler-case (if) (error () 1)) (list 1)") == "ERROR PROGRAM-ERROR\n(1)\n"
+        assert result_of("(eval '(let () (handler-case 1 (error () 1)) (if)))") == "ERROR PROGRAM-ERROR\n"
+        // The doubt covers what a macro of the program makes inside, and nothing after it.
+        for form in ["(handler-case (n) (error () 2))", "(list (handler-case (n) (error () 2)))"] { assert result_of("(defmacro n () '(if)) $form").starts_with("N\nrefused: ") }
+        assert result_of("(defmacro n () '(if)) (progn (handler-case 1 (error () 2)) (n))") == "N\nERROR PROGRAM-ERROR\n"
+        assert result_of("(defmacro n () (eval '(handler-case 1 (error () 2))) '(if)) (n) (list (n))") == "N\nERROR PROGRAM-ERROR\nERROR PROGRAM-ERROR\n"
+    } }
+}
+
+test "names that a program may give to a variable are refused, not errors" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for form in ["(let ((&mine 1)) &mine)", "(defconstant +c+ 1) (let ((+c+ 2)) +c+)", "(let ((x 1) (x 2)) x)", "(defun f (a a) a)", "(let (x) (declare (mine x)) x)", "#'(setf car)", "(defun (setf f) (x) x)",
+            "(defmacro m (&rest (a b)) a)", "(defmacro m (&whole (a b) c) a)", "(defmacro m (a &environment e) a)", "(defmacro m (&optional ((a . b))) a)"] {
+            let out = result_of(form)
+            if form.ends_with("((a . b))) a)") { assert out == "M\n"; continue }
+            assert "$form ${out.contains("refused: ")} ${out.contains("ERROR")}" == "$form true false"
+        }
+    } }
+}
+
+test "what comes before a malformed form has its turn in PROGN, also in an expansion" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let start = "(defvar *n* 0)"
+        for program in ["(progn (setq *n* 1) (if) (setq *n* 2))", "(progn (progn (setq *n* 1)) (progn (let (5) 1) (setq *n* 2)))", "(defmacro two () '(progn (setq *n* 1) (if) (setq *n* 2))) (two)", "(eval '(progn (setq *n* 1) (if) (setq *n* 2)))"] {
+            assert result_of("$start $program *n*").ends_with("ERROR PROGRAM-ERROR\n1\n")
+        }
+        assert result_of("$start (locally (setq *n* 1) (if)) *n*") == "*N*\nERROR PROGRAM-ERROR\n0\n"
+        assert result_of("(progn (defmacro m (x) (list 'quote x)) (m (a b)))") == "(A B)\n"
+    } }
+}
+
+test "a malformed form that is only data does no harm" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("'(if (let (5)) (setq 1)) (quote (go)) (let ((l '((if) (lambda)))) (length l)) (case 1 (2 '(if)) (t '(let)))") == "(IF (LET (5)) (SETQ 1))\n(GO)\n2\n(LET)\n"
+        // A macro drops it, counts it, or takes it apart, at top level and in a function.
+        let macros = "(defmacro drop (&rest forms) (declare (ignore forms)) nil) (defmacro size (&rest forms) (length forms)) (defmacro second-of (x y) (declare (ignore x)) y)"
+        assert result_of("$macros (drop (if) (let (5) 1)) (size (if) (go)) (defun f () (list (drop (if)) (size (if) (go) (setq 1)) (second-of (if) 7))) (f)") == "DROP\nSIZE\nSECOND-OF\nNIL\n2\nF\n(NIL 3 7)\n"
+    } }
+}
+
+test "FUNCALL and APPLY without enough arguments are errors when they run, as for any function" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for call in ["(funcall)", "(apply)", "(apply #'cons)", "(cons 1)"] {
+            assert result_of("(handler-case $call (program-error () 'seen))") == "SEEN\n"
+            assert result_of("(defun f (x) (if x $call 7)) (f nil) (f t) (ignore-errors (f t))") == "F\n7\nERROR PROGRAM-ERROR\nNIL\n"
+        }
+        // The arguments come first.
+        assert result_of("(defvar *n* 0) (ignore-errors (apply (progn (setq *n* 5) #'cons))) *n*") == "*N*\nNIL\n5\n"
+    } }
+}
+
+/// What `(eval code)` gives, where C is a circular list of A and B.
+fn result_with_circle(code: str) -> str needs { Sys, execmem.Sys, std.Unsafe } { result_with_circle_of("'a 'b", code) }
+
+/// The same for a circular list of two other elements.
+fn result_with_circle_of(two: str, code: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    try {
+        // A list is taken for a circular one when it is longer than the heap, so a small one is enough.
+        let s = Session.with("(defvar c (list $two)) (eval $code)", Memory { bytes: 4194304 })?
+        let _ = s.next()?
+        let list = load(value_cell_of(intern(mut s.rt, "C")?))
+        set_cell(cdr(list) - TAG_CONS + 8, list)
+        s.next()? ?? "nothing"
+    } catch { Refused { what, .. } => "refused: $what" }
+}
+
+test "keys that are a dotted list are an error of the program in CASE and ECASE" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for form in ["(case 1 ((1 . 2) 3))", "(ecase 1 ((a . b) 3))"] {
+            assert result_of(form) == "ERROR PROGRAM-ERROR\n"
+            assert result_of("(handler-case (eval '$form) (program-error () 'caught))") == "CAUGHT\n"
+        }
+    } }
+}
+
+test "a circular list as a form or as a part of one ends the form, not the compiler" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for code in ["c", "(cons 'list c)", "(cons 'progn c)", "(cons 'if c)", "(list 'let c 1)", "(list 'let nil (list 'declare (cons 'optimize c)) 1)",
+            "(list 'declaim (cons 'special c))", "(list 'declaim (cons 'special (cons 'd (cons 'e c))))", "(list 'proclaim (list 'quote (cons 'special c)))"] {
+            assert "$code ${result_with_circle(code)}" == "$code refused: circular list in a form"
+        }
+        // The pattern NIL adds no name that could come twice.
+        for code in ["(list 'destructuring-bind c nil 1)", "(list 'defmacro 'm c 1)"] {
+            assert "$code ${result_with_circle_of("nil nil", code)}" == "$code refused: circular list in a form"
+        }
+        // The report of a wrong call counts its arguments.
+        for code in ["(cons 'dolist c)", "(cons 'dotimes c)", "(cons 'defvar c)"] { assert "$code ${result_with_circle(code)}" == "$code ERROR PROGRAM-ERROR" }
+        assert result_with_circle("(list 'car (list 'quote c))") == "A"
+    } }
+}
+
+test "patterns can be nested 1000 deep, also with a name of their own in each level" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let before = "(defun deep (n) (let ((l 'x)) (dotimes (i n) (setq l (list l))) l)) (defun keys (n) (let ((l 'x)) (dotimes (i n) (setq l (list '&key (list (list 'k l) nil)))) l))"
+        // Names of the standard that a program uses are numbered, and those of the levels must not take all the numbers.
+        let names = ""
+        for name in STANDARD_NAMES { if !name.contains("|") { names.push("|$name| ") } }
+        for (list, value) in [("(deep 1001)", "(list 'quote (deep 1001))"), ("(keys 1001)", "nil")] {
+            assert result_with("$before (consp '($names)) (eval (list 'destructuring-bind $list $value ''end))", Memory {}) == "DEEP\nKEYS\nT\nEND\n"
+            assert result_with("$before (eval (list 'defmacro 'm $list 1))", Memory {}) == "DEEP\nKEYS\nM\n"
+        }
+        for list in ["(deep 1002)", "(deep 5000)", "(deep 100000)", "(keys 1002)", "(keys 5000)"] {
+            for form in ["(eval (list 'destructuring-bind $list nil 1))", "(eval (list 'defmacro 'm $list 1))"] {
+                assert "$form ${result_with("$before $form", Memory {})}" == "$form DEEP\nKEYS\nrefused: patterns are nested more than 1000 deep"
+            }
+        }
+    } }
+}

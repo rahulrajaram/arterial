@@ -10,6 +10,14 @@ fn result_of(text: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
 
 fn result_with(text: str, memory: Memory) -> str needs { Sys, execmem.Sys, std.Unsafe } { results_and_reports(text, memory).0 }
 
+fn newest_report(rt: Rt) -> Option<Diagnostic> { if rt.reports.len() == 0 { .None } else { .Some(rt.reports[rt.reports.len() - 1].clone()) } }
+
+fn report_texts(rt: Rt) -> str {
+    let out = ""
+    for d in rt.reports { if out != "" { out.push("\n") }; out.push(as_text(rt, d)) }
+    out
+}
+
 fn results_and_reports(text: str, memory: Memory) -> (str, str) needs { Sys, execmem.Sys, std.Unsafe } {
     let reports = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
@@ -17,16 +25,19 @@ fn results_and_reports(text: str, memory: Memory) -> (str, str) needs { Sys, exe
         let s = Session.with(text, memory)?
         while true {
             let result = try { s.next()? } catch {
-                Refused { what } => {
-                    reports.push_str(s.rt.report)
+                Refused { what, .. } => {
+                    reports.push_str(report_texts(s.rt))
+                    if newest_report(s.rt) is .Some(d) {
+                        if d.code == "reader" { fail Refused { what: "${short_place(s.rt, d.start)}: reader: $what" } }
+                    }
                     fail Refused { what: move what }
                 }
             }
-            if s.rt.report != "" { reports.push_str("${s.rt.report}\n") }
+            if s.rt.reports.len() > 0 { reports.push_str("${report_texts(s.rt)}\n") }
             let .Some(line) = result else { break }
             out.push_str("$line\n")
         }
-    } catch { Refused { what } => out.push_str("refused: $what") }
+    } catch { Refused { what, .. } => out.push_str("refused: $what") }
     (out.to_str() ?? "?", reports.to_str() ?? "?")
 }
 
@@ -52,12 +63,11 @@ test "fixnum arithmetic is exact up to its limits and refused beyond them" {
     } }
 }
 
-test "unsupported syntax and operators are refused, not misread" {
+test "unsupported syntax and operators are refused, not misread, and malformed calls are errors" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        let programs: Vec<str> = ["1.5", "1/2", "#\\NoSuchName", "a:b", "a::b", ":", "#(1)", "#'(car)", "#'nsublis", "#'if", "|a", "a\\", "(lambda)", "((car) 1)", "(funcall)", "(apply #'list)", "(funcall 'nsublis 1)", "(setf x 1)",
-            "(defun car (x) x)", "(let ((nil 1)) 1)", "(let ((x 1) (x 2)) x)", "(go x)", "(return 1)", "(car", ")",
-            ",x", "`(a `(b))", "(car 1 2)", "(setq undeclared 1)"]
-        for p in programs { assert result_of(p).starts_with("refused: ") }
+        for p in ["1.5", "1/2", "#\\NoSuchName", "a:b", "a::b", ":", "#(1)", "#'nsublis", "#'if", "|a", "a\\", "(funcall 'nsublis 1)", "(setf x 1)", "(defun car (x) x)",
+            "(let ((x 1) (x 2)) x)", "(car", ")", ",x", "`(a `(b))", "(setq undeclared 1)"] { assert result_of(p).starts_with("refused: ") }
+        for p in ["#'(car)", "(lambda)", "((car) 1)", "(funcall)", "(apply #'list)", "(let ((nil 1)) 1)", "(go x)", "(return 1)"] { assert result_of(p) == "ERROR PROGRAM-ERROR\n" }
     } }
 }
 
@@ -72,12 +82,6 @@ test "an endless list exhausts the heap cleanly" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         assert result_with("(let ((x nil)) (tagbody again (setq x (cons 1 x)) (go again)))\n", SMALL) == "ERROR HEAP-EXHAUSTED\n"
     } }
-}
-
-fn repeat(piece: str, count: u64) -> str {
-    let out = std.bytes.Bytes.new()
-    for _ in 0..count { out.push_str(piece) }
-    out.to_str() ?? "?"
 }
 
 test "every argument is evaluated before any is checked (CLHS 3.1.2.1.2.3)" {
@@ -144,7 +148,7 @@ test "escapes and keywords (CLHS 2.1.4.5, 2.1.4.6, 2.3.4)" {
             == "(|foo bar| |a| |A\\|B| |a\\\\b| |1| A |ABcdEF| || |...|)\n"
         assert result_of("(eq 'abc '|ABC|)\n(eq '|abc| 'abc)") == "T\nNIL\n"
         assert result_of(":foo\n'(:foo |:FOO| :|a b| :1)\n(eq :a ':a)\n(eq :a 'a)") == ":FOO\n(:FOO |:FOO| :|a b| :|1|)\nT\nNIL\n"
-        assert result_of("(let ((:a 1)) 2)").starts_with("refused: ")
+        assert result_of("(let ((:a 1)) 2)") == "ERROR PROGRAM-ERROR\n"
         // An escaped name is never one of arterial's own.
         assert result_of("(let ((|%limit| 5)) (dotimes (i 1 |%limit|) nil))\n(|%list*| 1 2)\n(|car| 1)")
             == "5\nERROR UNDEFINED-FUNCTION %list*\nERROR UNDEFINED-FUNCTION car\n"
@@ -163,12 +167,11 @@ test "ordinary lambda lists (CLHS 3.4.1)" {
             == "H\n(1 (:B 2 :Q 3) 2 4 NIL)\n"
         assert result_of("(defun k (&aux (x 1)) x)\n(k)\n(k 1)") == "K\n1\nERROR PROGRAM-ERROR\n"
         // The implicit block does not cover the defaults.
-        assert result_of("(defun m (&optional (x (return-from m 1))) x)") == "refused: RETURN-FROM: no such block"
-        for l in ["(a a)", "(a &optional a)", "(&optional &optional a)", "(&key a &optional b)", "(&rest)", "(&rest a b)",
-            "(&rest a &rest b)", "(&allow-other-keys)", "(&optional (a 1 b c))", "(&aux (a 1 b))", "(&key ((:a)))", "(a . b)",
-            "((a b))", "(&optional ((a b)))", "(&whole w)", "(&body b)", "(&environment e)", "(1)", "(nil)", "(t)", "(:a)", "a"] {
-            assert result_of("(defun f $l 1)").starts_with("refused: ")
-        }
+        assert result_of("(defun m (&optional (x (return-from m 1))) x)") == "ERROR PROGRAM-ERROR\n"
+        for l in ["(a a)", "(a &optional a)"] { assert result_of("(defun f $l 1)").starts_with("refused: ") }
+        for l in ["(&optional &optional a)", "(&key a &optional b)", "(&rest)", "(&rest a b)", "(&rest a &rest b)", "(&allow-other-keys)", "(&optional (a 1 b c))",
+            "(&aux (a 1 b))", "(&key ((:a)))", "(a . b)", "((a b))", "(&optional ((a b)))", "(&whole w)", "(&body b)", "(&environment e)", "(1)", "(nil)", "(t)",
+            "(:a)", "a"] { assert result_of("(defun f $l 1)") == "ERROR PROGRAM-ERROR\n" }
     } }
 }
 
@@ -200,7 +203,8 @@ test "DESTRUCTURING-BIND takes lists apart, and says what does not fit (CLHS 3.4
             assert "$form $out" == "$form ERROR PROGRAM-ERROR\n"
             assert reported.contains(if rest == "" { "the list is too short for its lambda list" } else { "the list does not match its lambda list$rest\n" })
         }
-        for form in ["a 1", "(a)", "(a a) '(1 2)", "(a &environment e) '(1)"] { assert result_of("(destructuring-bind $form)").starts_with("refused: ") }
+        for form in ["a 1", "(a a) '(1 2)", "(a &environment e) '(1)"] { assert result_of("(destructuring-bind $form)").starts_with("refused: ") }
+        for form in ["(a)"] { assert result_of("(destructuring-bind $form)") == "ERROR PROGRAM-ERROR\n" }
     } }
 }
 
@@ -211,12 +215,10 @@ test "symbols that look like potential numbers print escaped (CLHS 2.3.1.1, 22.1
     } }
 }
 
-test "malformed loops, bindings and lambda lists are refused" {
+test "malformed loops, bindings and lambda lists are errors" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        for p in ["(dotimes (i 3 1 2) nil)", "(dotimes (i) 1)", "(dotimes i 1)", "(dolist (x) 1)", "(dolist (x nil 1 2) 1)",
-            "(dolist (1 nil) 1)", "(defun f (&body x) x)", "(let)", "(let*)", "(let . 1)"] {
-            assert result_of(p).starts_with("refused: ")
-        }
+        for p in ["(dotimes (i 3 1 2) nil)", "(dotimes (i) 1)", "(dotimes i 1)", "(dolist (x) 1)", "(dolist (x nil 1 2) 1)", "(dolist (1 nil) 1)",
+            "(defun f (&body x) x)", "(let)", "(let*)", "(let . 1)"] { assert result_of(p) == "ERROR PROGRAM-ERROR\n" }
         assert result_of("(defmacro m (&body x) (car x))\n(m 4 5)") == "M\n4\n"
     } }
 }
@@ -350,8 +352,9 @@ test "names are seen only inside the form that introduces them" {
         assert result_of("(let ((x 1)) (list (let* ((x 2) (y x)) (list x y)) x))") == "((2 2) 1)\n"
         assert result_of("(block a (list (block a (return-from a 1)) (return-from a 2)))") == "2\n"
         assert result_of("(let ((n 0)) (tagbody (tagbody (go a) a (setq n (+ n 1))) (go b) a (setq n 50) b) n)") == "1\n"
-        assert result_of("(list (block a 1) (return-from a 2))") == "refused: RETURN-FROM: no such block"
-        assert result_of("(tagbody (tagbody a) (go a))") == "refused: GO: no such tag"
+        // Our choice. CLHS leaves a GO without its tag undefined, and says nothing of a RETURN-FROM without its block.
+        assert result_of("(list (block a 1) (return-from a 2))") == "ERROR PROGRAM-ERROR\n"
+        assert result_of("(tagbody (tagbody a) (go a))") == "ERROR PROGRAM-ERROR\n"
         assert result_of("(list (let ((x 1)) x) x)") == "ERROR UNBOUND-VARIABLE X\n"
     } }
 }

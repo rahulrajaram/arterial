@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 284] = [
+const LIBRARY: [Definition; 287] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -29,30 +29,49 @@ const LIBRARY: [Definition; 284] = [
        (when (eq x (car list)) (return-from %memq t))
        (setq list (cdr list))
        (go again))))"# },
-    Definition { name: "%check-keys", text: r#"(defun %check-keys (args keys allow) (if (%has-bad-key args keys allow) (%wrong-arguments args) nil))"# },
-    // Whether ARGS is no list of keys and values, or has a key that is not allowed.
+    Definition { name: "%check-keys", text: r#"(defun %check-keys (args keys allow) (let ((bad (%has-bad-key args keys allow))) (if bad (%wrong-arguments bad) nil)))"# },
+    // The part of ARGS from where it is no list of keys and values, or from the first key that is not allowed, or NIL.
     Definition { name: "%has-bad-key", text: r#"(defun %has-bad-key (args keys allow)
   (let ((at args))
     (tagbody
      again
        (when at
-         (unless (and (consp at) (consp (cdr at))) (return-from %has-bad-key t))
+         (unless (and (consp at) (consp (cdr at))) (return-from %has-bad-key at))
          (setq at (cdr (cdr at)))
          (go again))))
   (unless (or allow (car (%find-key args :allow-other-keys)))
     (tagbody
      again
        (when args
-         (unless (or (eq (car args) :allow-other-keys) (%memq (car args) keys)) (return-from %has-bad-key t))
+         (unless (or (eq (car args) :allow-other-keys) (%memq (car args) keys)) (return-from %has-bad-key args))
          (setq args (cdr (cdr args)))
          (go again)))))"# },
     // The same for what DESTRUCTURING-BIND takes apart.
     Definition { name: "%part-required", text: r#"(defun %part-required (list) (if (consp list) (car list) (%mismatch list)))"# },
     Definition { name: "%part-no-more", text: r#"(defun %part-no-more (list) (if list (%mismatch list) nil))"# },
     Definition { name: "%part-more", text: r#"(defun %part-more (list) (if (consp list) t (if list (%mismatch list) nil)))"# },
-    Definition { name: "%part-check-keys", text: r#"(defun %part-check-keys (list keys allow) (if (%has-bad-key list keys allow) (%mismatch list) nil))"# },
+    // A circular list can be no list of keys and values.
+    Definition { name: "%part-check-keys", text: r#"(defun %part-check-keys (list keys allow) (if (or (%circle list) (%has-bad-key list keys allow)) (%mismatch list) nil))"# },
+    // A cons of the circle that LIST leads into, or NIL. BEHIND takes one step where REST takes two, so they meet there.
+    Definition { name: "%circle", text: r#"(defun %circle (list)
+  (let ((rest list) (behind list))
+    (tagbody next
+      (when (and (consp rest) (consp (setq rest (cdr rest))))
+        (setq rest (cdr rest))
+        (setq behind (cdr behind))
+        (if (eq rest behind) (return-from %circle rest))
+        (go next)))))"# },
+    // Handlers come first: they need no text, and the list may be long or circular.
     Definition { name: "%mismatch", text: r#"(defun %mismatch (rest)
-  (%fail (make-condition 'program-error) (if rest (format nil "the list does not match its lambda list, from here on: ~S" rest) "the list is too short for its lambda list")))"# },
+  (let ((error (make-condition 'program-error)) (few nil) (n 0))
+    (%signal error)
+    (let ((%handlers nil) (%reporting error) (at rest))
+      (tagbody next
+        (when (and (consp at) (< n 20)) (setq few (cons (car at) few)) (setq at (cdr at)) (setq n (1+ n)) (go next)))
+      (%end-report
+        (cond ((null rest) "the list is too short for its lambda list")
+              ((consp at) (format nil "the list does not match its lambda list, from here on (the first 20 elements): ~S" (%reverse few)))
+              (t (format nil "the list does not match its lambda list, from here on: ~S" rest)))))))"# },
     // DOLIST calls these two, so they must not use it. The first puts the declarations before `forms`, in any order.
     // Splicing them in would take APPEND, which uses DOLIST too. They are called only if there is a declaration, so
     // that other programs need not compile them.
@@ -75,7 +94,7 @@ const LIBRARY: [Definition; 284] = [
     Definition { name: "PROCLAIM", text: r#"(defun proclaim (declaration) (%proclaim declaration))"# },
     Definition { name: "DECLAIM", text: r#"(defmacro declaim (&rest declarations)
   (let ((forms nil))
-    (dolist (d (%reverse declarations)) (setq forms (cons `(proclaim ',d) forms)))
+    (dolist (d (%reverse declarations)) (setq forms (cons `(%proclaim ',d) forms)))
     `(progn ,@forms)))"# },
     Definition { name: "%check-definition", text: r#"(defun %check-definition (name documentation)
   (if (symbolp name) nil (error "the name of a variable must be a symbol:" name))
@@ -86,6 +105,7 @@ const LIBRARY: [Definition; 284] = [
   `(progn (%proclaim '(special ,name)) ,(if given `(if (%boundp ',name) nil (%set-value ',name ,value)) nil) ',name))"# },
     Definition { name: "DEFPARAMETER", text: r#"(defmacro defparameter (name value &optional (documentation ""))
   (%check-definition name documentation)
+  (if (%constantp name) (%refuse "DEFPARAMETER cannot make a variable of the constant" name))
   `(progn (%proclaim '(special ,name)) (%changeable ',name) (%set-value ',name ,value) ',name))"# },
     Definition { name: "DEFCONSTANT", text: r#"(defmacro defconstant (name value &optional (documentation ""))
   (%check-definition name documentation)
@@ -132,7 +152,7 @@ const LIBRARY: [Definition; 284] = [
             (let ((,var (car %tail))) ,@(if all (%declared all forms) forms))
             (go %next)
           %end))
-       (let ((,var nil)) ,@(if all (%declared all (list result)) (list result))))))"# },
+       (let ((,var nil)) ,@(let ((last `((progn ,result)))) (if all (%declared all last) last))))))"# },
     Definition { name: "LENGTH", text: r#"(defun length (x)
   (if (stringp x) (%string-length x) (let ((n 0)) (dolist (y x n) (setq n (1+ n))))))"# },
     Definition { name: "REVERSE", text: r#"(defun reverse (x) (if (stringp x) (%reverse-string x) (%reverse x)))"# },
@@ -145,9 +165,9 @@ const LIBRARY: [Definition; 284] = [
     Definition { name: "STRING", text: r#"(defun string (x) (if (stringp x) x (%string x)))"# },
     Definition { name: "STRING-UPCASE", text: r#"(defun string-upcase (x &key (start 0) end) (%string-upcase (string x) start end))"# },
     // What `(funcall 'car x)` and `#'car` need. The calls inside are compiled in place.
-    // For NTH-VALUE with a number that is not known when it is compiled. CAR of a negative one is the TYPE-ERROR.
+    // For NTH-VALUE with a number that is not known when it is compiled. A negative one is a TYPE-ERROR.
     Definition { name: "%nth-value", text: r#"(defun %nth-value (n list)
-  (if (< n 0) (car n) nil)
+  (if (< n 0) (%wrong-type n 19 0) nil)
   (dolist (x list) (if (= n 0) (return x) nil) (setq n (- n 1))))"# },
     Definition { name: "VALUES", text: r#"(defun values (&rest all) (values-list all))"# },
     // The host returns the object and the position after it, or only the position if there is no object.
@@ -196,15 +216,26 @@ const LIBRARY: [Definition; 284] = [
             (setq lists (reverse rests))
             (setq out (cons (apply f (reverse firsts)) out)))
           (go next))))))"# },
+    // Bounds that do not fit in a sequence with N elements are a TYPE-ERROR. The numbers are rows of `WANTED`.
+    Definition { name: "%check-bounds", text: r#"(defun %check-bounds (start end n)
+  (unless (and (integerp end) (<= 0 end n)) (%wrong-type end 18 n))
+  (unless (and (integerp start) (<= 0 start end)) (%wrong-type start 9 end)))"# },
     // The elements of a sequence from `start` to `end`, as a list.
     Definition { name: "%elements", text: r#"(defun %elements (s start end)
   (if (and (eq start 0) (null end) (not (stringp s))) s
-    (let ((n (length s)) (out nil) (i 0))
+    (let ((n 0) (out nil) (i 0) (at s))
+      ; The length is part of what is said about a wrong bound, but a circular list has none.
+      (unless (and (integerp end) (<= 0 end)) (if (and end (%circle s)) (%wrong-type end 19 0)))
+      ; With an END, what comes after it doesn't matter: the list may be circular.
+      (if (and (integerp end) (<= 0 end) (consp s))
+          (tagbody next (when (and (< n end) (consp at)) (setq at (cdr at)) (setq n (1+ n)) (go next)))
+          (setq n (length s)))
+      (unless (listp at) (if (consp s) (length s)))
       (unless end (setq end n))
-      (unless (<= 0 start end n) (car start)) ; a TYPE-ERROR
+      (%check-bounds start end n)
       (if (stringp s)
           (progn (setq i start) (tagbody next (when (< i end) (setq out (cons (char s i) out)) (setq i (1+ i)) (go next))))
-          (dolist (x s) (if (and (<= start i) (< i end)) (setq out (cons x out))) (setq i (1+ i))))
+          (tagbody next (when (< i end) (if (<= start i) (setq out (cons (car s) out))) (setq s (cdr s)) (setq i (1+ i)) (go next))))
       (reverse out))))"# },
     Definition { name: "REDUCE", text: r#"(defun reduce (f s &key key from-end (start 0) end (initial-value nil given))
   (let ((l (%elements s start end)))
@@ -232,8 +263,8 @@ const LIBRARY: [Definition; 284] = [
   (cond ((stringp datum) (%make-condition default (list :format-control datum :format-arguments arguments)))
         ((symbolp datum) (%make-condition datum arguments))
         ((%functionp datum) (%refuse "a function as a format control is not supported:" datum))
-        ((not (%is-condition datum (%condition-number 'condition))) (%condition-slot datum 'condition nil))
-        (arguments (%condition-slot arguments 'condition nil))
+        ((not (%is-condition datum (%condition-number 'condition))) (%wrong-type datum 22 0))
+        (arguments (%slot arguments 0 0))
         (t datum)))"# },
     // Handlers: see handlers.blood. Each runs with only those active that are outside its cluster (CLHS 9.1.4).
     Definition { name: "%signal", text: r#"(defun %signal (condition)
@@ -386,6 +417,9 @@ const LIBRARY: [Definition; 284] = [
     Definition { name: "%fail", text: r#"(defun %fail (error text)
   (%signal error)
   (let ((%handlers nil) (%reporting error)) (%end-report text)))"# },
+    // FUNCALL or APPLY without the arguments that it needs.
+    Definition { name: "%call-too-short", text: r#"(defun %call-too-short (name &rest arguments)
+  (%fail (make-condition 'program-error) (format nil "~A needs at least ~A, got ~D" name (if (eq name 'apply) "2 arguments" "1 argument") (length arguments))))"# },
     Definition { name: "%missing-setter", text: r#"(defun %missing-setter (name &rest arguments)
   (let ((setter (list 'setf name)))
     (%fail (make-condition 'undefined-function :name setter) (format nil "there is no function ~S" setter))))"# },
@@ -398,8 +432,9 @@ const LIBRARY: [Definition; 284] = [
     Definition { name: "USE-VALUE", text: r#"(defun use-value (value &optional condition)
   (let ((r (find-restart 'use-value condition))) (when r (invoke-restart r value) nil)))"# },
     Definition { name: "WARN", text: r#"(defun warn (datum &rest arguments)
+  (unless (or (stringp datum) (symbolp datum) (%functionp datum) (%is-condition datum (%condition-number 'warning))) (%wrong-type datum 23 0))
   (let ((condition (%to-condition datum 'simple-warning arguments)))
-    (unless (%is-condition condition (%condition-number 'warning)) (%condition-slot condition 'warning nil))
+    (unless (%is-condition condition (%condition-number 'warning)) (%wrong-type condition 23 0))
     (restart-case (signal condition) (muffle-warning () (return-from warn nil)))
     (fresh-line *error-output*)
     (write-string "WARNING: " *error-output*)
@@ -589,13 +624,12 @@ const LIBRARY: [Definition; 284] = [
   (%string-stream))"# },
     Definition { name: "GET-OUTPUT-STREAM-STRING", text: r#"(defun get-output-stream-string (stream)
   (let ((text (%stream-text stream))) (%set-car (%slot stream 1 0) nil) text))"# },
-    // The part of a string that :START and :END give. Bounds that do not fit are a TYPE-ERROR.
+    // The part of a string that :START and :END give.
     Definition { name: "%bounded", text: r#"(defun %bounded (string start end)
-  (unless (stringp string) (%slot string 0 0))
+  (unless (stringp string) (%wrong-type string 6 0))
   (let ((length (%string-length string)))
     (if (null end) (setq end length))
-    (unless (and (integerp end) (<= 0 end length)) (%slot end 0 0))
-    (unless (and (integerp start) (<= 0 start end)) (%slot start 0 0))
+    (%check-bounds start end length)
     (if (and (= start 0) (= end length)) string (%part string start end))))"# },
     Definition { name: "WRITE-STRING", text: r#"(defun write-string (string &optional stream &key (start 0) end)
   (%write stream (%bounded string start end))
@@ -605,7 +639,7 @@ const LIBRARY: [Definition; 284] = [
   (terpri stream)
   string)"# },
     Definition { name: "WRITE-CHAR", text: r#"(defun write-char (character &optional stream)
-  (unless (%characterp character) (%slot character 0 0))
+  (unless (%characterp character) (%wrong-type character 13 0))
   (%write stream (string character))
   character)"# },
     Definition { name: "TERPRI", text: r#"(defun terpri (&optional stream) (%write stream (string #\Newline)) nil)"# },
@@ -738,7 +772,8 @@ const LIBRARY: [Definition; 284] = [
                   (case c
                     (#\' (setq x (char control (1+ i))) (setq i (+ i 2)))
                     ((#\V #\v) (setq x (%format-argument state)) (setq i (1+ i)))
-                    (#\# (setq x (length (car (cdr state)))) (setq i (1+ i)))
+                    (#\# (if (%circle (car (cdr state))) (%refuse "FORMAT cannot count a circular list of arguments:" control))
+                         (setq x (length (car (cdr state)))) (setq i (1+ i)))
                     (t (multiple-value-setq (x i) (%format-number control i end))))))
             (go next)))))
     (if some (%reverse (cons x out)) nil)))"# },
@@ -804,17 +839,33 @@ const LIBRARY: [Definition; 284] = [
              (%format-run inner (%list* (car state) arguments arguments))))))
     (t (%refuse "FORMAT does not support this directive:" (list c control)))))"# },
     Definition { name: "%format-skip", text: r#"(defun %format-skip (state n) (dotimes (i n) (%format-argument state)))"# },
+    // In a circle a place comes again and again, but FORMAT does not count the rounds. That matters only if the place to go
+    // back to is before the circle.
     Definition { name: "%format-back", text: r#"(defun %format-back (state n control)
-  (let ((all (cdr (cdr state))))
-    (let ((index (- (- (length all) (length (car (cdr state)))) n)))
-      (if (< index 0) (%refuse "FORMAT goes back to before the first argument in" control))
-      (%set-car (cdr state) all)
-      (%format-skip state index))))"# },
+  (let ((all (cdr (cdr state))) (left (car (cdr state))) (index (- 0 n)) (target nil))
+    (let ((at all)) (tagbody next (unless (eq at left) (setq at (cdr at)) (setq index (1+ index)) (go next))))
+    (unless (< index 0) (setq target all) (dotimes (i index) (setq target (cdr target))))
+    (let ((circle (%circle left)) (has-left nil) (has-target nil))
+      (when circle
+        (let ((at circle))
+          (tagbody next
+            (if (eq at left) (setq has-left t))
+            (if (eq at target) (setq has-target t))
+            (setq at (cdr at))
+            (unless (eq at circle) (go next))))
+        (if (and has-left (not has-target)) (%refuse "FORMAT cannot go back this far in a circular list of arguments:" control))))
+    (if (< index 0) (%refuse "FORMAT goes back to before the first argument in" control))
+    (%set-car (cdr state) target)))"# },
     // The arguments that a directive takes from a list.
+    // BEHIND takes one step where REST takes two, so they meet in a circular list, which is fine here.
     Definition { name: "%format-items", text: r#"(defun %format-items (list control)
-  (let ((rest list))
-    (tagbody next (when (consp rest) (setq rest (cdr rest)) (go next)))
-    (if rest (%refuse "a directive of FORMAT needs a list, not" (list list control)))
+  (let ((rest list) (behind list))
+    (tagbody next
+      (when (and (consp rest) (consp (setq rest (cdr rest))))
+        (setq rest (cdr rest))
+        (setq behind (cdr behind))
+        (unless (eq rest behind) (go next))))
+    (if (and rest (not (consp rest))) (%refuse "a directive of FORMAT needs a list, not" (list list control)))
     list))"# },
     Definition { name: "%format-object", text: r#"(defun %format-object (control object escape parameters colon at state)
   (%format-check parameters 4 control)
@@ -857,7 +908,7 @@ const LIBRARY: [Definition; 284] = [
         (go next)))
     (%join (%reverse (cons (%part text 0 end) out)))))"# },
     Definition { name: "%format-character", text: r#"(defun %format-character (control x colon at state)
-  (unless (%characterp x) (%slot x 0 0))
+  (unless (%characterp x) (%wrong-type x 13 0))
   (if (and colon at) (%refuse "FORMAT does not support ~:@C:" control))
   (let ((name (%print x t)))
     (%format-write state
@@ -947,7 +998,7 @@ const LIBRARY: [Definition; 284] = [
             (if (%format-clause control clause inner) (return-from %format-iterate nil)))
         (if n
             (setq n (1- n))
-            (if (and before (eq before (car (cdr inner)))) (%refuse "a ~{ of FORMAT takes no argument, so it would never end:" control)))
+            (if (and before (eq before (car (cdr inner)))) (%refuse "a ~{ of FORMAT takes no argument or goes round a circular list, so it would never end:" control)))
         (go next)))
     nil))"# },
     // Structures: see structures.blood. The variables of the constructor are named so that no program can read
@@ -990,7 +1041,7 @@ const LIBRARY: [Definition; 284] = [
     (when copier
       (setq functions (cons copier functions))
       (setq definitions (cons `(defun ,copier (structure)
-                                 (if (%structure-p structure ,type) (%make-structure ,type ,@(%reverse values)) (%slot structure 0 0)))
+                                 (if (%structure-p structure ,type) (%make-structure ,type ,@(%reverse values)) (%slot structure ,type 0)))
                               definitions)))
     (when predicate
       (setq functions (cons predicate functions))
@@ -1042,6 +1093,7 @@ const LIBRARY: [Definition; 284] = [
     // own form is outside their scope, so one that names such a variable is refused.
     Definition { name: "%positional-constructor", text: r#"(defun %positional-constructor (name lambda-list type specs)
   (let ((parameters nil) (bound nil) (used nil) (section nil) (rest lambda-list) (values nil))
+    (if (%circle lambda-list) (%refuse "circular lambda list in" 'defstruct))
     (tagbody next
       (when (consp rest)
         (let ((x (car rest)))
@@ -1252,7 +1304,7 @@ const LIBRARY: [Definition; 284] = [
     (tagbody next
       (when at
         (let ((more (cdr at)))
-          (unless (consp more) (1+ plist)) ; a TYPE-ERROR
+          (unless (consp more) (%slot plist 0 0)) ; a TYPE-ERROR
           (when (eq (car at) indicator) (return-from getf (car more)))
           (setq at (cdr more)))
         (go next)))
@@ -1345,7 +1397,7 @@ const LIBRARY: [Definition; 284] = [
   (if (stringp s)
     (let ((n (%string-length s)))
       (unless end (setq end n))
-      (unless (<= 0 start end n) (car start))
+      (%check-bounds start end n)
       (%part s start end))
     (progn
       (%check-list s)
@@ -1369,7 +1421,7 @@ const LIBRARY: [Definition; 284] = [
         (setq list (cdr list))
         (go next)))))"# },
     Definition { name: "NTH", text: r#"(defun nth (n list)
-  (if (< n 0) (car n))
+  (unless (and (integerp n) (<= 0 n)) (%wrong-type n 19 0))
   (tagbody next (when (and list (< 0 n)) (setq list (cdr list)) (setq n (1- n)) (go next)))
   (car list))"# },
     // F of the first elements, of the second ones and so on, until the value is NIL (if UNTIL is NIL) or is not (if it is T).
@@ -1400,7 +1452,7 @@ const LIBRARY: [Definition; 284] = [
     Definition { name: "MAX", text: r#"(defun max (x &rest more) (= x) (dolist (y more x) (setq x (max x y))))"# },
     // The next two make a TYPE-ERROR of what is no function, and of a list that is dotted or circular.
     Definition { name: "%check-function", text: r#"(defun %check-function (f)
-  (unless (or (symbolp f) (%functionp f)) (if (consp f) (1+ f) (car f))))"# },
+  (unless (or (symbolp f) (%functionp f)) (funcall f)))"# },
     Definition { name: "%check-list", text: r#"(defun %check-list (list)
   (let ((slow list) (fast list))
     (tagbody next
@@ -1409,7 +1461,7 @@ const LIBRARY: [Definition; 284] = [
         (when fast
           (setq fast (cdr fast))
           (setq slow (cdr slow))
-          (if (and fast (eq fast slow)) (1+ list))
+          (if (and fast (eq fast slow)) (%wrong-type list 4 0))
           (go next))))))"# },
     Definition { name: "EVERY", text: r#"(defun every (f s &rest more)
   (%check-function f)
@@ -1437,10 +1489,10 @@ const LIBRARY: [Definition; 284] = [
     // For SETF of places: see setf.blood. Slot 0 of type 0 is a TYPE-ERROR for every object.
     Definition { name: "%store-car", text: r#"(defun %store-car (cons value) (if (consp cons) (%set-car cons value) (%slot cons 0 0)))"# },
     Definition { name: "%store-cdr", text: r#"(defun %store-cdr (cons value) (if (consp cons) (%set-cdr cons value) (%slot cons 0 0)))"# },
-    Definition { name: "%store-nth", text: r#"(defun %store-nth (n list value)
+    Definition { name: "%nthcdr", text: r#"(defun %nthcdr (n list)
   (unless (and (integerp n) (<= 0 n)) (%slot n 0 0))
   (tagbody next (when (and list (< 0 n)) (setq n (1- n)) (setq list (cdr list)) (go next)))
-  (%store-car list value))"# },
+  list)"# },
     Definition { name: "ADJOIN", text: r#"(defun adjoin (item list &key key test test-not)
   (if (and test test-not) (%refuse "ADJOIN with :TEST and :TEST-NOT is not supported, with" test))
   (let ((wanted (if key (funcall key item) item)))
@@ -1454,7 +1506,7 @@ const LIBRARY: [Definition; 284] = [
     (tagbody next
       (when at
         (let ((more (cdr at)))
-          (unless (consp more) (1+ plist)) ; a TYPE-ERROR
+          (unless (consp more) (%slot plist 0 0)) ; a TYPE-ERROR
           (when (eq (car at) indicator) (%set-car more value) (return-from %put-property plist))
           (setq at (cdr more)))
         (go next)))
@@ -1566,9 +1618,9 @@ const LIBRARY: [Definition; 284] = [
     Definition { name: "%nth", text: r#"(defun %nth (n list) (dolist (x list) (if (= n 0) (return x)) (setq n (1- n))))"# },
     // The last two are hints, which are checked and not used. No float can be written yet.
     Definition { name: "MAKE-HASH-TABLE", text: r#"(defun make-hash-table (&key (test 'eql) (size 0) (rehash-size 1) (rehash-threshold 1))
-  (if (< size 0) (car size))
-  (if (< rehash-size 1) (car rehash-size))
-  (if (or (< rehash-threshold 0) (> rehash-threshold 1)) (car rehash-threshold))
+  (if (< size 0) (%wrong-type size 19 0))
+  (if (< rehash-size 1) (%wrong-type rehash-size 20 0))
+  (if (or (< rehash-threshold 0) (> rehash-threshold 1)) (%wrong-type rehash-threshold 21 0))
   (%new-table
     (cond ((eq test 'eql) 1) ((eq test 'equal) 2) ((eq test 'eq) 0) ((eq test 'equalp) 3)
           ((eq test #'eql) 1) ((eq test #'equal) 2) ((eq test #'eq) 0) ((eq test #'equalp) 3)
@@ -1678,6 +1730,8 @@ fn first_call(mut rt: Rt, s: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } 
     let before = ctx_get(rt, CTX_ALLOC)
     compile_library(mut rt, s)?
     assert rt.loading || ctx_get(rt, CTX_ALLOC) - before <= LIBRARY_HEAP
+    // The room that compiling left is not for the program: the next allocation collects again.
+    if rt.stress { rt.collect_at = std.num.min(rt.collect_at, ctx_get(rt, CTX_ALLOC)) }
     ctx_set(rt, CTX_SAVED_RSP, rsp)
     ctx_set(rt, CTX_SAVED_RBP, rbp)
     ctx_set(rt, CTX_COUNT, count)

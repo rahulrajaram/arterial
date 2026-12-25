@@ -1,0 +1,312 @@
+/// Names that mean nothing where they are used, written by hand from spec/reports.md.
+namespace arterial
+
+/// The warnings left at the end of a program.
+fn warnings_of(text: str) -> Vec<str> needs { Sys, execmem.Sys, std.Unsafe } {
+    let s = Session.new(text) catch { _ => { return ["no session"] } }
+    while true { if (s.next() catch { Refused { what, .. } => { return ["refused: $what"] } }) is .None { break } }
+    let out: Vec<str> = []
+    for w in name_warnings(mut s.rt, 0) { out.push(as_text(s.rt, w.report)) }
+    out
+}
+
+test "a misspelt name is marked where it stands, with the one that was meant" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert last_report("(defun area (width height)\n  (* width heigth))\n(area 2 3)")
+            == "-:2:12: error[unbound-variable]: the variable HEIGTH has no value\n  2 |   (* width heigth))\n    |            ^^^^^^\n  help: did you mean HEIGHT, a parameter of AREA?\n  in (AREA 2 3), called at 3:1"
+        assert last_report("(defun size (l)\n  (lenght l))\n(size '(1 2))")
+            == "-:2:4: error[undefined-function]: there is no function LENGHT\n  2 |   (lenght l))\n    |    ^^^^^^\n  help: did you mean LENGTH?\n  in (SIZE (1 2)), called at 3:1"
+    } }
+}
+
+test "only names visible at that place are offered" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Of LET, but not in its own first value, and not after its end.
+        assert last_report("(let ((total 1)) (list totla))").contains("did you mean TOTAL, a variable of LET?")
+        assert !last_report("(let ((total totla)) total)").contains("help")
+        assert !last_report("(list (let ((total 1)) total) totla)").contains("help")
+        assert last_report("(dolist (item '(1)) (list itm))").contains("did you mean ITEM, the variable of DOLIST?")
+        assert last_report("(funcall (lambda (first &optional (count 1)) (list cuont)) 1)").contains("did you mean COUNT, a parameter?")
+        assert last_report("(let ((abcd 1)) (let ((abcd 2)) (list abdc)))").contains("did you mean ABCD, a variable of LET?")
+        // Two that are equally near, and names too short to tell.
+        assert !last_report("(let ((cart 1) (card 2)) (list carx))").contains("help")
+        assert !last_report("(let ((x 1)) (list y))").contains("help")
+    } }
+}
+
+test "a function used as a variable, and a variable used as a function" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert last_report("(defun app (fn x) (fn x))\n(app #'car 1)").contains("-:1:20: error[undefined-function]: there is no function FN\n  1 | (defun app (fn x) (fn x))\n    |                    ^^\n  help: FN is a variable here; to call the function it holds: (funcall FN ...)")
+        assert last_report("(list car)").contains("-:1:7: error[unbound-variable]: the variable CAR has no value\n  1 | (list car)\n    |       ^^^\n  help: CAR is a function; as a value it is written #'CAR")
+        assert last_report("(defpackage lib (:use cl) (:export twice))\n(in-package lib)\n(defun twice (x) (* 2 x))\n(in-package cl-user)\n(twice 1)").contains("help: package LIB has a function of this name: LIB:TWICE")
+    } }
+}
+
+test "a name written twice in a form, or in data, is not guessed at" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert last_report("(let ((a nope) (b (car '(nope)))) a)").starts_with("-:1:1: ")
+        assert last_report("(let ((a nope)) a)").starts_with("-:1:10: ")
+        // The quoted one is no use of the variable.
+        assert last_report("(list 'nope nope)").starts_with("-:1:13: ")
+    } }
+}
+
+test "warnings are about names that nothing defines by the end, one for each" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert warnings_of("(defun f (x) (g x))\n(defun g (x) (list x))\n(f 1)") == []
+        assert warnings_of("(defun f (x) (nowhere x))\n(defun h () (nowhere 1))")
+            == ["-:1:15: warning[undefined-function]: there is no function NOWHERE\n  1 | (defun f (x) (nowhere x))\n    |               ^^^^^^^\n  note: it is used in 1 more place"]
+        assert warnings_of("(defun f () (list xyz))") == ["-:1:19: warning[unbound-variable]: the variable XYZ has no value\n  1 | (defun f () (list xyz))\n    |                   ^^^"]
+        // The error has said it, and a function and a variable are two things.
+        assert warnings_of("(defun f () (nowhere))\n(f)") == []
+        assert warnings_of("(defun f (x) (mapcar #'nowhere x))").len() == 1
+        assert warnings_of("(defun f () (funcall 'nowhere))") == []
+    } }
+}
+
+test "names that a program looks up while it runs give no warning" {
+    let names: Set<str> = Set.new()
+    let text = std.bytes.of_str("(if (fboundp 'one) (one)) \"(fboundp 'two)\" ; (fboundp 'three)\n(symbol-function 'four) (boundp x)")
+    looked_up(text, 0, text.len(), mut names)
+    assert names.len() == 2 && names.contains("ONE") && names.contains("FOUR")
+}
+
+test "a definition that failed: a note, and later errors that come of it are marked" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(defmacro bad (x) (car x))\n(defun half (x) (bad 1))\n(half 4)\n(defun use-it () (half 1))\n(defun half (x) x)\n(half 1)\n(defun half (x) (bad 2))\n(half 3)") catch { _ => { assert false; return } }
+        let causes: Vec<u64> = []
+        let notes = ""
+        while true {
+            let result = s.next() catch { _ => { assert false; return } }
+            if newest_report(s.rt) is .Some(d) { causes.push(d.caused_by); for n in d.notes { notes.push("$n;") } }
+            if result is .None { break }
+        }
+        assert causes == [0, 24, 0]
+        assert notes == "so HALF is not defined;the older definition of HALF still stands;"
+        assert name_warnings(mut s.rt, 0).len() == 0
+    } }
+}
+
+test "a definition that failed with two errors belongs to the first" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(defmacro bad () (unwind-protect\n(car 1)\n(cdr 2)))\n(defun half ()\n(bad))\n(half)") catch { _ => { assert false; return } }
+        for _ in 0..2 { let _ = s.next() catch { _ => .None } }
+        assert s.rt.reports.len() == 2 && s.rt.reports[0].got == "1" && s.rt.reports[1].got == "2"
+        assert s.rt.reports[0].notes.contains("so HALF is not defined") && s.rt.reports[1].notes.len() == 0
+        let first = s.rt.reports[0].start
+        let _ = s.next() catch { _ => .None }
+        assert s.rt.reports.len() == 1 && s.rt.reports[0].caused_by == first && first != 0
+    } }
+}
+
+test "a variable that has a value, or may get one, needs no warning" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("(handler-case (car 1) (error () 2)) (restart-case 1 (nil () 2)) (with-output-to-string (s) (princ 1 s))", ""), ("(defvar *a*) (defun f () *a*) (let ((*a* 1)) (f))", ""),
+            ("(defun f () *a*) (defvar *a* 1)", ""), ("(defun f () a) (defconstant a 5)", ""), ("(progv '(b a) '(1 2) a)", ""), ("(defun f () a) (set 'a 1)", ""), ("(defun f () a) (set (car '(a)) 1)", ""),
+            // The text of the second says nowhere that Y is special.
+            ("(let ((y 1)) (declare (special y)) (locally (declare (special y)) y))", ""), ("(defmacro m (v) (list 'let (list (list v 1)) (list 'declare (list 'special v)) v)) (m y)", ""), ("(defun f () a)", "A "), ("(defun f () a) (progv '(b) '(1) b)", "A "), ("(defun f () b) (list '(progv a))", "B "),
+        ] {
+            let s = Session.new(program) catch { _ => { assert false; return } }
+            while true { let _ = (s.next() catch { _ => .None }) ?? break }
+            let found = ""
+            for w in name_warnings(mut s.rt, 0) { found.push("${symbol_name(w.symbol)} ") }
+            assert "$program: $found" == "$program: $want"
+        }
+        for (program, note) in [("(defvar *a* (car 1)) *a*", "so *A* has no value"), ("(defvar *a* 1) (defparameter *a* (car 1))", "the older value of *A* still stands")] {
+            let s = Session.new(program) catch { _ => { assert false; return } }
+            while s.rt.reports.len() == 0 { let _ = (s.next() catch { _ => .None }) ?? break }
+            assert s.rt.reports.len() == 1 && s.rt.reports[0].notes.contains(note)
+            let first = s.rt.reports[0].start
+            let _ = s.next() catch { _ => .None }
+            assert s.rt.reports.len() == 0 || s.rt.reports[0].caused_by == first
+        }
+    } }
+}
+
+test "advice about names holds, or there is none" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, help) in [
+            ("(defmacro mm (x) x) (list mm)", "MM is a macro, not a variable"), ("(defmacro mm (x) x) (list #'mm)", "MM is a macro, not a function"), ("(list dolist)", "DOLIST is a macro, not a variable"),
+            ("(defun f (x) (add1 x)) (defmacro add1 (x) `(+ 1 ,x)) (f 1)", "ADD1 is a macro now, but was none when this call was compiled: define it in an earlier form"),
+            ("(multiple-value-bind (ff) (ff 1) ff)", ""), ("(destructuring-bind (ff) (ff 1) ff)", ""), ("(multiple-value-bind (ff) 1 (ff 1))", "FF is a variable here; to call the function it holds: (funcall FF ...)"),
+            ("(let ((lisst '(1))) (eval '(car lisst)))", ""), ("(let ((lisst '(1))) (eval '(car lissst)))", ""), ("(let ((lisst '(1))) (car lissst))", "did you mean LISST, a variable of LET?"),
+            ("(dolits 1)", "did you mean DOLIST?"), ("(list #'dolits)", ""), ("(let ((ff 1)) (list #'ff ff))", ""),
+        ] {
+            let line = ""
+            for l in last_report(program).lines() { if l.starts_with("  help: ") { line = l.clone() } }
+            assert "$program: $line" == "$program: ${if help == "" { "" } else { "  help: $help" }}"
+        }
+    } }
+}
+
+test "nothing is said of an older definition that may be the new one" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("(progn (defun f () 1) (nofun))", ""), ("(progn (defparameter *a* 1) (nofun))", ""), ("(progn (nofun) (defun f () 1))", "so F is not defined"),
+            ("(defun f () 1) (defmacro bad () (car 1)) (defun f () (bad))", "the older definition of F still stands"),
+        ] {
+            let s = Session.new(program) catch { _ => { assert false; return } }
+            let found = ""
+            while true {
+                let _ = (s.next() catch { _ => .None }) ?? break
+                for r in s.rt.reports { for n in r.notes { if n.starts_with("so ") || n.starts_with("the older ") { found = n.clone() } } }
+            }
+            assert "$program: $found" == "$program: $want"
+        }
+        let s = Session.new("(defun f (x) (declare (special x)) (g)) (defun g () x) (f 1)") catch { _ => { assert false; return } }
+        while true { let _ = (s.next() catch { _ => .None }) ?? break }
+        assert name_warnings(mut s.rt, 0).len() == 0
+    } }
+}
+
+test "the marks stand under letters that take two columns, and standard errors that a program meets keep their codes" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert last_report("(list \"漢字é😀\" (car 5))").lines()[2] == "    |                      ^"
+        // What would change the terminal is left out of the text.
+        assert last_report("(list \"a\u{1b}[31mb\u{7f}\" (car 5))").lines()[1] == "  1 | (list \"a[31mb\" (car 5))"
+        assert last_report("(car \"漢字\")").lines()[2] == "    |      ^^^^^^"
+        for (program, code) in [("(abort)", "control-error"), ("(invoke-restart 'foo)", "control-error"), ("(destructuring-bind (a b) '(1) (list a b))", "program-error"), ("(progn (define-condition c (error) ()) (error 'c))", "condition")] {
+            assert last_report(program).lines()[0].contains(" error[$code]: ")
+        }
+    } }
+}
+
+test "the mark stands at the use that has no value, not at a keyword, a binding or a place that is set" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, column) in [
+            ("zz", "1"), ("(list :count count)", "14"), ("(list '#:q #:q q)", "1"), ("(let ((n n)) n)", "10"), ("(let* ((n n)) n)", "11"), ("(let ((a 1)) (list a (let ((b b)) b)))", "31"), ("(dolist (x x) x)", "12"),
+            ("(progn (defvar *y*) (setq *y* *y*))", "31"), ("(progn (defvar *y*) (setf *y* *y*))", "31"), ("(multiple-value-bind (k) (values k) k)", "34"), ("(defvar *y* *y*)", "13"), ("(block bb bb)", "11"),
+            ("(flet ((ff (z) z)) (ff z))", "24"), ("((lambda (a &optional (b b)) a) 1)", "26"),
+            // The first of these is bound already, the second could be either.
+            ("(let ((a nope) (b nope)) a)", "1"),
+        ] {
+            let report = last_report(program)
+            assert "$program ${report.starts_with("-:1:$column: error[unbound-variable]")} $report" == "$program true $report"
+        }
+    } }
+}
+
+test "names of two packages are two names" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let two = "(defpackage a (:use cl)) (defpackage b (:use cl)) (in-package a)\n"
+        assert last_report("$two(let ((b::w 1)) (list b::w w))").contains("-:2:28: error[unbound-variable]: the variable W has no value")
+        assert !last_report("$two(let ((b::w 1)) (w))").contains("help: W is a variable")
+        // The failed definition of one says nothing of the other.
+        for (program, want) in [
+            ("$two(defun foo () (if)) (in-package b) (foo)", "0"), ("$two(defun foo () (if)) (in-package b) (a::foo)", "1"), ("$two(defun b::foo () (if)) (in-package b) (foo)", "1"),
+            ("$two(defun b::foo () (if)) (foo)", "0"), ("(defpackage my (:use)) (defun my::union (x) (if)) (my::union 1)", "1"),
+        ] {
+            let s = Session.new(program) catch { _ => { assert false; return } }
+            let follows = ""
+            while true {
+                let _ = (s.next() catch { _ => .None }) ?? break
+                if newest_report(s.rt) is .Some(d) { follows = if d.caused_by != 0 { "1" } else { "0" } }
+            }
+            assert "$program $follows" == "$program $want"
+        }
+        assert warnings_of("$two(defun f () (foo)) (defun b::foo () (if))").len() == 1
+        assert warnings_of("$two(defun f () (b::foo)) (defun b::foo () (if))") == []
+        // No package has this name, and nobody can ask for it.
+        assert last_report("(defvar #:union (car 5))").contains("must be a list, got 5") && !last_report("(defvar #:union (car 5))").contains("note")
+    } }
+}
+
+test "advice on a function comes from the package of the code, whichever is current when the report is made" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let lib = "(defpackage lib (:use cl)) (defun helpt (x) x) (in-package lib)\n"
+        let found = warnings_of("$lib(defun helper (x) x) (defun run (x) (helpr x)) (in-package cl-user)")
+        assert found.len() == 1 && found[0].contains("no function LIB::HELPR") && found[0].ends_with("help: did you mean HELPER?")
+        assert last_report("(defpackage other (:use cl)) (in-package other) (defun helps (x) x) $lib(defun run (x) (helps x)) (in-package other) (lib::run 1)").contains("help: package OTHER has a function of this name: OTHER::HELPS")
+        // A function that the package and one it uses share is one function.
+        assert last_report("(list 1) (list 2) (lits 3)").contains("did you mean LIST?")
+    } }
+}
+
+test "advice stops when a run has compared too many names" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(lits 3)") catch { _ => { assert false; return } }
+        s.rt.compared = MAX_COMPARED + 1
+        let _ = s.next() catch { _ => .None }
+        assert s.rt.reports.len() == 1 && s.rt.reports[0].help == ""
+        let t = Session.new("(lits 3)") catch { _ => { assert false; return } }
+        let _ = t.next() catch { _ => .None }
+        assert t.rt.compared > 0 && t.rt.compared < MAX_COMPARED && t.rt.reports[0].help == "did you mean LIST?"
+    } }
+}
+
+test "advice is what the reader takes for the function that is meant" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("(defpackage b (:use cl) (:shadow reduce)) (in-package b)\n(reduce 1)", "help: package COMMON-LISP has a function of this name: COMMON-LISP:REDUCE"),
+            ("(defpackage b (:use cl) (:shadow reduce)) (in-package b)\n(lits 1)", "help: did you mean LIST?"),
+            ("(defun helper () 1) (defpackage b (:use cl)) (in-package b)\n(helper)", "help: package COMMON-LISP-USER has a function of this name: COMMON-LISP-USER::HELPER"),
+            ("(defun |helper| () 1)\n(|helpr|)", "help: did you mean |helper|?"),
+            ("(defpackage a (:use cl)) (defun f (a::value) (list a::valu))\n(f 1)", "help: did you mean A::VALUE, a parameter of F?"),
+            ("(defpackage a (:use cl)) (in-package a) (defun one () 1) (in-package cl-user)\n(list a::one)", "help: A::ONE is a function; as a value it is written #'A::ONE"),
+            ("(defpackage b (:use cl) (:shadow ignore-errors)) (in-package b)\n(ignore-errors 1)", "help: package COMMON-LISP has a macro of this name: COMMON-LISP:IGNORE-ERRORS"),
+        ] { assert "$program ${last_report(program)}".contains(want) }
+        assert !last_report("(defpackage b (:use cl) (:shadow loop)) (in-package b)\n(funcall #'loop)").contains("help")
+        assert !last_report("(progn (defvar *x*) (car 5))").contains("so *X*")
+        // The name of another package is written with it.
+        assert last_report("(defpackage p (:use cl)) (defun foo () 1)\n(defun p::foo () (if))").contains("so P::FOO is not defined")
+        assert last_report("(defvar |Item| (car 5))").contains("so |Item| has no value")
+        // A character is no name, whatever it looks like.
+        assert last_report("(list #\\a |#a|)").starts_with("-:1:11: ")
+        assert last_report("(defpackage p (:use cl))\n(defun p::foo (value) (list valu))\n(p::foo 1)").contains("did you mean VALUE, a parameter of P::FOO?")
+        assert last_report("(defpackage p (:use cl))\n(flet ((p::foo (value) (list valu))) (p::foo 1))").contains("did you mean VALUE, a parameter of P::FOO?")
+        let r = last_report("(defpackage p (:use cl)) (in-package p) (defstruct point x) (in-package cl-user) (defstruct point x)\n(p::point-x (make-point :x 1))")
+        assert "$r".starts_with("-:2:13: ") && r.contains("argument 1 of P::POINT-X must be a structure of type P::POINT, got #S(POINT :X 1)")
+        // A package sees only what the ones it uses export.
+        assert !last_report("(defpackage lib (:use cl) (:export other)) (in-package lib) (defun helper () 1) (defpackage b (:use cl lib)) (in-package b)\n(helpr)").contains("help:")
+        // One that the package hides, and one that failed itself.
+        assert !last_report("(defpackage b (:use cl) (:shadow reduce)) (in-package b)\n(reduc 1)").contains("help")
+        assert !last_report("(defun g (&key ((mine x) 1)) x)\n(g :mine 2)").contains("help")
+        // The call is found by its symbol, however it is written.
+        assert last_report("(defpackage lib (:use cl)) (in-package lib) (defun f (a) a) (in-package cl-user)\n(lib::f 1 2)").starts_with("-:2:11: ")
+        // It is read in the package of the code, not in the one that is current when it runs.
+        assert last_report("(defpackage lib (:use cl)) (in-package lib) (defun f (a) a)\n(defun g () (f 1 2)) (in-package cl-user) (lib::g)").starts_with("-:2:18: ")
+        // Of two failed definitions the first is named.
+        let s = Session.new("(defun foo () (if))\n(defun foo () (if 1)) (foo)") catch { _ => { assert false; return } }
+        for _ in 0..3 { let _ = s.next() catch { _ => .None } }
+        assert cause_of(s.rt, intern(mut s.rt, "FOO") catch { _ => 0 }, true) == 15
+    } }
+}
+
+test "a variable that had a value after its definition failed is not missing because of that" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, follows) in [("(defvar *x* (car 5)) (list *x*)", true), ("(defvar *x* (car 5)) (setq *x* 1) (makunbound '*x*) (list *x*)", false), ("(defvar *x* (car 5)) (progv '(*x*) nil *x*)", false), ("(progn (defvar *x*) (car 5)) (list *x*)", false), ("(progn (car 5) (defvar *x* 1)) (list *x*)", true), ("(defun g () (if)) (defvar *x* 1) (makunbound '*x*) (g)", true), ("(defun g () (if)) (list g)", false)] {
+            let s = Session.new(program) catch { _ => { assert false; return } }
+            let last = false
+            while true {
+                let _ = (s.next() catch { _ => .None }) ?? break
+                if newest_report(s.rt) is .Some(d) { last = d.caused_by != 0 }
+            }
+            assert "$program $last" == "$program $follows"
+        }
+    } }
+}
+
+test "warnings look only at text that the reader has accepted, and at most ten in a form get advice" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for rest in ["(", "(boundp ')", "\"", "(a \"b", ")))", "(fboundp '", "#\\"] {
+            let s = Session.new("(defun f () (g)) $rest") catch { _ => { assert false; return } }
+            let _ = s.next() catch { _ => .None }
+            assert name_warnings(mut s.rt, 0).len() == 1
+            let _ = s.next() catch { _ => .None }
+            assert "$rest ${name_warnings(mut s.rt, 0).len()}" == "$rest 1"
+        }
+        // What is looked up later settles the warning then.
+        let s = Session.new("(defun f () (g)) (fboundp 'g)") catch { _ => { assert false; return } }
+        let _ = s.next() catch { _ => .None }
+        assert name_warnings(mut s.rt, 0).len() == 1
+        let _ = s.next_form() catch { _ => .None }
+        assert name_warnings(mut s.rt, 0).len() == 0
+        let found = warnings_of("(defun f () (list (reduc0) (reduc1) (reduc2) (reduc3) (reduc4) (reduc5) (reduc6) (reduc7) (reduc8) (reduc9) (reduca) (reducb)))\n(defun h () (reducc))")
+        let advised: u64 = 0
+        for w in found { if w.contains("did you mean") { advised += 1 } }
+        assert "${found.len()} $advised" == "13 11"
+        // The others are marked as a whole.
+        assert found[10].contains("| ") && found[10].contains(" ^^^^^^^^") && found[11].contains(" ^^^^^^^^")
+    } }
+}

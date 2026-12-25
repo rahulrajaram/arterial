@@ -1,0 +1,145 @@
+/// Reports of calls with the wrong arguments, written by hand from spec/reports.md.
+namespace arterial
+
+/// The report of the last form that has one.
+fn last_report(text: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let s = Session.new(text) catch { _ => { return "no session" } }
+    let last = ""
+    while true {
+        let result = s.next() catch { Refused { what, .. } => { return "refused: $what" } }
+        if newest_report(s.rt) is .Some(d) { last = as_text(s.rt, d) }
+        if result is .None { return last }
+    }
+    last
+}
+
+test "a missing argument is named, and the report points at the call" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert last_report("(defun area (width height)\n  (* width height))\n(defun f (l)\n  (+ (area 3) l))\n(f 1)")
+            == "-:4:6: error[program-error/argument-count]: AREA needs 2 arguments, got 1\n  4 |   (+ (area 3) l))\n    |      ^^^^^^^^ HEIGHT is missing\n  note: (AREA width height) is defined at 1:1\n  in (F 1), called at 5:1"
+        assert last_report("(cons)").contains("CONS needs 2 arguments, got 0\n  1 | (cons)\n    | ^^^^^^ X and Y are missing\n  note: (CONS x y)")
+        assert last_report("(defun f (a b c) a)\n(f)").contains(" A, B and C are missing")
+    } }
+}
+
+test "too many arguments are marked from the first that does not fit" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert last_report("(cons 1 '(2) nil)") == "-:1:14: error[program-error/argument-count]: CONS needs 2 arguments, got 3\n  1 | (cons 1 '(2) nil)\n    |              ^^^ one too many\n  note: (CONS x y)"
+        assert last_report("(defun f (a &optional b) a)\n(f 1 #\\) ; ) x\n \"(\" '(3 4))").contains("-:3:2: error[program-error/argument-count]: F needs 1 to 2 arguments, got 4\n  3 |  \"(\" '(3 4))\n    |  ^^^^^^^^^^ 2 too many")
+        // The arguments are not written in the call, so the whole of it is marked.
+        assert last_report("(apply #'car '(1 2))").contains("-:1:1: error[program-error/argument-count]: CAR needs 1 argument, got 2\n  1 | (apply #'car '(1 2))\n    | ^^^^^^^^^^^^^^^^^^^^\n")
+        assert last_report("(defmacro m () '(car 1 2))\n(m)").contains("-:2:1: error[program-error/argument-count]: CAR needs 1 argument, got 2\n  2 | (m)\n    | ^^^\n  note: found in the expansion of M\n")
+    } }
+}
+
+test "standard functions count their arguments when the call runs, not before" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(defun f (x) (if x (car 1 2) 3))\n(f nil)\n(f t)\n4") == "F\n3\nERROR PROGRAM-ERROR\n4\n"
+        // The arguments are evaluated first.
+        assert result_of("(let ((a 0)) (list (car (setq a 1) (car 5))))") == "ERROR TYPE-ERROR\n"
+        for call in ["(car)", "(cons 1)", "(eq 1)", "(null)", "(-)", "(=)", "(rem 1)", "(mod 1 2 3)", "(1+)", "(caar 1 2)", "(cddr)", "(second)", "(char \"a\")"] {
+            assert result_of("$call\n1") == "ERROR PROGRAM-ERROR\n1\n"
+            assert last_report(call).contains(" argument")
+        }
+    } }
+}
+
+test "keyword arguments: an unknown name, a missing value, something that is no keyword" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let f = "(defun f (a &key color (size 1) ((:deep d) 2)) (list a color size d))\n"
+        assert last_report("$f(f 1 :size 2 :colour 3)") == "-:2:14: error[program-error/unknown-key]: F does not take the keyword :COLOUR\n  2 | (f 1 :size 2 :colour 3)\n    |              ^^^^^^^\n  help: did you mean :COLOR?\n  note: (F a &key color (size 1) ((:deep d) 2)) is defined at 1:1"
+        assert last_report("$f(f 1 :deap 3)").contains("did you mean :DEEP?")
+        assert !last_report("$f(f 1 :weight 3)").contains("did you mean")
+        assert last_report("$f(f 1 :size)").contains("-:2:6: error[program-error/argument-count]: F got :SIZE without a value")
+        assert last_report("$f(f 1 2 3)").contains("F got 2 where a keyword belongs")
+        // Also if it is the last argument. Only a key can lack a value, and any symbol can be one.
+        assert last_report("$f(f 1 2)").contains("-:2:6: error[program-error/unknown-key]: F got 2 where a keyword belongs")
+        assert last_report("$f(f 1 :size 2 'size)").contains("F got SIZE where a keyword belongs")
+        assert last_report("$f(f 1 'other)").contains("F got OTHER where a keyword belongs")
+        assert last_report("(defun g (&key ((mine x) 1)) x)\n(g 'mine)").contains("G got MINE without a value")
+        assert last_report("$f(f)").contains("F needs at least 1 argument, got 0")
+    } }
+}
+
+test "functions without a name, local functions and macros" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert last_report("(funcall (lambda (x) x))").contains("the LAMBDA expression needs 1 argument, got 0")
+        assert last_report("(flet ((g (x) x))\n  (g))").contains("-:2:3: error[program-error/argument-count]: G needs 1 argument, got 0\n  2 |   (g))\n    |   ^^^ X is missing\n  note: (G x) is defined at 1:8")
+        let m = "(defmacro m (a (b c)) (list 'list a b c))\n"
+        assert last_report("$m(m 1)").contains("M needs 2 arguments, got 1\n  2 | (m 1)\n    | ^^^^^ (b c) is missing")
+        assert last_report("$m(m 1 (2 3) 4)").contains("-:2:12: error[program-error/argument-count]: M needs 2 arguments, got 3")
+        assert last_report("$m(m 1 (2))").contains("an argument of M does not have the shape that its lambda list gives")
+        // Made by a macro, so there is no definition in the text to compare with.
+        assert last_report("(defmacro d (n) (list 'defun n '(x) 'x))\n(d h)\n(h)").contains("-:3:1: error[program-error/argument-count]: wrong arguments to H\n  3 | (h)\n    | ^^^")
+    } }
+}
+
+test "a function redefined with another lambda list is reported with the one that ran" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert last_report("(defun f (a) a)\n(defun f (a b) a)\n(f 1)").contains("F needs 2 arguments, got 1\n  3 | (f 1)\n    | ^^^^^ B is missing\n  note: (F a b) is defined at 2:1")
+    } }
+}
+
+test "the end of a datum is where the reader stops" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let texts: Vec<str> = ["a", "(a . b) c", "'(a \"(\\\"\" ; )\n b) c", "#\\( a", "(#\\) #\\Space #\\;) a", "|a )| b", "a\\ b c", "`(a ,b ,@c) d", "#'car a", "\"x\" y", "()a", "(a)(b)", "'a b", "(|x\\|y| z) w", "(#\\a) b", "#\\a b", "( ) x"]
+        for d in LIBRARY { texts.push(d.text.clone()) }
+        for t in texts {
+            let s = Session.new(t) catch { _ => { assert false; return } }
+            s.reader.internal = true
+            let _ = read(mut s.rt, mut s.reader) catch { _ => { assert false; .None } }
+            assert datum_in(std.bytes.of_str(t), 0) is .Some(span) && span.to == s.reader.at
+        }
+        // Text that is not finished ends the datum, and never the program.
+        for t in ["(a", "\"a", "|a", "a\\", "#\\", "'", ",@", "(a \"b\\"] { assert datum_in(std.bytes.of_str(t), 0) is .Some(span) && span.to == t.len() }
+        assert datum_in(std.bytes.of_str(" ; a"), 0) is .None && datum_in(std.bytes.of_str(" )"), 0) is .None
+    } }
+}
+
+test "columns count characters, and long lines are cut around the fault" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert last_report("\"é\" (car 1)").starts_with("-:1:10: error[type-error/argument]: argument 1 of CAR must be a list, got 1\n  1 | \"é\" (car 1)\n    |          ^")
+        let lines = last_report("(list ${repeat("1 ", 200)}(car 1) ${repeat("2 ", 200)})").lines()
+        assert lines[1].starts_with("  1 | ... 1 1") && lines[1].ends_with("...") && lines[1].len() == 6 + 3 + MAX_LINE + 3
+        assert lines[2] == "    | ${repeat(" ", 3 + MAX_LINE / 4)}^"
+        // Counting on from a known position gives the same as counting from the start.
+        let text = std.bytes.of_str(repeat("aé\n(b)\n${repeat("é", 300)}", 9))
+        let known = known_positions(text)
+        assert known.len() > 20
+        for at in 0..text.len() + 3 { assert position(text, known, at) == position(text, [], at) }
+        // A line that fits is shown whole, wherever the fault is.
+        let whole = "(list ${repeat("1 ", 50)}(car 1))"
+        assert last_report(whole).lines()[1] == "  1 | $whole"
+        assert distance("COLOUR", "COLOR") == 1 && distance("AB", "BA") == 1 && distance("", "ABC") == 3 && distance("KITTEN", "SITTING") == 3
+        assert similar("SIZ", ["SIZE", "SITE"]) == .Some("SIZE") && similar("SIXE", ["SIZE", "SITE"]) is .None && similar("X", ["LONG"]) is .None
+    } }
+}
+
+test "the line of JSON is one line, whatever the values hold" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(car \"a\n\\\"\")") catch { _ => { assert false; return } }
+        let _ = s.next() catch { _ => .None }
+        let .Some(d) = newest_report(s.rt) else { assert false; return }
+        assert as_json(s.rt, d) == "{\"event\":\"diagnostic\",\"severity\":\"error\",\"code\":\"type-error/argument\",\"condition\":\"TYPE-ERROR\",\"file\":\"-\",\"start\":[1,6],\"form\":[1,1],\"end\":[2,4],\"message\":\"argument 1 of CAR must be a list, got \\\"a\\\\n\\\\\\\"\\\"\",\"operator\":\"CAR\",\"argument\":1,\"expected\":\"LIST\",\"got\":\"\\\"a\\\\n\\\\\\\"\\\"\",\"expansion\":[],\"frames\":[],\"more\":0,\"notes\":[]}\n"
+        assert text_hash([]) == "cbf29ce484222325" && text_hash(std.bytes.of_str("a")) == "af63dc4c8601ec8c"
+    } }
+}
+
+test "every code that a report can have is explained" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let rt = Rt.new(Memory {}) catch { _ => { assert false; return } }
+        for detail in ["", "x"] {
+            rt.detail = detail.clone()
+            for code in 1..11u64 { if code != ERR_BIGNUM { assert explanation(code_of(rt, code)) is .Some(_) } }
+        }
+        for c in ["reader", "refused", "program-error/unknown-key"] { assert explanation(c) is .Some(_) }
+    } }
+}
+
+test "a function that a macro has made shows no lambda list, as the text there is that of the macro call" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let report = last_report("(defmacro mk (l) `(flet ((mk (x) x)) (mk)))\n(mk (p q))")
+        assert report.contains("wrong arguments to MK") && !report.contains("(MK p q)")
+        assert last_report("(plusp 1 2)").contains("PLUSP needs 1 argument, got 2")
+    } }
+}

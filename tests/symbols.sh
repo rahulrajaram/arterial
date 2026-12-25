@@ -10,6 +10,7 @@
 # EVERY=N asks the questions about every name only for each Nth name.
 set -u
 cd "$(dirname "$0")/.."
+. tests/answer.sh
 [ -x ./arterial ] || { echo "build first: blood build arterial.main -o arterial"; exit 2; }
 # Names an open finding covers. When a count reaches zero, delete the entry; the check then stays strict.
 declare -A open=()
@@ -20,8 +21,8 @@ export tmp
 ask() { # role, name, program, expected: writes one line to $tmp/fail if arterial disagrees
   local f=$tmp/$BASHPID.lisp got status
   printf '%s\n' "$3" >"$f"
-  got=$(./arterial --print-values "$f" 2>/dev/null); status=$?
-  case $status in 0) got=${got//$'\n'/ | } ;; 3) got=refused ;; *) got="crash or timeout, status $status" ;; esac
+  got=$(timeout 10 ./arterial --print-values "$f" 2>/dev/null); status=$?
+  judge $status "$got"; got=${got//$'\n'/ | }
   echo "$1" >>"$tmp/asked"
   [ "$got" = "$4" ] || printf '%s\t%s\t%s\twant %s\tgot %s\n' "$1" "$2" "$3" "$4" "$got" >>"$tmp/fail"
 }

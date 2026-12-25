@@ -170,7 +170,8 @@
   (let* ((own (or (nthcdr definitions output) (last output)))
          (line (format nil "~{~a~^~%~}" own)))
     (cond ((= status 3) (values :refused line))
-          ((/= status 0) (values :crashed (format nil "status ~d ~a" status (or (car output) ""))))
+          ;; 1 if a line reports an error, else 0.
+          ((/= status (if (some (lambda (l) (starts-with "ERROR " l)) output) 1 0)) (values :crashed (format nil "status ~d ~a" status (or (car output) ""))))
           ((< (length output) (1+ definitions)) (values :fail (format nil "~d lines of output" (length output))))
           ;; The program lacks something the suite made in a way this file didn't notice.
           ((or (starts-with "ERROR UNDEFINED-FUNCTION" line) (starts-with "ERROR UNBOUND-VARIABLE" line))
@@ -188,7 +189,7 @@
     ;; the tests after it then have no result, which stops the report. Standard error is kept apart: its first line says why
     ;; a program was refused, and the reports of errors are no part of the answers.
     (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout 10 \"$0\" --print-values \"$p\" 2>\"$p.err\"; s=$?; why=
-                  [ $s = 0 ] || read -r why <\"$p.err\"; why=${why#*refused: }; why=${why#*reader: }
+                  [ $s -le 1 ] || read -r why <\"$p.err\"; why=${why#*refused: }; why=${why#*reader: }
                   printf '\\n=== end %s %s\\n' $s \"$why\"; done; }
                 export -f run
                 find \"$1\" -name '*.lisp' -print0 | xargs -0 -P 2 -n 40 bash -c 'run \"$@\" | head -c 50000000 >\"$1.out\"' \"$0\""

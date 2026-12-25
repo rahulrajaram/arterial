@@ -1,0 +1,227 @@
+/// The program's text, looked at again when something in it is reported. Nothing here is needed while all is well.
+///
+/// It only has to agree with the reader on where a datum ends, for text that the reader has accepted.
+namespace arterial
+
+/// Part of a text. `to` is exclusive.
+@derive(Copy, Eq) struct Span { from: u64, to: u64 }
+
+/// The line and column of a byte, both from 1. Columns count characters.
+@derive(Copy, Eq) struct Position { line: u64, column: u64 }
+
+/// How many bytes lie between two known positions. Counting from the start each time would make a long run with many
+/// errors slow, and so would counting from the start of the line if the whole text is one line.
+const POSITION_STEP: u64 = 256
+
+/// The positions of every `POSITION_STEP`th byte.
+fn known_positions(text: [u8]) -> Vec<Position> {
+    let out: Vec<Position> = [Position { line: 1, column: 1 }]
+    let at: u64 = 0
+    while at + POSITION_STEP < text.len() {
+        out.push(position_after(text, out[out.len() - 1], at, at + POSITION_STEP))
+        at += POSITION_STEP
+    }
+    out
+}
+
+/// `known` may be empty.
+fn position(text: [u8], known: Vec<Position>, at: u64) -> Position {
+    if known.len() == 0 { return position_after(text, Position { line: 1, column: 1 }, 0, at) }
+    let i = std.num.min(at / POSITION_STEP, known.len() - 1)
+    position_after(text, known[i], i * POSITION_STEP, at)
+}
+
+fn position_after(text: [u8], known: Position, from: u64, to: u64) -> Position {
+    let line = known.line
+    let column = known.column
+    for i in from..std.num.min(to, text.len()) {
+        if text[i] == 10 { line += 1; column = 1 } else if text[i] & 192 != 128 { column += 1 }
+    }
+    Position { line: line, column: column }
+}
+
+fn text_of(text: [u8], s: Span) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in s.from..std.num.min(s.to, text.len()) { b.push_byte(text[i]) }
+    b.to_str() ?? "?"
+}
+
+fn after_blank(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        if text[at] == 59 { while at < text.len() && text[at] != 10 { at += 1 } }
+        else if is_whitespace(text[at]) { at += 1 } else { break }
+    }
+    at
+}
+
+fn after_string(text: [u8], from: u64) -> u64 {
+    let at = from + 1
+    while at < text.len() && text[at] != 34 { at += if text[at] == 92 { 2 } else { 1 } }
+    at + 1
+}
+
+fn after_token(text: [u8], from: u64) -> u64 {
+    let at = from
+    let multiple = false // inside |...|
+    while at < text.len() && (multiple || !is_delimiter(text[at])) {
+        if text[at] == 124 { multiple = !multiple }
+        at += if text[at] == 92 { 2 } else { 1 }
+    }
+    std.num.max(at, from + 1)
+}
+
+/// The datum that begins at or after `from`, or `.None` at the end of the text or of the list.
+fn datum_in(text: [u8], from: u64) -> Option<Span> {
+    let start = after_blank(text, from)
+    if start >= text.len() || text[start] == 41 { return .None }
+    let at = start
+    let depth: u64 = 0
+    while true {
+        at = after_blank(text, at)
+        if at >= text.len() { break }
+        let c = text[at]
+        let next: u8 = if at + 1 < text.len() { text[at + 1] } else { 0 }
+        if c == 39 || c == 96 { at += 1; continue }
+        if c == 44 { at += if next == 64 || next == 46 { 2 } else { 1 }; continue }
+        if c == 35 && next == 39 { at += 2; continue }
+        if c == 40 { depth += 1; at += 1; continue }
+        if c == 41 { depth -= 1; at += 1 }
+        else if c == 34 { at = after_string(text, at) }
+        // The character after the backslash is taken, whatever it is.
+        else if c == 35 && next == 92 { at = after_token(text, at + 3) - (if at + 3 < text.len() && is_delimiter(text[at + 3]) { 1 } else { 0 }) }
+        else { at = after_token(text, at) }
+        if depth == 0 { break }
+    }
+    .Some(Span { from: start, to: std.num.min(at, text.len()) })
+}
+
+/// The data in the list that begins at `at`, or nothing if none does.
+fn parts_of(text: [u8], at: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    if at >= text.len() || text[at] != 40 { return out }
+    let from = at + 1
+    while datum_in(text, from) is .Some(s) { out.push(s); from = s.to }
+    out
+}
+
+/// A token as the name of a symbol, without its package.
+fn name_in(text: [u8], s: Span) -> str {
+    let name = std.bytes.Bytes.new()
+    let multiple = false
+    let at = s.from
+    while at < s.to {
+        let c = text[at]
+        if c == 124 { multiple = !multiple; at += 1; continue }
+        if c == 58 && !multiple { name = std.bytes.Bytes.new(); at += 1; continue }
+        if c == 92 { at += 1; if at < s.to { name.push_byte(text[at]) }; at += 1; continue }
+        name.push_byte(if !multiple && c >= 97 && c <= 122 { c - 32 } else { c })
+        at += 1
+    }
+    name.to_str() ?? "?"
+}
+
+/// The package that a token names before its colons, or `.None` if it has no colon.
+fn prefix_in(text: [u8], s: Span) -> Option<str> {
+    let multiple = false
+    let at = s.from
+    while at < s.to {
+        let c = text[at]
+        if c == 58 && !multiple { return .Some(name_in(text, Span { from: s.from, to: at })) }
+        if c == 124 { multiple = !multiple }
+        at += if c == 92 { 2 } else { 1 }
+    }
+    .None
+}
+
+/// What a definition says of its arguments. Names are as the symbols have them; `keys` are without the colon.
+struct Signature {
+    names: Vec<str> = [], required: u64 = 0, optional: u64 = 0, has_rest: bool = false, has_key: bool = false, allows_other_keys: bool = false
+    keys: Vec<str> = []
+    /// The lambda list as it was written, and where the definition begins.
+    text: str = ""
+    at: u64 = 0
+}
+
+/// Reads the signature of `name` from the definition at `at`: DEFUN, DEFMACRO, LAMBDA if `name` is empty, or one
+/// of FLET or LABELS. A form that a macro will turn into a definition gives none.
+fn signature_at(text: [u8], at: u64, name: str) -> Option<Signature> {
+    let parts = parts_of(text, at)
+    if parts.len() < 2 { return .None }
+    let head = name_in(text, parts[0])
+    let list: u64 = if name == "" { if head == "LAMBDA" { 1 } else { return .None } }
+        else if (head == "DEFUN" || head == "DEFMACRO") && name_in(text, parts[1]) == name { 2 }
+        else if head == name { 1 } else { return .None }
+    if list >= parts.len() { return .None }
+    let out = Signature { text: text_of(text, parts[list]), at: at }
+    if text[parts[list].from] != 40 { return if name_in(text, parts[list]) == "NIL" { out.text = "()"; .Some(out) } else { .None } }
+    let section: u64 = 0 // required, optional, after &rest, keys, auxiliary
+    for p in parts_of(text, parts[list].from) {
+        let is_list = text[p.from] == 40
+        let word = if is_list { "" } else { name_in(text, p) }
+        if word == "." { out.has_rest = true; section = 2; continue }
+        if word.starts_with("&") {
+            if word == "&OPTIONAL" { section = 1 }
+            else if word == "&REST" || word == "&BODY" { out.has_rest = true; section = 2 }
+            else if word == "&KEY" { out.has_key = true; section = 3 }
+            else if word == "&ALLOW-OTHER-KEYS" { out.allows_other_keys = true }
+            else if word == "&AUX" { section = 4 }
+            else { return .None } // &whole and &environment
+            continue
+        }
+        if section == 0 { out.required += 1; out.names.push(if is_list { text_of(text, p) } else { word }) }
+        else if section == 1 {
+            out.optional += 1
+            let inner = parts_of(text, p.from)
+            out.names.push(if inner.len() > 0 { name_in(text, inner[0]) } else { word })
+        }
+        else if section == 3 {
+            let inner = parts_of(text, p.from)
+            if inner.len() == 0 { out.keys.push(word); continue }
+            let pair = parts_of(text, inner[0].from)
+            out.keys.push(name_in(text, if pair.len() > 0 { pair[0] } else { inner[0] }))
+        }
+    }
+    .Some(out)
+}
+
+/// The most arguments that fit, or `.None` for any number.
+fn Signature.most(s: Signature) -> Option<u64> { if s.has_rest || s.has_key { .None } else { .Some(s.required + s.optional) } }
+
+/// Finds the one of many names that `name` may be a misspelling of: at most two letters away, one for a name of less than
+/// five, and nearer than every other. Any two names of one or two letters are too much alike to tell.
+struct Nearest { name: str, best: u64, found: Option<str> = .None }
+
+fn Nearest.of(name: str) -> Nearest { Nearest { name: name.clone(), best: if name.len() < 3 { 0 } else if name.len() < 5 { 2 } else { 3 } } }
+
+/// Each letter more or less counts, so most names need no closer look.
+@inline fn Nearest.may_fit(s: Nearest, n: str) -> bool { s.best > 0 && n.len() + s.best >= s.name.len() && s.name.len() + s.best >= n.len() }
+
+fn Nearest.look(mut s: Nearest, n: str) {
+    if !s.may_fit(n) { return }
+    let d = distance(s.name, n)
+    if d < s.best { s.best = d; s.found = .Some(n.clone()) } else if d == s.best && s.found is .Some(f) && f != n { s.found = .None }
+}
+
+fn similar(name: str, names: Vec<str>) -> Option<str> {
+    let near = Nearest.of(name)
+    for n in names { near.look(n) }
+    near.found.clone()
+}
+
+/// How many letters must be added, dropped or changed, or neighbours swapped, to make `b` of `a`.
+fn distance(a: str, b: str) -> u64 {
+    let width = b.len() + 1
+    let d: Vec<u64> = []
+    for j in 0..width { d.push(j) }
+    for i in 1..a.len() + 1 {
+        d.push(i)
+        for j in 1..width {
+            let same = a.byte(i - 1) == b.byte(j - 1)
+            let least = std.num.min(std.num.min(d[(i - 1) * width + j], d[i * width + j - 1]) + 1, d[(i - 1) * width + j - 1] + (if same { 0 } else { 1 }))
+            if i > 1 && j > 1 && a.byte(i - 1) == b.byte(j - 2) && a.byte(i - 2) == b.byte(j - 1) { least = std.num.min(least, d[(i - 2) * width + j - 2] + 1) }
+            d.push(least)
+        }
+    }
+    d[a.len() * width + b.len()]
+}

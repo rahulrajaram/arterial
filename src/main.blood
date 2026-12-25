@@ -1,5 +1,6 @@
-/// `arterial FILE` evaluates each form. With --print-values it also prints the value or the error of each.
-/// Exits 2 for bad usage or input, and 3 when the program needs something unsupported.
+/// `arterial FILE` evaluates each form. `--print-values` also prints the value or the error of each. `--diagnostics OUT` also writes what is reported
+/// to OUT, one line of JSON each. `arterial --explain CODE` explains the code of an error.
+/// Exits 1 if a form ended in an error, 2 for bad usage, bad input or output that cannot be written, and 3 when the program needs something unsupported.
 namespace arterial
 
 fn describe(rt: Rt, outcome: Outcome) -> str needs { std.Unsafe } fails { Refused } {
@@ -18,58 +19,213 @@ fn describe(rt: Rt, outcome: Outcome) -> str needs { std.Unsafe } fails { Refuse
     }
 }
 
-/// A program being evaluated one form at a time.
-struct Session { rt: Rt, reader: Reader, shows_values: bool = true }
+/// A program being evaluated one form at a time. `failed`: one of its forms has ended in an error.
+/// `shows_values`: each result is turned into text.
+struct Session { rt: Rt, reader: Reader, failed: bool, shows_values: bool = true }
 
 fn Session.new(text: str) -> Session needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } { Session.with(text, Memory {})? }
 
 fn Session.with(text: str, memory: Memory) -> Session needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let rt = Rt.new(memory)?
-    Session { rt: move rt, reader: Reader.new(text) }
+    rt.source = std.bytes.of_str(text)
+    Session { rt: move rt, reader: Reader.new(text), failed: false }
 }
 
 /// Evaluates the next top-level form and describes its result, or gives "" if values are not shown.
 fn Session.next(mut s: Session) -> Option<str> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let .Some(form) = s.next_form()? else { return .None }
+    .Some(s.evaluate(form)?)
+}
+
+/// Reads the next top-level form.
+fn Session.next_form(mut s: Session) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let package = s.rt.package
     s.rt.notes.clear()
-    s.rt.report = ""
+    s.rt.reports.clear()
     s.rt.unhandled = ""
     s.rt.handling = 0
     collect_between_forms(mut s.rt)
     let x = try { read(mut s.rt, mut s.reader)? } catch {
-        Refused { what } => {
-            let text = located(s.reader, what)
-            s.rt.report = "${s.rt.file}:$text"
-            fail Refused { what: move text }
+        Refused { what, .. } => {
+            s.rt.reports.push(Diagnostic { code: "reader", condition: "", message: what.clone(), start: s.reader.at + 1 })
+            fail Refused { what: move what }
         }
     }
-    let .Some(form) = x else { return .None }
-    s.rt.place = s.reader.form_line
-    let outcome = eval(mut s.rt, form)?
-    .Some(if s.shows_values { describe(s.rt, outcome)? } else { "" })
+    s.rt.place = s.reader.form_at + 1
+    s.rt.top_levels.push(s.reader.form_at)
+    s.rt.top_packages.push(package)
+    if x is .Some(_) { s.rt.accepted = s.reader.at }
+    x
 }
 
-/// Evaluates the program in `file`, writing each result, if asked to, before the next form starts. Reports go to standard error.
-fn run(file: str, text: str, memory: Memory, shows_values: bool) -> u8 needs { Sys, execmem.Sys, std.Unsafe, std.sys.Stdio } {
+/// Evaluates the form just read and describes its result, or gives "" if values are not shown.
+fn Session.evaluate(mut s: Session, form: u64) -> str needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let outcome = eval(mut s.rt, form)?
+    if outcome is .Error { .. } {
+        s.failed = true
+        let notes = note_failed(mut s.rt, s.reader.form_at)
+        for n in notes { s.rt.reports[0].notes.push(n.clone()) }
+    }
+    if s.shows_values { describe(s.rt, outcome)? } else { "" }
+}
+
+/// The report of a refusal that has none yet: something the compiler met.
+fn refusal(rt: Rt, what: str) -> Diagnostic {
+    let start = start_of(rt.place)
+    Diagnostic { code: "", condition: "", message: what.clone(), start: start, end: end_of_datum(rt, start) }
+}
+
+/// Reports a refusal, unless that has been done where it was found.
+fn add_refusal(mut rt: Rt, what: str) {
+    if rt.reports.len() > 0 && !rt.reports[rt.reports.len() - 1].is_error() { return }
+    let d = refusal(rt, what)
+    rt.reports.push(d)
+}
+
+/// Writes a line to standard error, below what the program has written there. If that fails, nobody is there to be told.
+fn say(mut rt: Rt, text: str) needs { Sys, std.Unsafe } {
+    write_on_own_line(mut rt, ERROR_OUTPUT, text) catch { _ => { rt.output_failed = false } }
+}
+
+/// Writes a report to standard error, and to the file `out` if that isn't empty. Only records of errors without a text have `caused_by`.
+fn publish(mut rt: Rt, report: Diagnostic, out: str) needs { Sys, std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+    let d = report.clone()
+    d.caused_by = 0
+    let text = as_text(rt, d)
+    say(mut rt, text)
+    if out != "" { append(out, as_json(rt, d)) }
+}
+
+/// What has been said about names so far. `next` is the first use of a name that hasn't been looked at.
+///
+/// `open` has the warnings that have not been withdrawn, and `names` what they are about, by `name_key`. `written` is how many there have been,
+/// and `settled` how many names had been settled at the last look by something else than a definition.
+struct Said { next: u64 = 0, open: Vec<Warned> = [], names: Set<u64> = Set.new(), written: u64 = 0, settled: u64 = 0, followers: Vec<Follower> = [] }
+
+/// A warning in the file of diagnostics that may still be withdrawn.
+@derive(Copy) struct Warned { symbol: u64, is_function: bool, number: u64 }
+
+/// An error that follows from another: the missing name, the place of the first error, and its own line.
+struct Follower { name: str, cause: u64, line: u64 }
+
+/// Brings the file up to date before a form runs that may never end: withdraws the warnings that no longer hold and
+/// adds new ones, which a later form may settle.
+fn update_warnings(mut rt: Rt, mut said: Said, out: str) needs { std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+    let kept: u64 = 0
+    if said.open.len() > 0 || rt.open_names.len() > said.next { look_through(mut rt) }
+    let settled = rt.reported.len() + rt.failed.len() + rt.looked_up.len()
+    for i in 0..said.open.len() {
+        let w = said.open[i]
+        if !is_known(rt, w.symbol, w.is_function) && (settled == said.settled || !is_settled(rt, w.symbol, w.is_function) && !is_looked_up(rt, symbol_name(w.symbol))) { said.open[kept] = w; kept += 1; continue }
+        let _ = said.names.remove(name_key(w.symbol, w.is_function))
+        // A definition that failed has a report, which names it.
+        let is_defined = !is_settled(rt, w.symbol, w.is_function)
+        append(out, "{\"event\":\"withdrawn\",\"id\":${w.number},\"reason\":\"${if is_defined { "defined" } else { "happened" }}\"}\n")
+    }
+    said.open.truncate(kept)
+    said.settled = settled
+    for w in name_warnings(mut rt, said.next) {
+        if !said.names.insert(name_key(w.symbol, w.is_function)) { continue }
+        let d = w.report
+        said.written += 1
+        d.id = said.written
+        said.open.push(Warned { symbol: w.symbol, is_function: w.is_function, number: d.id })
+        append(out, as_json(rt, d))
+    }
+    said.next = rt.open_names.len()
+}
+
+/// Whether the form at `at` can only define something.
+fn is_definition(text: [u8], at: u64) -> bool {
+    if at >= text.len() || text[at] != 40 { return false }
+    let head = name_in(text, Span { from: at + 1, to: after_token(text, at + 1) })
+    head == "DEFUN" || head == "DEFMACRO" || head == "DEFSTRUCT" || head == "DEFPACKAGE" || head == "IN-PACKAGE"
+}
+
+/// The errors that came of one definition that failed: how many, and the lines of the first ten.
+struct Followers { name: str, cause: u64, count: u64 = 0, lines: str = "" }
+
+/// One line for each definition that failed, about the errors that came of it.
+fn report_followers(mut rt: Rt, said: Said) needs { Sys, std.Unsafe } {
+    let all: Vec<Followers> = []
+    let known: Map<str, u64> = Map.new()
+    for f in said.followers {
+        // Two packages may each have the name.
+        let key = "${f.cause} ${f.name}"
+        let i = known.get(key) ?? all.len()
+        if i == all.len() { known.insert(key, i); all.push(Followers { name: f.name.clone(), cause: f.cause }) }
+        all[i].count += 1
+        if all[i].count <= 10 { all[i].lines.push(if all[i].count == 1 { "${f.line}" } else { ", ${f.line}" }) }
+    }
+    for g in all {
+        let forms = if g.count == 1 { "1 later form failed only because" } else { "${g.count} later forms failed only because" }
+        let text = "${rt.file}: $forms ${g.name} is not defined (see ${short_place(rt, g.cause)}): ${if g.count == 1 { "line" } else { "lines" }} ${g.lines}${if g.count > 10 { ", ..." } else { "" }}"
+        say(mut rt, text)
+    }
+}
+
+/// Each line is complete on its own, so whoever reads the file meanwhile never waits for the rest of one.
+fn append(path: str, line: str) needs { std.sys.Stdio, std.sys.Fs } {
+    try {
+        let file = std.sys.Fs.open(path, .Append)?
+        let written = try std.sys.Fs.write_all(file, std.bytes.of_str(line))
+        std.sys.Fs.close(move file)?
+        written?
+    } catch { _ => std.sys.Stdio.eprintln("arterial: cannot write $path") }
+}
+
+/// Whether two paths lead to one file, through links too.
+fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    try {
+        let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a))?
+        let y = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b))?
+        x.dev == y.dev && x.inode == y.inode
+    } catch { _ => a == b }
+}
+
+/// Evaluates the program in `file`, writing each result, if asked to, before the next form starts. Reports go to standard error and to `out`.
+fn run(file: str, text: str, out: str, memory: Memory, shows_values: bool) -> u8 needs { Sys, execmem.Sys, std.Unsafe, std.sys.Stdio, std.sys.Fs } {
     let s = try { Session.with(text, memory)? } catch {
-        Refused { what } => { std.sys.Stdio.eprintln("arterial: $what"); return 3 }
+        Refused { what, .. } => { std.sys.Stdio.eprintln("arterial: $what"); return 3 }
     }
     s.rt.file = file.clone()
     s.shows_values = shows_values
+    if out != "" {
+        if is_same_file(file, out) { std.sys.Stdio.eprintln("arterial: $out is the program itself"); return 2 }
+        try { std.sys.Fs.write(out, std.bytes.of_str(run_event(s.rt)))? } catch { _ => { std.sys.Stdio.eprintln("arterial: cannot write $out"); return 2 } }
+    }
+    let said = Said {}
     while true {
-        let result = try { s.next()? } catch {
-            Refused { what } => {
-                let place = "$file:${line_of(s.rt.place)}: refused: $what"
-                let text = "${if s.rt.report == "" { place } else { s.rt.report }}${refusal_note(s.rt)}"
+        let result: Option<str> = try {
+            let form = s.next_form()?
+            if form is .Some(_) && out != "" && !is_definition(s.rt.source, s.reader.form_at) { update_warnings(mut s.rt, mut said, out) }
+            if form is .Some(f) { Option<str>.Some(s.evaluate(f)?) } else { Option<str>.None }
+        } catch {
+            Refused { what, .. } => {
                 if s.rt.output_failed { std.sys.Stdio.eprintln("arterial: $what"); return 2 }
-                write_on_own_line(mut s.rt, ERROR_OUTPUT, text) catch { _ => {} }
+                add_refusal(mut s.rt, what)
+                let note = refusal_note(s.rt)
+                if note != "" { s.rt.reports[s.rt.reports.len() - 1].notes.push(note) }
+                for i in 0..s.rt.reports.len() { let d = s.rt.reports[i].clone(); publish(mut s.rt, d, out) }
+                // What was not read may define the names, so the text says nothing of them.
+                if out != "" { update_warnings(mut s.rt, mut said, out) }
+                report_followers(mut s.rt, said)
                 return 3
             }
         }
-        if s.rt.report != "" { let text = s.rt.report.clone(); write_on_own_line(mut s.rt, ERROR_OUTPUT, text) catch { _ => { s.rt.output_failed = false } } }
+        // An error in a cleanup can come after another one. Then the form failed for more than one reason.
+        if s.rt.reports.len() == 1 && s.rt.reports[0].caused_by != 0 {
+            let d = s.rt.reports[0].clone()
+            if out != "" { append(out, as_json(s.rt, d)) }
+            said.followers.push(Follower { name: d.missing.clone(), cause: d.caused_by, line: position(s.rt.source, s.rt.positions, s.reader.form_at).line })
+        } else { for i in 0..s.rt.reports.len() { let d = s.rt.reports[i].clone(); publish(mut s.rt, d, out) } }
         let .Some(line) = result else { break }
-        if shows_values { write_on_own_line(mut s.rt, STANDARD_OUTPUT, line) catch { Refused { what } => { std.sys.Stdio.eprintln("arterial: $what"); return 2 } } }
+        if shows_values { write_on_own_line(mut s.rt, STANDARD_OUTPUT, line) catch { Refused { what, .. } => { std.sys.Stdio.eprintln("arterial: $what"); return 2 } } }
     }
-    0
+    if out != "" { update_warnings(mut s.rt, mut said, out) }
+    report_followers(mut s.rt, said)
+    for w in name_warnings(mut s.rt, 0) { let text = as_text(s.rt, w.report); say(mut s.rt, text) }
+    if s.failed { 1 } else { 0 }
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
@@ -80,14 +236,29 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
 
 pub fn run_file(memory: Memory) -> u8 needs { Sys, execmem.Sys, std.Unsafe, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
-    let shows_values = args.len() == 2 && args[0] == "--print-values"
-    if !shows_values && (args.len() != 1 || args[0].starts_with("-")) {
-        std.sys.Stdio.eprintln("usage: arterial [--print-values] FILE")
+    if args.len() == 2 && args[0] == "--explain" {
+        let .Some(text) = explanation(args[1]) else {
+            std.sys.Stdio.eprintln("arterial: there is no code ${args[1]}")
+            return 2
+        }
+        try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { _ => { return 2 } }
+        return 0
+    }
+    let shows_values = false
+    let out = ""
+    let at: u64 = 0
+    while at + 1 < args.len() {
+        if args[at] == "--print-values" && !shows_values { shows_values = true; at += 1 }
+        else if args[at] == "--diagnostics" && out == "" && at + 2 < args.len() { out = args[at + 1].clone(); at += 2 }
+        else { break }
+    }
+    if at + 1 != args.len() || args[at].starts_with("-") {
+        std.sys.Stdio.eprintln("usage: arterial [--print-values] [--diagnostics OUT] FILE, or arterial --explain CODE")
         return 2
     }
-    let file = args[args.len() - 1]
+    let file = args[at].clone()
     let text = try { std.sys.Fs.read_text(file)? } catch {
         _ => { std.sys.Stdio.eprintln("arterial: cannot read $file"); return 2 }
     }
-    run(file, text, memory, shows_values)
+    run(file, text, out, memory, shows_values)
 }

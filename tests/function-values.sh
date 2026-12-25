@@ -3,6 +3,7 @@
 # Usage: tests/function-values.sh [COUNT] [SEED]. Needs SBCL to run the generator, but not for any answer. Exits 77 without it.
 set -u
 cd "$(dirname "$0")/.."
+. tests/answer.sh
 sbcl=${SBCL:-sbcl} count=${1:-1000}
 if ! command -v "$sbcl" >/dev/null; then echo "SKIP: no SBCL found (set SBCL=/path/to/sbcl)"; exit 77; fi
 [ -x ./arterial ] || { echo "build first: blood build arterial.main -o arterial"; exit 2; }
@@ -12,7 +13,7 @@ check() {
   for want; do
     p=${want%.want}.lisp
     got=$(timeout 10 ./arterial --print-values "$p" 2>/dev/null); status=$?
-    case $status in 0) ;; 3) got=refused ;; *) got="crash or timeout, status $status" ;; esac
+    judge $status "$got"
     if [ "$got" = "$(cat "$want")" ]; then echo ok
     else printf 'FAIL %s\n  want %s\n  got  %s\n' "$(cat "$p")" "$(cat "$want")" "$got"; fi
   done
