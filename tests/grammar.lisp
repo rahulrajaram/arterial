@@ -421,13 +421,15 @@
 ;; The variables around the LAMBDA being checked. Using one takes a closure, which arterial refuses for now.
 (defvar *outer* '())
 (defun lambda-scoped-p (x variables)
-  "True if a LAMBDA expression written where VARIABLES are visible uses none of them, and no block or tag outside."
+  "True if a LAMBDA expression written where VARIABLES are visible uses none of them, no block or tag outside, and
+no name twice."
   (let ((*outer* (append variables *outer*)) (own '()))
     (flet ((ok (form) (scoped-p form '() '() own)))
       (and (loop for spec in (flat (second x)) for (head default flag) = (if (consp spec) spec (list spec))
                  always (ok default)
                  unless (or (marker-p head) (eq head 'dot)) do (push (if (consp head) (second head) head) own)
                  when flag do (push flag own))
+           (= (length own) (length (remove-duplicates own)))
            (every #'ok (cddr x))))))
 (defun scoped-p (x blocks tags variables)
   "True if a form arterial's grammar accepts also keeps the rules about names in spec/forms.lisp."
