@@ -17,7 +17,7 @@
                  (define (setf (gethash (second x) *definitions*) (third x)))
                  (chars (setf (gethash (second x) *chars*) (third x)))
                  (operator (setf (gethash (second x) *operators*) (cddr x)))
-                 ((token lambda-list call literal)
+                 ((token lambda-list call literal program)
                   (when (eq (car x) 'lambda-list) (setf (gethash (second x) *definitions*) (sixth x)))
                   (push (cdr x) *rules*))))))
   (setf *rules* (nreverse *rules*)))
@@ -365,6 +365,8 @@
                                      "ERROR PROGRAM-ERROR")))))
               kind))))
 
+(load "tests/model.lisp")
+
 ;;; String and character literals.
 (defun load-literals ()
   (load-grammar "spec/literals.lisp")
@@ -518,4 +520,8 @@
       (write-cases "calls" #'call-case)
       (load-literals)
       (write-cases "strings" #'string-case)
-      (write-cases "characters" #'literal-character-case))))
+      (write-cases "characters" #'literal-character-case)
+      (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/exits.lisp")
+      (write-cases "exits" #'exit-case)
+      (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/multiple-values.lisp")
+      (write-cases "multiple-values" #'multiple-values-case))))
