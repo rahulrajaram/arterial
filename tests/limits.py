@@ -125,6 +125,13 @@ for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)
 for what,source,want in WORKS:
     r=run(source); check(what,r[0]==0 and 'ERROR' not in r[1] and (r[1].startswith(want) or r[1]==want),r)
+# Known wrong answers, as they are today. When one is repaired this fails: then its row goes from the document, and its line from here.
+FAILS='(define-condition c (error) () (:report (lambda (c s) (declare (ignore c)) %s (error "x")))) (with-output-to-string (s) (ignore-errors (format s "%s" (make-condition \'c))))'
+for what,source,wrong in [
+    ('`(format nil "a~a" (handler-case (error "~&x") (error (c) c)))`','(format nil "a~a" (handler-case (error "~&x") (error (c) c)))','"ax"'),
+    ('A report that writes `IN` and then fails',FAILS%('(princ "IN" s)','a~a'),'"a"'),
+    ('An error inside `~(` and `~)`',FAILS%('','~(AB~a~)'),'"AB"')]:
+    r=run(source); check(what,r[:2]==(0,wrong),r)
 r=run('(defun k (n) (let ((l nil)) (dotimes (i n) (setq l (list l))) l)) (equal (k 1000000) (k 1000000))'); check('nested 1,000,000 deep',r[:2]==(0,'T'),r)
 r=run(DOWN+'(down 9000000)'); check('50 calls',r[2].count('(DOWN ')==50 and ' more' in r[2],r)
 r=run('(car (format nil "~300a" 1))'); check('200 characters of each value',re.search('1 {190,199}\\.\\.\\.',r[2]) is not None,r)

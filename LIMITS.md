@@ -69,6 +69,17 @@ Faster hash tables are being worked on. `format` reads its control string at eve
 Both tables: December 2026, both programs on the same x86-64 server processor of 2016 at 2.4 GHz. Times on a current desktop are likely shorter. They vary from run to run. Pauses: a build with a clock around each collection, median and longest of 3 to 5 runs.
 Operations: 400,000 turns of a loop (2 million new keys), processor time without the empty loop, fastest of 7 runs.
 
+## Known wrong answers
+
+arterial should refuse what it can't do. In these cases it gives a wrong answer without a message ✓. All three are about text that a condition's report writes, or that is
+written while an error leaves `format`. A repair is being checked.
+
+| Case | arterial | Right |
+| --- | --- | --- |
+| `~&` at the start of a report: `(format nil "a~a" (handler-case (error "~&x") (error (c) c)))` | `ax`: the line break is lost | `a`, a new line, `x` |
+| A report that writes `IN` and then fails, printed to a stream after `a` | `a`: what the report wrote is lost | `aIN` |
+| An error inside `~(` and `~)`, after `AB` was written to a stream | `AB`: still in capitals | `ab` |
+
 ## Missing
 
 - **Platform:** Linux on x86-64 only.
