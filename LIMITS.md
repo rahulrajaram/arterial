@@ -20,6 +20,8 @@ How a limit shows:
 | 8,388,608 entries in a hash table ✓ | refused | Split the table. |
 | 1,000 nested parentheses, in the text and again after macros are expanded ✓ | refused | The quote before a list counts as a level. Reading and compiling take stack for each. Lists made while running can be nested 1,000,000 deep. |
 | 1,000 lists inside each other in a macro's lambda list ✓ | refused | As for parentheses. Only a program that builds such a list and gives it to `eval` meets this. |
+| About 40 places inside each other, as in `(setf (getf (getf x 'a) 'b) 1)` ✓ | refused | Fixed number of variables for the forms that such a place turns into. Take the inner list out first. |
+| Comparing two keys of a hash table, or two hash tables by `equalp`, in 134,217,728 steps | refused | Ends the comparison of circular keys ✓. A key whose parts are shared many times over can reach it, too: use a smaller key. |
 | 4,000 values that one function holds at once: variables, or arguments of a call ✓ | refused | Keeps each call inside the reserve at the end of the stack. Pass a list instead. |
 | 8,191 required parameters ✓ | refused | The most that the processor's return instruction can remove. |
 | About 8 million arguments through `apply` ✓ | error `STACK-EXHAUSTED` | They are passed on the stack. Use `reduce`. |
@@ -39,8 +41,8 @@ Where nothing is said about the future, no change is planned.
 
 ## Time
 
-**Nothing stops a program that doesn't end,** and interrupting it shows no report of where it was. Use `timeout`. `equalp` of two hash tables that contain themselves is
-such a case; the standard allows it. A way to stop a running form is planned.
+**Nothing stops a program that doesn't end,** and interrupting it shows no report of where it was. Use `timeout`. `equal` of two circular lists is
+such a case; the standard allows it. So is a circular list for a function that needs all of it, such as `length`, `find`, `member` or `mapcar`; `every` and `some` signal a `type-error`. A way to stop a running form is planned.
 
 **Collection pauses** grow with the data that is live. arterial stops while it collects:
 
@@ -72,18 +74,7 @@ Operations: 400,000 turns of a loop (2 million new keys), processor time without
 
 ## Known wrong answers
 
-arterial should refuse what it can't do. In these cases it gives a wrong answer without a message ✓. The first three are about text that a condition's report writes, or that is
-written while an error leaves `format`; the others are about `:reader` in `define-condition`. Repairs are being checked.
-
-| Case | arterial | Right |
-| --- | --- | --- |
-| `~&` at the start of a report: `(format nil "a~a" (handler-case (error "~&x") (error (c) c)))` | `ax`: the line break is lost | `a`, a new line, `x` |
-| A report that writes `IN` and then fails, printed to a stream after `a` | `a`: what the report wrote is lost | `aIN` |
-| An error inside `~(` and `~)`, after `AB` was written to a stream | `AB`: still in capitals | `ab` |
-| Two condition types, `a` and later `b`, with a slot of the same `:reader` name, called with a condition of type `a` | `TYPE-ERROR`: only the last definition is kept | the slot of `a` |
-| The same reader, called with a condition of a type made from both, `(define-condition c (a b) ())` | the slot of `b` | the slot of `a` |
-
-Until the readers are repaired, give each condition type reader names of its own, and none that a function of the program has: that function would be replaced, too.
+None is known at this revision. Where the standard leaves a choice, see [KNOWN-DIFFERENCES.md](KNOWN-DIFFERENCES.md).
 
 ## Missing
 
@@ -99,8 +90,8 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Area | Refused | What works |
 | --- | --- | --- |
 | Definitions | `defstruct` and `define-condition` inside another form, such as `let`, `when` or a function; `defun` of a `(setf name)` | `defun` and `defmacro` anywhere, so functions can share a variable of a `let` around them; `flet`, `labels`; closures; `defvar` and `defparameter` anywhere |
-| Other definitions | `deftype`, `defsetf`, `define-modify-macro`, `define-symbol-macro`, `macrolet`, `symbol-macrolet` | `defstruct` without `:include`, `define-condition`, `defpackage`; `eval-when` |
-| Changing places | `setf` of parts of lists, strings and structures; `incf`, `decf`, `pop`, `pushnew`, `rotatef`, `psetf`, `psetq` | `setf` of variables, `getf` and `gethash`; `push` on a variable |
+| Other definitions | `deftype`, `defsetf`, `define-modify-macro`, `define-symbol-macro`, `macrolet`, `symbol-macrolet`; a `:reader` name that another condition type or a function has | `defstruct` without `:include`, `define-condition`, `defpackage`; `eval-when` |
+| Changing places | `setf` of parts of strings; `rotatef`, `psetf`, `psetq` | `setf`, `push`, `pushnew`, `pop`, `incf` and `decf` of variables, parts of lists, slots of structures, `getf` and `gethash` |
 | Loops | `do`, `do*`, `prog`; `loop` without clauses, counting with `from` or `below`, and its clauses `do`, `while`, `when`, `sum`, `count`, `append`, `repeat` and `with` | `dotimes`, `dolist`, `tagbody`; `loop` with `for` over lists, `collect` and `always` |
 | Lists | `last`, `butlast`, `nconc`, `mapc`, `mapcan`, `maplist`, `acons`, `pairlis`, `union`, `list-length`, `assoc-if` | `append`, `reverse`, `nreverse`, `mapcar`, `member`, `assoc`, `getf` |
 | Sequences | `sort`, `position`, `find-if`, `remove-if-not`, `remove-duplicates`, `map`, `coerce` | `length`, `subseq`, `find`, `count`, `reduce`, `every` |
@@ -114,4 +105,4 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Files and tools | `load`, `require`, `compile-file`, `use-package`, `trace`, `time`, `sleep`, `get-universal-time` | |
 | Reader | `#+`, `#-`, `#.`, `#x`, `#p` | `#'`, `#\a`, backquote |
 
-No threads. Strings can't be changed ✓. Lists can be, but only by `nreverse` and by `setf` of `getf` ✓: `rplaca`, `rplacd` and `setf` of `car` and `cdr` are missing ✓. A structure can't be redefined with other slots ✓.
+No threads. Strings can't be changed ✓. Lists can be, by `setf`, `push` and the like and by `nreverse` ✓; `rplaca` and `rplacd` are missing ✓. A structure can't be redefined with other slots ✓.

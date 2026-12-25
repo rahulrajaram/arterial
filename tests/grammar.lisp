@@ -478,6 +478,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
 (defun scoped-p (x blocks tags variables)
   "True if a form arterial's grammar accepts also keeps the rules about names in spec/forms.lisp."
   (labels ((all (xs) (every (lambda (y) (scoped-p y blocks tags variables)) xs))
+           (place-p (place) (if (consp place) (all (cdr place)) (member place variables)))
            (tagged (xs blocks variables)
              (let ((own (remove-if #'consp xs)))
                (and (= (length own) (length (remove-duplicates own)))
@@ -488,8 +489,10 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
       (t
         (destructuring-bind (name . args) x
           (case name
-            ((quote declare) t)
+            (quote t)
             (lambda (or *as-supported* (function-scoped-p args blocks tags variables)))
+            ;; A standard name declared special is undefined (11.1.2.1.2), and refused.
+            (declare (notany (lambda (n) (gethash (symbol-name n) *names*)) (declared-special (list x))))
             (locally (every (lambda (y) (scoped-p y blocks tags (append (declared-special args) variables))) args))
             (function (or (atom (car args)) *as-supported* (function-scoped-p (cdar args) blocks tags variables)))
             (eval-when (or (null (intersection '(:execute eval) (car args))) (all (cdr args))))
@@ -507,10 +510,13 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
             (return (and (member nil blocks) (all args)))
             (tagbody (tagged args blocks variables))
             (go (member (car args) tags))
-            ((setq setf)
+            (setq
              (loop for (v form) on args by #'cddr
                    always (and (member v variables) (scoped-p form blocks tags variables))))
-            (push (and (member (second args) variables) (scoped-p (first args) blocks tags variables)))
+            (setf (loop for (place form) on args by #'cddr
+                        always (and (place-p place) (scoped-p form blocks tags variables))))
+            (push (and (place-p (second args)) (scoped-p (first args) blocks tags variables)))
+            ((pop incf decf) (and (place-p (first args)) (all (rest args))))
             (multiple-value-setq (and (subsetp (first args) variables) (scoped-p (second args) blocks tags variables)))
             (multiple-value-bind
              (destructuring-bind (names form . body) args

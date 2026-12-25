@@ -52,13 +52,13 @@ REFUSED=[
 ('or a file','(open "x")','OPEN is not supported'),
 ('output to the terminal','(print 1)','only to a string stream'),
 ('`compile-file`','(compile-file "x")','COMPILE-FILE is not supported'),
-("`rplaca`, `rplacd` and `setf` of `car` and `cdr` are missing",'(rplaca (list 1) 2)','RPLACA is not supported'),
-("`rplaca`, `rplacd` and `setf` of `car` and `cdr` are missing",'(rplacd (list 1) 2)','RPLACD is not supported'),
-("`rplaca`, `rplacd` and `setf` of `car` and `cdr` are missing",'(let ((x (list 1))) (setf (cdr x) 2))','SETF of a (CDR ...) place'),
+('`rplaca` and `rplacd` are missing','(rplaca (list 1) 2)','RPLACA is not supported'),
+('`rplaca` and `rplacd` are missing','(rplacd (list 1) 2)','RPLACD is not supported'),
 ("Strings can't be changed",'(let ((s "a")) (setf (char s 0) #\\b))','not supported'),
 ("A structure can't be redefined with other slots",'(defstruct s a) (defstruct s a b)','structure'),
 ]
 
+READERS='(define-condition a (error) ((m :initarg :m :reader msg))) (define-condition b (error) ((n :initarg :n :reader msg))) '
 # From the section on everyday forms: what the second column says, and a program for it.
 EVERYDAY=[
 ('inside another form','(let () (defstruct p x))','DEFSTRUCT is supported only at top level'),
@@ -67,8 +67,9 @@ EVERYDAY=[
 ('`when` or a function','(defun f () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
 ('`defun` of a `(setf name)`','(defun (setf f) (v x) v)','DEFUN needs a symbol'),
 ('without `:include`','(defstruct a) (defstruct (b (:include a)))','this option of DEFSTRUCT is not supported'),
-('`setf` of parts of lists','(let ((x (list 1))) (setf (car x) 2))','SETF of a (CAR ...) place'),
-('strings and structures','(defstruct p x) (let ((p (make-p))) (setf (p-x p) 2))','SETF of a (P-X ...) place'),
+('`setf` of parts of strings','(let ((s (string-upcase "a"))) (setf (char s 0) #\\b))','SETF of a (CHAR ...) place'),
+('that another condition type or a function has',READERS,'MSG cannot be a reader of B, as it is one of A already'),
+('that another condition type or a function has','(defun msg (x) (list x)) '+READERS,'MSG cannot be a reader of A, as it is a function already'),
 ('`loop` without clauses','(loop (return 1))','LOOP without clauses'),
 ('`from`','(loop for i from 1 to 3 collect i)','LOOP does not support FOR with FROM'),
 ('`below`','(loop for i below 3 collect i)','LOOP does not support FOR with BELOW'),
@@ -83,9 +84,9 @@ EVERYDAY=[
 # What the third column says works, one program for each row that has it.
 WORKS=[
 ('`defun` and `defmacro` anywhere','(let ((n 0)) (defun bump () (setq n (1+ n))) (defun now () n)) (defun g () (defmacro m () 5)) (when t (defun h () 7)) (g) (bump) (list (now) (m) (h) (eval-when (:execute) 8))','(1 5 7 8)'),
-('only by `nreverse` and by `setf` of `getf`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (list m k))",'((:A 2) (1))'),
+('by `setf`, `push` and the like and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
 ('`defvar` and `defparameter` anywhere','(progn (defun f () 1) (defmacro m () 2)) (let ((x 3)) (defvar *a* x) (defparameter *b* x)) (list (f) (m) *a* *b*)','(1 2 3 3)'),
-('`push` on a variable',"(let ((l nil) (p nil) (h (make-hash-table))) (push 1 l) (setf (getf p :a) 2 (gethash 1 h) 3) (list l p (gethash 1 h)))",'((1) (:A 2) 3)'),
+('slots of structures, `getf` and `gethash`',"(defstruct s a) (let ((l (list 1 2)) (p nil) (h (make-hash-table)) (s (make-s :a 5))) (push 0 (cadr l)) (setf (getf p :a) 2 (gethash 1 h) 3) (incf (car l)) (decf (s-a s)) (pushnew 7 p) (list (pop p) l p (gethash 1 h) (s-a s)))",'(7 (2 (0 . 2)) (:A 2) 3 4)'),
 ('`collect` and `always`',"(list (loop for x in '(1 2) for y on '(3 4) collect (cons x y)) (loop for x in '(1 2) always x))",'(((1 3 4) (2 4)) T)'),
 ('`member`, `assoc`, `getf`',"(list (append '(1) '(2)) (reverse '(1 2)) (nreverse (list 1 2)) (mapcar #'1+ '(1)) (member 2 '(1 2)) (assoc 1 '((1 . 2))) (getf '(:a 1) :a))",'((1 2) (2 1) (2 1) (2) (2) (1 . 2) 1)'),
 ('`reduce`, `every`',"(list (length \"ab\") (subseq \"abc\" 1) (find 1 '(1)) (count 1 '(1 1)) (reduce #'+ '(1 2)) (every #'evenp '(2)))",'(2 "bc" 1 2 3 T)'),
@@ -129,22 +130,15 @@ for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)
 for what,source,want in WORKS:
     r=run(source); check(what,r[0]==0 and 'ERROR' not in r[1] and (r[1].startswith(want) or r[1]==want),r)
-# Known wrong answers, as they are today. When one is repaired this fails: then its row goes from the document, and its line from here.
-FAILS='(define-condition c (error) () (:report (lambda (c s) (declare (ignore c)) %s (error "x")))) (with-output-to-string (s) (ignore-errors (format s "%s" (make-condition \'c))))'
-READERS='(define-condition a (error) ((m :initarg :m :reader msg))) (define-condition b (error) ((n :initarg :n :reader msg))) '
-for what,source,wrong in [
-    ('`(format nil "a~a" (handler-case (error "~&x") (error (c) c)))`','(format nil "a~a" (handler-case (error "~&x") (error (c) c)))','"ax"'),
-    ('A report that writes `IN` and then fails',FAILS%('(princ "IN" s)','a~a'),'"a"'),
-    ('An error inside `~(` and `~)`',FAILS%('','~(AB~a~)'),'"AB"'),
-    ('with a slot of the same `:reader` name',READERS+"(handler-case (msg (make-condition 'a :m 1)) (error (e) (type-of e)))",'TYPE-ERROR'),
-    ('called with a condition of a type made from both',READERS+"(define-condition c (a b) ()) (msg (make-condition 'c :m 1 :n 2))",'2'),
-    ('that function would be replaced, too',"(defun msg (x) (list x)) "+READERS+"(handler-case (msg 5) (error (e) (type-of e)))",'TYPE-ERROR')]:
-    r=run(source); check(what,r[:2]==(0,wrong),r)
 NEST="(defvar *l* 'x) (dotimes (i %d) (setq *l* (list *l*))) "
 DEEP="1,000 lists inside each other in a macro's lambda list"
 for form in ["(eval (list 'defmacro 'm *l* 1))","(eval (list 'destructuring-bind *l* nil 1))"]:
     for n in [1002,4200,100000]: r=run(NEST%n+form); check(DEEP,refused(r,'patterns are nested more than 1000 deep'),r)
 r=run(NEST%1000+"(eval (list 'destructuring-bind *l* (list 'quote *l*) ''end))"); check(DEEP,r[:2]==(0,'END'),r)
+PLACE="(defvar *x* nil) (let ((p '*x*)) (dotimes (i %d) (setq p (list 'getf p ''a))) (eval (list 'setf p 1)))"
+r=run(PLACE%40); check('About 40 places inside each other',r[:2]==(0,'1'),r)
+r=run(PLACE%50); check('About 40 places inside each other',refused(r,'so many places inside'),r)
+r=run("(let ((a (list 1)) (b (list 1)) (h (make-hash-table :test 'equal))) (setf (cdr a) a (cdr b) b (gethash a h) 1) (gethash b h))"); check('Ends the comparison of circular keys',refused(r,'circular or share too many parts'),r)
 r=run('(defun k (n) (let ((l nil)) (dotimes (i n) (setq l (list l))) l)) (equal (k 1000000) (k 1000000))'); check('nested 1,000,000 deep',r[:2]==(0,'T'),r)
 r=run(DOWN+'(down 9000000)'); check('show 3 calls',r[2].count('  in (DOWN ')==3 and ' more' in r[2],r)
 r=run(DOWN+'(down 9000000)','--diagnostics','out'); check('or 50 in the file that `--diagnostics` writes',r[2].count('"call":"(DOWN ')==50,r)

@@ -31,8 +31,7 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   (CLHS 3.2.5). SBCL warns, and the error comes when the malformed part runs.
   The forms of a `progn` or `locally` at top level are top-level forms themselves: in `(progn (setq *n* 1) (if))` the first one runs.
   Four kinds of definition do leave something behind if a form of the program inside them is malformed. After
-  `(define-condition c (error) ((x :initform (if) :reader c-x)))` the type `c` is there and `c-x` is its reader, even if it was a function of the
-  program before. `make-condition` of `c` ends in an `undefined-function` for the part that is missing. After `(defstruct p (x (if)))` there are no
+  `(define-condition c (error) ((x :initform (if) :reader c-x)))` the type `c` is there and `c-x` is its reader. `make-condition` of `c` ends in an `undefined-function` for the part that is missing. After `(defstruct p (x (if)))` there are no
   functions for `p`, but `p` can't be defined again with other slots. After `(defvar v (if))` or `(defparameter v (if))` the variable `v` is
   special, without a value. We mean to change that: correct the definition and run the program again.
 - **`go` without its tag and `return-from` without its block are malformed too.** The standard leaves both undefined.
