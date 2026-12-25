@@ -100,7 +100,8 @@
   "The verdict, and the line that explains it."
   (let ((line (car (last output))))
     (cond ((= status 3) (values :refused (subseq line (min (length line) (length "arterial: unsupported or invalid: ")))))
-          ((/= status 0) (values :crashed (format nil "status ~d ~a" status (or (car output) ""))))
+          ;; 1 if a line reports an error, else 0.
+          ((/= status (if (some (lambda (l) (starts-with "ERROR " l)) output) 1 0)) (values :crashed (format nil "status ~d ~a" status (or (car output) ""))))
           ((/= (length output) (1+ definitions)) (values :fail (format nil "~d lines of output" (length output))))
           ;; The program lacks something the suite made in a way this file didn't notice.
           ((or (starts-with "ERROR UNDEFINED-FUNCTION" line) (starts-with "ERROR UNBOUND-VARIABLE" line))

@@ -7,6 +7,7 @@
 # FAILED=FILE saves the first failing program there.
 set -u
 cd "$(dirname "$0")/.."
+. tests/answer.sh
 sbcl=${SBCL:-sbcl} count=${1:-1000}
 if ! command -v "$sbcl" >/dev/null; then echo "SKIP: no SBCL found (set SBCL=/path/to/sbcl)"; exit 77; fi
 export ARTERIAL=${ARTERIAL:-./arterial}
@@ -18,8 +19,8 @@ check() {
     p=${want%.want}.lisp
     got=$(timeout 10 "$ARTERIAL" "$p" 2>/dev/null); status=$?
     expected=$(<"$want")
-    if { [ "$status" = 3 ] && [ "$expected" = refused ]; } ||
-       { [ "$status" = 0 ] && [ "$expected" != refused ] && [ "$got" = "$expected" ]; }; then
+    judge $status "$got"
+    if [ "$got" = "$expected" ]; then
       echo ok
     else
       printf 'FAIL %s\n  want %s\n  got  %s (status %s)\n' "$(<"$p")" "$expected" "$got" "$status" >&2

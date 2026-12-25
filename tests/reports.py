@@ -34,7 +34,8 @@ def report(source):
         open(d+'/p.lisp','w').write('\n'.join(source)+'\n')
         try: r=sp.run([program,'p.lisp'],cwd=d,capture_output=True,text=True,timeout=20)
         except sp.TimeoutExpired: return None,'no end after 20 s'
-    if r.returncode not in (0,3): return None,f'exit status {r.returncode}'
+    failed=any(l.startswith('ERROR ') for l in r.stdout.splitlines())
+    if r.returncode!=3 and r.returncode!=failed: return None,f'exit status {r.returncode}, but {"an" if failed else "no"} error was printed'
     lines=r.stderr.splitlines()
     if r.returncode==3 and len(lines)==1 and lines[0].startswith('arterial: '): return None,''  # a refusal in the old form
     if not lines: return None,''

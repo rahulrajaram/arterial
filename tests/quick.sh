@@ -55,6 +55,7 @@ while [ ${#name[@]} -gt 0 ]; do
   case $check in
     build)
       run standard tests/standard.sh
+      run status tests/status.sh
       run values tests/values.sh
       run symbols tests/symbols.sh
       run memory-map tests/memory-map.sh
