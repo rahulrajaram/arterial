@@ -37,9 +37,9 @@
       (list eql x (or x (list list n)))
       (list eql :a (or :a :b))
       (list eql letter-value (or letter-value n))
-      (list evenp n) (refused (list oddp n))
+      (list evenp n) (list oddp n)
       (list max n (* (or n m k)))
-      (refused (list min n (* (or n m k))))))
+      (list min n (* (or n m k)))))
 
 (program places "5.1.1.1" required supported
   (or (list modification location update)
@@ -59,6 +59,6 @@
 (operator ecase "5.3" supported (seq form (* (list (or case-keys (refused (or t otherwise))) (* form)))))
 (operator eql "5.3" supported (seq form form))
 (operator evenp "12.2" supported form)
-(operator oddp "12.2" refused form)
+(operator oddp "12.2" supported form)
 (operator max "12.2" supported (* form)) ; without arguments it is an error only when it runs
-(operator min "12.2" refused (+ form))
+(operator min "12.2" supported (* form)) ; the same
