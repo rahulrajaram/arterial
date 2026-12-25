@@ -62,7 +62,7 @@ namespace arterial
 const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
 /// What leaves its answer in the processor's flags.
-@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Symbolp, Stringp, Packagep, Characterp, Keywordp, Functionp, Structure(u32) }
+@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Symbolp, Stringp, Packagep, Listp, Characterp, Keywordp, Functionp, Structure(u32) }
 
 @derive(Copy) enum Operator {
     Arithmetic(Arithmetic)
@@ -76,8 +76,10 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
     Slot(u32)
     /// Of what is known to be a string.
     StringLength
-    /// Stores the second value into the cdr of the first, which is known to be a cons. The result is the second.
-    SetCdr
+    /// Of two fixnums.
+    Maximum
+    /// Store the second value into the car or cdr of the first, which is known to be a cons. The result is the second.
+    SetCar, SetCdr
     Ask(Request)
 }
 @derive(Copy, Eq) enum Arithmetic { Add, Subtract, Multiply }
@@ -494,7 +496,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
     for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS"] { if name == x { return .Scope } }
     for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO"] { if name == x { return .Control } }
-    for x in ["PUSH", "SECOND", "CAAR", "CDDR"] { if name == x { return .Composed } }
+    for x in ["PUSH", "SECOND", "THIRD", "CAAR", "CDDR"] { if name == x { return .Composed } }
     if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" { return .Values }
     for x in ["LIST", "BIND", "SETQ", "CALL", "PROG1"] { if name == "MULTIPLE-VALUE-$x" { return .Values } }
     .Other
@@ -555,6 +557,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         let all = read_all(mut rt, mut t, args)?
         return .Some(t.add(.Test { predicate: p, args: all }))
     }
+    if name == "MAX" && n != 2 { return .None } // the library's function
     let .Some(operator) = operator_of(name) else { return read_structure_operator(mut rt, mut t, name, args)? }
     match operator {
         .Arithmetic(a) => {
@@ -571,12 +574,17 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     .Some(t.add(.Operation { operation: operator, args: all }))
 }
 
-/// SECOND, CAAR and CDDR.
+/// SECOND, THIRD, CAAR and CDDR.
 @inline(never) fn read_two_steps(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     arity(name, args, 1)?
     let argument = read_all(mut rt, mut t, args)?
     let first = t.add(.Operation { operation: if name == "CAAR" { .Car } else { .Cdr }, args: argument })
     t.waiting.push(first)
+    if name == "THIRD" {
+        let rest = t.take(t.waiting.len() - 1)
+        let second = t.add(.Operation { operation: .Cdr, args: rest })
+        t.waiting.push(second)
+    }
     let step = t.take(t.waiting.len() - 1)
     t.add(.Operation { operation: if name == "CDDR" { .Cdr } else { .Car }, args: step })
 }
@@ -604,6 +612,7 @@ fn predicate(name: str) -> Option<Predicate> {
     if name == "%characterp" { return .Some(.Characterp) }
     if name == "%keywordp" { return .Some(.Keywordp) }
     if name == "%functionp" { return .Some(.Functionp) }
+    if name == "LISTP" { return .Some(.Listp) }
     .None
 }
 
@@ -622,6 +631,8 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "CDR" || name == "REST" { return .Some(.Cdr) }
     if name == "CHAR" { return .Some(.Char) }
     if name == "%string-length" { return .Some(.StringLength) }
+    if name == "MAX" { return .Some(.Maximum) }
+    if name == "%set-car" { return .Some(.SetCar) }
     if name == "%set-cdr" { return .Some(.SetCdr) }
     if name == "%string" { return .Some(.Ask(.StringOf)) }
     if name == "%string-upcase" { return .Some(.Ask(.Upcase)) }
@@ -705,17 +716,54 @@ fn operator_of(name: str) -> Option<Operator> {
     t.add(.Assign { variable: variable, value: value })
 }
 
-/// SETQ, and SETF of variables.
+/// `(setf (getf plist indicator default) form)`. The three forms are evaluated in this order, and the old list is read
+/// last. The default is of no use. The variables that keep the values have no names, so nothing can see them.
+@inline(never) fn read_put_property(mut rt: Rt, mut t: Tree, place: u64, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let args = hold(mut rt, cdr(place))?
+    if args.len != 2 && args.len != 3 { fail refuse("GETF needs 2 or 3 arguments") }
+    let plist = part(rt, args, 0)
+    let variable = read_place(mut rt, mut t, "SETF of GETF", plist)?
+    let start = t.waiting.len()
+    let indicator = t.variables.len()
+    for _ in 0..args.len { let _ = t.new_variable() }
+    let value = t.variables.len() - 1
+    for i in 1..args.len + 1 {
+        let x = if i < args.len { part(rt, args, i) } else { form }
+        let node = read_form(mut rt, mut t, x)?
+        t.waiting.push(indicator + i - 1)
+        t.waiting.push(node)
+    }
+    let bindings = t.take(start)
+    for v in [variable, indicator, value] {
+        let node = t.add(.Variable(v))
+        t.waiting.push(node)
+    }
+    let all = t.take(start)
+    let call = t.add(.Call { function: internal(mut rt, "%put-property")?, args: all })
+    let store = t.add(.Assign { variable: variable, value: call })
+    let result = t.add(.Variable(value))
+    t.waiting.push(store)
+    t.waiting.push(result)
+    let both = t.take(start)
+    let body = t.add(.Sequence(both))
+    t.add(.Let { bindings: bindings, body: body })
+}
+
+/// SETQ and SETF.
 @inline(never) fn read_setq(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len % 2 != 0 { fail refuse("odd number of arguments to $name") }
     if args.len == 0 { return t.add(.Nil) }
     let start = t.waiting.len()
     for i in 0..args.len / 2 {
         let s = part(rt, args, i * 2)
-        let variable = read_place(mut rt, mut t, name, s)?
         let form = part(rt, args, i * 2 + 1)
-        let value = read_form(mut rt, mut t, form)?
-        let node = t.add(.Assign { variable: variable, value: value })
+        let node = if name == "SETF" && is_cons(s) && is_symbol(car(s)) && operator_name(rt, car(s)) == "GETF" {
+            read_put_property(mut rt, mut t, s, form)?
+        } else {
+            let variable = read_place(mut rt, mut t, name, s)?
+            let value = read_form(mut rt, mut t, form)?
+            t.add(.Assign { variable: variable, value: value })
+        }
         if args.len == 2 { return node }
         t.waiting.push(node)
     }
