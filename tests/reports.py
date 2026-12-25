@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks tests/reports.cases against spec/reports.md. Usage: tests/reports.py [PROGRAM], after: blood build arterial.main -o arterial.
 A case marked `later` may be refused; once it gives the right report, its mark must go. Anything else is a failure."""
-import os,re,subprocess as sp,sys,tempfile
+import json,os,re,subprocess as sp,sys,tempfile
 here=os.path.dirname(os.path.abspath(__file__)); program=os.path.abspath(sys.argv[1] if len(sys.argv)>1 else here+'/../arterial')
 SHIFT=7
 
@@ -28,28 +28,59 @@ def moved(w,by):
     if w.startswith('eof '): return f'eof {int(w[4:])+by}'
     m=re.match(r'(\d+)\b(?! more)(.*)',w); return f'{int(m[1])+by}{m[2]}' if m else w
 
+def old_form(d):
+    """One diagnostic in the notation of the cases."""
+    line=d['start'][0] if 'start' in d else 0
+    if d['code']=='reader':
+        e=re.search(r'the form that began on line (\d+) is not finished$',d['message'])
+        return [('head',f'eof {e[1]}' if e else f'{line}:{d["start"][1]} reader','')]
+    message=d['message']+''.join(f' in the expansion of {m}' for m in d['expansion'])
+    out=[('head',f'{line} {d.get("condition","refused")}',message)]
+    if 'condition' not in d and not d['frames']: return out  # nothing was running
+    for f in d['frames']: out.append(('frame',f'{line} {f["call"]}','')); line=f.get('at',[0])[0]
+    out.append(('frame',f'{d["more"]+1} more' if len(d['frames'])==50 else f'{line} top level',''))
+    return out
+
+def wrong_text(d,lines,source):
+    """Compares the text with the diagnostic it was made from."""
+    kind='error' if d['severity']=='error' else 'refused'
+    line,column=d['start']; to=d['end']
+    want=[f'p.lisp:{line}:{column}: {kind}{"["+d["code"]+"]" if d["code"] else ""}: {d["message"]}']
+    if lines[:1]!=want: return f'want {want[0]}, got {lines[:1]}'
+    row=source[line-1] if line<=len(source) else ''
+    if line==len(source) and not row: lines[1:1]=['','']  # nothing to show at the end of the text
+    end=to[1] if to[0]==line else len(row)+1
+    marks=' '*(column-1)+'^'*max(end-column,1)+(' '+d['label'] if 'label' in d else '')
+    if row and len(row)<=120 and '\t' not in row and lines[1:3]!=[f'  {line} | {row}',f'  {" "*len(str(line))} | {marks}']: return f'wrong excerpt: {lines[1:3]}'
+    tail=[f'  help: {d["help"]}'] if 'help' in d else []
+    tail+=[f'  note: found in the expansion of {m}' for m in d['expansion']]+[f'  note: {n}' for n in d['notes']]
+    tail+=[f'  in {f["call"]}, called at '+':'.join(map(str,f['at'])) for f in d['frames'][:3]]
+    more=d['more']+max(len(d['frames'])-3,0)
+    if more: tail.append(f'  {more} more')
+    return '' if lines[3:]==tail else f'want {tail}, got {lines[3:]}'
+
 def report(source):
-    """The report in the notation of the cases, or None when there is none; and what was wrong with its form."""
+    """The reports in the notation of the cases, or None when there is none; and what was wrong with their form."""
+    source=source+['']
     with tempfile.TemporaryDirectory() as d:
-        open(d+'/p.lisp','w').write('\n'.join(source)+'\n')
-        try: r=sp.run([program,'p.lisp'],cwd=d,capture_output=True,text=True,timeout=20)
+        open(d+'/p.lisp','w').write('\n'.join(source))
+        try: r=sp.run([program,'--diagnostics','out','p.lisp'],cwd=d,capture_output=True,text=True,timeout=20)
         except sp.TimeoutExpired: return None,'no end after 20 s'
+        events=[json.loads(l) for l in open(d+'/out')] if os.path.exists(d+'/out') else []
     failed=any(l.startswith('ERROR ') for l in r.stdout.splitlines())
     if r.returncode!=3 and r.returncode!=failed: return None,f'exit status {r.returncode}, but {"an" if failed else "no"} error was printed'
-    lines=r.stderr.splitlines()
-    if r.returncode==3 and len(lines)==1 and lines[0].startswith('arterial: '): return None,''  # a refusal in the old form
-    if not lines: return None,''
-    out=[]
-    for l in lines:
-        if m:=re.fullmatch(r'p\.lisp:(\d+):(\d+): reader: (.*)',l):
-            e=re.search(r'the form that began on line (\d+) is not finished$',m[3]); out.append(('head',f'eof {e[1]}' if e else f'{m[1]}:{m[2]} reader',''))
-        elif m:=re.fullmatch(r'p\.lisp:(\d+): ([A-Z-]+|refused): (.*)',l): out.append(('head',f'{m[1]} {m[2]}',m[3]))
-        elif m:=re.fullmatch(r'  p\.lisp:(\d+): (\(.*\)|top level)',l): out.append(('frame',f'{m[1]} {m[2]}',''))
-        elif m:=re.fullmatch(r'  (\d+ more)',l): out.append(('frame',m[1],''))
-        else: return None,'not a report: '+l
-    if any(k=='head' and ' refused' in t for k,t,_ in out)!=(r.returncode==3) and not any('reader' in t or t.startswith('eof') for _,t,_ in out):
-        return out,f'exit status {r.returncode} does not go with the report'
-    return out,''
+    if not events or events[0]['event']!='run' or any(e['event']!='diagnostic' for e in events[1:]): return None,'the file of diagnostics is not as described'
+    given=events[1:]
+    if (given[-1]['severity']=='refused' if given else False)!=(r.returncode==3): return None,f'exit status {r.returncode} does not go with the report'
+    texts=[]
+    for l in r.stderr.splitlines():
+        if l.startswith('p.lisp:'): texts.append([])
+        if not texts: return None,'not a report: '+l
+        texts[-1].append(l)
+    if len(texts)!=len(given): return None,f'{len(texts)} reports as text, {len(given)} in the file'
+    for g,t in zip(given,texts):
+        if w:=wrong_text(g,t,source): return None,w
+    return [x for g in given for x in old_form(g)] or None,''
 
 def difference(want,got):
     for i in range(max(len(want),len(got))):

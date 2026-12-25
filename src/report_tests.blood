@@ -21,15 +21,15 @@ test "a table gives back every record, whatever the distances" {
         for i in 0..2000u64 {
             seed = seed * 48271 % 2147483647
             offset += 1 + (if seed % 5 == 0 { seed % 100000 } else { seed % 50 })
-            let line = if seed % 7 == 0 { seed } else { 1000 + seed % 9 }
+            let start = if seed % 7 == 0 { seed } else { 1000 + seed % 9 }
             let maker = if seed % 11 < 2 { rt.t } else { 0 }
-            let place = if maker == 0 { line } else { made_by(rt, line, maker) }
+            let place = if maker == 0 { start } else { made_by(rt, start, maker) }
             written.add(Record { offset: offset, place: place, ready: if i % 300 < 150 { 3 } else { seed % 3 } })
             records.push(Record { offset: offset, place: place, ready: if i % 300 < 150 { 3 } else { seed % 3 } })
         }
         let table = rt.table.len()
         put_table(mut rt, parameters, [2, -1, -4000], written)
-        let u = Unit { name: 0, code: 0, code_end: offset, constants: 0, constants_end: 0, table: table, table_end: rt.table.len(), uses: 0, uses_end: 0, is_library: false }
+        let u = Unit { name: 0, code: 0, code_end: offset, constants: 0, constants_end: 0, table: table, table_end: rt.table.len(), uses: 0, uses_end: 0, place: 0, is_library: false }
         rt.table.push(7)
         for r in records {
             let .Some(got) = recorded(rt, u, r.offset) else { assert false; continue }
@@ -51,11 +51,12 @@ test "a full stack is reported with its innermost frames and a count" {
             let s = Session.with(case.0, Memory {}) catch { _ => { assert false; return } }
             ctx_set(s.rt, CTX_STACK_LIMIT, ctx_get(s.rt, CTX_STACK_TOP) - 1048576)
             for _ in 0..2 { let _ = s.next() catch { _ => .None } }
-            let lines = s.rt.report.lines()
-            assert lines[0] == "-:1: STACK-EXHAUSTED: calls are nested too deeply"
-            assert lines[1] == "  -:1: ${case.1}"
-            assert lines[2].starts_with("  -:2: (F") && lines[50].starts_with("  -:2: (F") && lines.len() == 52
-            assert lines[51].ends_with(" more")
+            let .Some(d) = s.rt.report else { assert false; continue }
+            assert d.condition == "STACK-EXHAUSTED" && shown_place(s.rt, d.start) == "-:1:1"
+            assert d.frames.len() == MAX_FRAMES && d.frames[0].call == case.1 && d.more > 1000
+            for i in 0..MAX_FRAMES { assert d.frames[i].call.starts_with("(F") && short_place(s.rt, d.frames[i].at) == short_place(s.rt, d.frames[0].at) }
+            assert position(s.rt.source, d.frames[0].at - 1).0 == 2
+            assert as_text(s.rt, d).lines().len() == 3 + TEXT_FRAMES + 1
         }
     } }
 }
@@ -66,7 +67,7 @@ test "arguments are counted before the stack is checked, so a full stack never s
         // Room for the frame of the form itself, but not for that of F.
         ctx_set(s.rt, CTX_STACK_LIMIT, ctx_get(s.rt, CTX_STACK_TOP) - 24)
         for want in ["F", "ERROR PROGRAM-ERROR", "ERROR STACK-EXHAUSTED"] { assert (s.next() catch { _ => .None }) == .Some(want.clone()) }
-        assert s.rt.report.contains("(F 1 2)")
+        assert s.rt.report is .Some(d) && d.frames[0].call == "(F 1 2)"
     } }
 }
 
@@ -74,9 +75,9 @@ test "a full heap is reported where the allocation was" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let s = Session.with("(defun f (n)\n(let ((l nil))\n(tagbody a\n(setq l\n(cons n l))\n(go a))))\n(f 7) (car 1)", Memory { bytes: 1048576 }) catch { _ => { assert false; return } }
         for _ in 0..2 { let _ = s.next() catch { _ => .None } }
-        assert s.rt.report == "-:5: HEAP-EXHAUSTED: no memory is left\n  -:5: (F 7)\n  -:7: top level"
+        assert s.rt.report is .Some(d) && as_text(s.rt, d) == "-:5:1: error[storage-condition/heap]: no memory is left\n  5 | (cons n l))\n    | ^^^^^^^^^^\n  in (F 7), called at 7:1"
         let _ = s.next() catch { _ => .None }
-        assert s.rt.report == "-:7: TYPE-ERROR: 1 has the wrong type\n  -:7: top level"
+        assert s.rt.report is .Some(e) && as_text(s.rt, e) == "-:7:7: error[type-error/argument]: 1 has the wrong type\n  7 | (f 7) (car 1)\n    |       ^^^^^^^"
     } }
 }
 
@@ -84,11 +85,11 @@ test "long values are cut short, and none stops a report" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let long = reports_of("(defun f (n &rest r) (setq r nil) (dotimes (i 300) (setq r (cons i r)))\n(car n))\n(f 1)")
         let lines = long.lines()
-        assert lines[1].starts_with("  -:2: (F 1 299 298 ") && lines[1].ends_with(" ...)") && lines[1].len() < 240
+        assert lines[3].starts_with("  in (F 1 299 298 ") && lines[3].ends_with(" ...), called at 3:1") && lines[3].len() < 240
         let list = reports_of("(defun f (n) (dotimes (i 300) (setq n (cons i n)))\n(+ n 1))\n(f \"é\")")
-        assert list.lines()[0].ends_with("... has the wrong type") && list.lines()[1].len() < 240
+        assert list.lines()[0].ends_with("... has the wrong type") && list.lines()[3].len() < 240
         // 200 characters of two bytes each.
-        assert reports_of("(+ 1 '(\"${repeat("é", 300)}\"))").starts_with("-:1: TYPE-ERROR: (\"${repeat("é", 198)}... has the wrong type")
+        assert reports_of("(+ 1 '(\"${repeat("é", 300)}\"))").starts_with("-:1:1: error[type-error/argument]: (\"${repeat("é", 198)}... has the wrong type")
         assert reports_of("(+ 1 '(\"${repeat("é", 196)}\"))").contains("é\") has the wrong type")
     } }
 }

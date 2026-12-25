@@ -1,0 +1,166 @@
+/// One error or refusal, and its two forms: text for a reader and a line of JSON for a program.
+/// The format is in spec/reports.md.
+namespace arterial
+
+/// How many calls the text shows. The JSON line has up to `MAX_FRAMES`.
+const TEXT_FRAMES: u64 = 3
+/// The longest part of a source line that is shown.
+const MAX_LINE: u64 = 120
+
+/// A call that had not returned, and the place it was made from.
+struct Called { call: str, at: u64 }
+
+/// `condition` is empty for a refusal. Places are as in `Rt.place`, but without the macro.
+struct Diagnostic {
+    code: str
+    condition: str
+    message: str
+    start: u64 = 0
+    /// Where the text at fault ends, as an offset, and what to say under it.
+    end: u64 = 0
+    label: str = ""
+    /// The macros whose expansion contains the form at fault.
+    expansion: Vec<str> = []
+    frames: Vec<Called> = []
+    more: u64 = 0
+    help: str = ""
+    notes: Vec<str> = []
+}
+
+fn Diagnostic.is_error(d: Diagnostic) -> bool { d.condition != "" }
+
+/// `FILE:LINE:COLUMN`, or `FILE` for no place.
+fn shown_place(rt: Rt, place: u64) -> str {
+    if place == 0 { return rt.file.clone() }
+    let (line, column) = position(rt.source, place - 1)
+    "${rt.file}:$line:$column"
+}
+
+/// `LINE:COLUMN` in the same file.
+fn short_place(rt: Rt, place: u64) -> str {
+    if place == 0 { return "?" }
+    let (line, column) = position(rt.source, place - 1)
+    "$line:$column"
+}
+
+fn as_text(rt: Rt, d: Diagnostic) -> str {
+    let kind = if d.is_error() { "error[${d.code}]" } else if d.code == "" { "refused" } else { "refused[${d.code}]" }
+    let out = "${shown_place(rt, d.start)}: $kind: ${d.message}"
+    if d.start != 0 { push_excerpt(rt, d, mut out) }
+    if d.help != "" { out.push("\n  help: ${d.help}") }
+    for m in d.expansion { out.push("\n  note: found in the expansion of $m") }
+    for n in d.notes { out.push("\n  note: $n") }
+    let more = d.more
+    for i in 0..d.frames.len() {
+        if i >= TEXT_FRAMES { more += 1; continue }
+        out.push("\n  in ${d.frames[i].call}, called at ${short_place(rt, d.frames[i].at)}")
+    }
+    if more > 0 { out.push("\n  $more more") }
+    out
+}
+
+/// The line at fault with carets under the part that is meant. A part that goes on over the end of the line is
+/// marked up to there.
+fn push_excerpt(rt: Rt, d: Diagnostic, mut out: str) {
+    let start = d.start - 1
+    if start >= rt.source.len() { return }
+    let from = start
+    while from > 0 && rt.source[from - 1] != 10 { from -= 1 }
+    let to = start
+    while to < rt.source.len() && rt.source[to] != 10 { to += 1 }
+    let is_cut = to - from > MAX_LINE && start - from > MAX_LINE / 2
+    if is_cut {
+        from = start - MAX_LINE / 4
+        while rt.source[from] & 192 == 128 { from += 1 }
+    }
+    let last = std.num.min(to, from + MAX_LINE)
+    while last < to && rt.source[last] & 192 == 128 { last -= 1 }
+    let number = "${position(rt.source, start).0}"
+    out.push("\n  $number | ${if is_cut { "..." } else { "" }}${one_line_text(text_of(rt.source, Span { from: from, to: last }))}${if last < to { "..." } else { "" }}")
+    out.push("\n  ${repeat(" ", number.len())} | ${if is_cut { "   " } else { "" }}")
+    for i in from..start { if rt.source[i] & 192 != 128 { out.push(if rt.source[i] == 9 { "\t" } else { " " }) } }
+    let end = std.num.min(std.num.max(d.end, start + 1), last)
+    let marks: u64 = 0
+    for i in start..end { if rt.source[i] & 192 != 128 { marks += 1 } }
+    out.push(repeat("^", std.num.max(marks, 1)))
+    if d.label != "" { out.push(" ${d.label}") }
+}
+
+/// Control characters would spoil the terminal. A tab stays.
+fn one_line_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) { if b >= 32 && b != 127 || b == 9 { out.push_byte(b) } }
+    out.to_str() ?? "?"
+}
+
+fn repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+fn push_key(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(",\"$key\":")
+    std.json.push_str(mut out, value)
+}
+
+fn push_place(rt: Rt, mut out: std.bytes.Bytes, key: str, offset: u64) {
+    let (line, column) = position(rt.source, offset)
+    out.push_str(",\"$key\":[$line,$column]")
+}
+
+/// One line. `end` is the position after the last character.
+fn as_json(rt: Rt, d: Diagnostic) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"event\":\"diagnostic\",\"severity\":\"${if d.is_error() { "error" } else { "refused" }}\"")
+    push_key(mut out, "code", d.code)
+    if d.is_error() { push_key(mut out, "condition", d.condition) }
+    push_key(mut out, "file", rt.file)
+    if d.start != 0 {
+        push_place(rt, mut out, "start", d.start - 1)
+        push_place(rt, mut out, "end", std.num.max(d.end, d.start - 1))
+    }
+    push_key(mut out, "message", d.message)
+    if d.label != "" { push_key(mut out, "label", d.label) }
+    push_all(mut out, "expansion", d.expansion)
+    out.push_str(",\"frames\":[")
+    for i in 0..d.frames.len() {
+        out.push_str(if i > 0 { ",{\"call\":" } else { "{\"call\":" })
+        std.json.push_str(mut out, d.frames[i].call)
+        if d.frames[i].at != 0 { push_place(rt, mut out, "at", d.frames[i].at - 1) }
+        out.push_str("}")
+    }
+    out.push_str("],\"more\":${d.more}")
+    if d.help != "" { push_key(mut out, "help", d.help) }
+    push_all(mut out, "notes", d.notes)
+    out.push_str("}\n")
+    out.to_str() ?? "{}\n"
+}
+
+fn push_all(mut out: std.bytes.Bytes, key: str, values: Vec<str>) {
+    out.push_str(",\"$key\":[")
+    for i in 0..values.len() {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, values[i])
+    }
+    out.push_str("]")
+}
+
+/// The first line of a file of diagnostics: which text they are about.
+fn run_event(rt: Rt) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"event\":\"run\"")
+    push_key(mut out, "file", rt.file)
+    push_key(mut out, "hash", text_hash(rt.source))
+    out.push_str("}\n")
+    out.to_str() ?? "{}\n"
+}
+
+/// FNV-1a, 64 bits, in hexadecimal.
+@overflow(wrap) fn text_hash(text: [u8]) -> str {
+    let h: u64 = 14695981039346656037
+    for b in text { h = (h ^ b.to_u64()) * 1099511628211 }
+    let out = ""
+    for i in 0..16u64 { let digit = h >> (60 - i * 4) & 15; out.push(text_of(std.bytes.of_str("0123456789abcdef"), Span { from: digit, to: digit + 1 })) }
+    out
+}

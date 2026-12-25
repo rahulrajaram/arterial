@@ -30,7 +30,8 @@ the program needs something arterial does not support. That stops the program, a
 - `defun` and `defmacro` with full lambda lists (`&optional`, `&rest`, `&key`, `&aux`, and nested patterns
   in macros; not `&environment`), and live redefinition.
 - Type, arity, undefined-name and division errors, plus heap and stack exhaustion.
-- An error or a refusal is reported on standard error with its file and line, the calls that led to it and their arguments.
+- An error or a refusal is reported on standard error with its file, line and column, the source line, the calls that led to it and their arguments.
+  `--diagnostics OUT` also writes it to a file as JSON, and `arterial --explain CODE` says what a code means. See `spec/reports.md`.
 - A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
 - Packages: `defpackage`, `in-package`, `find-package` and names with `:` and `::`. `*package*` is not a variable yet.

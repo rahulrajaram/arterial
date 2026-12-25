@@ -55,8 +55,9 @@
 (operator decf "12.2" refused (seq target-place (? form)))
 (operator case "5.3" refused (seq form (* (list object (* form)))))
 (operator ecase "5.3" refused (seq form (* (list object (* form)))))
-(operator eql "5.3" supported (seq form form))
-(operator evenp "12.2" supported form)
+;; Functions check the number of their arguments when the call runs (CLHS 3.5.1), so any number may be compiled.
+(operator eql "5.3" supported (* form))
+(operator evenp "12.2" supported (* form))
 (operator oddp "12.2" refused form)
 (operator max "12.2" refused (+ form))
 (operator min "12.2" refused (+ form))
