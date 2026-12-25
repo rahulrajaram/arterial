@@ -4,6 +4,7 @@ A case marked `later` may be refused; once it gives the right report, its mark m
 import collections,json,os,re,subprocess as sp,sys,tempfile
 here=os.path.dirname(os.path.abspath(__file__)); program=os.path.abspath(sys.argv[1] if len(sys.argv)>1 else here+'/../arterial')
 SHIFT=7
+UNREAD='nothing after this place was read$|nothing (in|of) it was run$'
 
 def cases():
     later,source,want=False,[],[]
@@ -25,15 +26,16 @@ def expand(want):
         else: yield w
 
 def moved(w,by):
-    if w.startswith('eof '): return f'eof {int(w[4:])+by}'
     m=re.match(r'(\d+)\b(?! more)(.*)',w); return f'{int(m[1])+by}{m[2]}' if m else w
 
 def old_form(d):
     """One diagnostic in the notation of the cases."""
     line=d.get('form',d.get('start',[0]))[0]
-    if d['code']=='reader':
-        e=re.search(r'the form that began on line (\d+) is not finished$',d['message'])
-        return [('head',f'eof {e[1]}' if e else f'{line}:{d["start"][1]} reader','')]
+    if d['code']=='reader': return [('head',f'{line}:{d["start"][1]} refused[reader]',d['message'])]
+    if any(re.search(UNREAD,n) for n in d['notes']):  # what the text itself has wrong
+        return [('head','%d:%d %s'%(*d['start'],d['code']),'')]
+    if d['code'] in ('program-error/no-block','program-error/not-a-function','program-error/standard-name') or d['code']=='program-error' and d['start']!=d.get('form',d['start']):
+        return [('head','%d:%d %s'%(*d['start'],d['code']),d['message'])]  # a malformed form, and the part of it
     message=d['message']+''.join(f' in the expansion of {m}' for m in d['expansion'])
     out=[('head',f'{line} {d.get("condition","refused")}',message)]
     if 'condition' not in d and not d['frames']: return out  # nothing was running
@@ -65,7 +67,7 @@ def bad_advice(source,events):
     global advised
     for g in events:
         text=g.get('help',''); (line,column),(last,end)=g.get('start',(0,0)),g.get('end',(0,0))
-        m=re.search(r'did you mean (.+?)(?:, (?:a|the) .*)?\?$|has a (?:function|macro) of this name: (.+)$|as a value it is written (.+)$|to call the function it holds: \((funcall) ',text,re.S)
+        m=re.search(r'did you mean (.+?)(?:, (?:a|the) .*)?\?$|has a (?:function|macro) of this name: (.+)$|to leave the function: `(.+)(?<! \.\.\.\))`$|as a value it is written (.+)$|to call the function it holds: \((funcall) ',text,re.S)
         if not m or line!=last: continue
         advised+=1; row=source[line-1]; old=row[column-1:end-1]; new=next(x for x in m.groups() if x)
         changed=source[:line-1]+[row[:column-1]+(new+' '+old if new=='funcall' else new)+row[end-1:]]+source[line:]
@@ -115,7 +117,9 @@ def report(source,printed):
         told[(m[2],int(m[3]),int(m[4]))]+=int(m[1])
     if told!=groups or len(lines)!=len(groups): return None,f'the errors that follow from others are {dict(groups)}, but the text says {lines}'
     warned=[t for t in texts if re.match(r'p\.lisp:\d+:\d+: warning\[',t[0])]
-    want=[] if r.returncode==3 else [f'p.lisp:{w["start"][0]}:{w["start"][1]}: warning[{w["code"]}]: {w["message"]}' for w in open_.values()]
+    is_cut=r.returncode==3 or bool(given) and any(re.search(UNREAD,n) for n in given[-1]['notes'])
+    want=[] if is_cut else [f'p.lisp:{w["start"][0]}:{w["start"][1]}: warning[{w["code"]}]: {w["message"]}' for w in open_.values()]
+    if is_cut and open_: return None,f'the rest was not read, but the file keeps the warnings {list(open_.values())}'
     if sorted(t[0] for t in warned)!=sorted(want): return None,f'want the warnings {want}, got {warned}'
     # The value lines still have every error.
     for c in {g['condition'] for g in followers}:

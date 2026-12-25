@@ -66,6 +66,9 @@ To try just those rows as supported, run `GRAMMAR_AS_SUPPORTED=1 ARTERIAL=/path/
 Set `GRAMMAR_IN_EVAL=1` to wrap each top-level form F of the call and program rows in `(eval 'F)`
 with the same expected answers (CLHS 3.8). Literal rows keep their original source text.
 
+A `token` row says `reader-error` where the standard has the reader signal an error. In a program's own text that is `ERROR READER-ERROR`,
+or `ERROR END-OF-FILE` if a token, string or list does not end; nothing after it is read (`reports.md`).
+
 | Notation | Matches |
 | --- | --- |
 | `(seq X ...)` | each X in turn |

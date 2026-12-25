@@ -117,16 +117,21 @@
                                 (not (member (package-name p) '("CL-TEST" "KEYWORD" "COMMON-LISP" "COMMON-LISP-USER") :test #'string=)))
                        (pushnew (package-name p) found :test #'string=))))
                  forms))
-  (mapcar (lambda (name) `(defpackage ,name (:use))) found))
+  (loop for name in found
+        collect `(defpackage ,name (:use)
+                   (:export ,@(sort (loop for s being the external-symbols of name collect (symbol-name s)) #'string<)))))
 (defmacro with-suite-syntax (&body body)
   `(with-standard-io-syntax
      (let ((*package* (find-package :cl-test)) (*print-readably* nil) (*print-pretty* t) (*print-right-margin* 100000))
        ,@body)))
 (defun write-program (id form definitions)
-  (with-open-file (out (format nil "~a/~d.lisp" *work* id) :direction :output :external-format :utf-8)
-    (with-suite-syntax
-      (dolist (x (append definitions (list form)))
-        (let ((*print-circle* (or (circular-p x) (names-one-symbol-twice-p x)))) (prin1 x out) (terpri out))))))
+  "Writes the program. True if no other Lisp can read it: it holds an object without a printed form, or a name of SBCL's own."
+  (let ((text (with-output-to-string (out)
+                (with-suite-syntax
+                  (dolist (x (append definitions (list form)))
+                    (let ((*print-circle* (or (circular-p x) (names-one-symbol-twice-p x)))) (prin1 x out) (terpri out)))))))
+    (with-open-file (out (format nil "~a/~d.lisp" *work* id) :direction :output :external-format :utf-8) (write-string text out))
+    (or (search "#<" text) (search "SB-" text))))
 
 ;;; The suite's helpers for tests of errors need COMPILE or EVAL, and WITH-STANDARD-IO-SYNTAX. These ask the same questions
 ;;; of the condition, except whether it can be printed readably; and the test's own form is compiled where it stands.
@@ -164,7 +169,7 @@
                       (and (= end (length line)) (funcall (find-symbol "EQUALP-WITH-CASE" :rt) x expected))))
       (error () nil))))
 (defun starts-with (prefix line) (and line (eql (mismatch prefix line) (length prefix))))
-(defun judge (status output definitions values)
+(defun judge (status output definitions values unreadable)
   "The verdict, and the line that explains it."
   ;; A string in the result of the test itself may hold line breaks.
   (let* ((own (or (nthcdr definitions output) (last output)))
@@ -172,6 +177,7 @@
     (cond ((= status 3) (values :refused line))
           ;; 1 if a line reports an error, else 0.
           ((/= status (if (some (lambda (l) (starts-with "ERROR " l)) output) 1 0)) (values :crashed (format nil "status ~d ~a" status (or (car output) ""))))
+          ((and unreadable (equal (car (last output)) "ERROR READER-ERROR")) (values :unrunnable "the program cannot be written as text"))
           ((< (length output) (1+ definitions)) (values :fail (format nil "~d lines of output" (length output))))
           ;; The program lacks something the suite made in a way this file didn't notice.
           ((or (starts-with "ERROR UNDEFINED-FUNCTION" line) (starts-with "ERROR UNBOUND-VARIABLE" line))
@@ -235,12 +241,12 @@
     (let* ((tests (loop for (id . entry) in entries
                         collect (let* ((own (needed (get-it "FORM" entry)))
                                        (definitions (append (packages-of (cons (get-it "FORM" entry) own)) own)))
-                                  (write-program id (one-value (get-it "FORM" entry) (get-it "VALS" entry)) definitions)
-                                  (list id (get-it "NAME" entry) (length definitions) (get-it "VALS" entry)))))
+                                  (list id (get-it "NAME" entry) (length definitions) (get-it "VALS" entry)
+                                        (write-program id (one-value (get-it "FORM" entry) (get-it "VALS" entry)) definitions)))))
            (results (run-programs *work*)))
-      (loop for (id name definitions values) in tests
+      (loop for (id name definitions values unreadable) in tests
             collect (destructuring-bind (status . output) (or (gethash id results) (error "no result for ~a" name))
-                      (multiple-value-bind (verdict line) (judge status output definitions values)
+                      (multiple-value-bind (verdict line) (judge status output definitions values unreadable)
                         (when (and (eq verdict :fail) (member (princ-to-string name) *not-alone* :test #'string=)) (setf verdict :unrunnable))
                         ;; As text, so that the parent needs no package to read it.
                         (list id verdict (princ-to-string name) (substitute #\Space #\Newline (or line "")))))))))

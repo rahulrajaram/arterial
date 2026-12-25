@@ -44,7 +44,7 @@ check() { # one table row
   esac
 }
 redefine() {
-  ask redefine "$1" "(defun $1 () 1)" refused
+  ask redefine "$1" "(defun $1 () 1)" "ERROR PROGRAM-ERROR"
   case $1 in NIL|T) return ;; esac # constants that arterial has: DEFVAR and DEFCONSTANT do not change them
   ask redefine "$1" "(defvar $1)" refused
   ask redefine "$1" "(defconstant $1 1)" refused

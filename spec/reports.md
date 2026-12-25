@@ -48,6 +48,10 @@ FILE:LINE:COLUMN: error[CODE]: message
   expansion (CLHS 3.2.5), and evaluation may share its strategy (CLHS 3.1). SBCL defines the function, and the error comes when it is called.
 - **A malformed form**, one that no Lisp allows, is a `program-error` at the innermost form that is wrong, and nothing of the top-level form
   around it has run. If a standard macro made the wrong form and arterial cannot be sure that the program is at fault, it is a refusal.
+  The report marks the part of the form that is wrong if the text shows it. Codes: `program-error`, `/not-a-function` for a call that begins with
+  something else, `/no-block` for `return` and `return-from`, and `/standard-name` for a definition of a function, macro, structure or condition type with a name of Lisp
+  itself. The standard leaves that undefined (CLHS 11.1.2.1.2); arterial calls it an error. It allows a *local* function with a name that Lisp gives no function;
+  that is a refusal.
 - **An error in a cleanup**, after an error that ends the form, has a report of its own. The first error comes first, and the value line names it.
 - **A condition that the program signals** has the code `condition` (`control-error` or `program-error` if it is of exactly that type), and its message is `NAME: REPORT`. An error while that report is made is reported
   in its place, with the note `while reporting NAME`. Handlers and the value line still see NAME, and the exit status is 1.
@@ -56,13 +60,16 @@ FILE:LINE:COLUMN: error[CODE]: message
 - **After an error** in a top-level form the program goes on with the next form. The exit status at the end is 1, and 0 only if no form ended in an error.
 - **Warnings** come at the end of the run, on standard error: `warning[undefined-function]` and `warning[unbound-variable]` for each name that a form uses, that nothing has defined, given a value or declared special by then
   and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, variables that it gives to BOUNDP, SET, PROGV or a SPECIAL declaration, and
-  everything if the program was refused, as the rest of it may define the names.
+  everything if the program was refused or could not be read to its end, as the rest of it may define the names.
 - **A definition that ended in an error** has a note: `so NAME is not defined`, or `the older definition of NAME still stands`;
   for a variable, `so NAME has no value`, or `the older value of NAME still stands`. After a PROGN, LOCALLY or EVAL-WHEN at top level, nothing is said of names that mean something, as it may have defined them. Nothing is said either of a definition inside another form, such as LET or WHEN, which might not have run. If the only error of a later form is that exactly that name is not
   defined, it gets no report of its own, but all such forms get one line: `FILE: N later forms failed only because NAME is not defined (see LINE:COLUMN): lines ...`.
   With `--print-values` the output still has the value line of each, and the file of diagnostics a record of each, with `caused_by`. Once the program has used MAKUNBOUND or PROGV, which can take a value away again, this is no longer said of variables, only of functions.
-- **The reader** stops the program with `refused[reader]` at the character where it stopped. At the end of the file the message ends with
-  `the form that began on line N is not finished`, N being the outermost one.
+- **A mistake in the text**, which no Lisp could read, is an error, and nothing after it is read. The forms before it have run. The value line is `ERROR READER-ERROR`, or `ERROR END-OF-FILE`
+  if the text ends inside a form; the exit status is 1. The report marks the character or name at fault, or where the innermost list, string or name began that is not finished.
+  A note says what was not run. Another one names the first line whose indentation does not fit the parentheses before it, if there is one. Warnings about names are left out, as the rest may define them. Codes: `reader-error`, `end-of-file`, and
+  `reader-error/unmatched` for a closing parenthesis too many, `/comma` for a comma outside a template, `/no-package` and `/not-exported` for a name with a package prefix.
+- **A notation that arterial lacks** is a refusal, `refused[reader]`, at the character where the reader stopped. So is `#\NAME` with a name arterial doesn't know: which names there are is up to each Lisp (CLHS 13.1.7). If it can't tell which of the two it is, it is a refusal.
 
 ## The file of diagnostics
 
@@ -74,7 +81,7 @@ The others have `"event":"diagnostic"` and:
 |---|---|
 | `severity` | `error`, `refused` or `warning` |
 | `id` | the number of a warning |
-| `code`, `condition` | CODE and the condition type. A refusal has no condition, and an empty code unless it is the reader's. `output` is the code if standard output takes no more, which also ends the run |
+| `code`, `condition` | CODE and the condition type. A refusal has no condition, and an empty code, or `reader`. `output` is the code if standard output takes no more, which also ends the run |
 | `file`, `start`, `end` | `[LINE,COLUMN]`; `end` is after the last character. Without a known place there is no `start` or `end` |
 | `form` | where the form at fault begins, if `start` is a part of it |
 | `operator`, `argument`, `expected`, `got` | for a TYPE-ERROR, as far as they are known: the function, the number of the argument from 1, the type that was needed as a type specifier, and the value |
@@ -85,7 +92,7 @@ The others have `"event":"diagnostic"` and:
 | `caused_by` | the place of the error that left the name undefined; only if this error has no report of its own in the text |
 
 Warnings are written before each form that can do more than define something, so they are there even if it never ends. A later form may settle one:
-then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, also if a later form gives the name to FBOUNDP or another of those above, or `happened` if an error has named it, also as a definition that failed. Those left at the end are the ones in the text.
+then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, also if a later form gives the name to FBOUNDP or another of those above, `happened` if an error has named it, also as a definition that failed, or `unread` if the run ends before the rest of the program is read, which may define it. Those left at the end are the ones in the text.
 
 Keys may be added. A program that reads the file should ignore keys and events that it doesn't know.
 

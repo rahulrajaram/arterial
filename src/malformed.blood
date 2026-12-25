@@ -1,0 +1,90 @@
+/// The reports of malformed forms: which part is wrong, and what may help. Like arguments.blood, this reads the program's text.
+namespace arterial
+
+fn fault_code(fault: Malformation) -> str {
+    match fault {
+        .Syntax => "program-error"
+        .NotAFunction => "program-error/not-a-function"
+        .NoBlock => "program-error/no-block"
+        .StandardName => "program-error/standard-name"
+    }
+}
+
+/// The report of a form at the top level that no Lisp allows, or that contains one.
+fn malformed_report(rt: Rt, place: u64, wrong: Refused) -> Diagnostic needs { std.Unsafe } {
+    let start = start_of(place)
+    let d = Diagnostic { code: fault_code(wrong.fault), condition: "PROGRAM-ERROR", message: wrong.what.clone(), start: start, form: start, end: end_of_datum(rt, start) }
+    // The parts of a form that a macro made are not in the text.
+    if place >> 32 != 0 { push_expansion(rt, place, mut d) } else if start != 0 { explain_syntax(rt, wrong, mut d) }
+    d
+}
+
+fn explain_syntax(rt: Rt, wrong: Refused, mut d: Diagnostic) {
+    let text = rt.source
+    let form = parts_of(text, d.start - 1)
+    if form.len() == 0 { return }
+    let marked: Vec<Span> = []
+    let index = wrong.part & 0xffff_ffff
+    if index != 0 {
+        if index >= form.len() { return }
+        mark(form[index], mut d)
+        let inner = wrong.part >> 32
+        if inner != 0 {
+            marked = parts_of(text, form[index].from)
+            if inner <= marked.len() { mark(marked[inner - 1], mut d) }
+        }
+    }
+    let operator = name_in(text, form[0])
+    match wrong.fault {
+        .StandardName => { d.help = "choose another name" }
+        .NotAFunction => {
+            let head = text[form[0].from..form[0].to]
+            // `#'car` and `'car`: whoever quotes the name of a function wants to call it.
+            if head[0] == 40 || head[0] == 35 && head.len() > 1 && head[1] == 39 || head[0] == 39 && !is_delimiter(head[1]) { d.help = "to call a function that a form gives, use FUNCALL" } else {
+                d.label = "read as a call of ${one_line_text(text_of(text, form[0]))}"
+                let shown = one_line_text(text_of(text, Span { from: d.start - 1, to: d.end }))
+                d.help = "to write a list as data, quote it${if shown.len() <= 40 { ": `'$shown`" } else { "" }}"
+            }
+        }
+        .NoBlock => {
+            if operator == "RETURN" && function_around(text, top_level_start(rt, d.form) - 1, d.start - 1) is .Some(name) {
+                let value = if form.len() > 1 { " ${one_line_text(text_of(text, form[1]))}" } else { "" }
+                d.help = "to leave the function: `(return-from ${text_of(text, name)}${if value.len() <= 40 { value } else { " ..." }})`"
+            }
+        }
+        .Syntax => {
+            if operator == "IF" { d.notes.push("syntax: (if TEST-FORM THEN-FORM [ELSE-FORM])") }
+            if operator == "IF" && index != 0 {
+                d.label = if form.len() == 5 { "one too many" } else { "${form.len() - 4} too many" }
+                d.help = "to do several things in one branch, wrap them in `(progn ...)`"
+            }
+            // (let (x 1) ...)
+            if (operator == "LET" || operator == "LET*") && wrong.part >> 32 == 2 && marked.len() == 2 && text[marked[0].from] != 40 {
+                let shown = one_line_text("((${text_of(text, marked[0])} ${text_of(text, marked[1])}))")
+                d.help = "each variable and its value need parentheses of their own${if shown.len() <= 40 { ": `(${std.text.ascii_lower_str(operator)} $shown`" } else { "" }}"
+            }
+        }
+    }
+}
+
+/// The name of the innermost DEFUN in the form at `from` whose body contains `at`. `.None` also if a local function or macro is further in,
+/// as leaving that one may be what is meant. The block of a function is around its body only, not its parameters (CLHS 3.4.11, DEFUN).
+fn function_around(text: [u8], from: u64, at: u64) -> Option<Span> {
+    let found: Option<Span> = .None
+    let form = parts_of(text, from)
+    while form.len() > 0 {
+        let head = name_in(text, form[0])
+        let i: u64 = 0
+        while i < form.len() && form[i].to <= at { i += 1 }
+        if head == "DEFUN" { found = if i > 2 && text[form[1].from] != 40 { .Some(form[1]) } else { .None } }
+        if head == "DEFMACRO" || i == 1 && (head == "FLET" || head == "LABELS" || head == "MACROLET") { found = .None }
+        if i >= form.len() || form[i].from >= at || text[form[i].from] != 40 { return found }
+        form = parts_of(text, form[i].from)
+    }
+    found
+}
+
+fn mark(s: Span, mut d: Diagnostic) {
+    d.start = s.from + 1
+    d.end = s.to
+}

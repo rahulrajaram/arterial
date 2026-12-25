@@ -7,11 +7,19 @@ namespace arterial
 struct Reader {
     text: Vec<u8>, at: u64 = 0, quasi: bool = false, in_vector: bool = false, internal: bool = false, nesting: u64 = 0
     form_at: u64 = 0
+    /// Where the innermost list begins that is being read, or that form if there is none.
+    list_at: u64 = 0
     /// The text is a string of the program, so its lists have no places in the file.
     is_data: bool = false
     /// What kind of mistake the text has, if the refusal is for one.
     mistake: Mistake = .None
+    fault: Unread = Unread {}
+    /// Where the string, character or name began that is being read.
+    token_at: u64 = 0
 }
+
+/// Which part of the text a mistake is about, its code if there is a special one, and what may help.
+struct Unread { from: u64 = 0, to: u64 = 0, code: str = "reader-error", help: str = "" }
 
 /// Not for what arterial lacks: `.End` if the text ends inside a datum, `.Syntax` for what no Lisp can read.
 @derive(Copy, Eq) enum Mistake { None, End, Syntax }
@@ -28,14 +36,21 @@ fn refuse_at(r: Reader, what: str) -> Refused { Refused { what: what.clone() } }
 
 /// The same where the standard asks for a READER-ERROR.
 fn wrong_at(mut r: Reader, what: str) -> Refused {
+    let at = r.at
+    wrong(mut r, what, Unread { from: at, to: at + 1 })
+}
+
+fn wrong(mut r: Reader, what: str, move fault: Unread) -> Refused {
     r.mistake = .Syntax
+    r.fault = move fault
     refuse_at(r, what)
 }
 
-/// The same at the end of the text, for an END-OF-FILE.
-fn ended(mut r: Reader, inside: str) -> Refused {
+/// The same at the end of the text, for an END-OF-FILE. `from` is where the part began that is not finished.
+fn ended(mut r: Reader, inside: str, from: u64) -> Refused {
     r.mistake = .End
-    refuse_at(r, if r.is_data { "end of file $inside" } else { "end of file $inside: the form that began on line ${position(r.text, [], r.form_at).line} is not finished" })
+    r.fault = Unread { from: from, to: from + 1, code: "end-of-file" }
+    refuse_at(r, if r.is_data { "end of file $inside" } else { "the file ends ${inside.replace("a ", "this ")}" })
 }
 
 fn skip_blank(mut r: Reader) {
@@ -54,6 +69,7 @@ fn read(mut rt: Rt, mut r: Reader) -> Option<u64> needs { std.Unsafe } fails { R
     skip_blank(mut r)
     if r.at >= r.text.len() { return .None }
     r.form_at = r.at
+    r.list_at = r.at
     .Some(read_datum(mut rt, mut r)?)
 }
 
@@ -67,7 +83,7 @@ fn read_datum(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Ref
 
 fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
     skip_blank(mut r)
-    if r.at >= r.text.len() { fail ended(mut r, "inside a form") }
+    if r.at >= r.text.len() { let from = r.list_at; fail ended(mut r, if r.text[from] == 40 { "inside a list" } else { "inside a form" }, from) }
     let c = r.text[r.at]
     if c == 40 {
         let start = r.at + 1
@@ -80,7 +96,11 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
         if !r.internal && !r.is_data && !r.quasi { note(mut rt, x, start) }
         return x
     }
-    if c == 41 { fail wrong_at(mut r, "unmatched close parenthesis") }
+    if c == 41 {
+        let at = r.at
+        if at != r.form_at { fail wrong_at(mut r, "a form is missing before this `)`") }
+        fail wrong(mut r, "this `)` closes nothing", Unread { from: at, to: at + 1, code: "reader-error/unmatched" })
+    }
     if c == 39 {
         r.at += 1
         let noted = rt.notes.len()
@@ -109,7 +129,10 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
         return form
     }
     if c == 44 {
-        if !r.quasi { fail wrong_at(mut r, "comma outside a backquote") }
+        if !r.quasi {
+            let at = r.at
+            fail wrong(mut r, "a comma outside a backquote", Unread { from: at, to: at + 1, code: "reader-error/comma", help: "a comma belongs in a template, which begins with a backquote; in ordinary code write the form without it" })
+        }
         r.at += 1
         // `,.` may reuse the list it splices; treating it as `,@` is allowed (CLHS 2.4.6).
         let splice = r.at < r.text.len() && (r.text[r.at] == 64 || r.text[r.at] == 46)
@@ -147,28 +170,34 @@ fn wrap(mut rt: Rt, head: str, x: u64) -> u64 needs { std.Unsafe } fails { Refus
 }
 
 fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+    let from = r.at - 1
+    let around = r.list_at
+    r.list_at = from
     let items: Vec<u64> = []
     let tail = rt.nil
     while true {
         skip_blank(mut r)
-        if r.at >= r.text.len() { fail ended(mut r, "inside a list") }
+        if r.at >= r.text.len() { fail ended(mut r, "inside a list", from) }
         let c = r.text[r.at]
         if c == 41 { r.at += 1; break }
         let next = r.at + 1
-        if c == 46 && next == r.text.len() { fail ended(mut r, "inside a list") }
+        if c == 46 && next == r.text.len() { fail ended(mut r, "inside a list", from) }
         if c == 46 && next < r.text.len() && is_delimiter(r.text[next]) {
             if items.len() == 0 { fail wrong_at(mut r, "nothing before the dot") }
             if r.quasi { fail refuse_at(r, "dotted backquote is not supported") }
             r.at += 1
+            skip_blank(mut r)
+            if r.at < r.text.len() && r.text[r.at] == 41 { fail wrong_at(mut r, "nothing after the dot") }
             tail = read_datum(mut rt, mut r)?
             skip_blank(mut r)
-            if r.at >= r.text.len() { fail ended(mut r, "inside a list") }
-            if r.text[r.at] != 41 { fail wrong_at(mut r, "expected one datum after the dot") }
+            if r.at >= r.text.len() { fail ended(mut r, "inside a list", from) }
+            if r.text[r.at] != 41 { fail wrong_at(mut r, "only one datum can stand after the dot") }
             r.at += 1
             break
         }
         items.push(read_datum(mut rt, mut r)?)
     }
+    r.list_at = around
     let i = items.len()
     while i > 0 {
         i -= 1
@@ -209,7 +238,7 @@ fn read_token(mut r: Reader) -> Token fails { Refused } {
             t.escaped = true
         } else if c == 92 {
             r.at += 1
-            if r.at >= r.text.len() { fail ended(mut r, "after a backslash") }
+            if r.at >= r.text.len() { let from = r.token_at; fail ended(mut r, "inside a name, after \\", from) }
             t.escaped = true
             t.text.push_byte(plain_character(mut r)?)
         } else if multiple {
@@ -229,7 +258,7 @@ fn read_token(mut r: Reader) -> Token fails { Refused } {
         }
         r.at += 1
     }
-    if multiple { fail ended(mut r, "inside |...|") }
+    if multiple { let from = r.token_at; fail ended(mut r, "inside |...|", from) }
     t
 }
 
@@ -242,7 +271,7 @@ fn plain_character(mut r: Reader) -> u8 fails { Refused } {
 
 /// Takes one character, of one to four bytes. The text of a program is always valid UTF-8.
 fn next_code(mut r: Reader, inside: str) -> u32 fails { Refused } {
-    if r.at >= r.text.len() { fail ended(mut r, inside) }
+    if r.at >= r.text.len() { let from = r.token_at; fail ended(mut r, inside, from) }
     let first = r.text[r.at].to_u32()
     r.at += 1
     if first < 128 { return first }
@@ -276,13 +305,20 @@ fn read_character(mut r: Reader) -> u64 fails { Refused } {
         let c = next_code(mut r, "inside |...|")?
         if c == 124 { multiple = !multiple; continue }
         if c == 58 && !multiple { fail refuse_at(r, "a character's name cannot contain a colon") }
-        codes.push(if c == 92 { next_code(mut r, "after a backslash")? } else { c })
+        codes.push(if c == 92 { next_code(mut r, "inside a name, after \\")? } else { c })
     }
     if codes.len() == 1 { return character(codes[0]) }
     let name = std.bytes.Bytes.new()
     for c in codes { let _ = name.push_scalar(c) }
     let text = name.to_str() ?? "?"
-    character(named_character(text) ?? fail wrong_at(mut r, "no character is named $text"))
+    let .Some(code) = named_character(text) else { r.at = r.token_at; fail refuse_at(r, "the character name ${one_line_text(text)} is not supported") }
+    character(code)
+}
+
+/// The mistake is what has just been read since `token_at`.
+fn wrong_token(mut r: Reader, what: str, code: str, help: str) -> Refused {
+    let (from, to) = (r.token_at, r.at)
+    wrong(mut r, what, Unread { from: from, to: to, code: if code == "" { "reader-error" } else { code.clone() }, help: help.clone() })
 }
 
 /// CLHS 13.1.7, in any case. Besides the standard names: those of the control characters, and `U` with a code.
@@ -310,10 +346,11 @@ fn named_character(name: str) -> Option<u32> {
 
 fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
     let c = r.text[r.at]
+    r.token_at = r.at
     if c == 34 { return read_string(mut rt, mut r)? }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 92 { return read_character(mut r)? }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 58 { return read_uninterned(mut rt, mut r)? }
-    if c == 35 && r.at + 1 >= r.text.len() { fail ended(mut r, "after #") }
+    if c == 35 && r.at + 1 >= r.text.len() { let from = r.at; fail ended(mut r, "after #", from) }
     // CLHS 2.4.8.20 to 2.4.8.22.
     if c == 35 && r.at + 1 < r.text.len() && (r.text[r.at + 1] == 60 || r.text[r.at + 1] == 41 || is_whitespace(r.text[r.at + 1])) { fail wrong_at(mut r, "# cannot stand before this character") }
     if c == 35 { fail refuse_at(r, "this reader macro starting with # is not supported") }
@@ -328,7 +365,7 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
         .Other => { fail refuse_at(r, "ratios and floats are not supported") }
         .None => {}
     }
-    if is_only_dots(text) { fail wrong_at(mut r, "a dot is not allowed here") }
+    if is_only_dots(text) { fail wrong_token(mut r, "a dot is not allowed here", "", "") }
     intern(mut rt, text)?
 }
 
@@ -338,10 +375,18 @@ fn read_prefixed(mut rt: Rt, mut r: Reader, t: Token, text: str) -> u64 needs { 
     if t.apart || t.colons > (if t.leading_colon { 1 } else { 2 }) { fail refuse_at(r, "misplaced colon") }
     if t.leading_colon { return intern_keyword(mut rt, text)? }
     if !t.escaped && (numeric_syntax(t.text) != Numeric.None || is_only_dots(text)) { fail refuse_at(r, "$text cannot follow a package prefix") }
-    let p = find_package(rt, t.prefix) ?? fail wrong_at(mut r, "there is no package ${t.prefix}")
+    let .Some(p) = find_package(rt, t.prefix) else {
+        let names: Vec<str> = []
+        for i in COMMON_LISP..rt.packages.len() { if i != INTERNAL_PACKAGE { names.push(rt.packages[i].name.clone()) } }
+        fail wrong_token(mut r, "there is no package ${t.prefix}", "reader-error/no-package", if similar(t.prefix, names) is .Some(n) { "did you mean ${name_token(n)}?" } else { "" })
+    }
     if t.colons == 2 { return intern_in(mut rt, p, text) catch { Refused { what, .. } => { fail refuse_at(r, what) } } }
-    if own_entry(rt, p, text) is .Some(e) && is_exported(e) { return made(mut rt, e, text)? }
-    fail wrong_at(mut r, "$text is not an exported symbol of ${t.prefix}")
+    let found = own_entry(rt, p, text)
+    if found is .Some(e) && is_exported(e) { return made(mut rt, e, text)? }
+    let names: Vec<str> = []
+    for (n, x) in entries(rt.packages[p].names) { if x & EXPORTED != 0 { names.push(n.clone()) } }
+    let help = if found is .Some(_) { "it is a symbol of ${t.prefix} that is not exported; ${name_token(t.prefix)}::${name_token(text)} names it all the same" } else if similar(text, names) is .Some(n) { "did you mean ${name_token(t.prefix)}:${name_token(n)}?" } else { "" }
+    fail wrong_token(mut r, "$text is not an exported symbol of ${t.prefix}", "reader-error/not-exported", help)
 }
 
 /// The reader is at `#:`. Each time it is a new symbol, of no package.

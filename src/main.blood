@@ -19,9 +19,10 @@ fn describe(rt: Rt, outcome: Outcome) -> str needs { std.Unsafe } fails { Refuse
     }
 }
 
-/// A program being evaluated one form at a time. `failed`: one of its forms has ended in an error.
+/// A program being evaluated one form at a time. `failed`: one of its forms has ended in an error. `mistake`: the type of
+/// the error that kept the rest from being read, and `is_mistake_shown` whether its line has been given.
 /// `shows_values`: each result is turned into text.
-struct Session { rt: Rt, reader: Reader, failed: bool, shows_values: bool = true }
+struct Session { rt: Rt, reader: Reader, failed: bool, shows_values: bool = true, mistake: str = "", is_mistake_shown: bool = false }
 
 fn Session.new(text: str) -> Session needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } { Session.with(text, Memory {})? }
 
@@ -33,20 +34,36 @@ fn Session.with(text: str, memory: Memory) -> Session needs { Sys, execmem.Sys, 
 
 /// Evaluates the next top-level form and describes its result, or gives "" if values are not shown.
 fn Session.next(mut s: Session) -> Option<str> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let .Some(form) = s.next_form()? else { return .None }
-    .Some(s.evaluate(form)?)
+    let form = s.next_form()?
+    s.result(form)?
 }
 
-/// Reads the next top-level form.
+/// The line for what `next_form` gave: the result of a form, or the mistake that ended the reading. `.None` at the end.
+fn Session.result(mut s: Session, form: Option<u64>) -> Option<str> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if form is .Some(f) { return .Some(s.evaluate(f)?) }
+    if s.mistake == "" || s.is_mistake_shown { return .None }
+    s.is_mistake_shown = true
+    .Some("ERROR ${s.mistake}")
+}
+
+/// Reads the next top-level form. After a mistake in the text there is none.
 fn Session.next_form(mut s: Session) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let package = s.rt.package
     s.rt.notes.clear()
     s.rt.reports.clear()
     s.rt.unhandled = ""
     s.rt.handling = 0
+    if s.mistake != "" { return .None }
     collect_between_forms(mut s.rt)
     let x = try { read(mut s.rt, mut s.reader)? } catch {
         Refused { what, .. } => {
+            if s.reader.mistake != Mistake.None {
+                s.failed = true
+                s.mistake = if s.reader.mistake == Mistake.End { "END-OF-FILE" } else { "READER-ERROR" }
+                let d = mistake_report(s, what)
+                s.rt.reports.push(d)
+                return .None
+            }
             s.rt.reports.push(Diagnostic { code: "reader", condition: "", message: what.clone(), start: s.reader.at + 1 })
             fail Refused { what: move what }
         }
@@ -56,6 +73,26 @@ fn Session.next_form(mut s: Session) -> Option<u64> needs { Sys, execmem.Sys, st
     s.rt.top_packages.push(package)
     if x is .Some(_) { s.rt.accepted = s.reader.at }
     x
+}
+
+/// The report of text that no Lisp can read.
+fn mistake_report(s: Session, what: str) -> Diagnostic {
+    let r = s.reader
+    let from = r.fault.from
+    let notes: Vec<str> = []
+    // A string or name that does not end swallows the lines after it, so their indentation says nothing.
+    let is_list = r.mistake == Mistake.End && from < r.text.len() && r.text[from] == 40
+    let shown = if is_list { unfinished_note(s.rt, r.form_at) } else if r.fault.code == "reader-error/unmatched" { closed_early_note(s.rt, from) } else { "" }
+    if shown != "" { notes.push(shown) }
+    if from == r.form_at {
+        let before = s.rt.top_levels.len()
+        if r.fault.code == "reader-error/unmatched" && before > 0 { notes.push("the form before it began at ${short_place(s.rt, s.rt.top_levels[before - 1] + 1)} and was complete") }
+        notes.push(if r.mistake == Mistake.End { "nothing of it was run" } else { "nothing after this place was read" })
+    } else {
+        let began = short_place(s.rt, r.form_at + 1)
+        notes.push(if r.mistake == Mistake.End { "the form that began at $began is not finished, so nothing in it was run" } else { "the form that began at $began was not run, and nothing after this place was read" })
+    }
+    Diagnostic { code: r.fault.code.clone(), condition: s.mistake.clone(), message: what.clone(), start: from + 1, form: r.form_at + 1, end: r.fault.to, help: r.fault.help.clone(), notes: move notes }
 }
 
 /// Evaluates the form just read and describes its result, or gives "" if values are not shown.
@@ -89,10 +126,17 @@ fn say(mut rt: Rt, text: str) needs { Sys, std.Unsafe } { write_on_own_line(mut 
 fn publish(mut rt: Rt, report: Diagnostic, out: str) needs { Sys, std.Unsafe, std.sys.Fs } {
     let d = report.clone()
     d.caused_by = 0
+    // A name can contain a newline, but each part of a report is one line.
+    d.message = escaped(d.message)
+    d.help = escaped(d.help)
+    for i in 0..d.notes.len() { d.notes[i] = escaped(d.notes[i]) }
+    for i in 0..d.expansion.len() { d.expansion[i] = escaped(d.expansion[i]) }
     let text = as_text(rt, d)
     say(mut rt, text)
     if out != "" { let line = as_json(rt, d); append(mut rt, out, line) }
 }
+
+fn escaped(s: str) -> str { s.replace("\n", "\\n") }
 
 /// What has been said about names so far. `next` is the first use of a name that hasn't been looked at.
 ///
@@ -106,9 +150,8 @@ struct Said { next: u64 = 0, open: Vec<Warned> = [], names: Set<u64> = Set.new()
 /// An error that follows from another: the missing name, the place of the first error, and its own line.
 struct Follower { name: str, cause: u64, line: u64 }
 
-/// Brings the file up to date before a form runs that may never end: withdraws the warnings that no longer hold and
-/// adds new ones, which a later form may settle.
-fn update_warnings(mut rt: Rt, mut said: Said, out: str) needs { Sys, std.Unsafe, std.sys.Fs } {
+/// Withdraws the warnings in the file that no longer hold.
+fn settle_warnings(mut rt: Rt, mut said: Said, out: str) needs { Sys, std.Unsafe, std.sys.Fs } {
     let kept: u64 = 0
     if said.open.len() > 0 || rt.open_names.len() > said.next { look_through(mut rt) }
     let settled = rt.reported.len() + rt.failed.len() + rt.looked_up.len()
@@ -122,6 +165,18 @@ fn update_warnings(mut rt: Rt, mut said: Said, out: str) needs { Sys, std.Unsafe
     }
     said.open.truncate(kept)
     said.settled = settled
+}
+
+/// The same for all others when the rest of the program will not be read, as it may define the names.
+fn drop_warnings(mut rt: Rt, mut said: Said, out: str) needs { Sys, std.Unsafe, std.sys.Fs } {
+    settle_warnings(mut rt, mut said, out)
+    for w in said.open { append(mut rt, out, "{\"event\":\"withdrawn\",\"id\":${w.number},\"reason\":\"unread\"}\n") }
+    said.open.clear()
+}
+
+/// Brings the file up to date before a form runs that may never end: a later form may settle the warnings that are added.
+fn update_warnings(mut rt: Rt, mut said: Said, out: str) needs { Sys, std.Unsafe, std.sys.Fs } {
+    settle_warnings(mut rt, mut said, out)
     for w in name_warnings(mut rt, said.next) {
         if !said.names.insert(name_key(w.symbol, w.is_function)) { continue }
         let d = w.report
@@ -158,7 +213,7 @@ fn report_followers(mut rt: Rt, said: Said) needs { Sys, std.Unsafe } {
     }
     for g in all {
         let forms = if g.count == 1 { "1 later form failed only because" } else { "${g.count} later forms failed only because" }
-        let text = "${rt.file}: $forms ${g.name} is not defined (see ${short_place(rt, g.cause)}): ${if g.count == 1 { "line" } else { "lines" }} ${g.lines}${if g.count > 10 { ", ..." } else { "" }}"
+        let text = "${rt.file}: $forms ${escaped(g.name)} is not defined (see ${short_place(rt, g.cause)}): ${if g.count == 1 { "line" } else { "lines" }} ${g.lines}${if g.count > 10 { ", ..." } else { "" }}"
         say(mut rt, text)
     }
 }
@@ -212,7 +267,7 @@ fn run(file: str, text: str, out: str, memory: Memory, shows_values: bool) -> u8
         let result: Option<str> = try {
             let form = s.next_form()?
             if form is .Some(_) && out != "" && !is_definition(s.rt.source, s.reader.form_at) { update_warnings(mut s.rt, mut said, out) }
-            if form is .Some(f) { Option<str>.Some(s.evaluate(f)?) } else { Option<str>.None }
+            s.result(form)?
         } catch {
             Refused { what, .. } => {
                 if s.rt.output_failed { return end_without_output(mut s.rt, out) }
@@ -220,8 +275,7 @@ fn run(file: str, text: str, out: str, memory: Memory, shows_values: bool) -> u8
                 let note = refusal_note(s.rt)
                 if note != "" { s.rt.reports[s.rt.reports.len() - 1].notes.push(note) }
                 for i in 0..s.rt.reports.len() { let d = s.rt.reports[i].clone(); publish(mut s.rt, d, out) }
-                // What was not read may define the names, so the text says nothing of them.
-                if out != "" { update_warnings(mut s.rt, mut said, out) }
+                if out != "" { drop_warnings(mut s.rt, mut said, out) }
                 report_followers(mut s.rt, said)
                 if memory.counts { write_counts(s.rt) }
                 return if s.rt.diagnostics_failed { 2 } else { 3 }
@@ -241,9 +295,10 @@ fn run(file: str, text: str, out: str, memory: Memory, shows_values: bool) -> u8
             if s.rt.output_failed { return end_without_output(mut s.rt, out) }
         }
     }
-    if out != "" { update_warnings(mut s.rt, mut said, out) }
+    let is_cut = s.mistake != ""
+    if out != "" { if is_cut { drop_warnings(mut s.rt, mut said, out) } else { update_warnings(mut s.rt, mut said, out) } }
     report_followers(mut s.rt, said)
-    for w in name_warnings(mut s.rt, 0) { let text = as_text(s.rt, w.report); say(mut s.rt, text) }
+    if !is_cut { for w in name_warnings(mut s.rt, 0) { let text = as_text(s.rt, w.report); say(mut s.rt, text) } }
     if memory.counts { write_counts(s.rt) }
     if s.rt.diagnostics_failed { 2 } else if s.failed { 1 } else { 0 }
 }
