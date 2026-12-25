@@ -87,6 +87,12 @@
                  (if (eq status :external) s (throw 'reader-error "refused")))
                (ensure-symbol name p))))
         (t x)))
+(defun as-themselves (text)
+  "TEXT without SBCL's names for characters outside the standard ones. Arterial prints those as themselves (our choice)."
+  (loop for c across "λéΛÉß😀"
+        do (loop with name = (prin1-to-string c) for at = (search name text) while at
+                 do (setf text (format nil "~a#\\~a~a" (subseq text 0 at) c (subseq text (+ at (length name)))))))
+  text)
 (defun printed-value (x)
   (let ((home (cdr (assoc x *homes*))))
     (if home
@@ -94,7 +100,7 @@
           (if (eq x (accessible name *current*)) name
               (format nil "~a~a~a" (namespace-name home)
                       (if (member x (namespace-external home)) ":" "::") name)))
-        (prin1-to-string x))))
+        (as-themselves (prin1-to-string x)))))
 
 ;; A closure saves ENV, including :SPECIAL markers, but gets DYNAMIC
 ;; from its caller. Extending either list leaves the caller's list alone.
@@ -174,6 +180,7 @@
           (symbol-package
            (let ((s (one a)))
              (list (if (null s) (namespace :cl) (cdr (assoc s *homes*))))))
+          (package-name (list (namespace-name (one a))))
           (gensym (list (make-symbol "G")))
           (progn (body args))
           (list (list (mapcar #'one args)))
@@ -267,7 +274,7 @@
   (let ((*globals* nil) (*functions* nil) (*macros* nil) (*print-pretty* nil) (*current* nil) (*homes* nil)
         (*packages* (list (cons "CL" (make-namespace :name "COMMON-LISP")))))
     (assert (every #'form-p forms))
-    (values (format nil "~{~a~^~%~}" (loop for f in forms collect (top-level (prin1-to-string f))))
+    (values (format nil "~{~a~^~%~}" (loop for f in forms collect (top-level (as-themselves (prin1-to-string f)))))
             (if (supported-p rule)
                 (catch 'reader-error
                   (format nil "~{~a~^~%~}"
@@ -357,7 +364,7 @@
     (model-case rule (list form) (car form))))
 
 (defun package-case ()
-  (let* ((rule (assoc 'packages *rules*))
+  (let* ((rule (assoc (pick '(packages symbol-lookups)) *rules*))
          (public (format nil "X~d" (random 1000)))
          (private (format nil "Y~d" (random 1000)))
          (fresh (format nil "Z~d" (random 1000))))
@@ -379,12 +386,14 @@
                   (not-external (list (reference "QA-A:" private)))
                   (print-names '(a-token b-token hidden-token local-token))
                   (gensym (generate 'new-symbols))
-                  (t (append (loop for call in (generate 'lookups)
-                                   collect (subst call 'lookup (first (generate 'report-lookup))))
-                             (generate 'observations)
+                  (t (append (if (eq (car rule) 'packages)
+                                 (generate 'identities)
+                                 (append (loop for call in (generate 'lookups)
+                                               collect (subst call 'lookup (first (generate 'report-lookup))))
+                                         (generate 'observations)))
                              (when (eq kind 're-export)
                                `((eq a-token ,(reference "QA-C:" public)))))))))
-          (model-case rule
+          (model-case (if (eq kind 'conflict) (assoc 'packages *rules*) rule) ; it looks nothing up
                       (sublis names
                               (append (mapcar #'void (generate 'providers))
                                       (list (void `(defpackage :qa-c ,@options)))
@@ -421,8 +430,11 @@
                   (intern (format nil "~a-~a" op kind))))))
 
 (defun place-case ()
-  (let ((rule (assoc 'places *rules*)))
-    (destructuring-bind (kind form &optional extra) (first (generate (fifth rule)))
+  (let* ((rule (assoc 'places *rules*)) (program (generate (fifth rule))))
+    ;; One that uses a part marked as refused is refused as a whole.
+    (unless (let ((*standard* nil)) (fits (fifth rule) program))
+      (setf rule (substitute 'refused 'supported rule :end 4)))
+    (destructuring-bind (kind form &optional extra) (first program)
       (ecase kind
         (modification (modification-case rule form extra))
         (branch

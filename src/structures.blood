@@ -1,0 +1,95 @@
+/// Structures (CLHS 8.1). An object has the number of its type, as a fixnum, and then its slots; the rest is
+/// kept here. DEFSTRUCT and TYPECASE are macros in prelude.blood, which ask for what follows.
+namespace arterial
+
+struct Structure {
+    /// A symbol, like each slot.
+    name: u64
+    slots: Vec<u64>
+    /// The slots that SETF will have to refuse.
+    read_only: Vec<u64>
+}
+const MAX_SLOTS: u64 = 1000
+const SLOTS_APART: u64 = 1024
+const MAX_STRUCTURES: u64 = 1000000
+
+/// The number of the type, and where the first slot is, from the start of the object.
+const STRUCTURE_TYPE: u64 = 8
+const STRUCTURE_SLOTS: u64 = 16
+
+fn is_structure(v: u64) -> bool needs { std.Unsafe } { v & 15 == TAG_OBJECT && header_kind(load(v - TAG_OBJECT)) == KIND_STRUCTURE }
+fn structure_type(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_OBJECT + STRUCTURE_TYPE) / 2 }
+fn slot_of(v: u64, i: u64) -> u64 needs { std.Unsafe } { load(v - TAG_OBJECT + STRUCTURE_SLOTS + i * 8) }
+
+/// The number of the type that `name` names now, or 0, which no type has.
+fn structure_number(rt: Rt, name: u64) -> u64 {
+    for i in 1..rt.structures.len() { if rt.structures[i].name == name { return i } }
+    0
+}
+
+/// Traps unless the structure at `at` has the shape that its type says.
+fn check_structure(rt: Rt, at: u64) needs { std.Unsafe } {
+    let h = load(at)
+    let number = load(at + STRUCTURE_TYPE)
+    assert is_fixnum(number) && number > 0 && number / 2 < rt.structures.len()
+    let n = rt.structures[number / 2].slots.len()
+    assert h == header(KIND_STRUCTURE, n + 1, 0)
+    if n % 2 != 0 { assert load(at + STRUCTURE_SLOTS + n * 8) == 0 }
+}
+
+/// Answers what the macros ask. None of it allocates in the heap.
+fn structure_request(mut rt: Rt, r: Request) -> Outcome needs { std.Unsafe } fails { Refused } {
+    let x = argument(rt, 2, 0)
+    let y = argument(rt, 2, 1)
+    match r {
+        .Refuse => {
+            let shown = std.bytes.Bytes.new()
+            push_value_shown(rt, y, mut shown)
+            fail refuse("${designated_name(x) ?? ""} ${shown.to_str() ?? "?"}")
+        }
+        .SymbolFrom => {
+            let name = ""
+            for v in elements(rt, y)? { name = "$name${designated_name(v) ?? ""}" }
+            let home = if x == rt.nil { rt.package } else if x == rt.t { KEYWORD_PACKAGE } else { INTERNAL_PACKAGE }
+            .Value(intern_in(mut rt, home, name)?)
+        }
+        // Whether the program has defined a macro with this name.
+        .HasOwnMacro => .Value(if is_symbol(x) && flags(x) & STANDARD == 0 && macro_of(x) != 0 { rt.t } else { rt.nil })
+        .StructureNumber => {
+            let n = structure_number(rt, x)
+            .Value(if n == 0 { rt.nil } else { n * 2 })
+        }
+        _ => .Value(define_structure(mut rt, x, elements(rt, car(y))?, elements(rt, cdr(y))?)? * 2)
+    }
+}
+
+/// The number of the type with this name and these slots, which is a new one unless it is defined already.
+fn define_structure(mut rt: Rt, name: u64, slots: Vec<u64>, read_only: Vec<u64>) -> u64 needs { std.Unsafe } fails { Refused } {
+    if !is_symbol(name) || name == rt.nil || name == rt.t { fail refuse("DEFSTRUCT needs a symbol to define") }
+    let called = symbol_name(name)
+    if flags(name) & STANDARD != 0 { fail refuse("$called is standard and cannot name a structure") }
+    if slots.len() > MAX_SLOTS { fail refuse("a structure can have at most $MAX_SLOTS slots") }
+    let seen: Set<str> = Set.new()
+    for s in slots {
+        if !is_symbol(s) { fail refuse("a slot of $called has a name that is no symbol") }
+        if !seen.insert(symbol_name(s)) { fail refuse("$called has two slots called ${symbol_name(s)}") }
+    }
+    let old = structure_number(rt, name)
+    if old != 0 {
+        if rt.structures[old].slots == slots && rt.structures[old].read_only == read_only { return old }
+        fail refuse("defining the structure $called again with other slots is not supported: it has ${slot_names(rt.structures[old])}, now ${slot_names(Structure { name: name, slots: slots.clone(), read_only: read_only.clone() })}")
+    }
+    if rt.structures.len() > MAX_STRUCTURES { fail refuse("a program can define at most $MAX_STRUCTURES structures") }
+    rt.structures.push(Structure { name: name, slots: slots.clone(), read_only: read_only.clone() })
+    rt.structures.len() - 1
+}
+
+fn slot_names(s: Structure) -> str needs { std.Unsafe } {
+    let out = "("
+    for i in 0..s.slots.len() {
+        if i > 0 { out = "$out " }
+        out = "$out${symbol_name(s.slots[i])}"
+        if s.read_only.contains(s.slots[i]) { out = "$out read-only" }
+    }
+    "$out)"
+}

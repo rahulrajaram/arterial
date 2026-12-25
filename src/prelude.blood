@@ -1,34 +1,40 @@
-/// The part of the standard library written in Lisp, compiled at startup.
+/// The part of the standard library written in Lisp. Each definition is compiled when it is first needed:
+/// a function when it is first called or named by `#'`, a macro when a call to it is first expanded.
 ///
 /// Names that start with `%` are internal: no program can read, capture or replace them.
+/// No definition may need itself, directly or through others, to be compiled.
 namespace arterial
 
-const PRELUDE: str = r#"
-;; Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
-(defun %wrong-arguments ())
-(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))
-(defun %no-more (args) (if args (%wrong-arguments args) nil))
-;; The part of ARGS that starts with the value for KEY, or NIL.
-(defun %find-key (args key)
+/// `text` is one DEFUN, or one DEFMACRO, of `name`.
+struct Definition { name: str, text: str }
+
+const LIBRARY: [Definition; 79] = [
+    // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
+    Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
+    Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
+    Definition { name: "%no-more", text: r#"(defun %no-more (args) (if args (%wrong-arguments args) nil))"# },
+    Definition { name: "%more", text: r#"(defun %more (args) (if (consp args) t (if args (%wrong-arguments args) nil)))"# },
+    // The part of ARGS that starts with the value for KEY, or NIL.
+    Definition { name: "%find-key", text: r#"(defun %find-key (args key)
   (tagbody
    again
      (when args
        (when (eq (car args) key) (return-from %find-key (cdr args)))
        (setq args (cdr (cdr args)))
-       (go again))))
-(defun %memq (x list)
+       (go again))))"# },
+    Definition { name: "%memq", text: r#"(defun %memq (x list)
   (tagbody
    again
      (when list
        (when (eq x (car list)) (return-from %memq t))
        (setq list (cdr list))
-       (go again))))
-(defun %check-keys (args keys allow)
+       (go again))))"# },
+    Definition { name: "%check-keys", text: r#"(defun %check-keys (args keys allow)
   (let ((at args))
     (tagbody
      again
        (when at
-         (unless (consp (cdr at)) (%wrong-arguments at))
+         (unless (and (consp at) (consp (cdr at))) (%wrong-arguments at))
          (setq at (cdr (cdr at)))
          (go again))))
   (unless (or allow (car (%find-key args :allow-other-keys)))
@@ -37,8 +43,8 @@ const PRELUDE: str = r#"
        (when args
          (unless (or (eq (car args) :allow-other-keys) (%memq (car args) keys)) (%wrong-arguments args))
          (setq args (cdr (cdr args)))
-         (go again)))))
-(defmacro dotimes ((var count &optional result) &body body)
+         (go again)))))"# },
+    Definition { name: "DOTIMES", text: r#"(defmacro dotimes ((var count &optional result) &body body)
   `(block nil
      (let ((%limit ,count) (,var 0))
        (tagbody
@@ -48,50 +54,431 @@ const PRELUDE: str = r#"
           (setq ,var (1+ ,var))
           (go %next)
         %end)
-       ,result)))
-(defmacro dolist ((var list &optional result) &body body)
+       ,result)))"# },
+    // Each turn has a variable of its own, which matters to closures.
+    Definition { name: "DOLIST", text: r#"(defmacro dolist ((var list &optional result) &body body)
   `(block nil
-     (let ((%tail ,list) (,var nil))
+     (let ((%tail ,list))
        (tagbody
         %next
           (if (null %tail) (go %end))
-          (setq ,var (car %tail))
-          (tagbody ,@body)
-          (setq %tail (cdr %tail))
+          (let ((,var (car %tail)))
+            (setq %tail (cdr %tail))
+            (tagbody ,@body))
           (go %next)
-        %end)
-       (setq ,var nil)
-       ,result)))
-(defun length (list) (let ((n 0)) (dolist (x list n) (setq n (1+ n)))))
-(defun reverse (list) (let ((out nil)) (dolist (x list out) (setq out (cons x out)))))
-(defun %append2 (a b) (dolist (x (reverse a) b) (setq b (cons x b))))
-(defun append (&rest lists)
-  (let ((back (reverse lists)))
-    (let ((out (car back))) (dolist (x (cdr back) out) (setq out (%append2 x out))))))
-(defun identity (x) x)
-;; What `(funcall 'car x)` and `#'car` need. The calls inside are compiled in place.
-(defun car (x) (car x))
-(defun cdr (x) (cdr x))
-(defun not (x) (not x))
-(defun null (x) (null x))
-(defun consp (x) (consp x))
-(defun atom (x) (atom x))
-(defun integerp (x) (integerp x))
-(defun symbolp (x) (symbolp x))
-(defun 1+ (x) (1+ x))
-(defun 1- (x) (1- x))
-(defun cons (x y) (cons x y))
-(defun eq (x y) (eq x y))
-(defun rem (x y) (rem x y))
-(defun mod (x y) (mod x y))
-(defun list (&rest all) all)
-(defun + (&rest all) (let ((sum 0)) (dolist (x all sum) (setq sum (+ sum x)))))
-(defun * (&rest all) (let ((product 1)) (dolist (x all product) (setq product (* product x)))))
-(defun - (x &rest more) (if more (dolist (y more x) (setq x (- x y))) (- x)))
-;; Every argument is checked, also after the answer is known, and when there is only one.
-(defun = (x &rest more) (let ((so (= x))) (dolist (y more so) (unless (= x y) (setq so nil)) (setq x y))))
-(defun < (x &rest more) (let ((so (< x))) (dolist (y more so) (unless (< x y) (setq so nil)) (setq x y))))
-(defun > (x &rest more) (let ((so (> x))) (dolist (y more so) (unless (> x y) (setq so nil)) (setq x y))))
-(defun <= (x &rest more) (let ((so (<= x))) (dolist (y more so) (unless (<= x y) (setq so nil)) (setq x y))))
-(defun >= (x &rest more) (let ((so (>= x))) (dolist (y more so) (unless (>= x y) (setq so nil)) (setq x y))))
-"#
+         %end))
+      (let ((,var nil)) ,result)))"# },
+    Definition { name: "LENGTH", text: r#"(defun length (x)
+  (if (stringp x) (%string-length x) (let ((n 0)) (dolist (y x n) (setq n (1+ n))))))"# },
+    Definition { name: "REVERSE", text: r#"(defun reverse (x) (if (stringp x) (%reverse-string x) (%reverse x)))"# },
+    Definition { name: "%reverse", text: r#"(defun %reverse (list) (let ((out nil)) (dolist (x list out) (setq out (cons x out)))))"# },
+    Definition { name: "%append2", text: r#"(defun %append2 (a b) (dolist (x (%reverse a) b) (setq b (cons x b))))"# },
+    Definition { name: "APPEND", text: r#"(defun append (&rest lists)
+  (let ((back (%reverse lists)))
+    (let ((out (car back))) (dolist (x (cdr back) out) (setq out (%append2 x out))))))"# },
+    Definition { name: "IDENTITY", text: r#"(defun identity (x) x)"# },
+    Definition { name: "STRING", text: r#"(defun string (x) (if (stringp x) x (%string x)))"# },
+    Definition { name: "STRING-UPCASE", text: r#"(defun string-upcase (x &key (start 0) end) (%string-upcase (string x) start end))"# },
+    // What `(funcall 'car x)` and `#'car` need. The calls inside are compiled in place.
+    Definition { name: "CAR", text: r#"(defun car (x) (car x))"# },
+    Definition { name: "CDR", text: r#"(defun cdr (x) (cdr x))"# },
+    Definition { name: "NOT", text: r#"(defun not (x) (not x))"# },
+    Definition { name: "NULL", text: r#"(defun null (x) (null x))"# },
+    Definition { name: "CONSP", text: r#"(defun consp (x) (consp x))"# },
+    Definition { name: "ATOM", text: r#"(defun atom (x) (atom x))"# },
+    Definition { name: "INTEGERP", text: r#"(defun integerp (x) (integerp x))"# },
+    Definition { name: "SYMBOLP", text: r#"(defun symbolp (x) (symbolp x))"# },
+    Definition { name: "1+", text: r#"(defun 1+ (x) (1+ x))"# },
+    Definition { name: "1-", text: r#"(defun 1- (x) (1- x))"# },
+    Definition { name: "CONS", text: r#"(defun cons (x y) (cons x y))"# },
+    Definition { name: "EQ", text: r#"(defun eq (x y) (eq x y))"# },
+    Definition { name: "REM", text: r#"(defun rem (x y) (rem x y))"# },
+    Definition { name: "MOD", text: r#"(defun mod (x y) (mod x y))"# },
+    Definition { name: "LIST", text: r#"(defun list (&rest all) all)"# },
+    Definition { name: "+", text: r#"(defun + (&rest all) (let ((sum 0)) (dolist (x all sum) (setq sum (+ sum x)))))"# },
+    Definition { name: "*", text: r#"(defun * (&rest all) (let ((product 1)) (dolist (x all product) (setq product (* product x)))))"# },
+    Definition { name: "-", text: r#"(defun - (x &rest more) (if more (dolist (y more x) (setq x (- x y))) (- x)))"# },
+    Definition { name: "FIRST", text: r#"(defun first (x) (first x))"# },
+    Definition { name: "REST", text: r#"(defun rest (x) (rest x))"# },
+    Definition { name: "EQUAL", text: r#"(defun equal (a b) (%equal a b))"# },
+    Definition { name: "%equal", text: r#"(defun %equal (a b)
+  (tagbody next
+    (return-from %equal
+      (cond ((eq a b) t)
+            ((consp a) (when (and (consp b) (%equal (car a) (car b))) (setq a (cdr a)) (setq b (cdr b)) (go next)))
+            ((and (stringp a) (stringp b)) (%equal-strings a b))))))"# },
+    Definition { name: "%equal-strings", text: r#"(defun %equal-strings (a b)
+  (let ((n (%string-length a)) (i 0))
+    (when (= n (%string-length b))
+      (tagbody next
+        (cond ((= i n) (return-from %equal-strings t))
+              ((eq (char a i) (char b i)) (setq i (1+ i)) (go next)))))))"# },
+    Definition { name: "MAPCAR", text: r#"(defun mapcar (f list &rest more)
+  (let ((out nil))
+    (if (not more) (dolist (x list (reverse out)) (setq out (cons (funcall f x) out)))
+      (let ((lists (cons list more)))
+        (tagbody next
+          (let ((firsts nil) (rests nil))
+            (dolist (l lists)
+              (if (null l) (return-from mapcar (reverse out)))
+              (setq firsts (cons (car l) firsts))
+              (setq rests (cons (cdr l) rests)))
+            (setq lists (reverse rests))
+            (setq out (cons (apply f (reverse firsts)) out)))
+          (go next))))))"# },
+    // The elements of a sequence from `start` to `end`, as a list.
+    Definition { name: "%elements", text: r#"(defun %elements (s start end)
+  (if (and (eq start 0) (null end) (not (stringp s))) s
+    (let ((n (length s)) (out nil) (i 0))
+      (unless end (setq end n))
+      (unless (<= 0 start end n) (car start)) ; a TYPE-ERROR
+      (if (stringp s)
+          (progn (setq i start) (tagbody next (when (< i end) (setq out (cons (char s i) out)) (setq i (1+ i)) (go next))))
+          (dolist (x s) (if (and (<= start i) (< i end)) (setq out (cons x out))) (setq i (1+ i))))
+      (reverse out))))"# },
+    Definition { name: "REDUCE", text: r#"(defun reduce (f s &key key from-end (start 0) end (initial-value nil given))
+  (let ((l (%elements s start end)))
+    (if from-end (setq l (reverse l)))
+    (unless given
+      (unless l (return-from reduce (funcall f)))
+      (setq initial-value (if key (funcall key (car l)) (car l)))
+      (setq l (cdr l)))
+    (dolist (x l initial-value)
+      (if key (setq x (funcall key x)))
+      (setq initial-value (if from-end (funcall f x initial-value) (funcall f initial-value x))))))"# },
+    Definition { name: "ERROR", text: r#"(defun error (datum &rest arguments) (%error datum arguments))"# },
+    // Structures: see structures.blood. The variables of the constructor are named so that no program can read
+    // them, because CLHS keeps the names of the slots out of the scope of the forms.
+    Definition { name: "DEFSTRUCT", text: r#"(defmacro defstruct (name &rest slots)
+  (let ((options nil) (names nil) (read-only nil) (specs nil) (functions nil) (definitions nil) (values nil)
+        (type nil) (prefix nil) (copier nil) (predicate nil) (i 0))
+    (when (consp name) (setq options (%structure-options (cdr name))) (setq name (car name)))
+    (if (stringp (car slots)) (setq slots (cdr slots)))
+    (dolist (slot slots)
+      (let ((rest nil) (form nil))
+        (when (consp slot)
+          (when (cdr slot) (setq form (car (cdr slot))) (setq rest (cdr (cdr slot))))
+          (setq slot (car slot)))
+        (tagbody next
+          (when rest
+            (unless (consp (cdr rest)) (%refuse "malformed slot in DEFSTRUCT:" slot))
+            (cond ((eq (car rest) :read-only) (if (car (cdr rest)) (setq read-only (cons slot read-only))))
+                  ((eq (car rest) :type))
+                  (t (%refuse "this slot option of DEFSTRUCT is not supported:" (car rest))))
+            (setq rest (cdr (cdr rest)))
+            (go next)))
+        (setq names (cons slot names))
+        (setq specs (cons (list slot (%symbol-from 0 (list "slot " slot)) form) specs))))
+    (setq names (%reverse names))
+    (setq specs (%reverse specs))
+    (setq type (%define-structure name (cons names (%reverse read-only))))
+    (setq prefix (%structure-option options :conc-name (list name "-") nil))
+    (setq copier (%structure-option options :copier (%symbol-from nil (list "COPY-" name)) (%symbol-from nil (list "COPY-" name))))
+    (setq predicate (%structure-option options :predicate (%symbol-from nil (list name "-P")) (%symbol-from nil (list name "-P"))))
+    (dolist (slot names)
+      (let ((reader (cond ((null prefix) slot)
+                          ((consp prefix) (%symbol-from nil (list name "-" slot)))
+                          (t (%symbol-from nil (list prefix slot))))))
+        (setq functions (cons reader functions))
+        (setq definitions (cons `(defun ,reader (structure) (%slot structure ,type ,i)) definitions))
+        (setq values (cons `(%slot structure ,type ,i) values))
+        (setq i (1+ i))))
+    (when copier
+      (setq functions (cons copier functions))
+      (setq definitions (cons `(defun ,copier (structure)
+                                 (if (%structure-p structure ,type) (%make-structure ,type ,@(%reverse values)) (%slot structure 0 0)))
+                              definitions)))
+    (when predicate
+      (setq functions (cons predicate functions))
+      (setq definitions (cons `(defun ,predicate (object) (%structure-p object ,type)) definitions)))
+    (dolist (o (%constructor-options options))
+      (let ((constructor (if (cdr o) (car (cdr o)) (%symbol-from nil (list "MAKE-" name)))))
+        (when constructor
+          (setq functions (cons constructor functions))
+          (setq definitions
+                (cons (if (cdr (cdr o))
+                          (%positional-constructor constructor (car (cdr (cdr o))) type specs)
+                          (%keyword-constructor constructor type specs))
+                      definitions)))))
+    (tagbody next
+      (when functions
+        (if (%memq (car functions) (cdr functions)) (%refuse "this DEFSTRUCT makes two functions with the name" (car functions)))
+        (setq functions (cdr functions))
+        (go next)))
+    `(progn ,@definitions ',name)))"# },
+    // The options as lists, each of which is supported and has as many arguments as it may.
+    Definition { name: "%structure-options", text: r#"(defun %structure-options (options)
+  (let ((out nil) (seen nil))
+    (dolist (o options (%reverse out))
+      (let ((option (if (consp o) o (list o))))
+        (unless (%memq (car option) '(:conc-name :constructor :copier :predicate))
+          (%refuse "this option of DEFSTRUCT is not supported:" o))
+        (if (cdr (if (eq (car option) :constructor) (cdr (cdr option)) (cdr option)))
+            (%refuse "malformed option in DEFSTRUCT:" o))
+        (unless (eq (car option) :constructor)
+          (if (%memq (car option) seen) (%refuse "this DEFSTRUCT has two options" (car option)))
+          (setq seen (cons (car option) seen)))
+        (setq out (cons option out))))))"# },
+    // The argument of an option, or what holds if the option is missing or has no argument.
+    Definition { name: "%structure-option", text: r#"(defun %structure-option (options key missing empty)
+  (let ((out missing))
+    (dolist (o options out)
+      (if (eq (car o) key) (setq out (if (cdr o) (car (cdr o)) empty))))))"# },
+    Definition { name: "%constructor-options", text: r#"(defun %constructor-options (options)
+  (let ((out nil))
+    (dolist (o options) (if (eq (car o) :constructor) (setq out (cons o out))))
+    (if out out '((:constructor)))))"# },
+    Definition { name: "%keyword-constructor", text: r#"(defun %keyword-constructor (name type specs)
+  (let ((parameters nil) (variables nil))
+    (dolist (s specs)
+      (setq parameters (cons (list (list (%symbol-from t (list (car s))) (car (cdr s))) (car (cdr (cdr s)))) parameters))
+      (setq variables (cons (car (cdr s)) variables)))
+    `(defun ,name (&key ,@(%reverse parameters)) (%make-structure ,type ,@(%reverse variables)))))"# },
+    // A constructor with a lambda list of its own (CLHS 3.4.6). Its variables are the slots themselves. A slot's
+    // own form is outside their scope, so one that names such a variable is refused.
+    Definition { name: "%positional-constructor", text: r#"(defun %positional-constructor (name lambda-list type specs)
+  (let ((parameters nil) (bound nil) (used nil) (section nil) (rest lambda-list) (values nil))
+    (tagbody next
+      (when (consp rest)
+        (let ((x (car rest)))
+          (if (%memq x '(&optional &rest &key &allow-other-keys &aux))
+              (setq section x)
+              (let* ((variable (if (consp x) (if (consp (car x)) (car (cdr (car x))) (car x)) x))
+                     (spec (%slot-spec variable specs)))
+                (setq bound (cons variable bound))
+                (if (and (consp x) (cdr x) (cdr (cdr x)))
+                    (let ((supplied (car (cdr (cdr x)))))
+                      (if (%slot-spec supplied specs) (%refuse "a constructor of DEFSTRUCT uses a slot for whether an argument was given:" supplied))
+                      (setq bound (cons supplied bound))))
+                (when (and spec (or (eq section '&optional) (eq section '&key)) (not (and (consp x) (cdr x))))
+                  (setq used (cons (car (cdr (cdr spec))) used))
+                  (setq x (list (if (consp x) (car x) x) (car (cdr (cdr spec))))))))
+          (setq parameters (cons x parameters)))
+        (setq rest (cdr rest))
+        (go next)))
+    (if rest (%refuse "malformed lambda list in DEFSTRUCT:" lambda-list))
+    (dolist (s specs)
+      (if (%memq (car s) bound)
+          (setq values (cons (car s) values))
+          (progn (setq used (cons (car (cdr (cdr s))) used)) (setq values (cons (car (cdr (cdr s))) values)))))
+    (dolist (form used)
+      (if (and bound (%names-any form bound))
+          (%refuse "the initial value of a slot names a variable of a constructor, which it cannot see, or calls a macro that might:" form)))
+    `(defun ,name ,(%reverse parameters) (%make-structure ,type ,@(%reverse values)))))"# },
+    // The slot that this variable of a constructor is for, or NIL.
+    Definition { name: "%slot-spec", text: r#"(defun %slot-spec (variable specs)
+  (let ((out nil))
+    (dolist (s specs out)
+      (cond ((eq (car s) variable) (setq out s))
+            ((not (symbolp variable)))
+            ((eq (car (cdr s)) (%symbol-from 0 (list "slot " variable)))
+             (%refuse "a constructor of DEFSTRUCT has a variable with the name of a slot, but from another package:" variable))))))"# },
+    // Whether one of these symbols stands in the form, except where the form quotes it. The expansion of one of
+    // the program's macros might contain any of them, so its name counts too.
+    Definition { name: "%names-any", text: r#"(defun %names-any (form symbols)
+  (let ((open (list form)) (x nil) (found nil))
+    (tagbody next
+      (when (and open (not found))
+        (setq x (car open))
+        (setq open (cdr open))
+        (cond ((not (consp x)) (setq found (or (%memq x symbols) (%has-own-macro x nil))))
+              ((eq (car x) 'quote))
+              (t (tagbody more
+                   (when (consp x) (setq open (cons (car x) open)) (setq x (cdr x)) (go more)))
+                 (if x (setq open (cons x open)))))
+        (go next)))
+    found))"# },
+    Definition { name: "TYPECASE", text: r#"(defmacro typecase (key &rest clauses)
+  `(let ((%key ,key)) (cond ,@(%type-clauses clauses t))))"# },
+    // No type has the number 0, so what %SLOT gets here is always of the wrong type.
+    Definition { name: "ETYPECASE", text: r#"(defmacro etypecase (key &rest clauses)
+  `(let ((%key ,key)) (cond ,@(%type-clauses clauses nil) (t (%slot %key 0 0)))))"# },
+    Definition { name: "%type-clauses", text: r#"(defun %type-clauses (clauses otherwise)
+  (let ((out nil))
+    (tagbody next
+      (when clauses
+        (let ((type (car (car clauses))) (body (cdr (car clauses))))
+          (setq out (cons (cons (if (and otherwise (eq type 'otherwise) (null (cdr clauses))) t (%type-test type))
+                                (if body body '(nil)))
+                          out)))
+        (setq clauses (cdr clauses))
+        (go next)))
+    (%reverse out)))"# },
+    // A form that tells whether the value of %KEY is of this type (CLHS 4.2.3). Types that will have more kinds
+    // of objects than there are now, such as NUMBER and VECTOR, are refused, or old answers would become wrong.
+    // EQ is EQL as long as there are no other numbers than fixnums.
+    Definition { name: "%type-test", text: r#"(defun %type-test (type)
+  (cond ((eq type t) t)
+        ((null type) nil)
+        ((symbolp type)
+         (cond ((eq type 'null) '(null %key))
+               ((eq type 'symbol) '(symbolp %key))
+               ((eq type 'cons) '(consp %key))
+               ((eq type 'list) '(or (null %key) (consp %key)))
+               ((eq type 'atom) '(atom %key))
+               ((eq type 'string) '(stringp %key))
+               ((eq type 'integer) '(integerp %key))
+               ((eq type 'character) '(%characterp %key))
+               ((eq type 'keyword) '(%keywordp %key))
+               ((eq type 'function) '(%functionp %key))
+               ((eq type 'package) '(packagep %key))
+               ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
+               (t (%refuse "TYPECASE does not support this type, or it is not defined yet:" type))))
+        ((not (consp type)) (%refuse "malformed type in TYPECASE:" type))
+        ((or (eq (car type) 'or) (eq (car type) 'and))
+         (let ((tests nil)) (dolist (x (cdr type) (cons (car type) (%reverse tests))) (setq tests (cons (%type-test x) tests)))))
+        ((eq (car type) 'member)
+         (let ((tests nil)) (dolist (x (cdr type) (cons 'or tests)) (setq tests (cons (list 'eq '%key (list 'quote x)) tests)))))
+        ((or (not (consp (cdr type))) (cdr (cdr type))) (%refuse "TYPECASE does not support this type:" type))
+        ((eq (car type) 'not) (list 'not (%type-test (car (cdr type)))))
+        ((eq (car type) 'eql) (list 'eq '%key (list 'quote (car (cdr type)))))
+        (t (%refuse "TYPECASE does not support this type:" type))))"# },
+    Definition { name: "SECOND", text: r#"(defun second (x) (second x))"# },
+    Definition { name: "CAAR", text: r#"(defun caar (x) (caar x))"# },
+    Definition { name: "CDDR", text: r#"(defun cddr (x) (cddr x))"# },
+    Definition { name: "EQL", text: r#"(defun eql (x y) (eql x y))"# },
+    Definition { name: "EVENP", text: r#"(defun evenp (x) (evenp x))"# },
+    Definition { name: "COPY-LIST", text: r#"(defun copy-list (list)
+  (if (atom list) (car list) ; NIL, or a TYPE-ERROR
+    (let* ((out (cons (car list) nil)) (last out))
+      (tagbody next
+        (setq list (cdr list))
+        (when (consp list) (setq last (%set-cdr last (cons (car list) nil))) (go next)))
+      (%set-cdr last list)
+      out)))"# },
+    Definition { name: "NREVERSE", text: r#"(defun nreverse (x)
+  (if (stringp x) (%reverse-string x)
+    (let ((out nil))
+      (tagbody next
+        (when (consp x) (let ((rest (cdr x))) (%set-cdr x out) (setq out x) (setq x rest)) (go next)))
+      (car x) ; a TYPE-ERROR if the list was dotted
+      out)))"# },
+    Definition { name: "GETF", text: r#"(defun getf (plist indicator &optional default)
+  (let ((at plist))
+    (tagbody next
+      (when at
+        (let ((more (cdr at)))
+          (unless (consp more) (1+ plist)) ; a TYPE-ERROR
+          (when (eq (car at) indicator) (return-from getf (car more)))
+          (setq at (cdr more)))
+        (go next)))
+    default))"# },
+    // Both make up their mind about the test once: F is called, and what it returns means the opposite after :TEST-NOT.
+    Definition { name: "ASSOC", text: r#"(defun assoc (item alist &key key test test-not)
+  (if (or key test test-not)
+      (let ((f (or test-not test #'eql)))
+        (dolist (x alist)
+          (when (and x (if (funcall f item (if key (funcall key (car x)) (car x))) (not test-not) test-not)) (return x))))
+      (dolist (x alist) (when (and x (eql item (car x))) (return x)))))"# },
+    Definition { name: "COUNT", text: r#"(defun count (item s &key key test test-not from-end (start 0) end)
+  (let ((l (%elements s start end)) (f (or test-not test #'eql)) (n 0))
+    (if from-end (setq l (reverse l)))
+    (dolist (x l n) (if (if (funcall f item (if key (funcall key x) x)) (not test-not) test-not) (setq n (1+ n))))))"# },
+    Definition { name: "DEFPACKAGE", text: r#"(defmacro defpackage (name &rest options) (list '%defpackage (list 'quote name) (list 'quote options)))"# },
+    Definition { name: "IN-PACKAGE", text: r#"(defmacro in-package (name) (list '%in-package (list 'quote name)))"# },
+    Definition { name: "FIND-PACKAGE", text: r#"(defun find-package (name) (%find-package name))"# },
+    Definition { name: "PACKAGE-NAME", text: r#"(defun package-name (package) (%package-name package))"# },
+    Definition { name: "PACKAGEP", text: r#"(defun packagep (x) (packagep x))"# },
+    Definition { name: "SYMBOL-PACKAGE", text: r#"(defun symbol-package (symbol) (%symbol-package symbol))"# },
+    Definition { name: "STRINGP", text: r#"(defun stringp (x) (stringp x))"# },
+    Definition { name: "CHAR", text: r#"(defun char (s i) (char s i))"# },
+    // Every argument is checked, also after the answer is known, and when there is only one.
+    Definition { name: "=", text: r#"(defun = (x &rest more) (let ((so (= x))) (dolist (y more so) (unless (= x y) (setq so nil)) (setq x y))))"# },
+    Definition { name: "<", text: r#"(defun < (x &rest more) (let ((so (< x))) (dolist (y more so) (unless (< x y) (setq so nil)) (setq x y))))"# },
+    Definition { name: ">", text: r#"(defun > (x &rest more) (let ((so (> x))) (dolist (y more so) (unless (> x y) (setq so nil)) (setq x y))))"# },
+    Definition { name: "<=", text: r#"(defun <= (x &rest more) (let ((so (<= x))) (dolist (y more so) (unless (<= x y) (setq so nil)) (setq x y))))"# },
+    Definition { name: ">=", text: r#"(defun >= (x &rest more) (let ((so (>= x))) (dolist (y more so) (unless (>= x y) (setq so nil)) (setq x y))))"# }
+]
+
+fn library_symbol(mut rt: Rt, d: Definition) -> u64 needs { std.Unsafe } fails { Refused } {
+    if d.name.starts_with("%") { internal(mut rt, d.name)? } else { standard_symbol(rt, d.name) }
+}
+
+/// Marks what the library defines, so that its first use is noticed.
+fn mark_library(mut rt: Rt) needs { std.Unsafe } fails { Refused } {
+    for d in LIBRARY {
+        let s = library_symbol(mut rt, d)?
+        set_flags(s, flags(s) | (if d.text.starts_with("(defmacro") { LIBRARY_MACRO } else { LIBRARY_FUNCTION }))
+    }
+}
+
+/// Whether `s` names a library function, or a library macro, that has not been compiled yet.
+fn is_library_function(s: u64) -> bool needs { std.Unsafe } { flags(s) & LIBRARY_FUNCTION != 0 }
+fn is_library_macro(s: u64) -> bool needs { std.Unsafe } { flags(s) & LIBRARY_MACRO != 0 }
+
+/// Compiles the library's definition of `s`. Lisp code may be waiting, so nothing is collected meanwhile,
+/// and the library's macros run below its frames.
+fn compile_library(mut rt: Rt, s: u64) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let name = symbol_name(s)
+    let limit = rt.expander_limit
+    let used = rt.expanders_used
+    let loading = rt.loading
+    let place = rt.place
+    let package = rt.package
+    rt.place = 0
+    rt.package = INTERNAL_PACKAGE
+    rt.holding += 1
+    rt.loading = true
+    defer {
+        rt.holding -= 1
+        rt.loading = loading
+        rt.place = place
+        rt.package = package
+        rt.expander_limit = limit
+        rt.expanders_used = used
+    }
+    // From here on it is an ordinary name, so a definition that needed itself would be refused.
+    set_flags(s, flags(s) & ~(LIBRARY_FUNCTION | LIBRARY_MACRO))
+    for d in LIBRARY {
+        if d.name != name { continue }
+        let r = Reader.new(d.text)
+        r.internal = true
+        let x = read(mut rt, mut r)? ?? rt.nil
+        if eval(mut rt, x)? is .Error { .. } { fail refuse("the library's $name does not compile") }
+        return
+    }
+    assert false
+}
+
+/// The macro function of `s`, or 0.
+fn macro_function(mut rt: Rt, s: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if is_library_macro(s) { compile_library(mut rt, s)? }
+    macro_of(s)
+}
+
+/// Stack and heap that compiling a library function may take, with everything it needs in turn. Checked before
+/// it starts, so that running out is an error of the call that needed the function.
+const LIBRARY_STACK: u64 = 65536
+const LIBRARY_HEAP: u64 = 262144
+
+/// Lisp code has called the library function `s` for the first time, and waits at the call: its arguments are on
+/// the stack, below them the return address. Compiles the function and prepares to resume at its start.
+/// Returns 0, or the error that the call ends in.
+fn first_call(mut rt: Rt, s: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let rsp = ctx_get(rt, CTX_SAVED_RSP)
+    let rbp = ctx_get(rt, CTX_SAVED_RBP)
+    let count = ctx_get(rt, CTX_COUNT)
+    if !rt.loading {
+        if rsp < ctx_get(rt, CTX_STACK_LIMIT) + LIBRARY_STACK { return ERR_STACK }
+        if rt.stress || ctx_get(rt, CTX_ALLOC) + LIBRARY_HEAP > rt.heap_end {
+            // Only values may be where the collector looks: not the return address, nor what an earlier stop left.
+            for at in [CTX_SAVED_RAX, CTX_SAVED_RDX, CTX_SAVED_RSI, CTX_SAVED_RDI] { ctx_set(rt, at, rt.nil) }
+            ctx_set(rt, CTX_SAVED_RSP, rsp + 8)
+            ctx_set(rt, CTX_NEEDED, LIBRARY_HEAP)
+            let is_full = (rt.holding == 0 && !make_room(mut rt)) || ctx_get(rt, CTX_ALLOC) + LIBRARY_HEAP > rt.heap_end
+            ctx_set(rt, CTX_SAVED_RSP, rsp)
+            if is_full { return ERR_HEAP }
+        }
+    }
+    let top = ctx_get(rt, CTX_STACK_TOP)
+    ctx_set(rt, CTX_STACK_TOP, rsp / 16 * 16 - 16)
+    defer { ctx_set(rt, CTX_STACK_TOP, top) }
+    let before = ctx_get(rt, CTX_ALLOC)
+    compile_library(mut rt, s)?
+    assert rt.loading || ctx_get(rt, CTX_ALLOC) - before <= LIBRARY_HEAP
+    ctx_set(rt, CTX_SAVED_RSP, rsp)
+    ctx_set(rt, CTX_SAVED_RBP, rbp)
+    ctx_set(rt, CTX_COUNT, count)
+    ctx_set(rt, CTX_SAVED_RAX, function_of(s))
+    0
+}

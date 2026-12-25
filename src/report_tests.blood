@@ -1,0 +1,126 @@
+/// What tests/reports.cases cannot say: the tables themselves, reports too long to write down, and what is left behind.
+namespace arterial
+
+fn reports_of(text: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let normal = results_and_reports(text, Memory {}).1
+    assert results_and_reports(text, STRESS).1 == normal
+    normal
+}
+
+test "a table gives back every record, whatever the distances" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let rt = Rt.new(Memory {}) catch { _ => return }
+        rt.table.push(7)
+        let key = intern_keyword(mut rt, "KEY") catch { _ => 0 }
+        let parameters: Vec<Parameter> = []
+        for kind in [ParameterKind.Positional, .Rest, .Key(key)] { parameters.push(Parameter { kind: kind, holder: .Variable(0) }) }
+        let records: Vec<Record> = []
+        let written = Records {}
+        let offset: u64 = 0
+        let seed: u64 = 1
+        for i in 0..2000u64 {
+            seed = seed * 48271 % 2147483647
+            offset += 1 + (if seed % 5 == 0 { seed % 100000 } else { seed % 50 })
+            let line = if seed % 7 == 0 { seed } else { 1000 + seed % 9 }
+            let maker = if seed % 11 < 2 { rt.t } else { 0 }
+            let place = if maker == 0 { line } else { made_by(rt, line, maker) }
+            written.add(Record { offset: offset, place: place, ready: if i % 300 < 150 { 3 } else { seed % 3 } })
+            records.push(Record { offset: offset, place: place, ready: if i % 300 < 150 { 3 } else { seed % 3 } })
+        }
+        let table = rt.table.len()
+        put_table(mut rt, parameters, [2, -1, -4000], written)
+        let u = Unit { name: 0, code: 0, code_end: offset, constants: 0, constants_end: 0, table: table, table_end: rt.table.len(), uses: 0, uses_end: 0, is_library: false }
+        rt.table.push(7)
+        for r in records {
+            let .Some(got) = recorded(rt, u, r.offset) else { assert false; continue }
+            assert got.place == r.place && got.ready == r.ready
+        }
+        assert recorded(rt, u, 0) is .None && recorded(rt, u, offset + 1) is .None
+        let at: u64 = 0
+        let shown = shown_parameters(rt, u, mut at)
+        assert shown.len() == 3 && shown[0].slot == 2 && shown[1].slot == -1 && shown[2].slot == -4000
+        assert shown[0].key == 0 && !shown[0].is_rest && shown[1].is_rest && shown[2].key == key
+        assert numbered_symbol(rt, made_by(rt, 5, rt.t) >> 32) == rt.t && made_by(rt, made_by(rt, 5, rt.t), rt.nil) == made_by(rt, 5, rt.t)
+    } }
+}
+
+test "a full stack is reported with its innermost frames and a count" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let cases = [("(defun f (n)\n(list (f n)))\n(f 7)", "(F 7)"), ("(defun f (&rest r)\n(list (apply #'f r)))\n(f 7)", "(F)"), ("(defun f (&key a)\n(list (f :a a)))\n(f :a 7)", "(F)")]
+        for case in cases {
+            let s = Session.with(case.0, Memory {}) catch { _ => { assert false; return } }
+            ctx_set(s.rt, CTX_STACK_LIMIT, ctx_get(s.rt, CTX_STACK_TOP) - 1048576)
+            for _ in 0..2 { let _ = s.next() catch { _ => .None } }
+            let lines = s.rt.report.lines()
+            assert lines[0] == "-:1: STACK-EXHAUSTED: calls are nested too deeply"
+            assert lines[1] == "  -:1: ${case.1}"
+            assert lines[2].starts_with("  -:2: (F") && lines[50].starts_with("  -:2: (F") && lines.len() == 52
+            assert lines[51].ends_with(" more")
+        }
+    } }
+}
+
+test "arguments are counted before the stack is checked, so a full stack never shows ones that were not given" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(defun f (a b) a) (f 1) (f 1 2)") catch { _ => { assert false; return } }
+        // Room for the frame of the form itself, but not for that of F.
+        ctx_set(s.rt, CTX_STACK_LIMIT, ctx_get(s.rt, CTX_STACK_TOP) - 24)
+        for want in ["F", "ERROR PROGRAM-ERROR", "ERROR STACK-EXHAUSTED"] { assert (s.next() catch { _ => .None }) == .Some(want.clone()) }
+        assert s.rt.report.contains("(F 1 2)")
+    } }
+}
+
+test "a full heap is reported where the allocation was" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.with("(defun f (n)\n(let ((l nil))\n(tagbody a\n(setq l\n(cons n l))\n(go a))))\n(f 7) (car 1)", Memory { bytes: 1048576 }) catch { _ => { assert false; return } }
+        for _ in 0..2 { let _ = s.next() catch { _ => .None } }
+        assert s.rt.report == "-:5: HEAP-EXHAUSTED: no memory is left\n  -:5: (F 7)\n  -:7: top level"
+        let _ = s.next() catch { _ => .None }
+        assert s.rt.report == "-:7: TYPE-ERROR: 1 has the wrong type\n  -:7: top level"
+    } }
+}
+
+test "long values are cut short, and none stops a report" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let long = reports_of("(defun f (n &rest r) (setq r nil) (dotimes (i 300) (setq r (cons i r)))\n(car n))\n(f 1)")
+        let lines = long.lines()
+        assert lines[1].starts_with("  -:2: (F 1 299 298 ") && lines[1].ends_with(" ...)") && lines[1].len() < 240
+        let list = reports_of("(defun f (n) (dotimes (i 300) (setq n (cons i n)))\n(+ n 1))\n(f \"é\")")
+        assert list.lines()[0].ends_with("... has the wrong type") && list.lines()[1].len() < 240
+        // 200 characters of two bytes each.
+        assert reports_of("(+ 1 '(\"${repeat("é", 300)}\"))").starts_with("-:1: TYPE-ERROR: (\"${repeat("é", 198)}... has the wrong type")
+        assert reports_of("(+ 1 '(\"${repeat("é", 196)}\"))").contains("é\") has the wrong type")
+    } }
+}
+
+test "an error in a macro leaves nothing behind" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let form = "(defun g (a) (list '(1 2) (funcall (lambda (b) '(3)) a) (m 2)))\n"
+        let s = Session.new("(defmacro m (x) (car x))\n${repeat(form, 40)}(g 1)") catch { _ => { assert false; return } }
+        for _ in 0..3 { let _ = s.next() catch { _ => .None } }
+        let units = s.rt.units.len()
+        let table = s.rt.table.len()
+        let constants = s.rt.constants
+        for _ in 0..38 { assert (s.next() catch { _ => .None }) == .Some("ERROR TYPE-ERROR") }
+        // The LAMBDA before the error is compiled each time; a few bytes of it may stay, but no more than that.
+        assert s.rt.held.len() == 0 && s.rt.holding == 0
+        assert s.rt.units.len() - units <= 38 && s.rt.constants - constants <= 38 * 4 && s.rt.table.len() - table < 38 * 40
+        assert (s.next() catch { _ => .None }) == .Some("ERROR UNDEFINED-FUNCTION G")
+        let plain = Session.new("(defmacro m (x) (car x))\n${repeat("(defun g (a) (list '(1 2) (m 2)))\n", 3)}") catch { _ => { assert false; return } }
+        for _ in 0..2 { let _ = plain.next() catch { _ => .None } }
+        let left = (plain.rt.units.len(), plain.rt.constants, plain.rt.code.next(), plain.rt.table.len())
+        for _ in 0..2 { let _ = plain.next() catch { _ => .None } }
+        assert left == (plain.rt.units.len(), plain.rt.constants, plain.rt.code.next(), plain.rt.table.len())
+    } }
+}
+
+test "throwaway code takes its table with it, and the library has none" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(length '(1)) (list 1 2) (list (car nil)) (car 1)") catch { _ => { assert false; return } }
+        let _ = s.next() catch { _ => .None }
+        let table = s.rt.table.len()
+        while (s.next() catch { _ => .None }) is .Some(_) {}
+        assert s.rt.table.len() == table && s.rt.units.any(|u| u.is_library)
+        for u in s.rt.units { assert !u.is_library || u.table == u.table_end }
+    } }
+}

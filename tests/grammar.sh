@@ -34,6 +34,6 @@ find "$tmp" -name '*.want' -print0 |
 all=$(find "$tmp" -name '*.want' | wc -l) ok=$(grep -c '^ok$' "$tmp/results")
 head -"${SHOW:-30}" "$tmp/errors"
 echo "grammar: $ok of $all as the grammars say"
-minimum=$((count * 13 + 1))
+minimum=$((count * 14 + 1))
 if [ "${GRAMMAR_AS_SUPPORTED:-0}" = 1 ]; then minimum=$((count * 9)); fi
 [ "$ok" = "$all" ] && [ "$all" -ge "$minimum" ]

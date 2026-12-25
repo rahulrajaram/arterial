@@ -1,0 +1,405 @@
+/// Floats from decimal digits or from ratios, and floats to the fewest decimal digits.
+///
+/// Every result is exact: the float nearest to the true value, the one with the even fraction if two are equally near, rounded only once.
+/// Reading works in whole numbers, straight from the definition. Printing uses Blood's own printer, which is much faster than doing the
+/// same there; `shortest_f64_by_definition` does it the slow way, and the tests compare the two.
+namespace floattext
+
+/// A float, or the reason there is none. A value that is not zero but rounds to zero is too small.
+@derive(Copy) pub enum Nearest<T> { Float(T), TooLarge, TooSmall }
+
+/// The bits of the result without its sign.
+@derive(Copy) enum Rounded { Bits(u64), TooLarge, TooSmall }
+
+struct Format {
+    /// Bits in the fraction, with the leading one.
+    precision: u64
+    /// The smallest float is 2^lowest.
+    lowest: i64
+    /// The bits of infinity.
+    infinity: u64
+}
+
+const DOUBLE: Format = Format { precision: 53, lowest: -1074, infinity: 0x7ff0_0000_0000_0000 }
+const SINGLE: Format = Format { precision: 24, lowest: -149, infinity: 0x7f80_0000 }
+
+fn to_double(r: Rounded, negative: bool) -> Nearest<f64> {
+    match r {
+        .Bits(b) => .Float(std.f64.from_bits(if negative { b | 1u64 << 63 } else { b })),
+        .TooLarge => .TooLarge,
+        .TooSmall => .TooSmall
+    }
+}
+
+fn to_single(r: Rounded, negative: bool) -> Nearest<f32> {
+    match r {
+        .Bits(b) => .Float(std.f32.from_bits((if negative { b | 1u64 << 31 } else { b }).to_u32())),
+        .TooLarge => .TooLarge,
+        .TooSmall => .TooSmall
+    }
+}
+
+// ---- rounding
+
+/// Rounds `(q + rest) * 2^exponent`, where `rest` is below 1, and is not 0 exactly if `more`. The top bit of `q` is bit 62 or 63.
+/// This is the only place that rounds.
+fn round(q: u64, more: bool, exponent: i64, f: Format) -> Rounded {
+    assert q >> 62 != 0
+    let top = 63 - q.leading_zeros().to_i64() + exponent
+    // The last bit the float keeps stands for 2^unit. In a subnormal it is further left than its precision asks for.
+    let unit = std.num.max(top - f.precision.to_i64() + 1, f.lowest)
+    let drop = unit - exponent
+    if drop > 64 { return .TooSmall }
+    let n = drop.to_u64()
+    let kept = if n == 64 { 0 } else { q >> n }
+    let rest = if n == 64 { q } else { q & (1u64 << n) - 1 }
+    let half = 1u64 << n - 1
+    if rest > half || rest == half && (more || kept & 1 == 1) { kept += 1 }
+    if kept == 0 { return .TooSmall }
+    // For a normal number `kept` includes the leading one, which adds the missing 1 to the exponent field. If rounding up
+    // reached the next power of two, that carries into the exponent as it should.
+    let field = (unit - f.lowest).to_u64()
+    if field > 2 * 1024 { return .TooLarge }
+    let bits = (field << f.precision - 1) + kept
+    if bits >= f.infinity { .TooLarge } else { .Bits(bits) }
+}
+
+/// Rounds the quotient of two sizes that are not zero. `more` says that the true dividend is larger, by less than 1.
+/// `x` must have room for one bit less than a word more than `y`, or as many words as it has, and in both cases a spare word.
+fn round_quotient(mut x: [u64], xn: u64, mut y: [u64], yn: u64, more: bool, f: Format) -> Rounded {
+    // Scale one of them so that the quotient has 63 or 64 bits.
+    let shift = 63 - (size_bits(x, xn) - size_bits(y, yn))
+    let xs = xn
+    let ys = yn
+    if shift > 0 { xs = bignum.shift_size(mut x, xn, shift.to_u64()) }
+    if shift < 0 { ys = bignum.shift_size(mut y, yn, (0 - shift).to_u64()) }
+    let q: [u64; 3] = [0; 3]
+    let n = bignum.divide_sizes(mut x, xs, mut y, ys, mut q)
+    assert n == 1
+    let left = more
+    for i in 0..ys { if x[i] != 0 { left = true } }
+    round(q[0], left, 0 - shift, f)
+}
+
+fn size_bits(a: [u64], n: u64) -> i64 { (n * 64 - a[n - 1].leading_zeros()).to_i64() }
+
+// ---- ratios
+
+/// Words of work space for each of `x` and `y`, for a numerator of `n` words and a denominator of `d`.
+pub fn ratio_room(n: u64, d: u64) -> u64 { std.num.max(n, d + 1) + 1 }
+
+/// The double nearest to `n / d`, two integers as in `bignum`. Traps if `d` is zero. Use a `d` of 1 for an integer.
+pub fn ratio_f64(n: [u64], d: [u64], mut x: [u64], mut y: [u64]) -> Nearest<f64>
+    requires x.len() >= ratio_room(n.len(), d.len()) && y.len() >= ratio_room(n.len(), d.len())
+{
+    to_double(round_ratio(n, d, mut x, mut y, DOUBLE), bignum.is_negative(n) != bignum.is_negative(d))
+}
+
+/// The same for a single.
+pub fn ratio_f32(n: [u64], d: [u64], mut x: [u64], mut y: [u64]) -> Nearest<f32>
+    requires x.len() >= ratio_room(n.len(), d.len()) && y.len() >= ratio_room(n.len(), d.len())
+{
+    to_single(round_ratio(n, d, mut x, mut y, SINGLE), bignum.is_negative(n) != bignum.is_negative(d))
+}
+
+fn round_ratio(n: [u64], d: [u64], mut x: [u64], mut y: [u64], f: Format) -> Rounded {
+    let xn = bignum.magnitude(n, mut x)
+    let yn = bignum.magnitude(d, mut y)
+    assert yn > 0
+    if xn == 0 { return .Bits(0) }
+    round_quotient(mut x, xn, mut y, yn, false, f)
+}
+
+// ---- reading
+
+/// A number of up to 64 words without a sign, on the stack. That is enough for every step of reading and printing a double.
+struct Size { words: [u64; 64], n: u64 }
+
+fn Size.of(w: u64) -> Size {
+    let s = Size { words: [0; 64], n: if w == 0 { 0 } else { 1 } }
+    s.words[0] = w
+    s
+}
+
+fn Size.times(mut s: Size, m: u64) { s.n = bignum.scale_and_add(mut s.words, s.n, m, 0) }
+
+const TEN_19: u64 = 10_000_000_000_000_000_000
+
+fn Size.times_ten_to(mut s: Size, power: u64) {
+    for _ in 0..power / 19 { s.times(TEN_19) }
+    s.times(ten_to(power % 19))
+}
+
+fn ten_to(power: u64) -> u64 {
+    let p: u64 = 1
+    for _ in 0..power { p *= 10 }
+    p
+}
+
+/// The most digits kept. No value halfway between two doubles has more than 768, so what follows only matters if it is not zero.
+const KEPT: u64 = 800
+
+/// `(size + rest) * 10^exponent`, where `rest` is below 1, and is not 0 exactly if `more`.
+struct Decimal { size: Size, digits: u64, exponent: i64, more: bool }
+
+fn scan(text: [u8], exponent: i64) -> Decimal fails { std.Malformed } {
+    let d = Decimal { size: Size.of(0), digits: 0, exponent: std.num.clamp(exponent, -1_000_000_000_000, 1_000_000_000_000), more: false }
+    let any = false
+    let after_point = false
+    let group: u64 = 0
+    let power: u64 = 1
+    for i in 0..text.len() {
+        let c = text[i]
+        if c == '.' && !after_point {
+            after_point = true
+            continue
+        }
+        if c < '0' || c > '9' { fail std.Malformed { at: i } }
+        any = true
+        let digit = (c - '0').to_u64()
+        if d.digits == KEPT {
+            if digit != 0 { d.more = true }
+            if !after_point { d.exponent += 1 }
+            continue
+        }
+        if after_point { d.exponent -= 1 }
+        if d.digits == 0 && digit == 0 { continue }
+        d.digits += 1
+        group = group * 10 + digit
+        power *= 10
+        if power == TEN_19 {
+            d.size.n = bignum.scale_and_add(mut d.size.words, d.size.n, power, group)
+            group = 0
+            power = 1
+        }
+    }
+    if !any { fail std.Malformed { at: text.len() } }
+    d.size.n = bignum.scale_and_add(mut d.size.words, d.size.n, power, group)
+    d
+}
+
+fn round_decimal(move d: Decimal, f: Format) -> Rounded {
+    if d.digits == 0 { return .Bits(0) }
+    // The value is at least 10^(point - 1) and less than 10^point.
+    let point = d.digits.to_i64() + d.exponent
+    if point > 310 { return .TooLarge }
+    if point < -330 { return .TooSmall }
+    let y = Size.of(1)
+    if d.exponent >= 0 { d.size.times_ten_to(d.exponent.to_u64()) } else { y.times_ten_to((0 - d.exponent).to_u64()) }
+    round_quotient(mut d.size.words, d.size.n, mut y.words, y.n, d.more, f)
+}
+
+/// The double nearest to `digits * 10^exponent`, negated if `negative`. `digits` are decimal, with at most one point among them.
+pub fn read_f64(negative: bool, digits: [u8], exponent: i64) -> Nearest<f64> fails { std.Malformed } {
+    to_double(round_decimal(scan(digits, exponent)?, DOUBLE), negative)
+}
+
+/// The same for a single. Reading a double and converting it would round twice.
+pub fn read_f32(negative: bool, digits: [u8], exponent: i64) -> Nearest<f32> fails { std.Malformed } {
+    to_single(round_decimal(scan(digits, exponent)?, SINGLE), negative)
+}
+
+// ---- printing
+
+/// Writes the fewest decimal digits that read back as `|x|` and, among those, the ones nearest to it. Returns how many there are and how many of
+/// them come before the decimal point: 12.5 gives `125` and 2, 0.001 gives `1` and -2. Needs room for 17 digits. Traps if `x` is not finite.
+pub fn shortest_f64(x: f64, mut digits: [u8]) -> (u64, i64) requires digits.len() >= 17 {
+    let size = x.to_bits() & 0x7fff_ffff_ffff_ffff
+    assert size < DOUBLE.infinity
+    let text = ""
+    std.text.push_f64_shortest(mut text, std.f64.from_bits(size))
+    take_digits(text, mut digits)
+}
+
+/// The same for a single, with room for 9 digits.
+pub fn shortest_f32(x: f32, mut digits: [u8]) -> (u64, i64) requires digits.len() >= 9 {
+    let size = x.to_bits() & 0x7fff_ffff
+    assert size.to_u64() < SINGLE.infinity
+    let text = ""
+    std.text.push_f32_shortest(mut text, std.f32.from_bits(size))
+    take_digits(text, mut digits)
+}
+
+/// The digits of text like `0.0125`, `12500.0` or `1.25e-7`, without the zeros at either end.
+fn take_digits(text: [u8], mut digits: [u8]) -> (u64, i64) {
+    let n: u64 = 0       // digits written
+    let zeros: u64 = 0   // zeros seen since, written only if another digit follows
+    let point: i64 = 0
+    let after_point = false
+    let i: u64 = 0
+    while i < text.len() && text[i] != 'e' {
+        let c = text[i]
+        i += 1
+        if c == '.' {
+            after_point = true
+            continue
+        }
+        assert c >= '0' && c <= '9'
+        if n == 0 && c == '0' {
+            if after_point { point -= 1 }
+            continue
+        }
+        if !after_point { point += 1 }
+        if c == '0' {
+            zeros += 1
+            continue
+        }
+        for _ in 0..zeros {
+            digits[n] = '0'
+            n += 1
+        }
+        zeros = 0
+        digits[n] = c
+        n += 1
+    }
+    if n == 0 {
+        digits[0] = '0'
+        return (1, 1)
+    }
+    if i < text.len() {
+        i += 1
+        let negative = text[i] == '-'
+        if negative || text[i] == '+' { i += 1 }
+        let e: i64 = 0
+        while i < text.len() {
+            assert text[i] >= '0' && text[i] <= '9'
+            e = e * 10 + (text[i] - '0').to_i64()
+            i += 1
+        }
+        point += if negative { 0 - e } else { e }
+    }
+    (n, point)
+}
+
+/// `shortest_f64`, worked out in whole numbers.
+pub fn shortest_f64_by_definition(x: f64, mut digits: [u8]) -> (u64, i64) requires digits.len() >= 17 {
+    shortest(x.to_bits() & 0x7fff_ffff_ffff_ffff, DOUBLE, mut digits)
+}
+
+pub fn shortest_f32_by_definition(x: f32, mut digits: [u8]) -> (u64, i64) requires digits.len() >= 9 {
+    shortest((x.to_bits() & 0x7fff_ffff).to_u64(), SINGLE, mut digits)
+}
+
+/// Steele and White's algorithm, in Burger and Dybvig's form ("Printing floating-point numbers quickly and accurately", 1996).
+fn shortest(bits: u64, f: Format, mut digits: [u8]) -> (u64, i64) {
+    assert bits < f.infinity
+    if bits == 0 {
+        digits[0] = '0'
+        return (1, 1)
+    }
+    let one = 1u64 << f.precision - 1
+    let field = bits / one
+    let fraction = bits % one + (if field > 0 { one } else { 0 })
+    let exponent = std.num.max(field, 1).to_i64() - 1 + f.lowest
+    // The value is r / s. Everything from (r - below) / s to (r + above) / s reads back as this float, with both ends if the fraction is even.
+    // Below a power of two the floats are twice as close, so `below` is half of `above`.
+    let uneven = fraction == one && field > 1
+    let ends = fraction & 1 == 0
+    let r = Size.of(fraction)
+    let s = Size.of(1)
+    let above = Size.of(1)
+    let below = Size.of(1)
+    let extra: u64 = if uneven { 2 } else { 1 }
+    if exponent >= 0 {
+        r.shift(exponent.to_u64() + extra)
+        s.shift(extra)
+        above.shift(exponent.to_u64() + extra - 1)
+        below.shift(exponent.to_u64())
+    } else {
+        r.shift(extra)
+        s.shift((0 - exponent).to_u64() + extra)
+        above.shift(extra - 1)
+    }
+    // Scale by a power of ten so that (r + above) / s is between 1/10 and 1. The estimate is close, and the loops make it right.
+    let point = (size_bits(r.words, r.n) - size_bits(s.words, s.n)) * 30103 / 100000
+    if point >= 0 { s.times_ten_to(point.to_u64()) } else {
+        let k = (0 - point).to_u64()
+        r.times_ten_to(k)
+        above.times_ten_to(k)
+        below.times_ten_to(k)
+    }
+    while reaches(r, above, s, ends) {
+        s.times(10)
+        point += 1
+    }
+    loop {
+        r.times(10)
+        above.times(10)
+        below.times(10)
+        if reaches(r, above, s, ends) { break }
+        point -= 1
+    }
+    // From here on r, above and below are ten times what the text above says, which is what the next digit needs.
+    let n: u64 = 0
+    loop {
+        let digit: u8 = 0
+        while !(r.compare(s) is .Less) {
+            r.subtract(s)
+            digit += 1
+        }
+        let low = match r.compare(below) { .Less => true, .Equal => ends, .Greater => false }
+        let high = reaches(r, above, s, ends)
+        if low || high {
+            // Stopping here reads back, with this digit, the next one, or either. Take the nearer.
+            let up = high
+            if low && high {
+                let twice = Size.of(0)
+                twice.set(r)
+                twice.shift(1)
+                up = match twice.compare(s) { .Less => false, .Equal => digit & 1 == 1, .Greater => true }
+            }
+            if up { digit += 1 }
+            assert digit < 10
+            digits[n] = '0' + digit
+            return (n + 1, point)
+        }
+        digits[n] = '0' + digit
+        n += 1
+        r.times(10)
+        above.times(10)
+        below.times(10)
+    }
+}
+
+/// Whether `r + above` is past `s`, or at it if `ends`.
+fn reaches(r: Size, above: Size, s: Size, ends: bool) -> bool {
+    let sum = Size.of(0)
+    sum.set(r)
+    sum.add(above)
+    match sum.compare(s) { .Less => false, .Equal => ends, .Greater => true }
+}
+
+fn Size.shift(mut a: Size, bits: u64) { a.n = bignum.shift_size(mut a.words, a.n, bits) }
+fn Size.compare(a: Size, b: Size) -> Ordering { bignum.compare_sizes(a.words, a.n, b.words, b.n) }
+
+fn Size.set(mut a: Size, b: Size) {
+    for i in 0..b.n { a.words[i] = b.words[i] }
+    a.n = b.n
+}
+
+fn Size.add(mut a: Size, b: Size) {
+    let n = std.num.max(a.n, b.n)
+    let carry = false
+    for i in 0..n {
+        let (s, c) = (if i < a.n { a.words[i] } else { 0 }).carrying_add(if i < b.n { b.words[i] } else { 0 }, carry)
+        a.words[i] = s
+        carry = c
+    }
+    a.n = n
+    if carry {
+        a.words[n] = 1
+        a.n = n + 1
+    }
+}
+
+/// `a - b`, for `a >= b`.
+fn Size.subtract(mut a: Size, b: Size) {
+    let borrow = false
+    for i in 0..a.n {
+        let (s, c) = a.words[i].borrowing_sub(if i < b.n { b.words[i] } else { 0 }, borrow)
+        a.words[i] = s
+        borrow = c
+    }
+    assert !borrow
+    while a.n > 0 && a.words[a.n - 1] == 0 { a.n -= 1 }
+}

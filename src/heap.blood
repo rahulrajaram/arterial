@@ -47,20 +47,31 @@ const CTX_HEAP_LIMIT: u64 = 32
 const CTX_ALLOC: u64 = 40
 const CTX_NIL: u64 = 48
 const CTX_T: u64 = 56
-const CTX_RAISE: u64 = 64
-const CTX_STACK_TOP: u64 = 72
-/// Where generated code goes when it has no room to allocate, with the place to retry in rcx.
+/// Where generated code goes for the error `n` is at `CTX_EXITS + n * 8`. These cells and those above are the ones
+/// that such code uses most: a distance below 128 makes its instructions shorter.
+const CTX_EXITS: u64 = 56
+/// Where generated code goes when it has no room to allocate, with the place to retry in rcx. This is the cell
+/// for ERR_HEAP, which only the host raises.
 const CTX_ROOM: u64 = 80
 // What such code had in its registers, and how many bytes it needs.
-const CTX_RESUME: u64 = 88
-const CTX_SAVED_RAX: u64 = 96
-const CTX_SAVED_RDX: u64 = 104
-const CTX_SAVED_RSI: u64 = 112
-const CTX_SAVED_RDI: u64 = 120
 const CTX_SAVED_RSP: u64 = 128
 const CTX_SAVED_RBP: u64 = 136
 const CTX_NEEDED: u64 = 144
 const CTX_UNDEFINED: u64 = 152
+/// The number of arguments of a call that found no function.
+const CTX_COUNT: u64 = 160
+const CTX_RAISE: u64 = 168
+const CTX_STACK_TOP: u64 = 176
+const CTX_RESUME: u64 = 184
+const CTX_SAVED_RAX: u64 = 192
+const CTX_SAVED_RDX: u64 = 200
+const CTX_SAVED_RSI: u64 = 208
+const CTX_SAVED_RDI: u64 = 216
+/// Where generated code goes to have a `Request` answered, with its number in rax and the place to go on in rcx.
+const CTX_ASK: u64 = 224
+const CTX_REQUEST: u64 = 232
+/// Like CTX_ROOM, for code that has set CTX_NEEDED itself.
+const CTX_ROOM_SIZED: u64 = 240
 
 /// A definition, or a form that is running: its code, and what of the constant table was added for it.
 /// Ends are exclusive. A LAMBDA's constants are also among those of the unit it is written in.
@@ -71,6 +82,13 @@ const CTX_UNDEFINED: u64 = 152
     code_end: u64
     constants: u64
     constants_end: u64
+    /// What is known of the places in its code: a run of `Rt.table`. Empty for the library.
+    table: u64
+    table_end: u64
+    /// What it uses: a run of `Rt.uses`. Empty for the library, and for a LAMBDA.
+    uses: u64
+    uses_end: u64
+    is_library: bool
 }
 
 @derive(Copy, Eq, Show) struct Made { objects: u64 = 0, bytes: u64 = 0 }
@@ -80,6 +98,9 @@ struct Rt {
     code: execmem.Region
     enter_at: u64 = 0
     resume_at: u64 = 0
+    begin_at: u64 = 0
+    /// Calls a macro function. Its first two constants are that function and the form.
+    expand_at: u64 = 0
     stress: bool
     /// The space in use, its end, and the size of each space.
     heap: u64
@@ -104,13 +125,13 @@ struct Rt {
     bytes_copied: u64 = 0
     /// How many bytes had been allocated when the last collection began, not counting copies.
     allocated: u64 = 0
-    /// What was allocated of each kind of object with a header. The rest are conses.
+    /// What the host allocated of each kind of object with a header.
     made: Vec<Made> = []
     /// The function object of every symbol without a definition. It never moves.
     undefined: u64 = 0
-    symbols: Map<str, u64> = Map.new()
-    keywords: Map<str, u64> = Map.new()
-    internals: Map<str, u64> = Map.new()
+    /// By number, and the number of the current one.
+    packages: Vec<Package> = [Package { name: "" }]
+    package: u64 = COMMON_LISP_USER
     symbol_space: u64
     symbol_bytes_used: u64 = 0
     symbol_count: u64 = 0
@@ -120,12 +141,31 @@ struct Rt {
     constants: u64 = 0
     /// Everything compiled and not dropped, in the order of its code.
     units: Vec<Unit> = []
+    table: Vec<u8> = []
+    uses: Vec<u64> = []
+    /// What the definitions being compiled use so far, and where that begins for the current top-level form.
+    using: Vec<u64> = []
+    using_base: u64 = 0
+    /// The place of the form being read or compiled, and the lines of the lists in the current top-level form.
+    place: u64 = 0
+    notes: Vec<Note> = []
+    /// The name of the program's file, the end of the Lisp stack, and the report of the last error.
+    file: str = "-"
+    stack_end: u64
+    report: str = ""
+    /// What a request says about its own error.
+    detail: str = ""
+    /// The types of structures, by number. There is no number 0.
+    structures: Vec<Structure> = [Structure { name: 0, slots: [], read_only: [] }]
+    /// The error of a macro function, while it ends the form that is being compiled.
+    expander_error: Option<Outcome> = .None
     /// Where generated code contains the address of a symbol. An image loaded elsewhere needs these.
     addresses: Vec<u64> = []
-    /// True while the prelude, which may define standard functions, is loading.
-    booting: bool = true
+    /// True while a definition of the library, which may define standard functions, is being compiled.
+    loading: bool = false
     nil: u64 = 0
     t: u64 = 0
+    quote: u64 = 0
 }
 
 @inline fn ctx_get(rt: Rt, off: u64) -> u64 needs { std.Unsafe } { load(rt.ctx + off) }
@@ -153,7 +193,7 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     let rt = Rt {
         ctx: ctx, code: move code, symbol_space: symbol_space, stress: memory.stress
         heap: heap, heap_end: heap + memory.bytes, space_bytes: memory.bytes, spare: heap + memory.bytes, reserved_end: heap + mapped
-        kept_end: heap,
+        kept_end: heap, stack_end: stack + STACK_BYTES
         collect_at: heap + (if memory.stress { 0 } else { std.num.min(COLLECT_AFTER, memory.bytes) })
     }
     ctx_set(rt, CTX_ALLOC, heap)
@@ -161,10 +201,17 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     ctx_set(rt, CTX_STACK_TOP, stack + STACK_BYTES)
     let raise_at = install(mut rt, raise_stub())?
     ctx_set(rt, CTX_RAISE, raise_at)
+    let exits = Exits {}
+    let exits_at = install(mut rt, exit_stubs(mut exits))?
+    for error in 1..ERR_STACK + 1 { ctx_set(rt, CTX_EXITS + error * 8, exits_at + exits.offsets[error - 1]) }
     let room_at = install(mut rt, room_stub())?
     ctx_set(rt, CTX_ROOM, room_at)
+    let ask_at = install(mut rt, request_stub())?
+    ctx_set(rt, CTX_ASK, ask_at)
+    ctx_set(rt, CTX_ROOM_SIZED, room_at + room_sized_offset())
     rt.enter_at = install(mut rt, enter_stub())?
     rt.resume_at = install(mut rt, resume_stub())?
+    rt.begin_at = install(mut rt, begin_stub())?
     for _ in 0..16 { rt.made.push(Made {}) }
     let undefined_at = install(mut rt, undefined_stub())?
     let first = header(KIND_FUNCTION, 1, 0)
@@ -173,11 +220,19 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     rt.symbol_bytes_used = object_size(first)
     rt.undefined = symbol_space + TAG_FUNCTION
     ctx_set(rt, CTX_UNDEFINED, rt.undefined)
-    rt.nil = intern(mut rt, "NIL")?
-    rt.t = intern(mut rt, "T")?
+    for p in first_packages() { let _ = add_package(mut rt, p.clone())? }
+    rt.nil = add_symbol(mut rt, COMMON_LISP, "NIL", 0, EXPORTED)?
+    rt.t = add_symbol(mut rt, COMMON_LISP, "T", 0, EXPORTED)?
     ctx_set(rt, CTX_NIL, rt.nil)
     ctx_set(rt, CTX_T, rt.t)
-    mark_standard_names(mut rt)?
+    let function = add_constant(mut rt, rt.nil)?
+    let argument = add_constant(mut rt, rt.nil)?
+    let origin = rt.code.next()
+    rt.expand_at = install(mut rt, expand_code(function, argument, origin))?
+    rt.units.push(Unit { name: 0, code: origin, code_end: rt.code.next(), constants: 0, constants_end: 2, table: 0, table_end: 0, uses: 0, uses_end: 0, is_library: false })
+    add_standard_names(mut rt)?
+    rt.quote = standard_symbol(rt, "QUOTE")
+    mark_library(mut rt)?
     rt
 }
 
@@ -200,9 +255,26 @@ fn alloc_object(mut rt: Rt, kind: u64, values: u64, bytes: u64) -> u64 needs { s
     let at = alloc(rt, size)?
     store(at, h)
     for i in 1..size / 8 { store(at + i * 8, if i <= values { rt.nil } else { 0 }) }
+    count_made(mut rt, kind, size)
+    at
+}
+
+@inline fn count_made(mut rt: Rt, kind: u64, size: u64) {
     let made = rt.made[kind]
     rt.made[kind] = Made { objects: made.objects + 1, bytes: made.bytes + size }
-    at
+}
+
+/// A new string of at most `MAX_STRING` characters. The caller must write `(length + 1) / 2` words from the
+/// address returned, two characters in each and zero after an odd last one. The object starts 8 bytes before it.
+fn alloc_string(mut rt: Rt, length: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let h = header(KIND_STRING, 0, length * 4)
+    let size = object_size(h)
+    let at = alloc(rt, size)?
+    // The last word may be padding.
+    store(at + size - 8, 0)
+    store(at, h)
+    count_made(mut rt, KIND_STRING, size)
+    at + 8
 }
 
 fn new_function(mut rt: Rt, entry: u64) -> u64 needs { std.Unsafe } fails { Refused } {
@@ -211,7 +283,8 @@ fn new_function(mut rt: Rt, entry: u64) -> u64 needs { std.Unsafe } fails { Refu
     at + TAG_FUNCTION
 }
 
-/// The conses allocated so far. They are not counted one by one, which would slow Lisp code down.
+/// The conses allocated so far, and the closures and boxes that Lisp code made. Those are not counted one by one,
+/// which would slow Lisp code down.
 fn conses_made(rt: Rt) -> Made needs { std.Unsafe } {
     let bytes = rt.allocated + ctx_get(rt, CTX_ALLOC) - rt.kept_end
     for m in rt.made { bytes -= m.bytes }
@@ -228,19 +301,15 @@ fn conses_made(rt: Rt) -> Made needs { std.Unsafe } {
 /// The longest string whose size fits in a header.
 const MAX_STRING: u64 = (MAX_FIELD - 1) / 4
 
-fn new_string(rt: Rt, codes: [u32]) -> u64 needs { std.Unsafe } fails { Refused } {
+fn new_string(mut rt: Rt, codes: [u32]) -> u64 needs { std.Unsafe } fails { Refused } {
     if codes.len() > MAX_STRING { fail Refused { what: "a string can have at most $MAX_STRING characters" } }
-    let h = header(KIND_STRING, 0, codes.len() * 4)
-    let at = alloc(rt, object_size(h))?
-    store(at, h)
-    // Every word after the header, so that what follows the last character is zero.
-    for i in 0..object_size(h) / 8 - 1 {
-        let word: u64 = 0
-        if i * 2 < codes.len() { word = codes[i * 2].to_u64() }
+    let at = alloc_string(mut rt, codes.len())?
+    for i in 0..(codes.len() + 1) / 2 {
+        let word = codes[i * 2].to_u64()
         if i * 2 + 1 < codes.len() { word |= codes[i * 2 + 1].to_u64() << 32 }
-        store(at + 8 + i * 8, word)
+        store(at + i * 8, word)
     }
-    at + TAG_OBJECT
+    at - 8 + TAG_OBJECT
 }
 
 fn new_symbol(mut rt: Rt, name: str, flags: u64) -> u64 needs { std.Unsafe } fails { Refused } {
@@ -274,37 +343,23 @@ fn add_constant(mut rt: Rt, v: u64) -> u64 needs { std.Unsafe } fails { Refused 
     at
 }
 
-fn intern(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
-    if rt.symbols.lookup_str(name) is .Some(s) { return s }
-    let s = new_symbol(mut rt, name, 0)?
-    rt.symbols.insert(name.clone(), s)
-    s
-}
-
-fn intern_keyword(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
-    if rt.keywords.lookup_str(name) is .Some(s) { return s }
-    let s = new_symbol(mut rt, name, KEYWORD)?
-    rt.keywords.insert(name.clone(), s)
-    s
-}
-
 /// A symbol for arterial's own use, distinct from every symbol a program can write.
 fn internal(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
-    if rt.internals.lookup_str(name) is .Some(s) { return s }
-    let s = new_symbol(mut rt, name, INTERNAL)?
+    if rt.packages[INTERNAL_PACKAGE].names.lookup_str(name) is .Some(e) { return entry_symbol(e) }
+    let s = add_symbol(mut rt, INTERNAL_PACKAGE, name, INTERNAL, 0)?
     add_operator(mut rt, s, name)
-    rt.internals.insert(name.clone(), s)
     s
 }
 
 /// Numbers a standard or internal symbol, so that its name can be found without reading the symbol space.
 fn add_operator(mut rt: Rt, s: u64, name: str) needs { std.Unsafe } {
+    assert rt.operators.len() < 1 << (PACKAGE_SHIFT - OPERATOR_SHIFT)
     set_flags(s, flags(s) | rt.operators.len() << OPERATOR_SHIFT)
     rt.operators.push(name.clone())
 }
 
 /// The name of a standard or internal symbol, and "" for one that belongs to the program.
-fn operator_name(rt: Rt, s: u64) -> str needs { std.Unsafe } { rt.operators[flags(s) >> OPERATOR_SHIFT].clone() }
+fn operator_name(rt: Rt, s: u64) -> str needs { std.Unsafe } { rt.operators[(flags(s) & ((1 << PACKAGE_SHIFT) - 1)) >> OPERATOR_SHIFT].clone() }
 
 fn is_undefined(rt: Rt, s: u64) -> bool needs { std.Unsafe } { function_of(s) == rt.undefined }
 
@@ -331,39 +386,78 @@ fn list_of(rt: Rt, xs: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
 }
 
 /// Appends `v` as the reader would accept it. Lists are walked with an explicit stack, so depth is no limit.
-fn print(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
-    let tails: Vec<u64> = [] // what follows each open parenthesis's current element
+fn print(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } { print_up_to(rt, v, std.u64.MAX, mut out) }
+
+/// The same, but stops soon after `limit` bytes.
+fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    let open: Vec<Open> = []
     let at = v
-    while true {
+    while out.len() <= limit {
         if is_cons(at) {
             out.push_str("(")
-            tails.push(cdr(at))
+            open.push(Open { rest: cdr(at), slot: 0 })
             at = car(at)
             continue
         }
-        print_atom(rt, at, mut out)
-        while tails.len() > 0 && !is_cons(tails[tails.len() - 1]) {
-            let tail = tails[tails.len() - 1]
-            tails.truncate(tails.len() - 1)
-            if tail != rt.nil {
-                out.push_str(" . ")
-                print_atom(rt, tail, mut out)
+        if is_structure(at) {
+            out.push_str("#S(")
+            print_symbol(rt, rt.structures[structure_type(at)].name, mut out)
+            open.push(Open { rest: at, slot: 1 })
+        } else { print_atom(rt, at, mut out) }
+        // Close what is complete, and find the next element.
+        let found = false
+        while !found && open.len() > 0 {
+            let last = open.len() - 1
+            let Open { rest, slot } = open[last]
+            if slot == 0 && is_cons(rest) {
+                out.push_str(" ")
+                open[last].rest = cdr(rest)
+                at = car(rest)
+                found = true
+            } else if slot > 0 && slot <= rt.structures[structure_type(rest)].slots.len() {
+                out.push_str(" :")
+                push_name(symbol_name(rt.structures[structure_type(rest)].slots[slot - 1]), mut out)
+                out.push_str(" ")
+                open[last].slot = slot + 1
+                at = slot_of(rest, slot - 1)
+                found = true
+            } else {
+                if slot == 0 && rest != rt.nil {
+                    out.push_str(" . ")
+                    if is_structure(rest) {
+                        // It is the last element of this list, after a dot.
+                        open[last].rest = rt.nil
+                        at = rest
+                        found = true
+                        continue
+                    }
+                    print_atom(rt, rest, mut out)
+                }
+                out.push_str(")")
+                open.truncate(last)
             }
-            out.push_str(")")
         }
-        if tails.len() == 0 { return }
-        let last = tails.len() - 1
-        let next = tails[last]
-        out.push_str(" ")
-        tails[last] = cdr(next)
-        at = car(next)
+        if !found { return }
     }
 }
+
+/// A list or structure that is being printed: what follows the current element, or the structure and the number
+/// of its next slot, counted from 1.
+@derive(Copy) struct Open { rest: u64, slot: u64 }
 
 fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
     if is_fixnum(v) { out.push_i64(v.to_i64() / 2); return }
     if is_character(v) { print_character(character_code(v), mut out); return }
     if is_string(v) { print_string(v, mut out); return }
+    if is_package(v) {
+        out.push_str("#<PACKAGE \"")
+        for c in std.bytes.of_str(rt.packages[package_number(v)].name) {
+            if c == 34 || c == 92 { out.push_byte(92) }
+            out.push_byte(c)
+        }
+        out.push_str("\">")
+        return
+    }
     if is_function(v) {
         out.push_str("#<FUNCTION")
         for u in rt.units {
@@ -372,16 +466,7 @@ fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
         out.push_str(">")
         return
     }
-    if flags(v) & KEYWORD != 0 { out.push_str(":") }
-    if flags(v) & INTERNAL != 0 { out.push_str("#:") }
-    let name = symbol_name(v)
-    if !needs_escape(name) { out.push_str(name); return }
-    out.push_str("|")
-    for c in std.bytes.of_str(name) {
-        if c == 124 || c == 92 { out.push_byte(92) }
-        out.push_byte(c)
-    }
-    out.push_str("|")
+    print_symbol(rt, v, mut out)
 }
 
 /// CLHS 22.1.3.4: only the quote and the backslash are escaped.

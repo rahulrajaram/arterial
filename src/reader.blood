@@ -3,17 +3,32 @@ namespace arterial
 
 ///
 /// `internal` lets the prelude write arterial's own names, which start with `%` and keep their case.
-struct Reader { text: Vec<u8>, at: u64 = 0, quasi: bool = false, internal: bool = false, nesting: u64 = 0 }
+///
+/// `line` is that of the character at `at`. `form_line` is where the top-level form began.
+struct Reader {
+    text: Vec<u8>, at: u64 = 0, quasi: bool = false, internal: bool = false, nesting: u64 = 0
+    line: u64 = 1, form_line: u64 = 1
+}
 
 /// Deepest nesting of forms accepted, well inside the 8 MiB stack that reading and compiling recurse on.
 const MAX_NESTING: u64 = 1000
 
 fn Reader.new(text: str) -> Reader { Reader { text: std.bytes.of_str(text) } }
 
+/// A refusal of the text here, which `located` completes.
 fn refuse_at(r: Reader, what: str) -> Refused {
+    if !what.starts_with("end of file") { return Refused { what: what.clone() } }
+    Refused { what: "$what: the form that began on line ${r.form_line} is not finished" }
+}
+
+/// Puts the line and column that the reader stopped at in front of `what`.
+fn located(r: Reader, what: str) -> str {
     let line: u64 = 1
-    for i in 0..std.num.min(r.at, r.text.len()) { if r.text[i] == 10 { line += 1 } }
-    Refused { what: "line $line: $what" }
+    let column: u64 = 1
+    for i in 0..std.num.min(r.at, r.text.len()) {
+        if r.text[i] == 10 { line += 1; column = 1 } else if r.text[i] & 192 != 128 { column += 1 }
+    }
+    "$line:$column: reader: $what"
 }
 
 fn skip_blank(mut r: Reader) {
@@ -22,6 +37,7 @@ fn skip_blank(mut r: Reader) {
         if c == 59 {
             while r.at < r.text.len() && r.text[r.at] != 10 { r.at += 1 }
         } else if is_whitespace(c) {
+            if c == 10 { r.line += 1 }
             r.at += 1
         } else { return }
     }
@@ -31,6 +47,7 @@ fn skip_blank(mut r: Reader) {
 fn read(mut rt: Rt, mut r: Reader) -> Option<u64> needs { std.Unsafe } fails { Refused } {
     skip_blank(mut r)
     if r.at >= r.text.len() { return .None }
+    r.form_line = r.line
     .Some(read_datum(mut rt, mut r)?)
 }
 
@@ -46,11 +63,23 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
     skip_blank(mut r)
     if r.at >= r.text.len() { fail refuse_at(r, "end of file inside a form") }
     let c = r.text[r.at]
-    if c == 40 { r.at += 1; return read_list(mut rt, mut r)? }
+    if c == 40 {
+        let line = r.line
+        let noted = rt.notes.len()
+        r.at += 1
+        let x = read_list(mut rt, mut r)?
+        // Nothing in quoted data has a line: as code it can only be what a macro returned.
+        if is_cons(x) && car(x) == rt.quote && !r.quasi { rt.notes.truncate(noted) }
+        // The lists of a template are not those of the form it makes.
+        if !r.internal && !r.quasi { note(mut rt, x, line) }
+        return x
+    }
     if c == 41 { fail refuse_at(r, "unmatched close parenthesis") }
     if c == 39 {
         r.at += 1
+        let noted = rt.notes.len()
         let x = read_datum(mut rt, mut r)?
+        if !r.quasi { rt.notes.truncate(noted) }
         return wrap(mut rt, "QUOTE", x)?
     }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 39 {
@@ -60,11 +89,14 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
     }
     if c == 96 {
         if r.quasi { fail refuse_at(r, "nested backquote is not supported") }
+        let line = r.line
         r.at += 1
         r.quasi = true
         let x = read_datum(mut rt, mut r)?
         r.quasi = false
-        return expand_quasi(mut rt, x)?
+        let form = expand_quasi(mut rt, x)?
+        if !r.internal { note(mut rt, form, line) }
+        return form
     }
     if c == 44 {
         if !r.quasi { fail refuse_at(r, "comma outside a backquote") }
@@ -82,7 +114,7 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
 }
 
 fn wrap(mut rt: Rt, head: str, x: u64) -> u64 needs { std.Unsafe } fails { Refused } {
-    let h = intern(mut rt, head)?
+    let h = standard_symbol(rt, head)
     list_of(rt, [h, x])?
 }
 
@@ -122,8 +154,18 @@ fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
 fn is_sign(c: u8) -> bool { c == 43 || c == 45 }
 fn is_letter(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
 
-/// A token (CLHS 2.2, steps 5 to 9). `escaped` means some character was escaped, which rules out a number.
-struct Token { text: std.bytes.Bytes, escaped: bool = false, colons: u64 = 0, leading_colon: bool = false }
+/// A token (CLHS 2.2, steps 5 to 9). `escaped` means some character of the name was escaped, which rules out a number.
+struct Token {
+    text: std.bytes.Bytes
+    escaped: bool = false
+    /// What stands before the first colon, if there is one.
+    prefix: str = ""
+    colons: u64 = 0
+    leading_colon: bool = false
+    /// Where the last colon ended, and whether they stand apart.
+    colon_end: u64 = 0
+    apart: bool = false
+}
 
 fn read_token(mut r: Reader) -> Token fails { Refused } {
     let t = Token { text: std.bytes.Bytes.new() }
@@ -139,14 +181,20 @@ fn read_token(mut r: Reader) -> Token fails { Refused } {
             r.at += 1
             if r.at >= r.text.len() { fail refuse_at(r, "end of file after a backslash") }
             t.escaped = true
-            t.text.push_byte(plain_character(r)?)
+            t.text.push_byte(plain_character(mut r)?)
         } else if multiple {
-            t.text.push_byte(plain_character(r)?)
+            t.text.push_byte(plain_character(mut r)?)
         } else if c == 58 {
+            if t.colons == 0 {
+                t.leading_colon = r.at == from
+                t.prefix = t.text.to_str() ?? "?"
+                t.text = std.bytes.Bytes.new()
+                t.escaped = false
+            } else if r.at != t.colon_end { t.apart = true }
             t.colons += 1
-            if r.at == from { t.leading_colon = true }
+            t.colon_end = r.at + 1
         } else {
-            let p = plain_character(r)?
+            let p = plain_character(mut r)?
             t.text.push_byte(if p >= 97 && p <= 122 && !keep_case { p - 32 } else { p })
         }
         r.at += 1
@@ -155,8 +203,9 @@ fn read_token(mut r: Reader) -> Token fails { Refused } {
     t
 }
 
-fn plain_character(r: Reader) -> u8 fails { Refused } {
+fn plain_character(mut r: Reader) -> u8 fails { Refused } {
     let c = r.text[r.at]
+    if c == 10 { r.line += 1 }
     // Backspace and Rubout are invalid constituents (CLHS 2.1.4.2).
     if c > 126 || (c < 32 && !is_whitespace(c)) { fail refuse_at(r, "only printable ASCII text is supported") }
     c
@@ -167,6 +216,7 @@ fn next_code(mut r: Reader, inside: str) -> u32 fails { Refused } {
     if r.at >= r.text.len() { fail refuse_at(r, "end of file $inside") }
     let first = r.text[r.at].to_u32()
     r.at += 1
+    if first == 10 { r.line += 1 }
     if first < 128 { return first }
     let more: u64 = if first >= 240 { 3 } else if first >= 224 { 2 } else { 1 }
     let code = first & (63u32 >> more.to_u32())
@@ -178,7 +228,7 @@ fn next_code(mut r: Reader, inside: str) -> u32 fails { Refused } {
 }
 
 /// CLHS 2.4.5. The reader is at the opening quote.
-fn read_string(rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+fn read_string(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
     r.at += 1
     let codes: Vec<u32> = []
     while true {
@@ -186,7 +236,7 @@ fn read_string(rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refuse
         if c == 34 { break }
         codes.push(if c == 92 { next_code(mut r, "inside a string")? } else { c })
     }
-    new_string(rt, codes)?
+    new_string(mut rt, codes)?
 }
 
 /// CLHS 2.4.8.1. The reader is at the `#`, before a backslash: whatever character comes next is taken, and with it the rest of a token.
@@ -232,17 +282,14 @@ fn named_character(name: str) -> Option<u32> {
 
 fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
     let c = r.text[r.at]
-    if c == 34 { return read_string(rt, mut r)? }
+    if c == 34 { return read_string(mut rt, mut r)? }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 92 { return read_character(mut r)? }
+    if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 58 { return read_uninterned(mut rt, mut r)? }
     if c == 35 { fail refuse_at(r, "this reader macro starting with # is not supported") }
     let is_internal = r.internal && c == 37
     let t = read_token(mut r)?
     let text = t.text.to_str() ?? fail refuse_at(r, "bad symbol")
-    if t.colons > 0 {
-        if t.colons != 1 || !t.leading_colon { fail refuse_at(r, "package prefixes are not supported") }
-        if text == "" && !t.escaped { fail refuse_at(r, "a colon needs a name") }
-        return intern_keyword(mut rt, text)?
-    }
+    if t.colons > 0 { return read_prefixed(mut rt, r, t, text)? }
     if is_internal { return internal(mut rt, text)? }
     if t.escaped { return intern(mut rt, text)? }
     match numeric_syntax(text) {
@@ -252,6 +299,28 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     }
     if is_only_dots(text) { fail refuse_at(r, "a dot is not allowed here") }
     intern(mut rt, text)?
+}
+
+/// CLHS 2.3.5. What it leaves undefined is refused.
+fn read_prefixed(mut rt: Rt, r: Reader, t: Token, text: str) -> u64 needs { std.Unsafe } fails { Refused } {
+    if text == "" && !t.escaped { fail refuse_at(r, "a colon needs a name") }
+    if t.apart || t.colons > (if t.leading_colon { 1 } else { 2 }) { fail refuse_at(r, "misplaced colon") }
+    if t.leading_colon { return intern_keyword(mut rt, text)? }
+    if !t.escaped && (numeric_syntax(text) != Numeric.None || is_only_dots(text)) { fail refuse_at(r, "$text cannot follow a package prefix") }
+    let p = find_package(rt, t.prefix) ?? fail refuse_at(r, "there is no package ${t.prefix}")
+    if t.colons == 2 { return intern_in(mut rt, p, text) catch { Refused { what } => { fail refuse_at(r, what) } } }
+    let e = rt.packages[p].names.lookup_str(text) ?? 0
+    if e & EXPORTED == 0 { fail refuse_at(r, "$text is not an exported symbol of ${t.prefix}") }
+    entry_symbol(e)
+}
+
+/// The reader is at `#:`. Each time it is a new symbol, of no package.
+fn read_uninterned(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+    r.at += 2
+    let t = read_token(mut r)?
+    let text = t.text.to_str() ?? fail refuse_at(r, "bad symbol")
+    if t.colons > 0 || !t.escaped && (text == "" || numeric_syntax(text) != Numeric.None || is_only_dots(text)) { fail refuse_at(r, "#: needs the name of a symbol") }
+    new_symbol(mut rt, text, 0)?
 }
 
 fn is_only_dots(text: str) -> bool {

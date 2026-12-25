@@ -1,0 +1,181 @@
+/// Packages: reading and printing symbols, and the rules of DEFPACKAGE (CLHS 11.1.1.2.5, 11.2).
+namespace arterial
+
+/// What reading and printing `text` gives, or the refusal.
+fn read_back(mut rt: Rt, text: str) -> str needs { std.Unsafe } {
+    try {
+        let x = read_one(mut rt, text)?
+        let out = std.bytes.Bytes.new()
+        print(rt, x, mut out)
+        out.to_str() ?? "?"
+    } catch { Refused { what } => "refused" }
+}
+
+/// Two packages: B uses A and COMMON-LISP. A exports ONE, has TWO, and shadows CAR; B has its own TWO.
+fn two_packages(mut rt: Rt) -> (u64, u64) needs { std.Unsafe } {
+    let a = rt.packages.len()
+    let b = a + 1
+    let _ = add_package(mut rt, Package { name: "A", nicknames: ["ALPHA", "a b"] }) catch { _ => 0 }
+    let _ = add_package(mut rt, Package { name: "x:y", nicknames: ["B"], uses: [COMMON_LISP, a] }) catch { _ => 0 }
+    try {
+        let _ = add_symbol(mut rt, a, "ONE", 0, EXPORTED)?
+        let _ = add_symbol(mut rt, a, "TWO", 0, 0)?
+        let _ = add_symbol(mut rt, a, "CAR", 0, SHADOWING)?
+        let _ = add_symbol(mut rt, b, "TWO", 0, 0)?
+    } catch { _ => { assert false } }
+    (a, b)
+}
+
+test "a prefix says which package a name is looked up in" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.new("") catch { _ => { assert false; return } }
+        let (a, b) = two_packages(mut rt)
+        let cases: Vec<(str, str)> = [
+            ("a:one", "A:ONE"), ("alpha:one", "A:ONE"), ("a::one", "A:ONE"), ("|a b|:one", "A:ONE"), ("a::two", "A::TWO"), ("a::car", "A::CAR"),
+            ("a::|x y|", "A::|x y|"), ("b::two", "|x:y|::TWO"), ("b::one", "A:ONE"), ("b::car", "CAR"), ("cl:car", "CAR"), ("common-lisp::car", "CAR"),
+            ("cl-user::zed", "ZED"), ("keyword::zed", ":ZED"), ("keyword:zed", ":ZED"), (":|a:b|", ":|a:b|"), ("a::|12|", "A::|12|"), ("(a:one . b::two)", "(A:ONE . |x:y|::TWO)"),
+            ("a:two", "refused"), ("a:car", "refused"), ("a:three", "refused"), ("b:one", "refused"), ("c:one", "refused"), ("c::one", "refused"),
+            ("cl::zed", "refused"), ("cl:zed", "refused"), ("a:one:two", "refused"), ("a:::one", "refused"), ("a:", "refused"), ("a::", "refused"), ("::one", "refused"),
+            ("a::12", "refused"), ("a::1.5", "refused"), ("|a|::12", "refused"), ("a:: one", "refused"), ("||::one", "refused"), ("a::..", "refused"), (":a:b", "refused"),
+            ("#:one", "#:ONE"), ("#:|x y|", "#:|x y|"), ("#:12", "refused"), ("#:|12|", "#:|12|"), ("#:", "refused"), ("#:a:b", "refused"), ("#: a", "refused")
+        ]
+        for (text, want) in cases { assert "$text ${read_back(mut rt, text)}" == "$text $want" }
+        rt.package = b
+        let inside: Vec<(str, str)> = [("one", "A:ONE"), ("two", "TWO"), ("a::two", "A::TWO"), ("car", "CAR"), ("a::car", "A::CAR"), ("nil", "NIL"), ("cl-user::zed", "COMMON-LISP-USER::ZED")]
+        for (text, want) in inside { assert "$text ${read_back(mut rt, text)}" == "$text ${if text == "one" { "ONE" } else { want }}" }
+        rt.package = a
+        // A uses nothing, not even COMMON-LISP. What the reader makes itself is standard all the same.
+        for (text, want) in [("car", "CAR"), ("cl:car", "COMMON-LISP:CAR"), ("nil", "NIL"), ("cl:nil", "COMMON-LISP:NIL"), ("'x", "(COMMON-LISP:QUOTE X)"), ("#'x", "(COMMON-LISP:FUNCTION X)"), ("()", "COMMON-LISP:NIL")] {
+            assert "$text ${read_back(mut rt, text)}" == "$text $want"
+        }
+        let own = intern(mut rt, "NIL") catch { _ => 0 }
+        assert own != rt.nil && own != 0
+        // Each #:NAME is a symbol of its own.
+        let x = read_one(mut rt, "(#:u . #:u)") catch { _ => 0 }
+        assert car(x) != cdr(x) && home_of(car(x)) == 0
+    } }
+}
+
+test "what is printed in a package reads back there as the same symbol" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.new("") catch { _ => { assert false; return } }
+        let r = Random { state: 5 }
+        let names = ["A", "B", "CAR", "a", "x y", "1", "", ".", "P:Q", "|", "NIL"]
+        let packages = ["P", "p", "my-pkg", "a:b", "1", "", ".", "Q"]
+        let first = rt.packages.len()
+        for p in packages {
+            let uses: Vec<u64> = []
+            // A package uses only earlier ones, and what two of them export under one name it shadows.
+            if r.below(3) > 0 { uses.push(COMMON_LISP) }
+            for q in first..rt.packages.len() { if r.below(2) == 0 { uses.push(q) } }
+            let _ = add_package(mut rt, Package { name: p.clone(), uses: move uses }) catch { _ => 0 }
+            let n = rt.packages.len() - 1
+            for name in names { if r.below(2) == 0 { let _ = add_symbol(mut rt, n, name, 0, if r.below(2) == 0 { EXPORTED | SHADOWING } else { SHADOWING }) catch { _ => 0 } } }
+        }
+        let checked: u64 = 0
+        for home in COMMON_LISP..rt.packages.len() {
+            if home == INTERNAL_PACKAGE { continue }
+            for name in names {
+                let e = rt.packages[home].names.lookup_str(name) ?? continue
+                for current in COMMON_LISP..rt.packages.len() {
+                    if current == INTERNAL_PACKAGE { continue }
+                    rt.package = current
+                    let out = std.bytes.Bytes.new()
+                    print(rt, entry_symbol(e), mut out)
+                    let text = out.to_str() ?? "?"
+                    assert (read_one(mut rt, text) catch { _ => 0 }) == entry_symbol(e)
+                    checked += 1
+                }
+            }
+        }
+        assert checked > 300
+    } }
+}
+
+test "a symbol's flags hold its operator and its home package apart" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.new("") catch { _ => { assert false; return } }
+        compile_whole_library(mut rt)
+        for name in std.text.split_whitespace(STANDARD_NAMES) {
+            let s = standard_symbol(rt, name)
+            assert operator_name(rt, s) == name && home_of(s) == COMMON_LISP && flags(s) & STANDARD != 0 && flags(s) % 2 == 0
+        }
+        while rt.packages.len() < MAX_PACKAGES { let _ = add_package(mut rt, Package { name: "P${rt.packages.len()}" }) catch { _ => 0 } }
+        let s = intern_in(mut rt, MAX_PACKAGES - 1, "X") catch { _ => 0 }
+        assert home_of(s) == MAX_PACKAGES - 1 && operator_name(rt, s) == "" && flags(s) & 1023 == 0 && read_back(mut rt, "p4095::x") == "P4095::X"
+    } }
+}
+
+/// The last line that `program` prints, or its refusal.
+fn last_line(program: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let s = Session.new(program) catch { _ => { assert false; return "" } }
+    let last = ""
+    while true {
+        let r = try { s.next()? } catch { _ => { return "refused" } }
+        last = r ?? break
+    }
+    last
+}
+
+test "DEFPACKAGE finds every conflict before it changes anything" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // A and B export different symbols X, and A exports Y too.
+        let before = "(defpackage a (:export x y)) (defpackage b (:export x) (:intern z)) "
+        let good = "#<PACKAGE \"C\">"
+        let cases: Vec<(str, str)> = [
+            ("(defpackage c (:use a b))", "ERROR PACKAGE-ERROR"),
+            ("(defpackage c (:use a b) (:shadow x))", good.clone()),
+            ("(defpackage c (:use a b) (:shadowing-import-from b x))", good.clone()),
+            ("(defpackage c (:use a b) (:shadowing-import-from b x)) 'c::x", "B:X"),
+            ("(defpackage c (:use a) (:import-from b x))", "ERROR PACKAGE-ERROR"),
+            ("(defpackage c (:use a) (:import-from a x))", good.clone()),
+            ("(defpackage c (:import-from a x) (:import-from b x))", "ERROR PACKAGE-ERROR"),
+            ("(defpackage c (:import-from b z)) 'c::z", "B::Z"),
+            ("(defpackage c (:import-from b w))", "ERROR PACKAGE-ERROR"),
+            ("(defpackage c (:use nowhere))", "ERROR PACKAGE-ERROR"),
+            // Z is in B, but not exported.
+            ("(defpackage d (:export z)) (defpackage c (:use b d)) 'c::z", "D:Z"),
+            ("(defpackage c (:use b)) 'c::z", "C::Z"),
+            ("(defpackage c (:use a) (:intern x)) 'c::x", "A:X"),
+            ("(defpackage c (:nicknames b))", "ERROR PACKAGE-ERROR"),
+            ("(defpackage c (:nicknames c d d)) (package-name 'd)", "\"C\""),
+            ("(defpackage c (:shadow x) (:intern x))", "ERROR PROGRAM-ERROR"),
+            ("(defpackage c (:export x) (:intern x))", "ERROR PROGRAM-ERROR"),
+            ("(defpackage c (:shadow x) (:import-from a x))", "ERROR PROGRAM-ERROR"),
+            ("(defpackage c (:import-from a x) (:shadowing-import-from a x))", "ERROR PROGRAM-ERROR"),
+            ("(defpackage c (:use a) (:export y)) (list 'c:y 'c::x)", "(A:Y A:X)"),
+            ("(defpackage c (:use cl) (:export car)) (eq 'c:car 'car)", "T"),
+            ("(defpackage c (:use cl) (:shadow car) (:export car)) (list 'c:car (eq 'c:car 'car))", "(C:CAR NIL)"),
+            ("(defpackage c (:use cl a) (:import-from a x) (:documentation \"d\"))", good.clone()),
+            ("(defpackage 1)", "ERROR TYPE-ERROR"),
+            ("(defpackage #\\C)", good.clone()),
+            // Again: it may add, and what it adds is checked against those who use it.
+            ("(defpackage a (:export x y z)) 'a:z", "A:Z"),
+            ("(defpackage a (:export x))", "refused"),
+            ("(defpackage c (:use a)) (defpackage c)", "refused"),
+            ("(defpackage c (:shadow k)) (defpackage c)", "refused"),
+            ("(defpackage c (:use a)) 'c::z (defpackage a (:export x y z))", "ERROR PACKAGE-ERROR"),
+            ("(defpackage c (:use a) (:shadow z)) (package-name (defpackage a (:export x y z)))", "\"A\""),
+            ("(defpackage d (:export w)) (defpackage c (:use a d)) (defpackage a (:export x y w))", "ERROR PACKAGE-ERROR"),
+            ("(defpackage c) 'c::x (defpackage c (:use a))", "ERROR PACKAGE-ERROR"),
+            ("(defpackage cl)", "refused"), ("(defpackage common-lisp-user (:use cl) (:nicknames cl-user))", "refused"), ("(error 'type-error)", "refused"), ("(defpackage c (:use keyword))", "refused"), ("(defpackage c (:size 3))", "refused"), ("(defpackage c x)", "refused"),
+            // A failed one leaves nothing behind.
+            ("(defpackage c (:use a b) (:nicknames d)) (list (find-package 'c) (find-package 'd))", "(NIL NIL)"),
+            ("(defpackage a (:export x y v) (:import-from b x)) (package-name (defpackage c (:use a) (:export v)))", "\"C\""),
+            // The form after IN-PACKAGE is read in the new package, the rest of its own form is not.
+            ("(progn (defpackage c (:use cl)) (in-package c) 'x)", "COMMON-LISP-USER::X"),
+            ("(defpackage c (:use cl)) (in-package c) 'x", "X"),
+            // Host-made names stay standard in a package that uses nothing.
+            ("(defpackage c) (cl:in-package c) (cl:defmacro m (a cl:&body b) `(cl:list ,a ,@b)) (cl:defun f (x cl:&key (y 'k)) (cl:dolist (i x y) i)) (m (f '(1)) 2)", "(K 2)")
+        ]
+        for (program, want) in cases { assert "$program ${last_line("$before$program")}" == "$program $want" }
+    } }
+}
+
+test "4,095 packages fit and one more is refused" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.new("") catch { _ => { assert false; return } }
+        while rt.packages.len() < MAX_PACKAGES { assert (add_package(mut rt, Package { name: "P" }) catch { _ => 0 }) != 0 }
+        assert (add_package(mut rt, Package { name: "P" }) catch { _ => 0 }) == 0
+    } }
+}

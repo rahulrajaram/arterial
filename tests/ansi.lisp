@@ -67,6 +67,15 @@
 (defun circular-p (x &aux (budget 200000))
   (labels ((walk (x) (loop while (consp x) do (when (minusp (decf budget)) (return-from circular-p t)) (walk (pop x)))))
     (walk x) nil))
+(defun names-one-symbol-twice-p (x &aux (seen '()))
+  "True if a symbol without a package stands in X more than once. Without labels it would be read as several."
+  (labels ((walk (x)
+             (cond ((sb-impl::comma-p x) (walk (sb-impl::comma-expr x)))
+                   ((consp x) (loop while (consp x) do (walk (pop x))) (when x (walk x)))
+                   ((and x (symbolp x) (null (symbol-package x)))
+                    (when (member x seen) (return-from names-one-symbol-twice-p t))
+                    (push x seen)))))
+    (walk x) nil))
 (defun needed (form)
   "The definitions FORM depends on, in the order the suite makes them."
   (let ((seen (make-hash-table)) (found '()))
@@ -86,7 +95,7 @@
   (with-open-file (out (format nil "~a/~d.lisp" *work* id) :direction :output :external-format :utf-8)
     (with-suite-syntax
       (dolist (x (append definitions (list form)))
-        (let ((*print-circle* (circular-p x))) (prin1 x out) (terpri out))))))
+        (let ((*print-circle* (or (circular-p x) (names-one-symbol-twice-p x)))) (prin1 x out) (terpri out))))))
 
 ;;; Judging. OUTPUT holds a line for each definition and one for the test itself.
 (defun matches (line values)
@@ -99,7 +108,7 @@
 (defun judge (status output definitions values)
   "The verdict, and the line that explains it."
   (let ((line (car (last output))))
-    (cond ((= status 3) (values :refused (subseq line (min (length line) (length "arterial: unsupported or invalid: ")))))
+    (cond ((= status 3) (values :refused line))
           ;; 1 if a line reports an error, else 0.
           ((/= status (if (some (lambda (l) (starts-with "ERROR " l)) output) 1 0)) (values :crashed (format nil "status ~d ~a" status (or (car output) ""))))
           ((/= (length output) (1+ definitions)) (values :fail (format nil "~d lines of output" (length output))))
@@ -116,8 +125,11 @@
   "Runs every program and returns a table from its number to (status . output lines)."
   (sb-ext:run-program "/bin/bash"
     ;; Two processes for each test and no more, because there are 22,000. HEAD ends a program that prints without end;
-    ;; the tests after it then have no result, which stops the report.
-    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout 10 \"$0\" \"$p\" 2>&1; printf '\\n=== end %s\\n' $?; done; }
+    ;; the tests after it then have no result, which stops the report. Standard error is kept apart: its first line says why
+    ;; a program was refused, and the reports of errors are no part of the answers.
+    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout 10 \"$0\" \"$p\" 2>\"$p.err\"; s=$?; why=
+                  [ $s = 0 ] || read -r why <\"$p.err\"; why=${why#*refused: }; why=${why#*reader: }
+                  printf '\\n=== end %s %s\\n' $s \"$why\"; done; }
                 export -f run
                 find \"$1\" -name '*.lisp' -print0 | xargs -0 -P 2 -n 40 bash -c 'run \"$@\" | head -c 50000000 >\"$1.out\"' \"$0\""
           (concatenate 'string *arterial* "/arterial") *work*)
@@ -130,7 +142,9 @@
               do (cond ((starts-with "=== end " line)
                         ;; The added line break makes an empty line when the output already ended in one.
                         (when (equal (car lines) "") (pop lines))
-                        (setf (gethash id table) (cons (parse-integer line :start 8) (or (nreverse lines) (list "")))))
+                        (multiple-value-bind (status end) (parse-integer line :start 8 :junk-allowed t)
+                          (when (< (1+ end) (length line)) (push (subseq line (1+ end)) lines))
+                          (setf (gethash id table) (cons status (or (nreverse lines) (list ""))))))
                        ((starts-with "=== " line) (setf id (parse-integer line :start 4) lines '()))
                        (t (push line lines))))))))
 

@@ -23,7 +23,7 @@ test "what is printed reads back" {
         let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
         let codes = sample_of_codes()
         for c in codes { assert read_whole(mut rt, printed(rt, character(c))) == character(c) }
-        let s = new_string(rt, codes) catch { _ => 0 }
+        let s = new_string(mut rt, codes) catch { _ => 0 }
         let again = read_whole(mut rt, printed(rt, s))
         assert is_string(again) && string_length(again) == codes.len()
         for i in 0..codes.len() { assert string_code(again, i) == codes[i] }
@@ -37,7 +37,7 @@ test "a string of any length is sound in memory that was used before" {
         for i in 0..200u64 { store(ctx_get(rt, CTX_ALLOC) + i * 8, 0xffff_ffff_ffff_ffff) }
         let codes: Vec<u32> = []
         for n in 0..10u64 {
-            let s = new_string(rt, codes) catch { _ => 0 }
+            let s = new_string(mut rt, codes) catch { _ => 0 }
             assert is_string(s) && string_length(s) == n
             rt.held.push(s)
             codes.push(0x7f00) // two of these side by side look like an address in the heap
@@ -71,7 +71,7 @@ test "a character is told from every other value" {
             let v = character(c)
             assert is_character(v) && character_code(v) == c && !is_fixnum(v) && !is_cons(v) && !is_symbol(v) && !is_movable(v) && !is_string(v)
         }
-        let s = new_string(rt, [97u32]) catch { _ => 0 }
+        let s = new_string(mut rt, [97u32]) catch { _ => 0 }
         for v in [s, rt.nil, 2, cons(rt, 2, 4) catch { _ => 0 }] { assert !is_character(v) }
         // Other values may one day end in 1001, but not in this whole byte.
         assert !is_character(character(97) + 16)
@@ -83,9 +83,9 @@ test "strings over several lines (CLHS 2.4.5)" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         assert result_of("\"a\nb\"") == "\"a\nb\"\n"
         assert result_of("\"a\\\nb\"") == "\"a\nb\"\n"
-        assert result_of("(list \"a\n\n;\" 1)\n(") == "(\"a\n\n;\" 1)\nrefused: line 4: end of file inside a list"
-        assert result_of("1 \"\n").starts_with("1\nrefused: line 2: end of file inside a string")
-        assert result_of("#\\\n") == "#\\Newline\n" && result_of("#\\").starts_with("refused: line 1: end of file")
+        assert result_of("(list \"a\n\n;\" 1)\n(") == "(\"a\n\n;\" 1)\nrefused: 4:2: reader: end of file inside a list: the form that began on line 4 is not finished"
+        assert result_of("1 \"\n").starts_with("1\nrefused: 2:1: reader: end of file inside a string")
+        assert result_of("#\\\n") == "#\\Newline\n" && result_of("#\\").starts_with("refused: 1:3: reader: end of file")
     } }
 }
 
@@ -113,8 +113,158 @@ test "characters that look like an old address are not taken for one" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let Session { rt, .. } = Session.with("", STRESS) catch { _ => { assert false; return } }
         // Side by side these are 0x7f0000001001, which is what a cons at 0x7f0000001000 looks like.
-        let _ = new_string(rt, [0x1001u32, 0x7f00]) catch { _ => 0 }
+        let _ = new_string(mut rt, [0x1001u32, 0x7f00]) catch { _ => 0 }
         assert is_movable(0x7f00_0000_1001)
         check_no_old_address(rt, false, 0x7f00_0000_1000, 0x7f00_0000_1100)
+    } }
+}
+
+test "requests survive a collection" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // The strings are made while others wait on the stack, in variables and in the arguments of the request.
+        let program = "(defun f (s n) (let ((r (reverse s))) (list r (string-upcase r :start n) (string 'abc) (list s (string #\\x) (reverse (string-upcase s)))))) (f (string \"héλ\") 1) (f (reverse \"aλc\") 2) (dotimes (i 50) (f (reverse \"abcdefg\") 3)) (f \"\" 0)"
+        assert result_of(program) == "F\n(\"λéh\" \"λÉH\" \"ABC\" (\"héλ\" \"x\" \"ΛÉH\"))\n(\"aλc\" \"aλC\" \"ABC\" (\"cλa\" \"x\" \"AΛC\"))\nNIL\n(\"\" \"\" \"ABC\" (\"\" \"x\" \"\"))\n"
+        assert result_of("(let ((s (reverse \"cba\"))) (list (string-upcase s :end 1) s (reverse s) (string 'q) s))") == "(\"Abc\" \"abc\" \"cba\" \"Q\" \"abc\")\n"
+    } }
+}
+
+test "a request that finds no room is HEAP-EXHAUSTED, and the next form works" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defun f (s) (let ((all nil)) (tagbody again (setq all (cons (reverse s) all)) (go again)))) (f \"${repeat("abcdefgh", 4000)}\") (reverse \"ab\") (f (string 'x)) (string-upcase \"ab\")"
+        assert result_with(program, Memory { bytes: 4194304 }) == "F\nERROR HEAP-EXHAUSTED\n\"ba\"\nERROR HEAP-EXHAUSTED\n\"AB\"\n"
+    } }
+}
+
+test "a request in a macro function keeps to its budget" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defmacro m (s) (list 'list (reverse s) (string-upcase s) (string 'k))) (list (m \"abλ\") (m \"\"))"
+        assert result_of(program) == "M\n((\"λba\" \"ABΛ\" \"K\") (\"\" \"\" \"K\"))\n"
+        let endless = "(defmacro m (s) (let ((all nil)) (tagbody again (setq all (cons (reverse s) all)) (go again)))) (m \"${repeat("abcdefgh", 4000)}\")"
+        assert result_with(endless, Memory {}) == "M\nrefused: expanding M signalled HEAP-EXHAUSTED"
+    } }
+}
+
+test "upper case changes only pairs of characters (CLHS 13.1.4.3)" {
+    let changed: u64 = 0
+    for c in sample_of_codes() {
+        let u = upper_case(c.to_u64())
+        if u == c.to_u64() { continue }
+        changed += 1
+        assert is_character_code(u) && upper_case(u) == u
+        assert std.text.lower_char(std.text.Char(u.to_u32())).to_u64() == c.to_u64()
+    }
+    assert changed > 900
+    for c in [0xdfu64, 0x17f, 0x3c2, 0x1c5, 0x1c8, 0x1cb, 0x1f2, 0x131, 64, 91, 96, 123, 0x1f0a1] { assert upper_case(c) == c }
+    assert upper_case(97) == 65 && upper_case(122) == 90 && upper_case(0xe9) == 0xc9 && upper_case(0x3c3) == 0x3a3
+}
+
+test "requests give what the plain rule gives, for each length and range" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
+        // Around both ends of the alphabet, and characters outside ASCII in either half of a word.
+        let text: Vec<u32> = [97u32, 122, 96, 123, 0xe9, 98, 64, 955, 0, 90, 127, 121]
+        let codes: Vec<u32> = []
+        for length in 0..13u64 {
+            let args = ctx_get(rt, CTX_STACK_TOP) - 24
+            ctx_set(rt, CTX_SAVED_RSP, args)
+            ctx_set(rt, CTX_HEAP_LIMIT, rt.heap_end)
+            let s = new_string(mut rt, codes) catch { _ => 0 }
+            // What an earlier use of the memory left must not show.
+            for i in 0..20u64 { store(ctx_get(rt, CTX_ALLOC) + i * 8, 0xffff_ffff_ffff_ffff) }
+            store(args, s)
+            let backwards = result_of_request(reverse_string(mut rt) catch { _ => type_error(0) })
+            assert string_length(backwards) == length && is_padded(backwards)
+            for i in 0..length { assert string_code(backwards, i) == codes[length - 1 - i] }
+            for from in 0..length + 1 {
+                for to in from..length + 1 {
+                    store(args + 16, s)
+                    store(args + 8, from * 2)
+                    store(args, to * 2)
+                    for i in 0..20u64 { store(ctx_get(rt, CTX_ALLOC) + i * 8, 0xffff_ffff_ffff_ffff) }
+                    let v = result_of_request(upcase(mut rt) catch { _ => type_error(0) })
+                    assert string_length(v) == length && is_padded(v)
+                    for i in 0..length {
+                        assert string_code(v, i).to_u64() == (if i >= from && i < to { upper_case(codes[i].to_u64()) } else { codes[i].to_u64() })
+                    }
+                }
+            }
+            if length < 12 { codes.push(text[length]) }
+        }
+        for c in 0..128u64 { for d in 0..128u64 { assert upper_case_ascii(c | d << 32) == (upper_case(c) | upper_case(d) << 32) } }
+    } }
+}
+
+fn result_of_request(o: Outcome) -> u64 { if o is .Value(v) { v } else { 0 } }
+
+/// Whether everything after the last character is zero.
+fn is_padded(v: u64) -> bool needs { std.Unsafe } {
+    let at = v - TAG_OBJECT
+    let n = string_length(v)
+    for i in n..object_size(load(at)) / 4 - 2 { if load(at + 8 + i / 2 * 8) >> i % 2 * 32 & 0xffff_ffff != 0 { return false } }
+    true
+}
+
+/// The value of `text`, read as the library is, so that it can use what only the library may.
+fn value_of_internal(mut rt: Rt, text: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let r = Reader.new(text)
+    r.internal = true
+    let x = (read(mut rt, mut r) catch { _ => .None }) ?? 0
+    describe(rt, eval(mut rt, x) catch { _ => type_error(0) })
+}
+
+test "what the compiler generates for strings holds outside the library's own functions" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
+        // A request in the middle of a frame: later values must land where they are read.
+        assert value_of_internal(mut rt, "(let ((a (%string 'x)) (b (%string-upcase \"y\" 0 nil)) (c 3)) (list a b (%reverse-string \"zw\") c a))") == "(\"X\" \"Y\" \"wz\" 3 \"X\")"
+        // An object that is no string, and a string whose length sets the highest bit of its header.
+        let name = load(rt.nil - TAG_SYMBOL + SYMBOL_NAME)
+        assert value_of_form(mut rt, "STRINGP", name) == "NIL" && value_of_form(mut rt, "CHAR", name) == "ERROR TYPE-ERROR"
+        let at = alloc(rt, 16) catch { _ => 0 }
+        for n in [33554431u64, 33554432, MAX_STRING] {
+            store(at, header(KIND_STRING, 0, n * 4))
+            assert value_of_form(mut rt, "LENGTH", at + TAG_OBJECT) == "$n"
+        }
+        // So that nothing later walks over it.
+        store(at, header(KIND_STRING, 0, 0))
+    } }
+}
+
+/// What `(OPERATOR 'v)` gives, or `(CHAR 'v 0)`.
+fn value_of_form(mut rt: Rt, operator: str, v: u64) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let o = try {
+        let quoted = wrap(mut rt, "QUOTE", v)?
+        let head = intern(mut rt, operator)?
+        let form = if operator == "CHAR" { list_of(rt, [head, quoted, 0])? } else { list_of(rt, [head, quoted])? }
+        eval(mut rt, form)?
+    } catch { _ => type_error(0) }
+    describe(rt, o)
+}
+
+test "strings are counted as they are made" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.with("(let ((s \"abc\")) (dotimes (i 10000) (reverse s)))", Memory { bytes: 1048576 }) catch { _ => { assert false; return } }
+        assert (s.next() catch { _ => .None }) is .Some(_)
+        // The literal too. 3 characters take 12 bytes after the header, which makes 32 with the padding.
+        assert s.rt.made[KIND_STRING] == Made { objects: 10001, bytes: 10001 * 32 }
+    } }
+}
+
+test "a string that does not fit after a collection is HEAP-EXHAUSTED" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Three live strings of 1.2 MB leave more room than a collection must, but not enough for a fourth.
+        let program = "(let ((s \"${repeat("a", 300000)}\")) (let ((a (reverse s)) (b (reverse s))) (list (length (reverse a)) (length b)))) (length (reverse \"abc\"))"
+        assert result_with(program, Memory { bytes: 4194304 }) == "ERROR HEAP-EXHAUSTED\n3\n"
+    } }
+}
+
+test "requests alone use up the budget of a macro function" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(defmacro m (s) (tagbody again (reverse s) (go again))) (m \"${repeat("abcdefgh", 4000)}\")") catch { _ => { assert false; return } }
+        let _ = s.next() catch { _ => .None }
+        let before = ctx_get(s.rt, CTX_ALLOC)
+        assert (s.next() catch { Refused { what } => .Some(what) }) == .Some("expanding M signalled HEAP-EXHAUSTED")
+        let used = ctx_get(s.rt, CTX_ALLOC) - before
+        assert used <= EXPANDER_BYTES + LIBRARY_HEAP && used > EXPANDER_BYTES / 2
     } }
 }

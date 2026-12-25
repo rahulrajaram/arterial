@@ -3,23 +3,24 @@
 ;;; selects the cell holding INITIAL. Both record their evaluation.
 (define location
   (or (list variable x initial)
-      (list car (list car box) (list list initial 99))
-      (list cdr (list cdr box) (list cons 99 initial))
-      (list nth (list nth index box) indexed)
-      (list nested (list car (list cdr (list car box))) (list list (list list 99 initial)))
-      (list writer (list qa-head box) (list list initial 99))))
+      (refused (list car (list car box) (list list initial 99)))
+      (refused (list cdr (list cdr box) (list cons 99 initial)))
+      (refused (list nth (list nth index box) indexed))
+      (refused (list nested (list car (list cdr (list car box))) (list list (list list 99 initial))))
+      (refused (list writer (list qa-head box) (list list initial 99)))))
 (define accessor
   (seq (list defun qa-head (list xs) (list car xs))
        (list defun (list setf qa-head) (list item xs) (list setf (list car xs) item))))
 
+;; What arterial refuses is marked, as in forms.lisp: a program is supported if it uses no marked part.
 ;; VALUE records its evaluation too. The second pair of SETF reads
 ;; the result of the first store through the same place without notes.
 (define update
   (or (list setf place value (? seen read-back))
       (list push value place)
-      (list pop place)
-      (list incf place (? value))
-      (list decf place (? value))))
+      (refused (list pop place))
+      (refused (list incf place (? value)))
+      (refused (list decf place (? value)))))
 
 ;; CLHS 5.3. NIL by itself names no keys. As a member it names one.
 (define clauses
@@ -36,26 +37,26 @@
       (list eql x (or x (list list n)))
       (list eql :a (or :a :b))
       (list eql letter-value (or letter-value n))
-      (list evenp n) (list oddp n)
-      (list max n (* (or n m k)))
-      (list min n (* (or n m k)))))
+      (list evenp n) (refused (list oddp n))
+      (refused (list max n (* (or n m k))))
+      (refused (list min n (* (or n m k))))))
 
-(program places "5.1.1.1" required refused
+(program places "5.1.1.1" required supported
   (or (list modification location update)
-      (list branch dispatch test-key)
+      (refused (list branch dispatch test-key))
       (list predicate comparison)))
 
 ;; Argument grammars for the generated subset (5.3, 12.2).
-(define target-place (or var (list (or car cdr qa-head) form) (list nth form form)))
-(operator setf "5.3" refused (* target-place form))
-(operator push "14.2" refused (seq form target-place))
+(define target-place (or lexical (refused (list (or car cdr qa-head) form)) (refused (list nth form form))))
+(operator setf "5.3" supported (* target-place form))
+(operator push "14.2" supported (seq form target-place))
 (operator pop "14.2" refused target-place)
 (operator incf "12.2" refused (seq target-place (? form)))
 (operator decf "12.2" refused (seq target-place (? form)))
 (operator case "5.3" refused (seq form (* (list object (* form)))))
 (operator ecase "5.3" refused (seq form (* (list object (* form)))))
-(operator eql "5.3" refused (seq form form))
-(operator evenp "12.2" refused form)
+(operator eql "5.3" supported (seq form form))
+(operator evenp "12.2" supported form)
 (operator oddp "12.2" refused form)
 (operator max "12.2" refused (+ form))
 (operator min "12.2" refused (+ form))

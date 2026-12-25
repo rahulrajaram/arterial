@@ -60,11 +60,13 @@ while [ ${#name[@]} -gt 0 ]; do
       run symbols tests/symbols.sh
       run memory-map tests/memory-map.sh
       run function-values tests/function-values.sh 200
+      run reports tests/reports.py
       run compare tests/compare.sh 4 300
       run grammar tests/grammar.sh 200 ;;
     build-stress)
       run standard-stress "$out/stress/tests/standard.sh"
-      run values-stress "$out/stress/tests/values.sh" ;;
+      run values-stress "$out/stress/tests/values.sh"
+      run reports-stress tests/reports.py "$out/stress/arterial" ;;
   esac
 done
 echo "quick: $(since) s; slowest part: $slowest, $(seconds $longest) s."

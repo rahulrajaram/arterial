@@ -1,0 +1,200 @@
+/// What goes to standard error when a form ends in an error. The format is in spec/reports.md.
+///
+/// A report is made while the frames of the stopped program are still there, and allocates nothing among
+/// Lisp's objects. It trusts neither the frames nor the values in them.
+namespace arterial
+
+const MAX_FRAMES: u64 = 50
+/// The most characters written of one value.
+const MAX_SHOWN: u64 = 200
+
+/// One function that had not returned: its unit, the address it would go on from, and its frame.
+@derive(Copy) struct Frame { unit: Unit, address: u64, rbp: u64 }
+
+/// The unit that contains `address`. Units are in order of address.
+fn unit_at(rt: Rt, address: u64) -> Option<Unit> {
+    let low: u64 = 0
+    let high = rt.units.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if rt.units[middle].code_end <= address { low = middle + 1 } else { high = middle }
+    }
+    if low < rt.units.len() && rt.units[low].code <= address { .Some(rt.units[low]) } else { .None }
+}
+
+fn is_in_library(rt: Rt, address: u64) -> bool {
+    let unit = unit_at(rt, address - 1) ?? return false
+    unit.is_library
+}
+
+/// The frame to which `address` and `rbp` belong. A call can be the last thing in a unit, so what decides is
+/// the byte before the address.
+fn frame_at(rt: Rt, address: u64, rbp: u64) -> Option<Frame> needs { std.Unsafe } {
+    if rbp % 8 != 0 || rbp < ctx_get(rt, CTX_STACK_LIMIT) - STACK_MARGIN || rbp + 16 > rt.stack_end { return .None }
+    let unit = unit_at(rt, address - 1) ?? return .None
+    .Some(Frame { unit: unit, address: address, rbp: rbp })
+}
+
+/// The frame that called `f`.
+fn caller_of(rt: Rt, f: Frame) -> Option<Frame> needs { std.Unsafe } {
+    let rbp = load(f.rbp)
+    if rbp <= f.rbp { return .None }
+    frame_at(rt, load(f.rbp + 8), rbp)
+}
+
+/// The outermost frame belongs to the form itself.
+fn is_outermost(f: Frame) -> bool needs { std.Unsafe } { load(f.rbp) == 0 }
+
+/// The first frame from `f` outwards that is not the library's.
+fn skip_library(rt: Rt, f: Frame) -> Option<Frame> needs { std.Unsafe } {
+    let at = f
+    while at.unit.is_library { at = caller_of(rt, at) ?? return .None }
+    .Some(at)
+}
+
+/// The report of the error `code`, which stopped Lisp code at `address`. `refusal` is empty, or says why
+/// arterial cannot go on where Lisp could.
+fn report(rt: Rt, code: u64, datum: u64, address: u64, refusal: str) -> str needs { std.Unsafe } {
+    let innermost = frame_at(rt, address, ctx_get(rt, CTX_SAVED_RBP))
+    let callee = std.bytes.Bytes.new()
+    if code == ERR_ARGUMENTS && rt.detail == "" && innermost is .Some(f) {
+        // The caller is at fault. The function called is the innermost, or the one a helper checks a list for.
+        let at = f
+        while at.unit.name != 0 && flags(at.unit.name) & INTERNAL != 0 && !is_outermost(at) { at = caller_of(rt, at) ?? break }
+        if at.unit.name == 0 { callee.push_str("a LAMBDA expression") } else { print_atom(rt, at.unit.name, mut callee) }
+        innermost = caller_of(rt, at)
+    }
+    if innermost is .Some(f) { innermost = skip_library(rt, f) }
+    let place = rt.place
+    if innermost is .Some(f) { place = place_of(rt, f) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${rt.file}:${line_of(place)}: ")
+    if refusal != "" { out.push_str("refused: $refusal") } else {
+        out.push_str("${error_name(code)}: ")
+        push_message(rt, code, datum, callee.to_str() ?? "?", mut out)
+    }
+    if place >> 32 != 0 {
+        out.push_str(" in the expansion of ")
+        print_atom(rt, numbered_symbol(rt, place >> 32), mut out)
+    }
+    let text = one_line(out)
+    push_frames(rt, innermost, mut text)
+    text
+}
+
+fn push_message(rt: Rt, code: u64, datum: u64, callee: str, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    if rt.detail != "" { out.push_str(rt.detail) } else if code == ERR_TYPE {
+        push_value_shown(rt, datum, mut out)
+        out.push_str(" has the wrong type")
+    } else if code == ERR_UNDEFINED {
+        out.push_str("the function ")
+        push_value_shown(rt, datum, mut out)
+        out.push_str(" is not defined")
+    } else if code == ERR_UNBOUND {
+        out.push_str("the variable ")
+        push_value_shown(rt, datum, mut out)
+        out.push_str(" has no value")
+    } else if code == ERR_ARGUMENTS { out.push_str("wrong number of arguments to $callee") }
+    else if code == ERR_DIVISION { out.push_str("division by zero") }
+    else if code == ERR_STACK { out.push_str("calls are nested too deeply") }
+    else { out.push_str("no memory is left") }
+}
+
+fn place_of(rt: Rt, f: Frame) -> u64 {
+    // While a macro function runs, the current place is still that of the macro call.
+    if f.unit.code == rt.expand_at { return rt.place }
+    let r = recorded(rt, f.unit, f.address - f.unit.code) ?? return 0
+    r.place
+}
+
+fn push_frames(rt: Rt, innermost: Option<Frame>, mut text: str) needs { std.Unsafe } {
+    let shown: u64 = 0
+    let more: u64 = 0
+    let at = innermost
+    while true {
+        let .Some(f) = at else {
+            text.push("\n  the rest of the stack cannot be read")
+            break
+        }
+        let outermost = is_outermost(f)
+        if !f.unit.is_library {
+            if shown == MAX_FRAMES { more += 1 } else {
+                shown += 1
+                let line = std.bytes.Bytes.new()
+                line.push_str("  ${rt.file}:${line_of(place_of(rt, f))}: ")
+                if outermost { line.push_str("top level") } else { push_call(rt, f, mut line) }
+                text.push("\n")
+                text.push(one_line(line))
+            }
+        }
+        if outermost { break }
+        at = caller_of(rt, f)
+    }
+    if more > 0 { text.push("\n  $more more") }
+}
+
+/// The call that made this frame, with what its parameters hold now.
+fn push_call(rt: Rt, f: Frame, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    out.push_str("(")
+    if f.unit.name == 0 { out.push_str("LAMBDA") } else { print_atom(rt, f.unit.name, mut out) }
+    let r = recorded(rt, f.unit, f.address - f.unit.code) ?? Record { offset: 0, place: 0, ready: 0 }
+    let after: u64 = 0
+    let parameters = shown_parameters(rt, f.unit, mut after)
+    for i in 0..std.num.min(r.ready, parameters.len()) {
+        let p = parameters[i]
+        let v = unboxed(rt, load((f.rbp.to_i64() + p.slot * 8).to_u64()))
+        if p.is_rest { push_elements(rt, v, mut out); continue }
+        out.push_str(" ")
+        if p.key != 0 {
+            print_atom(rt, p.key, mut out)
+            out.push_str(" ")
+        }
+        push_value_shown(rt, v, mut out)
+    }
+    out.push_str(")")
+}
+
+/// What a frame slot holds, or what is in the box there.
+fn unboxed(rt: Rt, v: u64) -> u64 needs { std.Unsafe } {
+    if v & 15 != TAG_OBJECT || !is_readable(rt, v) || header_kind(load(v - TAG_OBJECT)) != KIND_BOX { return v }
+    load(v - TAG_OBJECT + BOX_VALUE)
+}
+
+/// The elements of `list`, as a call would write them.
+fn push_elements(rt: Rt, list: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    let start = out.len()
+    let at = list
+    while is_readable(rt, at) && is_cons(at) {
+        if out.len() - start > MAX_SHOWN { out.push_str(" ..."); return }
+        out.push_str(" ")
+        push_value_shown(rt, car(at), mut out)
+        at = cdr(at)
+    }
+    if at != rt.nil {
+        out.push_str(" . ")
+        push_value_shown(rt, at, mut out)
+    }
+}
+
+/// Whether `v` looks like a value that can be printed.
+fn is_readable(rt: Rt, v: u64) -> bool needs { std.Unsafe } {
+    if is_fixnum(v) || is_character(v) || v == rt.undefined { return true }
+    let is_fixed = v >= rt.symbol_space && v < rt.symbol_space + rt.symbol_bytes_used
+    if is_symbol(v) { return is_fixed }
+    if is_fixed { return is_package(v) }
+    is_movable(v) && v >= rt.heap && v < ctx_get(rt, CTX_ALLOC)
+}
+
+fn push_value_shown(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    if !is_readable(rt, v) { out.push_str("#<unreadable>"); return }
+    let b = std.bytes.Bytes.new()
+    print_up_to(rt, v, MAX_SHOWN * 4, mut b) // no character takes more than four bytes
+    let shown: u64 = 0
+    for c in (b.to_str() ?? "?").chars() {
+        if shown == MAX_SHOWN { out.push_str("..."); return }
+        let _ = out.push_scalar(c)
+        shown += 1
+    }
+}
+
+fn one_line(b: std.bytes.Bytes) -> str { (b.to_str() ?? "?").replace("\n", "\\n") }

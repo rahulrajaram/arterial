@@ -418,19 +418,17 @@
             (cond (invalid 'unknown-name) (named 'named) (t 'single)))))
 
 ;;; Operators.
-;; The variables around the LAMBDA being checked. Using one takes a closure, which arterial refuses for now.
-(defvar *outer* '())
-(defun lambda-scoped-p (x variables)
-  "True if a LAMBDA expression written where VARIABLES are visible uses none of them, no block or tag outside, and
-no name twice."
-  (let ((*outer* (append variables *outer*)) (own '()))
-    (flet ((ok (form) (scoped-p form '() '() own)))
-      (and (loop for spec in (flat (second x)) for (head default flag) = (if (consp spec) spec (list spec))
+(defun function-scoped-p (x blocks variables)
+  "True if the lambda list and body in X keep the rules about names. A function can use the VARIABLES around it, but of
+blocks and tags only those inside it and BLOCKS, which holds its own name if it has one."
+  (let ((own '()))
+    (flet ((ok (form) (scoped-p form blocks '() (append own variables))))
+      (and (loop for spec in (flat (first x)) for (head default flag) = (if (consp spec) spec (list spec))
                  always (ok default)
                  unless (or (marker-p head) (eq head 'dot)) do (push (if (consp head) (second head) head) own)
                  when flag do (push flag own))
            (= (length own) (length (remove-duplicates own)))
-           (every #'ok (cddr x))))))
+           (every #'ok (cdr x))))))
 (defun scoped-p (x blocks tags variables)
   "True if a form arterial's grammar accepts also keeps the rules about names in spec/forms.lisp."
   (labels ((all (xs) (every (lambda (y) (scoped-p y blocks tags variables)) xs))
@@ -439,18 +437,27 @@ no name twice."
                (and (= (length own) (length (remove-duplicates own)))
                     (every (lambda (y) (or (atom y) (scoped-p y blocks (append own tags) variables))) xs)))))
     (if (atom x)
-        (or (not (member x *outer*)) (not (variable-p x)) (and (member x variables) t))
+        t
         (destructuring-bind (name . args) x
           (case name
             (quote t)
-            (function (or (atom (car args)) *as-supported* (lambda-scoped-p (car args) variables)))
+            (function (or (atom (car args)) *as-supported* (function-scoped-p (cdar args) '() variables)))
+            ((flet labels)
+             (let ((names (mapcar #'car (car args))))
+               (and (= (length names) (length (remove-duplicates names)))
+                    (notany (lambda (n) (gethash (symbol-name n) *names*)) names) ; undefined (11.1.2.1.2), refused
+                    (or *as-supported*
+                        (every (lambda (d) (function-scoped-p (cdr d) (list (car d)) variables)) (car args)))
+                    (all (cdr args)))))
             (block (every (lambda (y) (scoped-p y (cons (car args) blocks) tags variables)) (cdr args)))
             (return-from (and (member (car args) blocks) (all (cdr args))))
             (return (and (member nil blocks) (all args)))
             (tagbody (tagged args blocks variables))
             (go (member (car args) tags))
-            (setq (loop for (v form) on args by #'cddr
-                        always (and (member v variables) (scoped-p form blocks tags variables))))
+            ((setq setf)
+             (loop for (v form) on args by #'cddr
+                   always (and (member v variables) (scoped-p form blocks tags variables))))
+            (push (and (member (second args) variables) (scoped-p (first args) blocks tags variables)))
             (cond (every #'all args))
             ((dolist dotimes)
              (destructuring-bind ((v form . result) . body) args
@@ -485,6 +492,12 @@ no name twice."
                 (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))" whole))
               (if accepted "F" "refused")
               (cond (accepted 'accepted) ((not standard) 'invalid) (t 'refused-or-undefined))))))
+(defun each-operator (names)
+  "A function that makes a case for each of NAMES in turn, first without arguments."
+  (let ((left names) (bare t))
+    (lambda ()
+      (unless left (setf left names bare nil))
+      (operator-case (pop left) bare))))
 (defun check-operators ()
   "Every special operator has a grammar, and spec/symbols.tsv agrees on which operators are refused."
   (with-open-file (in "spec/symbols.tsv")
@@ -530,10 +543,7 @@ no name twice."
         (check-operators)
         (write-cases "defun" (lambda () (lambda-list-case 'ordinary 'defun)))
         (write-cases "defmacro" (lambda () (lambda-list-case 'macro 'defmacro)))
-        (write-cases "operators" (let ((names (operator-names)) (bare t))
-                                   (lambda ()
-                                     (unless names (setf names (operator-names) bare nil))
-                                     (operator-case (pop names) bare)))))
+        (write-cases "operators" (each-operator (operator-names))))
       ;; The same seed must give the same calls with or without the earlier checks.
       (setf *random-state* (sb-ext:seed-random-state (parse-integer seed)))
       (load-grammar "spec/lambda-lists.lisp" "spec/calls.lisp")
@@ -551,5 +561,9 @@ no name twice."
       (write-cases "packages" #'package-case)
       (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/eval.lisp")
       (write-cases "eval" #'evaluation-case)
-      (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/eval.lisp" "spec/places.lisp")
-      (write-cases "places" #'place-case))))
+      (let ((others (operator-names)))
+        (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/eval.lisp" "spec/places.lisp")
+        (write-cases "places" #'place-case)
+        (unless *as-supported*
+          (check-operators)
+          (write-cases "place-operators" (each-operator (set-difference (operator-names) others))))))))

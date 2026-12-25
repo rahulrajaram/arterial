@@ -3,21 +3,31 @@ namespace arterial
 
 /// The printed results, ending with the refusal if there is one. They must be the same in stress mode.
 fn result_of(text: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
-    let normal = result_with(text, Memory {})
-    assert result_with(text, STRESS) == normal
-    normal
+    let normal = results_and_reports(text, Memory {})
+    assert results_and_reports(text, STRESS) == normal
+    normal.0
 }
 
-fn result_with(text: str, memory: Memory) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+fn result_with(text: str, memory: Memory) -> str needs { Sys, execmem.Sys, std.Unsafe } { results_and_reports(text, memory).0 }
+
+fn results_and_reports(text: str, memory: Memory) -> (str, str) needs { Sys, execmem.Sys, std.Unsafe } {
+    let reports = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
     try {
         let s = Session.with(text, memory)?
         while true {
-            let .Some(line) = s.next()? else { break }
+            let result = try { s.next()? } catch {
+                Refused { what } => {
+                    reports.push_str(s.rt.report)
+                    fail Refused { what: move what }
+                }
+            }
+            if s.rt.report != "" { reports.push_str("${s.rt.report}\n") }
+            let .Some(line) = result else { break }
             out.push_str("$line\n")
         }
     } catch { Refused { what } => out.push_str("refused: $what") }
-    out.to_str() ?? "?"
+    (out.to_str() ?? "?", reports.to_str() ?? "?")
 }
 
 test "evaluates and prints" {
@@ -38,13 +48,13 @@ test "fixnum arithmetic is exact up to its limits and refused beyond them" {
         assert result_of("(1- -4611686018427387904)") == refused
         assert result_of("(- -4611686018427387904)") == refused
         assert result_of("(* 2147483648 2147483648)") == refused
-        assert result_of("4611686018427387904").starts_with("refused: line 1: integer needs a bignum")
+        assert result_of("4611686018427387904").starts_with("refused: 1:20: reader: integer needs a bignum")
     } }
 }
 
 test "unsupported syntax and operators are refused, not misread" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        let programs: Vec<str> = ["1.5", "1/2", "(length \"ab\")", "(reverse \"ab\")", "#\\NoSuchName", "a:b", "a::b", ":", "#(1)", "#'(car)", "#'find", "#'if", "|a", "a\\", "(lambda)", "((car) 1)", "(funcall)", "(apply #'list)", "(funcall 'find 1)", "(setf x 1)",
+        let programs: Vec<str> = ["1.5", "1/2", "#\\NoSuchName", "a:b", "a::b", ":", "#(1)", "#'(car)", "#'find", "#'if", "|a", "a\\", "(lambda)", "((car) 1)", "(funcall)", "(apply #'list)", "(funcall 'find 1)", "(setf x 1)",
             "(defun car (x) x)", "(let ((nil 1)) 1)", "(let ((x 1) (x 2)) x)", "(go x)", "(return 1)", "(car", ")",
             ",x", "`(a `(b))", "(car 1 2)", "(setq undeclared 1)"]
         for p in programs { assert result_of(p).starts_with("refused: ") }
@@ -102,7 +112,7 @@ test "a final splice becomes the tail, which CLHS 2.4.6 allows but does not requ
 
 test "missing standard names are refused by name" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        assert result_of("(eql 1 1)") == "refused: EQL is not supported here"
+        assert result_of("(copy-tree 1)") == "refused: COPY-TREE is not supported here"
         assert result_of("(pushnew 1 x)") == "refused: PUSHNEW is not supported here"
         assert result_of("most-positive-fixnum") == "refused: MOST-POSITIVE-FIXNUM is not supported yet"
         assert result_of("(let ((*print-base* 2)) 5)").starts_with("refused: binding the standard variable *PRINT-BASE*")
@@ -124,7 +134,7 @@ test "tokens follow the number and symbol grammar (CLHS 2.2, 2.3)" {
         assert result_of("'(1a 1e 1/ 1/2a 1.5.2 +-1 1+2 1_2)") == "(|1A| |1E| |1/| |1/2A| |1.5.2| |+-1| |1+2| |1_2|)\n"
         assert result_of("'(+1+ 12ab .a a. ...a ~a $ %x)") == "(+1+ 12AB .A A. ...A ~A $ %X)\n"
         assert result_of("'(a . b)\n'(a .b)\n'(a.b)") == "(A . B)\n(A .B)\n(A.B)\n"
-        for p in [".", "'..", "'...", "'( . a)", "'(a . )", "'(a . b c)"] { assert result_of(p).starts_with("refused: line 1") }
+        for p in [".", "'..", "'...", "'( . a)", "'(a . )", "'(a . b c)"] { assert result_of(p).starts_with("refused: 1:") }
     } }
 }
 
@@ -170,7 +180,7 @@ test "macro lambda lists destructure (CLHS 3.4.4)" {
         assert result_of("(defmacro m (a . b) `'(,a ,b))\n(m 1)\n(m 1 2 3)\n(defmacro n (a &key ((:k (b c)) '(1 2))) `'(,a ,b ,c))\n(n 0)\n(n 0 :k (3 4))")
             == "M\n(1 NIL)\n(1 (2 3))\nN\n(0 1 2)\n(0 3 4)\n"
         for call in ["(m)", "(m 1)", "(m (1))", "(m (1 2 3))", "(m (1 2) 3)"] {
-            assert result_of("(defmacro m ((a b)) nil)\n$call").starts_with("M\nrefused: expanding M signalled PROGRAM-ERROR")
+            assert result_of("(defmacro m ((a b)) nil)\n$call").starts_with("M\nERROR PROGRAM-ERROR\n")
         }
         assert result_of("(defmacro d (name) `(defun ,name () 5))\n(d five)\n(five)") == "D\nFIVE\n5\n"
     } }
@@ -197,8 +207,9 @@ test "endless and very deep nesting is refused after earlier results" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         assert result_of("1\n(defmacro m () '(m))\n(m)").starts_with("1\nM\nrefused: forms are nested more than")
         assert result_of("(defmacro m () '(let ((x 1)) (m)))\n(m)").starts_with("M\nrefused: forms are nested more than")
+        assert result_of("(defmacro m () '((lambda () (m))))\n(m)").starts_with("M\nrefused: forms are nested more than")
         for open in ["(", "'", "`", "(not ", "(progn ", "(let ((x 1)) ", "(if 1 ", "(cond (1 ", "(+ 1 2 "] {
-            assert result_of("1\n${repeat(open, 100000)}").starts_with("1\nrefused: line 2: ")
+            assert result_of("1\n${repeat(open, 100000)}").starts_with("1\nrefused: 2:")
         }
     } }
 }
@@ -239,7 +250,7 @@ test "Rubout and Backspace are invalid, not whitespace (CLHS 2.1.4, 2.1.4.2)" {
                 b.push_str(around.0)
                 b.push_byte(code)
                 b.push_str(around.1)
-                assert result_of(b.to_str() ?? "?").starts_with("refused: line 1: only printable ASCII")
+                assert result_of(b.to_str() ?? "?").contains(": reader: only printable ASCII")
             }
         }
     } }
@@ -277,7 +288,7 @@ fn check_characters_in_token(from: u64, to: u64) needs { Sys, execmem.Sys, std.U
         if c == 40 || c == 59 { assert got.contains("end of file inside a list"); continue }
         if c == 92 { assert got == "(|Ab|)\n"; continue }
         if c == 35 { assert got == "(|A#B|)\n"; continue }
-        if c < 32 || c == 127 || refused.contains(c) { assert got.starts_with("refused: line 1: "); continue }
+        if c < 32 || c == 127 || refused.contains(c) { assert got.starts_with("refused: 1:"); continue }
         // Every other character is a constituent, and letters are read in upper case.
         let e = std.bytes.Bytes.new()
         e.push_str("(A")
@@ -361,12 +372,11 @@ test "APPLY takes long lists, and one too long for the stack is an error" {
     } }
 }
 
-test "a LAMBDA that would need a closure is refused, and shadowed names are its own" {
+test "leaving a block or tag from inside a LAMBDA is refused, and shadowed names are its own" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        for (p, what) in [("(let ((x 1)) (lambda () x))", "variable X"), ("(let ((x 1)) (lambda () (lambda () (setq x 2))))", "variable X"),
-            ("(defun f (&optional a (b (lambda () a))) b)", "variable A"), ("(block b (funcall (lambda () (return-from b 1))))", "block B"),
+        for (p, what) in [("(block b (funcall (lambda () (return-from b 1))))", "block B"),
             ("(dolist (y '(1)) (funcall (lambda () (return 1))))", "block NIL"), ("(block nil (lambda () (return 1)))", "block NIL"), ("(tagbody 7 (funcall (lambda () (go 7))))", "tag 7")] {
-            assert result_of(p) == "refused: using the $what from inside a LAMBDA is not supported yet"
+            assert result_of(p) == "refused: using the $what from inside a function written in it is not supported yet"
         }
         assert result_of("(let ((x 1)) (list x (funcall (lambda (x) (setq x (+ x 1)) x) 5) (funcall (lambda (&aux (x 7)) (block b (return-from b x)))) x))") == "(1 6 7 1)\n"
     } }
@@ -376,11 +386,14 @@ test "built-in operators called as functions check as the operators do" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let calls: Vec<str> = ["+", "* 3 4 5", "- 5", "- 9 3 1", "< 1 2 3", "< 1 3 2", "= 4", "= 'a", "< 'a", "> 'a", "<= 'a", ">= 'a", "< 2 1 'a", ">= 3 3 1", "+ 'a", "- 'a", "car '(1 2)", "cdr 5",
             "not nil", "null 1", "consp '(1)", "atom '(1)", "integerp 1", "symbolp 1", "1+ 4", "1- 'a", "cons 1 2", "eq 'a 'a", "rem -7 2", "mod -7 2", "mod 1 0", "list 1 2", "list"]
-        for c in calls {
-            let direct = result_of("($c)")
-            assert !direct.starts_with("refused")
-            assert result_of("(funcall '$c)") == direct && result_of("(funcall #'$c)") == direct && result_of("(apply #'$c nil)") == direct
-        }
+        // One program for all of them, as starting one takes most of the time.
+        let program = std.bytes.Bytes.new()
+        for c in calls { program.push_str("($c) (funcall '$c) (funcall #'$c) (apply #'$c nil)\n") }
+        let all = result_of(program.to_str() ?? "?")
+        let lines = all.split("\n")
+        // The last one is empty, after the final newline.
+        assert lines.len() == calls.len() * 4 + 1
+        for i in 0..calls.len() { for j in 1..4u64 { assert lines[i * 4 + j] == lines[i * 4] } }
         assert result_of("(funcall 'car) (funcall 'cons 1) (funcall '-) (funcall '=) (funcall #'eq 1 2 3)") == repeat("ERROR PROGRAM-ERROR\n", 5)
     } }
 }

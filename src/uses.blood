@@ -1,0 +1,109 @@
+/// What each definition uses: the record that says which others a changed definition makes out of date
+/// (spec/dependencies.tsv).
+///
+/// A use is a word: the address of a symbol, with the kind in the four bits of its tag. The uses of a unit are a
+/// run of `Rt.uses`, in order and each once. A LAMBDA's belong to the definition around it.
+namespace arterial
+
+/// A call to this macro was expanded.
+const USE_MACRO: u64 = 1
+/// Calls this function, or names it with #' or as the first argument of FUNCALL or APPLY.
+const USE_FUNCTION: u64 = 2
+/// Reads or sets this name, which is not lexical here.
+const USE_VARIABLE: u64 = 3
+/// Binds this name. Nothing follows from its value, but the binding is of another kind once it is special.
+const USE_BOUND: u64 = 4
+/// Calls a function that only running can tell. There is no symbol.
+const USE_UNKNOWN: u64 = 5
+const USE_KIND: u64 = 15
+
+/// Notes a use in the definition being compiled. What nobody can redefine leaves none, nor does the library.
+fn note_use(mut rt: Rt, s: u64, kind: u64) needs { std.Unsafe } {
+    if rt.loading { return }
+    if flags(s) & (CALLS_ARGUMENT | CALLS_KEYWORDS | ASKS_PACKAGES) != 0 { note_unknown(mut rt); return }
+    if flags(s) & (STANDARD | INTERNAL) != 0 { return }
+    rt.using.push(s & ~USE_KIND | kind)
+}
+
+fn note_unknown(mut rt: Rt) { if !rt.loading { rt.using.push(USE_UNKNOWN) } }
+
+/// Notes a call of the function `head`. One that calls its first argument uses that as FUNCALL does, and the
+/// same goes for the arguments after `:key`, `:test` and `:test-not`.
+fn note_call(mut rt: Rt, head: u64, args: Parts) needs { std.Unsafe } {
+    if flags(head) & (CALLS_ARGUMENT | CALLS_KEYWORDS) == 0 { note_use(mut rt, head, USE_FUNCTION); return }
+    if flags(head) & CALLS_ARGUMENT != 0 && args.len > 0 { note_called_value(mut rt, part(rt, args, 0)) }
+    if flags(head) & CALLS_KEYWORDS == 0 { return }
+    for i in 2..args.len {
+        if i % 2 != 0 { continue }
+        let key = part(rt, args, i)
+        if !is_symbol(key) || flags(key) & KEYWORD == 0 { note_unknown(mut rt); continue }
+        let name = symbol_name(key)
+        if (name == "KEY" || name == "TEST" || name == "TEST-NOT") && i + 1 < args.len { note_called_value(mut rt, part(rt, args, i + 1)) }
+    }
+}
+
+/// Moves what was noted since `start`, and the macros on the way to this definition, to `Rt.uses`.
+fn install_uses(mut rt: Rt, start: u64) {
+    if rt.using.len() > rt.using_base {
+        let all: Vec<u64> = []
+        for i in rt.using_base..rt.using.len() { all.push(rt.using[i]) }
+        all.sort()
+        let last: u64 = 0
+        for u in all {
+            if u != last { rt.uses.push(u) }
+            last = u
+        }
+    }
+    rt.using.truncate(start)
+}
+
+/// A changed definition. `role` says that its name became a macro, stopped being one, or became special.
+@derive(Copy) struct Change { name: u64, role: bool }
+
+/// Whether `u` is what its name means now. Code of earlier definitions stays, for whoever is still running it.
+fn is_current(u: Unit) -> bool needs { std.Unsafe } {
+    if u.name == 0 || u.is_library { return false }
+    let macro = macro_of(u.name)
+    entry_of(function_of(u.name)) == u.code || macro != 0 && entry_of(macro) == u.code
+}
+
+/// The names of the definitions that must be compiled again after `changes`, in order of definition.
+///
+/// Whatever uses something that behaves differently behaves differently too, and a use that is not known may be
+/// of anything. But only what was used while compiling is part of the code.
+fn stale(rt: Rt, changes: [Change]) -> Vec<u64> needs { std.Unsafe } {
+    let current: Vec<Unit> = []
+    for u in rt.units { if is_current(u) { current.push(u) } }
+    let different: Set<u64> = Set.new()
+    let roles: Set<u64> = Set.new()
+    for c in changes {
+        let _ = different.insert(c.name & ~USE_KIND)
+        if c.role { let _ = roles.insert(c.name & ~USE_KIND) }
+    }
+    let grows = changes.len() > 0
+    while grows {
+        grows = false
+        for u in current {
+            if different.contains(u.name & ~USE_KIND) { continue }
+            for i in u.uses..u.uses_end {
+                let use_ = rt.uses[i]
+                let kind = use_ & USE_KIND
+                if kind == USE_UNKNOWN || kind != USE_BOUND && different.contains(use_ & ~USE_KIND) {
+                    let _ = different.insert(u.name & ~USE_KIND)
+                    grows = true
+                    break
+                }
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for u in current {
+        let is_stale = changes.any(|c| c.name == u.name)
+        for i in u.uses..u.uses_end {
+            let symbol = rt.uses[i] & ~USE_KIND
+            if roles.contains(symbol) || rt.uses[i] & USE_KIND == USE_MACRO && different.contains(symbol) { is_stale = true }
+        }
+        if is_stale { out.push(u.name) }
+    }
+    out
+}

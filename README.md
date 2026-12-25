@@ -23,17 +23,23 @@ the program needs something arterial does not support. That stops the program, a
 ## What works
 
 - Fixnums (63-bit), symbols, keywords, conses, lists, and backquote. Symbol escapes (`\a`, `|a b|`).
+- Characters and strings of any Unicode characters: `char`, `stringp`, `string`, `string-upcase`, and `length` and
+  `reverse` of strings. Strings can't be changed yet.
 - `if`, `cond`, `and`, `or`, `when`, `unless`, `let`, `let*`, `setq` on lexical variables, `progn`,
   `block`, `return-from`, `tagbody`, `go`, `dotimes`, `dolist`.
 - `defun` and `defmacro` with full lambda lists (`&optional`, `&rest`, `&key`, `&aux`, and nested patterns
   in macros; not `&environment`), and live redefinition.
 - Type, arity, undefined-name and division errors, plus heap and stack exhaustion.
+- An error or a refusal is reported on standard error with its file and line, the calls that led to it and their arguments.
 - A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
-- functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`
+- Packages: `defpackage`, `in-package`, `find-package` and names with `:` and `::`. `*package*` is not a variable yet.
+- `defstruct` with the options `:constructor`, `:copier`, `:predicate` and `:conc-name`; the types of slots are accepted but not checked. `typecase` and `etypecase`.
+- `first`, `rest`, `equal`, `mapcar`, `reduce`, and `error` with a string: nothing can handle the error yet.
+- functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`, and closures; `flet` and `labels`
 
-Not yet: bignums, floats, strings, characters, packages, closures (a `lambda` may not use
-variables, blocks or tags of the function around it),
+Not yet: bignums, floats, `intern` and the rest of packages beyond `defpackage` and `in-package`,
+leaving a block or tagbody from inside a function written in it,
 special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
 
 ## Test

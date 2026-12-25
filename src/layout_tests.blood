@@ -33,10 +33,17 @@ test "generated tag checks look at all four bits" {
     } }
 }
 
+/// How many symbols are in packages.
+fn present_symbols(rt: Rt) -> u64 {
+    let n: u64 = 0
+    for p in rt.packages { n += p.names.len() }
+    n
+}
+
 test "500,000 symbols fit, one more is refused, and those that exist can still be read" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
-        let made = rt.symbols.len() + rt.keywords.len() + rt.internals.len()
+        let made = present_symbols(rt)
         let last: u64 = 0
         for i in made..500000 { last = intern(mut rt, "S$i") catch { _ => 0 }; if last == 0 { break } }
         assert last != 0 && symbol_name(last) == "S499999"
@@ -74,6 +81,11 @@ test "the symbol space can be walked object by object, and holds every symbol wi
         let at = rt.symbol_space + object_size(load(rt.symbol_space))
         while at < end {
             let h = load(at)
+            if is_header(h) && header_kind(h) == KIND_PACKAGE {
+                assert rt.packages[package_number(at + TAG_OBJECT)].object == at + TAG_OBJECT
+                at += object_size(h)
+                continue
+            }
             assert is_header(h) && header_kind(h) == KIND_SYMBOL && header_values(h) == SYMBOL_VALUES
             let symbol = at + TAG_SYMBOL
             assert is_function(load(at + SYMBOL_FUNCTION)) && is_fixnum(load(at + SYMBOL_FLAGS))
@@ -83,14 +95,16 @@ test "the symbol space can be walked object by object, and holds every symbol wi
             assert is_header(load(at)) && header_kind(load(at)) == KIND_BYTES && header_values(load(at)) == 0
             at += object_size(load(at))
             let name = symbol_name(symbol)
-            let table = if flags(symbol) & KEYWORD != 0 { rt.keywords } else if flags(symbol) & INTERNAL != 0 { rt.internals } else { rt.symbols }
-            assert table.lookup_str(name) == .Some(symbol)
-            let is_operator = flags(symbol) & (STANDARD + INTERNAL) != 0
+            let home = home_of(symbol)
+            assert entry_symbol(rt.packages[home].names.lookup_str(name) ?? 0) == symbol
+            assert (home == KEYWORD_PACKAGE) == (flags(symbol) & KEYWORD != 0) && (home == INTERNAL_PACKAGE) == (flags(symbol) & INTERNAL != 0)
+            // The library's variables are internal, but no operators.
+            let is_operator = home == COMMON_LISP && symbol != rt.nil && symbol != rt.t || home == INTERNAL_PACKAGE && name.starts_with("%")
             assert operator_name(rt, symbol) == (if is_operator { name } else { "" })
             found += 1
         }
-        assert at == end && found == rt.symbols.len() + rt.keywords.len() + rt.internals.len()
-        for name in ["", "1234567", "12345678", "123456789", "LONG-PARAMETER-NAME"] { assert rt.symbols.lookup_str(name) is .Some(_) }
+        assert at == end && found == present_symbols(rt)
+        for name in ["", "1234567", "12345678", "123456789", "LONG-PARAMETER-NAME"] { assert find_entry(rt, COMMON_LISP_USER, name) is .Some(_) }
     } }
 }
 
@@ -98,13 +112,15 @@ test "code reads movable constants from the table and records every symbol addre
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let program = "(defun f () '(1 (a) :k)) (defmacro m (x) `(quote (,x b))) (defun g (x) (cons '(2) (m x))) (eq (f) (f)) (cons (f) (g 1))"
         let s = Session.new(program) catch { _ => { assert false; return } }
+        compile_whole_library(mut s.rt)
         let before = s.rt.constants
         let results: Vec<str> = []
         while (s.next() catch { _ => .None }) is .Some(r) { results.push(r) }
         assert results == ["F", "M", "G", "T", "((1 (A) :K) (2) X B)"]
         // One for F and two for G; M's template holds only symbols. What ran only once left nothing.
         assert s.rt.constants == before + 3
-        for i in 0..s.rt.constants { assert is_cons(load(constant_at(s.rt, i))) }
+        // The first two are for calls of macro functions, and hold something only during one.
+        for i in 0..s.rt.constants { assert if i < 2 { load(constant_at(s.rt, i)) == s.rt.nil } else { is_cons(load(constant_at(s.rt, i))) || is_string(load(constant_at(s.rt, i))) } }
 
         let heap_end = s.rt.heap_end
         let from = ctx_get(s.rt, CTX_RAISE)
@@ -129,6 +145,7 @@ test "code reads movable constants from the table and records every symbol addre
 test "dropped code gives its constants and addresses back, also after an error" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let s = Session.new("'(1) (car (cdr '(1 2))) (car (cons (car 5) '(1))) (progn '(2) (dotimes (i 3 '(3)) '(4)))") catch { _ => { assert false; return } }
+        compile_whole_library(mut s.rt)
         let constants = s.rt.constants
         let addresses = s.rt.addresses.len()
         for want in ["(1)", "2", "ERROR TYPE-ERROR", "(3)"] {
@@ -147,6 +164,7 @@ fn read_one(mut rt: Rt, text: str) -> u64 needs { std.Unsafe } fails { Refused }
 test "each definition is a unit that says where its code and constants are; a form that has ended is none" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let s = Session.new("(defun f () '(1)) (f) (defmacro m () ''(2)) (defun g () (list (m) (f) '(3)))") catch { _ => { assert false; return } }
+        compile_whole_library(mut s.rt)
         let first = s.rt.units.len()
         for _ in 0..4 { assert (s.next() catch { _ => .None }) is .Some(_) }
         let rt = s.rt
@@ -175,7 +193,7 @@ test "a form's code is dropped, unless something compiled after the form began i
             let begun = begin_form(mut rt)
             // What EVAL inside a form will do: the outer code runs, and a definition is compiled above it.
             let x = read_one(mut rt, "'(9 9)") catch { _ => 0 }
-            assert (compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] }, Outer {}) catch { _ => 0 }) == code
+            assert (compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] }) catch { _ => 0 }) == code
             if inner {
                 let d = read_one(mut rt, "(defun f () '(1 2))") catch { _ => 0 }
                 assert (eval(mut rt, d) catch { _ => .Error { code: 0, datum: 0 } }) is .Value(_)
@@ -204,8 +222,9 @@ test "100,000 redefinitions leave only their own code, constants and records" {
         let constants = s.rt.constants
         let addresses = s.rt.addresses.len()
         let code = s.rt.code.next()
+        let table = s.rt.table.len()
         for _ in 0..100000 { assert (s.next() catch { _ => .None }) == .Some("F") }
-        assert s.rt.code.next() - code == 100000 * 64
+        assert s.rt.code.next() - code == 100000 * 48 && s.rt.table.len() - table <= 100000 * 12
         assert s.rt.constants == constants + 100000 && s.rt.units.len() == units + 100000 && s.rt.addresses.len() == addresses
         assert (s.next() catch { _ => .None }) == .Some("(1)")
     } }
@@ -233,7 +252,7 @@ test "a function has at most as many required parameters as its return can drop"
             let parameters: Vec<u64> = []
             for _ in 0..count { parameters.push(rt.nil) }
             let refused = false
-            let _ = compile_function(mut rt, 0, Lowered { required: parameters, rest: 0, body: [2] }, Outer {}) catch { _ => { refused = true; 0u64 } }
+            let _ = compile_function(mut rt, 0, Lowered { required: parameters, rest: 0, body: [2] }) catch { _ => { refused = true; 0u64 } }
             assert refused == is_refused
         }
     } }
