@@ -114,20 +114,24 @@
 (defun run-programs ()
   "Runs every program and returns a table from its number to (status . output lines)."
   (sb-ext:run-program "/bin/bash"
-    (list "-c" "run() { for p; do out=$(timeout 10 \"$0\" \"$p\" 2>&1 | head -c 100000; exit ${PIPESTATUS[0]}); s=$?
-                  printf '=== %s %s\\n%s\\n' \"$(basename \"$p\" .lisp)\" $s \"$out\"; done; }
+    ;; Two processes for each test and no more, because there are 22,000. HEAD ends a program that prints without end;
+    ;; the tests after it then have no result, which stops the report.
+    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout 10 \"$0\" \"$p\" 2>&1; printf '\\n=== end %s\\n' $?; done; }
                 export -f run
-                find \"$1\" -name '*.lisp' -print0 | xargs -0 -P 12 -n 40 bash -c 'run \"$@\" >\"$1.out\"' \"$0\""
+                find \"$1\" -name '*.lisp' -print0 | xargs -0 -P 16 -n 40 bash -c 'run \"$@\" | head -c 50000000 >\"$1.out\"' \"$0\""
           (concatenate 'string *arterial* "/arterial") *work*)
     :output nil :error *error-output*)
   (let ((table (make-hash-table)) (id nil))
     (dolist (file (directory (concatenate 'string *work* "/*.out")) table)
       (with-open-file (in file :external-format :latin-1)
-        (loop for line = (read-line in nil) while line
-              do (if (starts-with "=== " line)
-                     (multiple-value-bind (n end) (parse-integer line :start 4 :junk-allowed t)
-                       (setf id n (gethash id table) (list (parse-integer line :start end))))
-                     (setf (gethash id table) (append (gethash id table) (list line)))))))))
+        ;; Each result: === ID, the output, a line break and === end STATUS.
+        (loop with lines for line = (read-line in nil) while line
+              do (cond ((starts-with "=== end " line)
+                        ;; The added line break makes an empty line when the output already ended in one.
+                        (when (equal (car lines) "") (pop lines))
+                        (setf (gethash id table) (cons (parse-integer line :start 8) (or (nreverse lines) (list "")))))
+                       ((starts-with "=== " line) (setf id (parse-integer line :start 4) lines '()))
+                       (t (push line lines))))))))
 
 (defun report (verdicts)
   "VERDICTS: a list of (verdict name line)."
