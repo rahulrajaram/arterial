@@ -21,7 +21,7 @@ How a limit shows:
 | 1,000 nested parentheses, in the text and again after macros are expanded ✓ | refused | The quote before a list counts as a level. Reading and compiling take stack for each. Lists made while running can be nested 1,000,000 deep. |
 | 1,000 lists inside each other in a macro's lambda list ✓ | refused | As for parentheses. Only a program that builds such a list and gives it to `eval` meets this. |
 | About 40 places inside each other, as in `(setf (getf (getf x 'a) 'b) 1)` ✓ | refused | Fixed number of variables for the forms that such a place turns into. Take the inner list out first. |
-| Comparing two keys of a hash table in 134,217,728 steps | refused | Ends the comparison of circular keys ✓. A key whose parts are shared many times over can reach it, too: use a smaller key. |
+| Comparing two keys of a hash table, or two hash tables by `equalp`, in 134,217,728 steps | refused | Ends the comparison of circular keys ✓. A key whose parts are shared many times over can reach it, too: use a smaller key. |
 | 4,000 values that one function holds at once: variables, or arguments of a call ✓ | refused | Keeps each call inside the reserve at the end of the stack. Pass a list instead. |
 | 8,191 required parameters ✓ | refused | The most that the processor's return instruction can remove. |
 | About 8 million arguments through `apply` ✓ | error `STACK-EXHAUSTED` | They are passed on the stack. Use `reduce`. |
@@ -41,7 +41,7 @@ Where nothing is said about the future, no change is planned.
 
 ## Time
 
-**Nothing stops a program that doesn't end,** and interrupting it shows no report of where it was. Use `timeout`. `equalp` of two hash tables that contain themselves is
+**Nothing stops a program that doesn't end,** and interrupting it shows no report of where it was. Use `timeout`. `equal` of two circular lists is
 such a case; the standard allows it. So is a circular list for a function that needs all of it, such as `length`, `find`, `member` or `mapcar`; `every` and `some` signal a `type-error`. A way to stop a running form is planned.
 
 **Collection pauses** grow with the data that is live. arterial stops while it collects:
