@@ -67,7 +67,7 @@ def bad_advice(source,events):
     global advised
     for g in events:
         text=g.get('help',''); (line,column),(last,end)=g.get('start',(0,0)),g.get('end',(0,0))
-        m=re.search(r'did you mean (.+?)(?:, (?:a|the) .*)?\?$|has a (?:function|macro) of this name: (.+)$|as a value it is written (.+)$|to call the function it holds: \((funcall) ',text,re.S)
+        m=re.search(r'did you mean (.+?)(?:, (?:a|the) .*)?\?$|has a (?:function|macro) of this name: (.+)$|to leave the function: `(.+)(?<! \.\.\.\))`$|as a value it is written (.+)$|to call the function it holds: \((funcall) ',text,re.S)
         if not m or line!=last: continue
         advised+=1; row=source[line-1]; old=row[column-1:end-1]; new=next(x for x in m.groups() if x)
         changed=source[:line-1]+[row[:column-1]+(new+' '+old if new=='funcall' else new)+row[end-1:]]+source[line:]
@@ -119,6 +119,7 @@ def report(source,printed):
     warned=[t for t in texts if re.match(r'p\.lisp:\d+:\d+: warning\[',t[0])]
     is_cut=r.returncode==3 or bool(given) and any(re.search(UNREAD,n) for n in given[-1]['notes'])
     want=[] if is_cut else [f'p.lisp:{w["start"][0]}:{w["start"][1]}: warning[{w["code"]}]: {w["message"]}' for w in open_.values()]
+    if is_cut and open_: return None,f'the rest was not read, but the file keeps the warnings {list(open_.values())}'
     if sorted(t[0] for t in warned)!=sorted(want): return None,f'want the warnings {want}, got {warned}'
     # The value lines still have every error.
     for c in {g['condition'] for g in followers}:

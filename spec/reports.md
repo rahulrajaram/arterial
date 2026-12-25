@@ -69,7 +69,7 @@ FILE:LINE:COLUMN: error[CODE]: message
   if the text ends inside a form; the exit status is 1. The report marks the character or name at fault, or where the innermost list, string or name began that is not finished.
   A note says what was not run. Another one names the first line whose indentation does not fit the parentheses before it, if there is one. Warnings about names are left out, as the rest may define them. Codes: `reader-error`, `end-of-file`, and
   `reader-error/unmatched` for a closing parenthesis too many, `/comma` for a comma outside a template, `/no-package` and `/not-exported` for a name with a package prefix.
-- **A notation that arterial lacks** is a refusal, `refused[reader]`, at the character where the reader stopped. If it can't tell which of the two it is, it is a refusal.
+- **A notation that arterial lacks** is a refusal, `refused[reader]`, at the character where the reader stopped. So is `#\NAME` with a name arterial doesn't know: which names there are is up to each Lisp (CLHS 13.1.7). If it can't tell which of the two it is, it is a refusal.
 
 ## The file of diagnostics
 
@@ -92,7 +92,7 @@ The others have `"event":"diagnostic"` and:
 | `caused_by` | the place of the error that left the name undefined; only if this error has no report of its own in the text |
 
 Warnings are written before each form that can do more than define something, so they are there even if it never ends. A later form may settle one:
-then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, also if a later form gives the name to FBOUNDP or another of those above, or `happened` if an error has named it, also as a definition that failed. Those left at the end are the ones in the text.
+then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, also if a later form gives the name to FBOUNDP or another of those above, `happened` if an error has named it, also as a definition that failed, or `unread` if the run ends before the rest of the program is read, which may define it. Those left at the end are the ones in the text.
 
 Keys may be added. A program that reads the file should ignore keys and events that it doesn't know.
 

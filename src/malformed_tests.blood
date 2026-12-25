@@ -186,6 +186,8 @@ test "the report of a malformed form marks the wrong part, and says what may hel
             ("(flet ((f () 1) (list (x) x)) (f))", "-:1:17: error[program-error/standard-name]: LIST is a function or macro of Lisp itself and cannot name a local function\n  1 | (flet ((f () 1) (list (x) x)) (f))\n    |                 ^^^^^^^^^^^^\n  help: choose another name"),
         ] { assert last_report(text) == want }
         assert last_report("(if 1 2 3 4 5)").contains("^ 2 too many\n") && last_report("(quote a b)").contains("-:1:10: ")
+        for text in ["(#'car '(1 2))", "('car '(1 2))"] { assert "$text ${last_report(text)}".contains("help: to call a function that a form gives, use FUNCALL") && !last_report(text).contains("read as") }
+        assert last_report("('(1 2) 3)").contains("help: to write a list as data, quote it")
         // Where the parts are not in the text, the form as a whole is marked, and nothing is advised.
         for text in ["(eval '(let (x 1) x))", "(defmacro m (x) `(let (,x 1) ,x)) (m y)", "(defmacro m () '(1 2)) (m)"] {
             let report = last_report(text)
@@ -206,4 +208,43 @@ test "a name of Lisp itself cannot be defined, and the program goes on" {
         // In a package that shadows the name, it is the program's own.
         assert result_of("(defpackage p (:use :cl) (:shadow #:fill)) (in-package :p) (defun fill (x) x) (fill 1)").ends_with("FILL\n1\n")
     } }
+}
+
+test "RETURN is advised to leave the function whose body it is in" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (text, want) in [
+            ("(defun f (x) (list (return x)))", "f"), ("(defun f () (mapcar (lambda (y) (return y)) nil))", "f"), ("(list (defun f () (return)))", "f"),
+            // The block is around the body only.
+            ("(defun f (&optional (x (return 1))) x)", ""),
+            ("(defun a () (defun b (x) (if x (return x) 0)))", "b"), ("(defun a () (defun b (&optional (x (return 1))) x) 0)", ""), ("(defun a () (defun b (x) x) (return 1))", "a"),
+            // It may be the local function that is meant.
+            ("(defun f () (flet ((g () (return 1))) (g)))", ""), ("(defun f () (labels ((g () 1)) (return (g))))", "f"),
+            ("(defun a () (defmacro m () (return 1)))", ""), ("(defmacro m () (return 1))", ""), ("(list (return 1))", ""),
+        ] {
+            let at = std.text.find(text, "(return") ?? 0
+            let name = if function_around(std.bytes.of_str(text), 0, at) is .Some(s) { text_of(std.bytes.of_str(text), s) } else { "" }
+            assert "$text $name" == "$text $want"
+        }
+        assert !last_report("(defun f (&optional (x (return 1))) x)").contains("help:")
+    } }
+}
+
+test "a mistake in the text is marked where the innermost part begins that is not finished" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (text, want) in [
+            ("(list 1\n  (list 2 '", "-:2:3: error[end-of-file]: the file ends inside this list"), ("(list (a) #'", "-:1:1: error[end-of-file]: the file ends inside this list"),
+            ("(a `(b (c) ,", "-:1:5: error[end-of-file]: the file ends inside this list"), ("(a (b . ", "-:1:4: error[end-of-file]: the file ends inside this list"),
+            ("(a) '", "-:1:5: error[end-of-file]: the file ends inside this form"),
+            ("(list abc\\", "-:1:7: error[end-of-file]: the file ends inside this name, after \\\n"), ("(list #\\ab\\", "-:1:7: error[end-of-file]: the file ends inside this name, after \\\n"),
+        ] { assert "$text => ${last_report(text)}".starts_with("$text => $want") }
+    } }
+}
+
+test "looking for the line that is indented wrongly takes time in proportion to the text" {
+    let text = "(list"
+    for _ in 0..200000u64 { text.push(" (a)") }
+    assert first_misindented(std.bytes.of_str(text), 0) is .None
+    // The column is counted on from the list before it in the same line, in characters.
+    assert first_misindented(std.bytes.of_str("(é (b)\n   (c (d\n       e"), 0) is .None
+    assert first_misindented(std.bytes.of_str("(é (b) (d\n       e"), 0) is .Some((at, list)) && (at, list) == (18, 8)
 }

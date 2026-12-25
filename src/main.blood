@@ -122,9 +122,16 @@ fn add_refusal(mut rt: Rt, what: str) {
 fn publish(rt: Rt, report: Diagnostic, out: str) needs { std.sys.Stdio, std.sys.Fs } {
     let d = report.clone()
     d.caused_by = 0
+    // A name can contain a newline, but each part of a report is one line.
+    d.message = escaped(d.message)
+    d.help = escaped(d.help)
+    for i in 0..d.notes.len() { d.notes[i] = escaped(d.notes[i]) }
+    for i in 0..d.expansion.len() { d.expansion[i] = escaped(d.expansion[i]) }
     std.sys.Stdio.eprintln(as_text(rt, d))
     if out != "" { append(out, as_json(rt, d)) }
 }
+
+fn escaped(s: str) -> str { s.replace("\n", "\\n") }
 
 /// What has been said about names so far. `next` is the first use of a name that hasn't been looked at.
 ///
@@ -138,9 +145,8 @@ struct Said { next: u64 = 0, open: Vec<Warned> = [], names: Set<u64> = Set.new()
 /// An error that follows from another: the missing name, the place of the first error, and its own line.
 struct Follower { name: str, cause: u64, line: u64 }
 
-/// Brings the file up to date before a form runs that may never end: withdraws the warnings that no longer hold and
-/// adds new ones, which a later form may settle.
-fn update_warnings(mut rt: Rt, mut said: Said, out: str) needs { std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+/// Withdraws the warnings in the file that no longer hold.
+fn settle_warnings(mut rt: Rt, mut said: Said, out: str) needs { std.Unsafe, std.sys.Stdio, std.sys.Fs } {
     let kept: u64 = 0
     if said.open.len() > 0 || rt.open_names.len() > said.next { look_through(mut rt) }
     let settled = rt.reported.len() + rt.failed.len() + rt.looked_up.len()
@@ -154,6 +160,18 @@ fn update_warnings(mut rt: Rt, mut said: Said, out: str) needs { std.Unsafe, std
     }
     said.open.truncate(kept)
     said.settled = settled
+}
+
+/// The same for all others when the rest of the program will not be read, as it may define the names.
+fn drop_warnings(mut rt: Rt, mut said: Said, out: str) needs { std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+    settle_warnings(mut rt, mut said, out)
+    for w in said.open { append(out, "{\"event\":\"withdrawn\",\"id\":${w.number},\"reason\":\"unread\"}\n") }
+    said.open.clear()
+}
+
+/// Brings the file up to date before a form runs that may never end: a later form may settle the warnings that are added.
+fn update_warnings(mut rt: Rt, mut said: Said, out: str) needs { std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+    settle_warnings(mut rt, mut said, out)
     for w in name_warnings(mut rt, said.next) {
         if !said.names.insert(name_key(w.symbol, w.is_function)) { continue }
         let d = w.report
@@ -189,7 +207,7 @@ fn report_followers(rt: Rt, said: Said) needs { std.sys.Stdio } {
     }
     for g in all {
         let forms = if g.count == 1 { "1 later form failed only because" } else { "${g.count} later forms failed only because" }
-        std.sys.Stdio.eprintln("${rt.file}: $forms ${g.name} is not defined (see ${short_place(rt, g.cause)}): ${if g.count == 1 { "line" } else { "lines" }} ${g.lines}${if g.count > 10 { ", ..." } else { "" }}")
+        std.sys.Stdio.eprintln("${rt.file}: $forms ${escaped(g.name)} is not defined (see ${short_place(rt, g.cause)}): ${if g.count == 1 { "line" } else { "lines" }} ${g.lines}${if g.count > 10 { ", ..." } else { "" }}")
     }
 }
 
@@ -235,8 +253,7 @@ fn run(file: str, text: str, out: str, memory: Memory) -> u8 needs { Sys, execme
                 if note != "" { s.rt.reports[s.rt.reports.len() - 1].notes.push(note) }
                 write_warnings(mut s.rt)
                 for d in s.rt.reports { publish(s.rt, d, out) }
-                // What was not read may define the names, so the text says nothing of them.
-                if out != "" { update_warnings(mut s.rt, mut said, out) }
+                if out != "" { drop_warnings(mut s.rt, mut said, out) }
                 report_followers(s.rt, said)
                 return 3
             }
@@ -251,10 +268,10 @@ fn run(file: str, text: str, out: str, memory: Memory) -> u8 needs { Sys, execme
         let .Some(line) = result else { break }
         try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? } catch { _ => { return 2 } }
     }
-    if out != "" { update_warnings(mut s.rt, mut said, out) }
+    let is_cut = s.mistake != ""
+    if out != "" { if is_cut { drop_warnings(mut s.rt, mut said, out) } else { update_warnings(mut s.rt, mut said, out) } }
     report_followers(s.rt, said)
-    // What was not read may define the names.
-    if s.mistake == "" { for w in name_warnings(mut s.rt, 0) { std.sys.Stdio.eprintln(as_text(s.rt, w.report)) } }
+    if !is_cut { for w in name_warnings(mut s.rt, 0) { std.sys.Stdio.eprintln(as_text(s.rt, w.report)) } }
     if s.failed { 1 } else { 0 }
 }
 
