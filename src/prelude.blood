@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 97] = [
+const LIBRARY: [Definition; 116] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -152,7 +152,207 @@ const LIBRARY: [Definition; 97] = [
     (dolist (x l initial-value)
       (if key (setq x (funcall key x)))
       (setq initial-value (if from-end (funcall f x initial-value) (funcall f initial-value x))))))"# },
-    Definition { name: "ERROR", text: r#"(defun error (datum &rest arguments) (%error datum arguments))"# },
+    // The report is written by a function of the program, so it runs before the host ends the form.
+    Definition { name: "ERROR", text: r#"(defun error (datum &rest arguments)
+  (cond ((stringp datum) (%error datum arguments))
+        ((symbolp datum) (setq datum (%make-condition datum arguments)))
+        ((not (%is-condition datum (%condition-number 'condition))) (%condition-slot datum 'condition nil))
+        (arguments (%condition-slot arguments 'condition nil)))
+  (%begin-report datum)
+  (%end-report (%report-text datum)))"# },
+    // Conditions: see conditions.blood. The program's forms stand in functions whose own variables no program can
+    // name.
+    Definition { name: "DEFINE-CONDITION", text: r#"(defmacro define-condition (name supertypes slots &rest options)
+  (let ((own nil) (functions nil) (inits nil) (defaults nil) (report nil) (seen nil) (type nil) (i -4))
+    (dolist (slot slots)
+      (let ((rest (if (consp slot) (cdr slot) nil)) (initargs nil) (init nil) (slot-name (if (consp slot) (car slot) slot)) (given nil))
+        (tagbody next
+          (when rest
+            (unless (consp (cdr rest)) (%refuse "malformed slot in DEFINE-CONDITION:" slot))
+            (let ((option (car rest)) (value (car (cdr rest))))
+              (cond ((eq option :initarg) (setq initargs (cons value initargs)))
+                    ((or (eq option :reader) (eq option :accessor))
+                     (unless (and value (symbolp value)) (%refuse "malformed slot in DEFINE-CONDITION:" slot))
+                     (if (%memq value seen) (%refuse "this DEFINE-CONDITION makes two functions with the name" value))
+                     (setq seen (cons value seen))
+                     (setq functions (cons (cons value slot-name) functions)))
+                    ((%memq option given) (%refuse "a slot has this option twice in DEFINE-CONDITION:" option))
+                    ((eq option :initform) (setq init (list value)))
+                    ((or (eq option :type) (eq option :documentation)))
+                    (t (%refuse "this slot option of DEFINE-CONDITION is not supported:" option)))
+              (setq given (cons option given)))
+            (setq rest (cdr (cdr rest)))
+            (go next)))
+        (setq inits (cons init inits))
+        (setq own (cons (cons slot-name (cons (if init t nil) (%reverse initargs))) own))))
+    (setq seen nil)
+    (dolist (o options)
+      (unless (consp o) (%refuse "malformed option in DEFINE-CONDITION:" o))
+      (if (%memq (car o) seen) (%refuse "this DEFINE-CONDITION has two options" (car o)))
+      (setq seen (cons (car o) seen))
+      (cond ((eq (car o) :default-initargs) (setq defaults (cdr o)))
+            ((and (consp (cdr o)) (null (cdr (cdr o))) (eq (car o) :report)) (setq report (cdr o)))
+            ((eq (car o) :documentation))
+            (t (%refuse "this option of DEFINE-CONDITION is not supported:" o))))
+    (setq type (%define-condition name (list supertypes (%reverse own) (if defaults t nil) (if report t nil))))
+    `(progn
+       ,@(mapcar (lambda (f) `(defun ,(car f) (condition) (%condition-slot condition ,type ',(cdr f)))) functions)
+       ,@(let ((out nil))
+           (dolist (init (%reverse inits) out)
+             (if init (setq out (cons `(defun ,(%condition-part type i) () ,(car init)) out)))
+             (setq i (- i 1))))
+       ,@(if defaults `((defun ,(%condition-part type -1) (arguments) ,@(%default-initargs defaults) arguments)))
+       ,@(if report
+             `((defun ,(%condition-part type -2) (condition stream)
+                 ,(if (stringp (car report))
+                      `(%write stream ,(car report))
+                      `(funcall (function ,(car report)) condition stream)))))
+       ',name)))"# },
+    // Forms that add to ARGUMENTS each of these initargs that is not there yet.
+    Definition { name: "%default-initargs", text: r#"(defun %default-initargs (defaults)
+  (let ((out nil) (seen nil) (rest defaults))
+    (tagbody next
+      (when rest
+        (unless (and (consp rest) (consp (cdr rest))) (%refuse "malformed :DEFAULT-INITARGS in DEFINE-CONDITION:" defaults))
+        (if (%memq (car rest) seen) (%refuse ":DEFAULT-INITARGS has this twice in DEFINE-CONDITION:" (car rest)))
+        (setq seen (cons (car rest) seen))
+        (setq out (cons `(unless (%initarg arguments '(,(car rest)))
+                           (setq arguments (%append2 arguments (list ',(car rest) ,(car (cdr rest))))))
+                        out))
+        (setq rest (cdr (cdr rest)))
+        (go next)))
+    (%reverse out)))"# },
+    // The rest of the list from the first of these initargs, or NIL.
+    Definition { name: "%initarg", text: r#"(defun %initarg (arguments names)
+  (let ((out nil))
+    (tagbody next
+      (when arguments
+        (if (%memq (car arguments) names)
+            (setq out arguments)
+            (progn (setq arguments (cdr (cdr arguments))) (go next)))))
+    out))"# },
+    Definition { name: "MAKE-CONDITION", text: r#"(defun make-condition (type &rest arguments) (%make-condition type arguments))"# },
+    // It follows the plan of the type: see conditions.blood.
+    Definition { name: "%make-condition", text: r#"(defun %make-condition (name arguments)
+  (let ((type (%condition-number name)) (i 0) (x nil) (names nil) (known nil) (inits nil) (keys nil) (values nil) (rest arguments))
+    (if (null type) (%refuse "this is not the name of a condition type here:" name))
+    (tagbody defaults
+      (setq x (%condition-part type i))
+      (setq i (1+ i))
+      (when x (setq names (cons x names)) (go defaults)))
+    (tagbody slots
+      (setq x (%condition-part type i))
+      (setq i (1+ i))
+      (unless (eq x 0)
+        (setq inits (cons x inits))
+        (setq names (cons nil names))
+        (tagbody initargs
+          (setq x (%condition-part type i))
+          (setq i (1+ i))
+          (when x (setq known (cons x known)) (setq names (cons (cons x (car names)) (cdr names))) (go initargs)))
+        (setq keys (cons (car names) keys))
+        (setq names (cdr names))
+        (go slots)))
+    (tagbody check
+      (when rest
+        (unless (consp (cdr rest)) (%refuse "initargs without a value for the last one:" arguments))
+        (unless (%memq (car rest) known) (%refuse "this condition type has no such initarg:" (list name (car rest))))
+        (setq rest (cdr (cdr rest)))
+        (go check)))
+    (dolist (f (%reverse names)) (setq arguments (funcall f arguments)))
+    (setq keys (%reverse keys))
+    (dolist (init (%reverse inits))
+      (let ((found (%initarg arguments (car keys))))
+        (setq values (cons (cond (found (car (cdr found))) (init (funcall init)) (t '%unbound)) values))
+        (setq keys (cdr keys))))
+    (%new-condition type (%reverse values))))"# },
+    // What the condition's own report writes, or NIL if its type has none that the standard describes.
+    Definition { name: "%report-text", text: r#"(defun %report-text (condition)
+  (let ((report (%condition-part (%condition-type condition) -3)))
+    (cond (report (let ((stream (%string-stream))) (funcall report condition stream) (%stream-text stream)))
+          ((%is-condition condition (%condition-number 'simple-condition))
+           (%format-to-string (%condition-slot condition 'simple-condition :format-control)
+                              (%condition-slot condition 'simple-condition :format-arguments)))
+          (t nil))))"# },
+    // A stream that collects a string is a structure with a list of the parts, the last one first.
+    Definition { name: "%string-stream", text: r#"(defun %string-stream () (%make-structure 1 (list nil)))"# },
+    Definition { name: "%write", text: r#"(defun %write (stream string)
+  (let ((parts (%slot stream 1 0))) (%set-car parts (cons string (car parts))) string))"# },
+    Definition { name: "%stream-text", text: r#"(defun %stream-text (stream) (%join (car (%slot stream 1 0))))"# },
+    Definition { name: "PRINC-TO-STRING", text: r#"(defun princ-to-string (object) (%shown object nil))"# },
+    Definition { name: "PRIN1-TO-STRING", text: r#"(defun prin1-to-string (object) (%shown object t))"# },
+    // The text that PRIN1 writes, or PRINC, which runs the report of a condition.
+    Definition { name: "%shown", text: r#"(defun %shown (object escape)
+  (cond (escape (%print object t))
+        ((stringp object) object)
+        ((%is-condition object (%condition-number 'condition))
+         (let ((text (%report-text object)))
+           (if text text (%refuse "PRINC of a condition without a report of its own is not supported:" object))))
+        (t (%print object nil))))"# },
+    Definition { name: "FORMAT", text: r#"(defun format (destination control &rest arguments)
+  (if (or (null destination) (%structure-p destination 1)) nil (%refuse "FORMAT can only make a string or write to a string stream, not to" destination))
+  (if destination
+      (progn (%write destination (%format-to-string control arguments)) nil)
+      (%format-to-string control arguments)))"# },
+    // What is left to do is in one cons: the parts written so far, the last one first, and the arguments left.
+    Definition { name: "%format-to-string", text: r#"(defun %format-to-string (control arguments)
+  (if (%functionp control) (%refuse "a function as a format control is not supported:" control))
+  (let ((state (cons nil arguments)))
+    (%format-part control 0 (%string-length control) state)
+    (%join (car state))))"# },
+    Definition { name: "%format-write", text: r#"(defun %format-write (state string) (%set-car state (cons string (car state))))"# },
+    Definition { name: "%format-argument", text: r#"(defun %format-argument (state)
+  (unless (consp (cdr state)) (%refuse "FORMAT has too few arguments; those left are" (cdr state)))
+  (let ((x (car (cdr state)))) (%set-cdr state (cdr (cdr state))) x))"# },
+    // Carries out the control string from I to END (CLHS 22.3).
+    Definition { name: "%format-part", text: r#"(defun %format-part (control i end state)
+  (let ((from i) (c nil))
+    (tagbody next
+      (when (< i end)
+        (unless (eq (char control i) #\~) (setq i (1+ i)) (go next))
+        (if (< from i) (%format-write state (%part control from i)))
+        (setq i (1+ i))
+        (if (= i end) (%refuse "a format control ends in the middle of a directive:" control))
+        (setq c (char control i))
+        (setq i (1+ i))
+        (cond ((or (eq c #\A) (eq c #\a) (eq c #\D) (eq c #\d)) (%format-write state (%shown (%format-argument state) nil)))
+              ((or (eq c #\S) (eq c #\s)) (%format-write state (%shown (%format-argument state) t)))
+              ((eq c #\~) (%format-write state "~"))
+              ((eq c #\%) (%format-write state (string #\Newline)))
+              ((eq c #\Newline)
+               (tagbody blank
+                 (when (and (< i end) (%memq (char control i) '(#\Space #\Tab #\Newline))) (setq i (1+ i)) (go blank))))
+              ((eq c #\^) (if (null (cdr state)) (setq i end)))
+              ((eq c #\{)
+               (let ((close (%format-close control i end)))
+                 (%format-list control i (- close 2) (%format-argument state) state)
+                 (setq i close)))
+              (t (%refuse "FORMAT does not support the directive that starts after ~ with" c)))
+        (setq from i)
+        (go next)))
+    (if (< from end) (%format-write state (%part control from end)))))"# },
+    // Where the text goes on behind the ~} that belongs to a ~{ before I.
+    Definition { name: "%format-close", text: r#"(defun %format-close (control i end)
+  (let ((depth 1))
+    (tagbody next
+      (if (not (< (1+ i) end)) (%refuse "a format control has ~{ without ~}:" control))
+      (cond ((not (eq (char control i) #\~)) (setq i (1+ i)) (go next))
+            ((eq (char control (1+ i)) #\{) (setq depth (1+ depth)))
+            ((eq (char control (1+ i)) #\}) (setq depth (- depth 1))))
+      (setq i (+ i 2))
+      (if (< 0 depth) (go next)))
+    i))"# },
+    Definition { name: "%format-list", text: r#"(defun %format-list (control from end list state)
+  (if (= from end) (%refuse "FORMAT does not support ~{~} with nothing in between:" control))
+  (let ((inner (cons nil list)))
+    (tagbody next
+      (when (cdr inner)
+        (let ((before (cdr inner)))
+          (%set-car inner (car state))
+          (%format-part control from end inner)
+          (%set-car state (car inner))
+          (if (and (cdr inner) (eq before (cdr inner))) (%refuse "a ~{ of FORMAT takes no argument, so it would never end:" control)))
+        (go next)))))"# },
     // Structures: see structures.blood. The variables of the constructor are named so that no program can read
     // them, because CLHS keeps the names of the slots out of the scope of the forms.
     Definition { name: "DEFSTRUCT", text: r#"(defmacro defstruct (name &rest slots)
@@ -328,6 +528,7 @@ const LIBRARY: [Definition; 97] = [
                ((eq type 'keyword) '(%keywordp %key))
                ((eq type 'function) '(%functionp %key))
                ((eq type 'package) '(packagep %key))
+               ((%condition-number type) (list '%is-condition '%key (%condition-number type)))
                ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
                (t (%refuse "TYPECASE does not support this type, or it is not defined yet:" type))))
         ((not (consp type)) (%refuse "malformed type in TYPECASE:" type))

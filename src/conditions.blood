@@ -1,0 +1,291 @@
+/// Conditions (CLHS 9.1). An object is laid out like a structure, and its type is a row of `rt.structures` too.
+/// DEFINE-CONDITION, MAKE-CONDITION and ERROR are in prelude.blood and ask for what follows.
+namespace arterial
+
+/// What a condition type has beside its name and its slots.
+struct Condition {
+    supers: Vec<u64>
+    /// The numbers of this type and all its supertypes, in the order of CLHS 4.3.5.
+    ancestors: Vec<u64>
+    own: Vec<ConditionSlot>
+    /// Symbols that name functions: one that adds the default initargs to a list, and one that writes the report.
+    /// NIL if the type itself has none.
+    defaults: u64
+    report: u64
+    /// What `make-condition` does for an object, as symbols and numbers: the functions for default initargs, then
+    /// NIL; for each slot the function for its initial value or NIL, its initargs, and NIL; at the end 0.
+    plan: Vec<u64>
+}
+
+/// A slot as DEFINE-CONDITION gives it. Without an initial value `init` is NIL.
+struct ConditionSlot { name: u64, initargs: Vec<u64>, init: u64 }
+
+/// The standard types that a program can meet, each after its supertypes, with the initargs of their slots.
+const STANDARD_CONDITIONS: [str; 19] = [
+    "CONDITION", "SERIOUS-CONDITION CONDITION", "ERROR SERIOUS-CONDITION", "WARNING CONDITION", "STORAGE-CONDITION SERIOUS-CONDITION",
+    "SIMPLE-CONDITION CONDITION :FORMAT-CONTROL :FORMAT-ARGUMENTS", "SIMPLE-ERROR SIMPLE-CONDITION ERROR", "SIMPLE-WARNING SIMPLE-CONDITION WARNING",
+    "TYPE-ERROR ERROR :DATUM :EXPECTED-TYPE", "SIMPLE-TYPE-ERROR SIMPLE-CONDITION TYPE-ERROR", "PROGRAM-ERROR ERROR", "CONTROL-ERROR ERROR",
+    "PACKAGE-ERROR ERROR :PACKAGE", "CELL-ERROR ERROR :NAME", "UNBOUND-VARIABLE CELL-ERROR", "UNDEFINED-FUNCTION CELL-ERROR", "UNBOUND-SLOT CELL-ERROR :INSTANCE",
+    "ARITHMETIC-ERROR ERROR :OPERATION :OPERANDS", "DIVISION-BY-ZERO ARITHMETIC-ERROR",
+]
+
+/// Adds them, when a program first has to do with conditions. A slot of a standard type has its initarg for a name,
+/// which no slot of a program's type has.
+fn add_standard_conditions(mut rt: Rt) needs { std.Unsafe } fails { Refused } {
+    for line in STANDARD_CONDITIONS {
+        let name: u64 = 0
+        let supers: Vec<u64> = []
+        let own: Vec<ConditionSlot> = []
+        for word in line.split(" ") {
+            if word.starts_with(":") {
+                let key = intern_in(mut rt, KEYWORD_PACKAGE, word.strip_prefix(":") ?? word)?
+                own.push(ConditionSlot { name: key, initargs: [key], init: rt.nil })
+            } else if name == 0 { name = standard_symbol(rt, word) } else { supers.push(structure_number(rt, standard_symbol(rt, word))) }
+        }
+        let _ = add_condition(mut rt, name, supers, own, rt.nil, rt.nil)?
+    }
+}
+
+fn is_condition(rt: Rt, v: u64) -> bool needs { std.Unsafe } { is_structure(v) && rt.structures[structure_type(v)].condition is .Some(_) }
+
+/// Whether `v` is a structure for arterial only, which prints without its slots.
+fn is_opaque(rt: Rt, v: u64) -> bool needs { std.Unsafe } { structure_type(v) == STREAM_TYPE || is_condition(rt, v) }
+
+fn condition_of(rt: Rt, n: u64) -> Condition {
+    if rt.structures[n].condition is .Some(c) { return c.clone() }
+    assert false
+    Condition { supers: [], ancestors: [], own: [], defaults: 0, report: 0, plan: [] }
+}
+
+/// The number of the condition type that `name` names, or 0.
+fn condition_number(rt: Rt, name: u64) -> u64 {
+    let n = structure_number(rt, name)
+    if n != 0 && rt.structures[n].condition is .Some(_) { n } else { 0 }
+}
+
+/// Whether `v` is a condition of the type `n` or of one below it.
+fn has_condition_type(rt: Rt, v: u64, n: u64) -> bool needs { std.Unsafe } { is_condition(rt, v) && condition_of(rt, structure_type(v)).ancestors.contains(n) }
+
+/// The class precedence list of a new type with these direct supertypes, without the type itself (CLHS 4.3.5.1),
+/// or nothing if the supertypes contradict each other.
+fn precedence(rt: Rt, supers: Vec<u64>) -> Option<Vec<u64>> {
+    let left: Vec<u64> = []
+    for s in supers { for a in condition_of(rt, s).ancestors { if !left.contains(a) { left.push(a) } } }
+    // Each type comes before its direct supertypes, and these stand in the order in which it names them.
+    let orders: Vec<Vec<u64>> = [supers.clone()]
+    for a in left {
+        let order: Vec<u64> = [a]
+        for s in condition_of(rt, a).supers { order.push(s) }
+        orders.push(order)
+    }
+    let out: Vec<u64> = []
+    while left.len() > 0 {
+        let free: Vec<u64> = []
+        for x in left {
+            let is_free = true
+            for order in orders { for i in 1..order.len() { if order[i] == x && left.contains(order[i - 1]) { is_free = false } } }
+            if is_free { free.push(x) }
+        }
+        if free.len() == 0 { return .None }
+        // Of several, the one that is a direct supertype of the last type placed so far.
+        let next = free[0]
+        if free.len() > 1 {
+            let found = false
+            for back in 0..out.len() + 1 {
+                if found { break }
+                let direct = if back < out.len() { condition_of(rt, out[out.len() - 1 - back]).supers } else { supers.clone() }
+                for x in free { if !found && direct.contains(x) { next = x; found = true } }
+            }
+        }
+        out.push(next)
+        left = left.filter(|x| x != next)
+    }
+    .Some(out)
+}
+
+fn add_condition(mut rt: Rt, name: u64, supers: Vec<u64>, own: Vec<ConditionSlot>, defaults: u64, report: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let called = symbol_name(name)
+    let n = rt.structures.len()
+    let above = precedence(rt, supers) ?? fail refuse("the supertypes of $called contradict each other in their order")
+    // The slots, and what makes their values, from the most specific type to the least.
+    let names: Vec<u64> = []
+    let inits: Vec<u64> = []
+    let initargs: Vec<Vec<u64>> = []
+    let plan: Vec<u64> = []
+    if defaults != rt.nil { plan.push(defaults) }
+    let all: Vec<Vec<ConditionSlot>> = [own.clone()]
+    for a in above {
+        let c = condition_of(rt, a)
+        if c.defaults != rt.nil { plan.push(c.defaults) }
+        all.push(c.own)
+    }
+    plan.push(rt.nil)
+    for slots in all {
+        for s in slots {
+            let at = names.len()
+            for i in 0..names.len() { if names[i] == s.name { at = i } }
+            if at == names.len() { names.push(s.name); inits.push(rt.nil); initargs.push([]) }
+            if inits[at] == rt.nil { inits[at] = s.init }
+            for k in s.initargs { if !initargs[at].contains(k) { initargs[at].push(k) } }
+        }
+    }
+    if names.len() > MAX_SLOTS { fail refuse("a condition can have at most $MAX_SLOTS slots") }
+    if n > MAX_STRUCTURES { fail refuse("a program can define at most $MAX_STRUCTURES structures and conditions") }
+    for i in 0..names.len() {
+        plan.push(inits[i])
+        for k in initargs[i] { plan.push(k) }
+        plan.push(rt.nil)
+    }
+    plan.push(0)
+    let ancestors: Vec<u64> = [n]
+    for a in above { ancestors.push(a) }
+    rt.structures.push(Structure { name: name, slots: names, read_only: [], condition: .Some(Condition { supers: supers.clone(), ancestors: ancestors, own: own.clone(), defaults: defaults, report: report, plan: plan }) })
+    n
+}
+
+/// (%define-condition NAME (SUPERTYPES SLOTS HAS-DEFAULTS HAS-REPORT)), each slot being (NAME HAS-INIT INITARG...).
+/// The number of the type, which is an old one if a type with this name has the same shape. Its functions
+/// have the names they had, so that defining them again changes what they do.
+fn define_condition(mut rt: Rt, name: u64, definition: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if !is_symbol(name) || name == rt.nil || name == rt.t { fail refuse("DEFINE-CONDITION needs a symbol to define") }
+    let called = symbol_name(name)
+    if flags(name) & STANDARD != 0 { fail refuse("$called is standard and cannot name a new condition type") }
+    let parts = elements(rt, definition)?
+    let supers: Vec<u64> = []
+    for s in elements(rt, parts[0])? {
+        let shown = designated_name(s) ?? "something that is no symbol"
+        let n = condition_number(rt, s)
+        if n == 0 { fail refuse("$called has the supertype $shown, which is no condition type here") }
+        if supers.contains(n) { fail refuse("$called has the supertype $shown twice") }
+        supers.push(n)
+    }
+    if supers.len() == 0 { supers.push(condition_number(rt, standard_symbol(rt, "CONDITION"))) }
+    let own: Vec<ConditionSlot> = []
+    let has_init: Vec<bool> = []
+    for x in elements(rt, parts[1])? {
+        let slot = elements(rt, x)?
+        if !is_symbol(slot[0]) { fail refuse("a slot of $called has a name that is no symbol") }
+        if own.any(|s| s.name == slot[0]) { fail refuse("$called has two slots called ${symbol_name(slot[0])}") }
+        let initargs: Vec<u64> = []
+        for i in 2..slot.len() {
+            if !is_symbol(slot[i]) || slot[i] == rt.nil { fail refuse("an initarg of $called is no symbol, or NIL") }
+            if !initargs.contains(slot[i]) { initargs.push(slot[i]) }
+        }
+        has_init.push(slot[1] != rt.nil)
+        own.push(ConditionSlot { name: slot[0], initargs: initargs, init: rt.nil })
+    }
+    let has_defaults = parts[2] != rt.nil
+    let has_report = parts[3] != rt.nil
+    let old = structure_number(rt, name)
+    if old != 0 {
+        let same = false
+        if rt.structures[old].condition is .Some(c) {
+            same = c.supers == supers && c.own.len() == own.len() && (c.defaults != rt.nil) == has_defaults && (c.report != rt.nil) == has_report
+            if same { for i in 0..own.len() { if c.own[i].name != own[i].name || c.own[i].initargs != own[i].initargs || (c.own[i].init != rt.nil) != has_init[i] { same = false } } }
+        }
+        if !same { fail refuse("defining $called again as a different condition type is not supported") }
+        return old
+    }
+    for i in 0..own.len() { if has_init[i] { own[i].init = new_symbol(mut rt, "$called ${symbol_name(own[i].name)}", INTERNAL)? } }
+    let defaults = if has_defaults { new_symbol(mut rt, "$called default initargs", INTERNAL)? } else { rt.nil }
+    let report = if has_report { new_symbol(mut rt, "$called report", INTERNAL)? } else { rt.nil }
+    add_condition(mut rt, name, supers, own, defaults, report)?
+}
+
+/// Answers what the library asks about conditions. Only making one allocates.
+fn condition_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    if rt.conditions == 0 { rt.conditions = rt.structures.len(); add_standard_conditions(mut rt)? }
+    if r is .NewCondition { return new_condition(mut rt)? }
+    if r is .ConditionSlot { return condition_slot(mut rt)? }
+    if r is .EndReport {
+        let text = argument(rt, 1, 0)
+        rt.detail = if is_string(text) { designated_name(text) ?? "?" } else { "this condition was signalled" }
+        return .Error { code: ERR_CONDITION, datum: rt.nil }
+    }
+    if r is .ConditionNumber || r is .BeginReport || r is .ConditionType {
+        let x = argument(rt, 1, 0)
+        if r is .ConditionType { return .Value(structure_type(x) * 2) }
+        if r is .BeginReport { rt.unhandled = value_line(rt, x); return .Value(rt.nil) }
+        let n = if is_symbol(x) { condition_number(rt, x) } else { 0 }
+        return .Value(if n == 0 { rt.nil } else { n * 2 })
+    }
+    let x = argument(rt, 2, 0)
+    let y = argument(rt, 2, 1)
+    if r is .DefineCondition { return .Value(define_condition(mut rt, x, y)? * 2) }
+    // Whether X is a condition of the type with the number Y.
+    if r is .IsCondition { return .Value(if has_condition_type(rt, x, y / 2) { rt.t } else { rt.nil }) }
+    // Entry Y of the plan of type X; -1 and -2 are the type's own functions for default initargs and for the
+    // report, -3 is the report that it has or inherits, and below that are those for its own slots.
+    let c = condition_of(rt, x / 2)
+    let i = y.to_i64() / 2
+    if i >= 0 { return .Value(c.plan[i.to_u64()]) }
+    if i == -1 { return .Value(c.defaults) }
+    if i == -2 { return .Value(c.report) }
+    if i == -3 {
+        for a in c.ancestors { let report = condition_of(rt, a).report; if report != rt.nil { return .Value(report) } }
+        return .Value(rt.nil)
+    }
+    .Value(c.own[(-4 - i).to_u64()].init)
+}
+
+/// (%new-condition TYPE VALUES), with a value for each slot. One without a value has the symbol `%unbound`, which
+/// no program can name or get.
+fn new_condition(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let n = argument(rt, 2, 0) / 2
+    let slots = rt.structures[n].slots.len()
+    let h = header(KIND_STRUCTURE, slots + 1, 0)
+    let size = object_size(h)
+    if ctx_get(rt, CTX_ALLOC) + size > ctx_get(rt, CTX_HEAP_LIMIT) {
+        ctx_set(rt, CTX_NEEDED, size)
+        if !make_room(mut rt) { return heap_error(rt) }
+    }
+    let at = alloc(rt, size)?
+    store(at + size - 8, 0)
+    store(at, h)
+    store(at + STRUCTURE_TYPE, n * 2)
+    let rest = argument(rt, 2, 1)
+    for i in 0..slots {
+        store(at + STRUCTURE_SLOTS + i * 8, car(rest))
+        rest = cdr(rest)
+    }
+    assert rest == rt.nil
+    count_made(mut rt, KIND_STRUCTURE, size)
+    .Value(at + TAG_OBJECT)
+}
+
+/// (%condition-slot X TYPE SLOT): the slot with this name, if X is of the type that TYPE names or has for a number.
+fn condition_slot(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refused } {
+    let x = argument(rt, 3, 0)
+    let type_ = argument(rt, 3, 1)
+    let n = if is_symbol(type_) { condition_number(rt, type_) } else { type_ / 2 }
+    if !has_condition_type(rt, x, n) { return type_error(x) }
+    let name = argument(rt, 3, 2)
+    let slots = rt.structures[structure_type(x)].slots.clone()
+    for i in 0..slots.len() {
+        if slots[i] != name { continue }
+        let v = slot_of(x, i)
+        if v == unbound_marker(mut rt)? {
+            rt.detail = "the slot ${symbol_name(name)} of a ${symbol_name(rt.structures[structure_type(x)].name)} has no value"
+            return .Error { code: ERR_UNBOUND_SLOT, datum: name }
+        }
+        return .Value(v)
+    }
+    assert false
+    type_error(x)
+}
+
+fn unbound_marker(mut rt: Rt) -> u64 needs { std.Unsafe } fails { Refused } { intern_in(mut rt, INTERNAL_PACKAGE, "%unbound")? }
+
+/// How the value line names an uncaught condition: like the error that arterial finds itself, for a type below one of
+/// those, and otherwise by its own name.
+fn value_line(rt: Rt, c: u64) -> str needs { std.Unsafe } {
+    for name in ["UNDEFINED-FUNCTION", "UNBOUND-VARIABLE"] {
+        if !has_condition_type(rt, c, condition_number(rt, standard_symbol(rt, name))) { continue }
+        for i in 0..rt.structures[structure_type(c)].slots.len() {
+            let slot = rt.structures[structure_type(c)].slots[i]
+            if flags(slot) & KEYWORD != 0 && symbol_name(slot) == "NAME" { return "$name ${designated_name(slot_of(c, i)) ?? "?"}" }
+        }
+    }
+    for name in ["DIVISION-BY-ZERO", "TYPE-ERROR", "PROGRAM-ERROR"] { if has_condition_type(rt, c, condition_number(rt, standard_symbol(rt, name))) { return name.clone() } }
+    symbol_name(rt.structures[structure_type(c)].name)
+}
