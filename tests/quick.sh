@@ -6,7 +6,7 @@ set -um # -m: each check is a process group of its own, so that it can be stoppe
 cd "$(dirname "$0")/.."
 start=${EPOCHREALTIME/./} out=build/quick
 db=${BLOOD_DB:-.blood-quick}
-rm -rf "$out"; mkdir -p "$out/stress" "$db"/{build,stress,unit}
+rm -rf "$out"; mkdir -p "$out/stress" "$db"/{build,stress}
 # The checks run ./arterial from the directory above their own, so this one gives them the stress build.
 ln -s "$PWD/tests" "$PWD/spec" "$out/stress/"
 # The checks write thousands of small files, which on a busy disk takes most of their time. What Blood writes is large, and stays there.
@@ -38,7 +38,13 @@ trap 'stop; exit 130' INT TERM
 
 run build compile build build arterial.main -o arterial
 run build-stress compile stress build arterial_stress.main -o "$out/stress/arterial"
-run unit compile unit test src pkg/x64 pkg/execmem pkg/bignum --skip-tag full
+# Optimized, the unit tests need a third of the time, with the same traps. Blood then runs one after the other, so there are several of it.
+mapfile -t files < <(grep -lrE '^test "' --include='*.blood' src pkg | sort)
+parts=8
+for ((i = 0; i < parts; i++)); do
+  part=(); for ((j = i; j < ${#files[@]}; j += parts)); do part+=("${files[j]}"); done
+  run "unit-$((i + 1))" compile "unit-$((i + 1))" test "${part[@]}" --skip-tag full --release
+done
 status=0
 while [ ${#name[@]} -gt 0 ]; do
   wait -n -p pid "${!name[@]}"; code=$?
