@@ -61,8 +61,8 @@
 
 (operator and "5.3" supported (* form))
 (operator cond "5.3" supported (* (list (+ form))))
-(operator defparameter "5.3" supported (seq var form (? string)))
-(operator defvar "5.3" supported (seq var (? form (? string))))
+(operator defparameter "5.3" supported (seq own-var form (? string)))
+(operator defvar "5.3" supported (seq own-var (? form (? string))))
 (operator dolist "6.2" supported (seq (list var form (? form)) loop-body))
 (operator dotimes "6.2" supported (seq (list var form (? form)) loop-body))
 (operator multiple-value-bind "5.3" supported (seq (list (* var)) form body)) ; a name bound twice: the section is silent, our choice to refuse
