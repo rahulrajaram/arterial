@@ -133,6 +133,9 @@ for what,source,wrong in [
     ('A report that writes `IN` and then fails',FAILS%('(princ "IN" s)','a~a'),'"a"'),
     ('An error inside `~(` and `~)`',FAILS%('','~(AB~a~)'),'"AB"'),
     ('with a slot of the same `:reader` name',READERS+"(handler-case (msg (make-condition 'a :m 1)) (error (e) (type-of e)))",'TYPE-ERROR'),
+    ('called with a condition of a type made from both',READERS+"(define-condition c (a b) ()) (msg (make-condition 'c :m 1 :n 2))",'2'),
+    ("`(destructuring-bind (&key ((:a (&key b)) nil a-p)) '(:a ()) (list b a-p))`","(destructuring-bind (&key ((:a (&key b)) nil a-p)) '(:a ()) (list b a-p))",'(NIL NIL)'),
+    ('in `destructuring-bind` or `defmacro`',"(defmacro m (&key ((:a (&key b)) '(:b 7) a-p)) (list 'list b a-p)) (m)",'(7 T)'),
     ('that function would be replaced, too',"(defun msg (x) (list x)) "+READERS+"(handler-case (msg 5) (error (e) (type-of e)))",'TYPE-ERROR')]:
     r=run(source); check(what,r[:2]==(0,wrong),r)
 # Known crashes, in the same way.

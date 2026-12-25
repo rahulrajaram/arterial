@@ -72,7 +72,7 @@ Operations: 400,000 turns of a loop (2 million new keys), processor time without
 ## Known wrong answers
 
 arterial should refuse what it can't do. In these cases it gives a wrong answer without a message ✓. The first three are about text that a condition's report writes, or that is
-written while an error leaves `format`; the last is about `:reader` in `define-condition`. Repairs are being checked or written.
+written while an error leaves `format`; then come `:reader` in `define-condition` and `&key` inside a `&key` pattern. Repairs are being checked or written.
 
 | Case | arterial | Right |
 | --- | --- | --- |
@@ -80,8 +80,10 @@ written while an error leaves `format`; the last is about `:reader` in `define-c
 | A report that writes `IN` and then fails, printed to a stream after `a` | `a`: what the report wrote is lost | `aIN` |
 | An error inside `~(` and `~)`, after `AB` was written to a stream | `AB`: still in capitals | `ab` |
 | Two condition types, `a` and later `b`, with a slot of the same `:reader` name, called with a condition of type `a` | `TYPE-ERROR`: only the last definition is kept | the slot of `a` |
+| The same reader, called with a condition of a type made from both, `(define-condition c (a b) ())` | the slot of `b` | the slot of `a` |
+| A `&key` parameter whose variable is a pattern with its own `&key`, in `destructuring-bind` or `defmacro`: `(destructuring-bind (&key ((:a (&key b)) nil a-p)) '(:a ()) (list b a-p))` | `(NIL NIL)`: whether the outer argument was given is wrong | `(NIL T)` |
 
-Until then, give each condition type reader names of its own, and none that a function of the program has: that function would be replaced, too.
+Until the readers are repaired, give each condition type reader names of its own, and none that a function of the program has: that function would be replaced, too.
 
 ## Known crashes
 
