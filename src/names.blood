@@ -6,7 +6,12 @@ namespace arterial
 struct Visible { name: str, at: Span, what: str, of: Span = Span { from: 0, to: 0 } }
 
 /// A use of a name that meant nothing when it was compiled. A later form may still define it.
-struct OpenName { symbol: u64, is_function: bool, place: u64 }
+/// `variables` and `functions` are the innermost bindings around it, as numbers of `rt.scopes`, or 0.
+@derive(Copy) struct OpenName { symbol: u64, is_function: bool, place: u64, variables: u64 = 0, functions: u64 = 0 }
+
+/// A binding around a name that means nothing. `outer` is the number of the one outside it, counted from 1, or 0. `place` is that of the form that
+/// binds it, or 0 if the program did not write the name: then nobody can have meant it. `owner` is the function of which it is a parameter.
+@derive(Copy) struct Scope { symbol: u64, place: u64, outer: u64, is_parameter: bool, owner: u64 }
 
 /// A name that a definition defines.
 @derive(Copy) struct Defined { symbol: u64, is_function: bool }
@@ -251,9 +256,9 @@ fn similar_function(mut rt: Rt, name: str, package: u64, with_macros: bool) -> O
     near.found.clone()
 }
 
-/// Names what `symbol` may have been meant to be, and marks where it is written. `place` is that of the form it is in,
-/// and `from` where the definition or top-level form around that begins, or 0.
-fn explain_name(mut rt: Rt, symbol: u64, is_function: bool, place: u64, from: u64, mut d: Diagnostic) needs { std.Unsafe } {
+/// Names what the name of `o` may have been meant to be, and marks where it is written. `from` is where the definition or top-level form around that begins, or 0.
+fn explain_name(mut rt: Rt, o: OpenName, from: u64, mut d: Diagnostic) needs { std.Unsafe } {
+    let OpenName { symbol, is_function, place, variables, functions } = o
     let target = start_of(place)
     if target != 0 && !is_of_symbol(place) && written_at(rt, target - 1, symbol, is_function) is .Some(s) {
         d.start = s.from + 1
@@ -272,10 +277,8 @@ fn explain_name(mut rt: Rt, symbol: u64, is_function: bool, place: u64, from: u6
         else if !is_function || is_seen { d.help = "$shown is a macro, not a ${if is_function { "function" } else { "variable" }}" }
         return
     }
-    let around: Vec<Visible> = if !is_seen { [] } else { visible_at(rt.live, from - 1, d.start - 1, is_function) }
     if is_function {
-        let variables: Vec<Visible> = if !is_called { [] } else { visible_at(rt.live, from - 1, d.start - 1, false) }
-        if variables.any(|v| symbol_at(rt, v.at, package) == symbol) { d.help = "$shown is a variable here; to call the function it holds: (funcall $shown ...)"; return }
+        if is_called && seen_from(rt, variables).any(|s| s.symbol == symbol) { d.help = "$shown is a variable here; to call the function it holds: (funcall $shown ...)"; return }
         // Another package may have it, Lisp itself among them.
         for p in COMMON_LISP..rt.packages.len() {
             if p == INTERNAL_PACKAGE { continue }
@@ -285,19 +288,14 @@ fn explain_name(mut rt: Rt, symbol: u64, is_function: bool, place: u64, from: u6
             return
         }
     }
+    let around = seen_from(rt, if is_function { functions } else { variables })
     let names: Vec<str> = []
-    for v in around { if v.name != name && !names.contains(v.name) && symbol_at(rt, v.at, package) != 0 { names.push(v.name.clone()) } }
+    for s in around { let n = symbol_name(s.symbol); if n != name && !names.contains(n) { names.push(n.clone()) } }
     if similar(name, names) is .Some(n) {
-        // The innermost binding is the one that counts.
-        let what = ""
-        let meant: u64 = 0
-        for v in around { if v.name == n {
-            let owner = symbol_at(rt, v.of, package)
-            what = if owner == 0 { v.what.clone() } else { "${v.what} of ${symbol_token(rt, owner, package)}" }
-            meant = symbol_at(rt, v.at, package)
+        for s in around { if symbol_name(s.symbol) == n {
+            d.help = "did you mean ${symbol_token(rt, s.symbol, package)}, ${if is_function { "a local function" } else { kind_of_variable(rt, s, package) }}?"
+            return
         } }
-        if meant != 0 { d.help = "did you mean ${symbol_token(rt, meant, package)}, $what?" }
-        return
     }
     if is_function { if similar_function(mut rt, name, package, is_called) is .Some(n) { d.help = "did you mean ${name_token(n)}?" }; return }
     if is_function_known(rt, symbol) && flags(symbol) & INTERNAL == 0 { d.help = "$shown is a function; as a value it is written #'$shown" }
@@ -315,11 +313,75 @@ fn message_for_name(rt: Rt, symbol: u64, is_function: bool) -> str needs { std.U
 fn name_key(symbol: u64, is_function: bool) -> u64 { symbol * 2 + (if is_function { 1 } else { 0 }) }
 
 /// Notes a use of a name that means nothing yet.
-@inline(never) fn note_open(mut rt: Rt, symbol: u64, is_function: bool) {
+@inline(never) fn Tree.note_open(mut t: Tree, mut rt: Rt, symbol: u64, is_function: bool) needs { std.Unsafe } {
     if start_of(rt.place) == 0 { return }
-    rt.open_names.push(OpenName { symbol: symbol, is_function: is_function, place: rt.place })
+    let variables = note_scopes(mut rt, t.functions, mut t.variable_names)
+    let functions = if is_function { note_scopes(mut rt, t.functions, mut t.function_names) } else { 0 }
+    rt.open_names.push(OpenName { symbol: symbol, is_function: is_function, place: rt.place, variables: variables, functions: functions })
     let key = name_key(symbol, is_function)
     rt.open_uses.insert(key, (rt.open_uses.get(key) ?? 0) + 1)
+}
+
+/// Gives each of `names` that has none an entry in `rt.scopes`, and returns the innermost.
+fn note_scopes(mut rt: Rt, functions: [Function], mut names: Vec<Name>) -> u64 needs { std.Unsafe } {
+    let first = names.len()
+    while first > 0 && names[first - 1].scope == 0 { first -= 1 }
+    if first < names.len() { know_written(mut rt) }
+    let outer = if first > 0 { names[first - 1].scope } else { 0 }
+    for i in first..names.len() {
+        let n = names[i]
+        let f = n.function
+        // The first function of a tree has no name if it is a form and not a definition. What a macro has made is not told apart.
+        let is_parameter = n.place == functions[f].place && maker_of(n.place) == 0 && (f > 0 || functions[f].name != 0)
+        rt.scopes.push(Scope { symbol: n.symbol, place: if rt.written.contains(n.symbol) { n.place } else { 0 }, outer: outer, is_parameter: is_parameter, owner: if is_parameter { functions[f].name } else { 0 } })
+        outer = rt.scopes.len()
+        names[i].scope = outer
+    }
+    outer
+}
+
+fn know_written(mut rt: Rt) needs { std.Unsafe } {
+    if rt.written_in == rt.top_levels.len() { return }
+    rt.written_in = rt.top_levels.len()
+    rt.written = Set.new()
+    for n in rt.symbol_notes { let _ = rt.written.insert(car(n.at + TAG_CONS)) }
+    // A standard name that begins a list has no note, and (COUNT 1) may be a binding.
+    for n in rt.notes { let _ = rt.written.insert(car(n.at + TAG_CONS)) }
+}
+
+/// The bindings that can be seen from the entry `from`, the innermost first, without those that others hide.
+fn seen_from(rt: Rt, from: u64) -> Vec<Scope> {
+    let out: Vec<Scope> = []
+    let seen: Set<u64> = Set.new()
+    let at = from
+    while at != 0 {
+        let s = rt.scopes[at - 1]
+        if s.place != 0 && seen.insert(s.symbol) { out.push(s) }
+        at = s.outer
+    }
+    out
+}
+
+/// What a message calls the variable of `s`.
+fn kind_of_variable(rt: Rt, s: Scope, package: u64) -> str needs { std.Unsafe } {
+    if s.is_parameter { return if s.owner == 0 { "a parameter" } else { "a parameter of ${symbol_token(rt, s.owner, package)}" } }
+    let maker = maker_of(s.place)
+    if maker != 0 {
+        let name = symbol_token(rt, numbered_symbol(rt, maker), package)
+        return "${if name == "DOLIST" || name == "DOTIMES" { "the" } else { "a" }} variable of $name"
+    }
+    let parts = parts_of(rt.live, form_of(s.place) - 1)
+    let head = if parts.len() == 0 || rt.live[parts[0].from] == 40 { "" } else { name_in(rt.live, parts[0]) }
+    if head == "LET" || head == "LET*" { "a variable of $head" } else { "a variable" }
+}
+
+/// The use of a name that a running program has stopped at, as it was noted when it was compiled.
+fn open_use(rt: Rt, symbol: u64, is_function: bool, place: u64) -> OpenName {
+    for i in 0..rt.open_names.len() {
+        let o = rt.open_names[rt.open_names.len() - 1 - i]
+        if o.place == place && o.symbol == symbol && o.is_function == is_function { return o }
+    }
+    OpenName { symbol: symbol, is_function: is_function, place: place }
 }
 
 /// Whether a warning about `o` still holds.
@@ -392,7 +454,7 @@ fn name_warnings(mut rt: Rt, first: u64) -> Vec<NameWarning> needs { std.Unsafe 
         let around = top_level_start(rt, start)
         if around != form { form = around; advised = 0 }
         advised += 1
-        if advised <= MOST_ADVISED { explain_name(mut rt, o.symbol, o.is_function, o.place, around, mut d) }
+        if advised <= MOST_ADVISED { explain_name(mut rt, o, around, mut d) }
         d.help = d.help.replace("\n", "\\n")
         if maker_of(o.place) != 0 { push_expansion(rt, o.place, mut d) }
         if others > 0 { d.notes.push("it is used in ${if others == 1 { "1 more place" } else { "$others more places" }}") }

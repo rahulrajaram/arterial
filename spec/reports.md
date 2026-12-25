@@ -31,8 +31,8 @@ FILE:LINE:COLUMN: error[CODE]: message
   The code is `type-error/nil` if the value is NIL. A help line asks whether the first two arguments are in the wrong order only if each fits in the other's place.
   When a function that was given to another, such as MAPCAR, meets the value, the message names that function.
 - **A name without a meaning** is marked where it stands, if the form at fault has it as its operator or a part, or only once deeper inside; otherwise the form is. A help line
-  offers the one name that is at most 2 letters away (1 if it has fewer than 5, none if fewer than 3) and nearer than every other: of the variables or local functions that the text shows
-  around that place, then of the functions that the package of the code can use. It also says if a variable is used as a function, a function or macro as a variable, a macro as a function, if a macro was defined
+  offers the one name that is at most 2 letters away (1 if it has fewer than 5, none if fewer than 3) and nearer than every other: of the variables or local functions that are
+  bound there and whose names the program wrote, also where a macro binds them, then of the functions that the package of the code can use. It also says if a variable is used as a function, a function or macro as a variable, a macro as a function, if a macro was defined
   only after the call was compiled, or if another package has the function, or a macro that the call could mean. Nothing is offered from outside of what EVAL runs. Without a sure advice there is none.
   A name is written as the code there must write it, with its package and `|` where needed. Of the names in one top-level form that nothing defines, only the first 10 get advice.
   Functions are those of the package in which the form was read. After 20 million comparisons in one run (each close one counts 50) no function is offered any more.
