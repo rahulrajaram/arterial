@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks tests/reports.cases against spec/reports.md. Usage: tests/reports.py [PROGRAM], after: blood build arterial.main -o arterial.
 A case marked `later` may be refused; once it gives the right report, its mark must go. Anything else is a failure."""
-import json,os,re,subprocess as sp,sys,tempfile
+import collections,json,os,re,subprocess as sp,sys,tempfile
 here=os.path.dirname(os.path.abspath(__file__)); program=os.path.abspath(sys.argv[1] if len(sys.argv)>1 else here+'/../arterial')
 SHIFT=7
 
@@ -106,7 +106,14 @@ def report(source,printed):
     # Errors that follow from a failed definition have no text of their own, but one line for each definition.
     followers=[g for g in given if 'caused_by' in g]; seen=[g for g in given if 'caused_by' not in g]
     lines=[t for t in texts if re.match(r'p\.lisp: \d+ later form',t[0])]
-    if sum(int(t[0].split()[1]) for t in lines)!=len(followers): return None,f'{len(followers)} errors follow from others, but the text says {lines}'
+    # One line for each name and the error that left it undefined, with how many forms there are.
+    groups=collections.Counter((re.sub(r'^there is no function |^the variable | has no value$','',g['message']),*g['caused_by']) for g in followers)
+    told=collections.Counter()
+    for t in lines:
+        m=re.match(r'p\.lisp: (\d+) later forms? failed only because (.+) is not defined \(see (\d+):(\d+)\)',t[0])
+        if not m: return None,'not as described: '+t[0]
+        told[(m[2],int(m[3]),int(m[4]))]+=int(m[1])
+    if told!=groups or len(lines)!=len(groups): return None,f'the errors that follow from others are {dict(groups)}, but the text says {lines}'
     warned=[t for t in texts if re.match(r'p\.lisp:\d+:\d+: warning\[',t[0])]
     want=[] if r.returncode==3 else [f'p.lisp:{w["start"][0]}:{w["start"][1]}: warning[{w["code"]}]: {w["message"]}' for w in open_.values()]
     if sorted(t[0] for t in warned)!=sorted(want): return None,f'want the warnings {want}, got {warned}'
