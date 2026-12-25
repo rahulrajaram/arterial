@@ -23,7 +23,7 @@ the code is wrong, unless an entry misstates the standard.
 | `places.lisp` | Place evaluation order, CASE and ECASE, equality, parity and extrema | `tests/grammar.sh` |
 | `values.tsv` | Which values of an inner form each form passes on | `tests/values.sh` |
 | `dependencies.tsv` | What a compiled definition depends on, and which changes make it out of date | the tests of slice 3, to come |
-| `reports.md` | What an error report looks like | `tests/reports.py` |
+| `reports.md` | What an error report looks like | `tests/reports.py`, `tests/messages.py` |
 
 Entries say how firm the standard is. `required`: it fixes the behaviour. `permitted`: it leaves a choice, and
 the entry records ours. `undefined`: it says nothing or calls it undefined, so any safe behaviour will do.

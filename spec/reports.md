@@ -28,10 +28,12 @@ FILE:LINE:COLUMN: error[CODE]: message
 - **A value of the wrong type.** The message is `argument N of NAME must be A TYPE, got VALUE`, and the place is that argument if the call is written as `(NAME ARG...)`. The label
   shows what a call or a variable there gave. An argument given by keyword is named by it.
   If the value isn't surely the argument as it was given, but may be a part of it, the message is `NAME needed A TYPE, got VALUE`; if a macro made the form, `expected A TYPE, got VALUE`.
-  The code is `type-error/nil` if the value is NIL. If exactly one other argument has the type, a help line asks whether the order is wrong.
+  The code is `type-error/nil` if the value is NIL. A help line asks whether the first two arguments are in the wrong order only if each fits in the other's place.
+  When a function that was given to another, such as MAPCAR, meets the value, the message names that function.
 - **A name without a meaning** is marked where it stands, if the form at fault has it as its operator or a part, or only once deeper inside; otherwise the form is. A help line
   offers the one name that is at most 2 letters away (1 if it has fewer than 5, none if fewer than 3) and nearer than every other: of the variables or local functions that the text shows
-  around that place, then of the functions that the current package can use. It also says if a variable is used as a function, a function as a variable, or if another package has the function.
+  around that place, then of the functions that the current package can use. It also says if a variable is used as a function, a function or macro as a variable, a macro as a function, if a macro was defined
+  only after the call was compiled, or if another package has the function. Nothing is offered from outside of what EVAL runs. Without a sure advice there is none.
 - **Accessors of structures** are like built-in functions: the call is at fault, not the DEFSTRUCT.
 - **Standard functions** check the number of their arguments when the call runs, like others, after the arguments are evaluated.
 - **Arguments** show what the parameters hold now. Optional parameters that got their default are shown; `&rest` arguments are written out one by one.
@@ -43,16 +45,16 @@ FILE:LINE:COLUMN: error[CODE]: message
   would never have run or stands inside a `defun`, which then defines nothing. The standard permits this: the compiler may signal errors from macro
   expansion (CLHS 3.2.5), and evaluation may share its strategy (CLHS 3.1). SBCL defines the function, and the error comes when it is called.
 - **An error in a cleanup**, after an error that ends the form, has a report of its own. The first error comes first, and the value line names it.
-- **A condition that the program signals** has the code `condition`, and its message is `NAME: REPORT`. An error while that report is made is reported
+- **A condition that the program signals** has the code `condition` (`control-error` or `program-error` if it is of exactly that type), and its message is `NAME: REPORT`. An error while that report is made is reported
   in its place, with the note `while reporting NAME`. Handlers and the value line still see NAME, and the exit status is 1.
 - **A redefined function** that is still running keeps its old places.
 - **A refusal** has the word `refused` in place of `error[CODE]`. No handler sees it; a note says so if the program has any there. Exit status 3, even after errors.
 - **After an error** in a top-level form the program goes on with the next form. The exit status at the end is 1, and 0 only if no form ended in an error.
 - **Warnings** come at the end of the run, on standard error: `warning[undefined-function]` and `warning[unbound-variable]` for each name that a form uses, that nothing has defined, given a value or declared special by then
-  and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, variables that it gives to BOUNDP, SET or PROGV, and
+  and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, variables that it gives to BOUNDP, SET, PROGV or a SPECIAL declaration, and
   everything if the program was refused, as the rest of it may define the names.
 - **A definition that ended in an error** has a note: `so NAME is not defined`, or `the older definition of NAME still stands`;
-  for a variable, `so NAME has no value`, or `the older value of NAME still stands`. If later forms fail because exactly that name is not
+  for a variable, `so NAME has no value`, or `the older value of NAME still stands`. After a PROGN, nothing is said of names that mean something, as it may have defined them. If later forms fail because exactly that name is not
   defined, they get no report of their own, but one line for all: `FILE: N later forms failed only because NAME is not defined (see LINE:COLUMN): lines ...`.
   The output still has the value line of each, and the file of diagnostics a record of each, with `caused_by`.
 - **The reader** stops the program with `refused[reader]` at the character where it stopped. At the end of the file the message ends with
@@ -85,3 +87,5 @@ Keys may be added. A program that reads the file should ignore keys and events t
 
 Checked by `tests/reports.py`: programs with reports written by hand, and each again with blank lines put in front, which must move every line by that many.
 It takes the reports from the file of diagnostics and requires the text to say the same.
+`tests/messages.py` calls the library's functions with many values and tries what the reports say: that a value of the type asked for is taken and no other,
+and that the advice on the order, on `#'NAME` and on similar names works.

@@ -70,7 +70,9 @@ fn visible_at(text: [u8], from: u64, target: u64, is_function: bool) -> Vec<Visi
         }
         else if !is_function {
             let list: u64 = if head == "DEFUN" || head == "DEFMACRO" { 2 } else { 1 }
-            if inside > list {
+            // What these take apart is evaluated outside.
+            let before_body: u64 = if head == "MULTIPLE-VALUE-BIND" || head == "DESTRUCTURING-BIND" { 2 } else { list }
+            if inside > before_body {
                 let binds_parameters = list == 2 || head == "LAMBDA"
                 if binds_parameters || head == "MULTIPLE-VALUE-BIND" || head == "DESTRUCTURING-BIND" {
                     let what = if list == 2 { "a parameter of ${name_in(text, parts[1])}" } else if binds_parameters { "a parameter" } else { "a variable" }
@@ -130,20 +132,22 @@ fn written_at(text: [u8], from: u64, name: str, is_function: bool) -> Option<Spa
 
 fn is_function_known(rt: Rt, s: u64) -> bool needs { std.Unsafe } { !is_undefined(rt, s) || macro_of(s) != 0 || is_library_function(s) || is_library_macro(s) }
 
+fn is_macro(s: u64) -> bool needs { std.Unsafe } { macro_of(s) != 0 || is_library_macro(s) }
+
 /// Whether the variable has a value, or is one that a form may give a value while it runs.
 fn is_variable_known(rt: Rt, s: u64) -> bool needs { std.Unsafe } { flags(s) & SPECIAL != 0 || load(value_cell_of(s)) != rt.undefined }
 
-/// The names of functions that a program can use in the current package.
-fn known_functions(rt: Rt) -> Vec<str> needs { std.Unsafe } {
+/// The names of functions that a program can use in the current package, and those of macros.
+fn known_functions(rt: Rt, with_macros: bool) -> Vec<str> needs { std.Unsafe } {
     let out: Vec<str> = []
     let all: Vec<u64> = [rt.package]
     for u in rt.packages[rt.package].uses { all.push(u) }
     for p in all {
         for e in entries(rt.packages[p].names) {
-            if (p == rt.package || e.1 & EXPORTED != 0) && is_function_known(rt, entry_symbol(e.1)) { out.push(e.0.clone()) }
+            if (p == rt.package || e.1 & EXPORTED != 0) && is_function_known(rt, entry_symbol(e.1)) && (with_macros || !is_macro(entry_symbol(e.1))) { out.push(e.0.clone()) }
         }
         // A standard symbol is made when a program first uses it, so most are not in the table.
-        if p == COMMON_LISP { for d in LIBRARY { if !d.name.starts_with("%") && !out.contains(d.name) { out.push(d.name.clone()) } } }
+        if p == COMMON_LISP { for d in LIBRARY { if !d.name.starts_with("%") && (with_macros || !d.text.starts_with("(defmacro")) && !out.contains(d.name) { out.push(d.name.clone()) } } }
     }
     out
 }
@@ -157,9 +161,18 @@ fn explain_name(rt: Rt, symbol: u64, is_function: bool, place: u64, from: u64, m
         d.start = s.from + 1
         d.end = s.to
     }
-    let around: Vec<Visible> = if from == 0 || target < from { [] } else { visible_at(rt.source, from - 1, d.start - 1, is_function) }
+    // EVAL doesn't see the bindings around its call, and what a macro has made need not be as the text looks.
+    let is_seen = from != 0 && target >= from && place >> 32 == 0
+    let form: Vec<Span> = if is_seen { parts_of(rt.source, target - 1) } else { [] }
+    let is_called = form.len() > 0 && rt.source[form[0].from] != 40 && name_in(rt.source, form[0]) == name
+    if is_macro(symbol) {
+        if is_called && is_function { d.help = "$name is a macro now, but was none when this call was compiled: define it in an earlier form" }
+        else if !is_function || is_seen { d.help = "$name is a macro, not a ${if is_function { "function" } else { "variable" }}" }
+        return
+    }
+    let around: Vec<Visible> = if !is_seen { [] } else { visible_at(rt.source, from - 1, d.start - 1, is_function) }
     if is_function {
-        let variables: Vec<Visible> = if from == 0 || target < from { [] } else { visible_at(rt.source, from - 1, d.start - 1, false) }
+        let variables: Vec<Visible> = if !is_called { [] } else { visible_at(rt.source, from - 1, d.start - 1, false) }
         if variables.any(|v| v.name == name) { d.help = "$name is a variable here; to call the function it holds: (funcall $name ...)"; return }
         // A package of the program may have it.
         for p in KEYWORD_PACKAGE + 2..rt.packages.len() {
@@ -171,7 +184,7 @@ fn explain_name(rt: Rt, symbol: u64, is_function: bool, place: u64, from: u64, m
         }
     }
     let names: Vec<str> = []
-    for v in around { if !names.contains(v.name) { names.push(v.name.clone()) } }
+    for v in around { if v.name != name && !names.contains(v.name) { names.push(v.name.clone()) } }
     if similar(name, names) is .Some(n) {
         // The innermost binding is the one that counts.
         let what = ""
@@ -179,7 +192,7 @@ fn explain_name(rt: Rt, symbol: u64, is_function: bool, place: u64, from: u64, m
         d.help = "did you mean $n, $what?"
         return
     }
-    if is_function { if similar(name, known_functions(rt)) is .Some(n) { d.help = "did you mean $n?" }; return }
+    if is_function { if similar(name, known_functions(rt, is_called)) is .Some(n) { d.help = "did you mean $n?" }; return }
     if is_function_known(rt, symbol) && flags(symbol) & INTERNAL == 0 { d.help = "$name is a function; as a value it is written #'$name" }
 }
 
@@ -224,6 +237,7 @@ fn looked_up(text: [u8]) -> Set<str> {
             if word == "FBOUNDP" || word == "SYMBOL-FUNCTION" || word == "FDEFINITION" || word == "BOUNDP" || word == "SET" {
                 if datum_in(text, head.to) is .Some(s) && text[s.from] == 39 { let _ = out.insert(name_in(text, Span { from: s.from + 1, to: s.to })) }
             }
+            if word == "SPECIAL" { for p in parts_of(text, at) { let _ = out.insert(name_in(text, p)) } }
             if word == "PROGV" {
                 if datum_in(text, head.to) is .Some(s) && text[s.from] == 39 { for p in parts_of(text, s.from + 1) { let _ = out.insert(name_in(text, p)) } }
             }
@@ -294,14 +308,22 @@ fn defined_in(text: [u8], at: u64) -> Vec<Failed> {
 }
 
 /// The top-level form at `at` has ended in the error that `rt.reports` begins with: its names are not defined, or still mean what they
-/// did. Gives what to say about that.
+/// did. Gives what to say about that. After a PROGN that got only so far, it may have defined them itself.
 fn note_failed(mut rt: Rt, at: u64) -> Vec<str> needs { std.Unsafe } {
     let out: Vec<str> = []
     let place = if rt.reports.len() > 0 { rt.reports[0].start } else { 0 }
+    let parts = parts_of(rt.source, at)
+    let is_whole = parts.len() > 0 && name_in(rt.source, parts[0]) != "PROGN"
     for f in defined_in(rt.source, at) {
         let .Some(e) = find_entry(rt, rt.package, f.name) else { continue }
-        if f.is_function && is_function_known(rt, entry_symbol(e)) { out.push("the older definition of ${f.name} still stands"); continue }
-        if !f.is_function && load(value_cell_of(entry_symbol(e))) != rt.undefined { out.push("the older value of ${f.name} still stands"); continue }
+        if f.is_function && is_function_known(rt, entry_symbol(e)) {
+            if is_whole { out.push("the older definition of ${f.name} still stands") }
+            continue
+        }
+        if !f.is_function && load(value_cell_of(entry_symbol(e))) != rt.undefined {
+            if is_whole { out.push("the older value of ${f.name} still stands") }
+            continue
+        }
         out.push(if f.is_function { "so ${f.name} is not defined" } else { "so ${f.name} has no value" })
         rt.failed.push(Failed { name: f.name.clone(), is_function: f.is_function, place: place })
     }
