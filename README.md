@@ -60,6 +60,7 @@ name of the standard.
     tests/stress.sh PROGRAM   # all of the above with a collection at every allocation, each one checked;
                               # PROGRAM comes from: blood build arterial_stress.main -o PROGRAM --lto full
     tests/values.sh           # which forms pass on multiple values, from spec/values.tsv; no SBCL needed
+    tests/output.sh           # what the program writes, where, and its exit status
     tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
     tests/stores.py           # every store into an object goes through one function; reads the sources, needs Python
     tests/ansi.sh             # the ANSI suite; needs SBCL, and ANSI_TEST=/path/to/ansi-test

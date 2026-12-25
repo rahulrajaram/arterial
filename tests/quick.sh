@@ -59,6 +59,7 @@ while [ ${#name[@]} -gt 0 ]; do
       run values tests/values.sh
       EVERY=4 run symbols tests/symbols.sh
       run memory-map tests/memory-map.sh
+      run output tests/output.sh
       run function-values tests/function-values.sh 200
       run reports tests/reports.py
       run compare tests/compare.sh 4 300

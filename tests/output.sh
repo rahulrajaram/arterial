@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Checks what the program itself writes, where, and its status: with and without --print-values, and when it cannot write.
+# Usage: tests/output.sh. ARTERIAL is the program under test, ./arterial by default.
+set -u
+cd "$(dirname "$0")/.."
+program=$(realpath "${ARTERIAL:-./arterial}")
+[ -x "$program" ] || { echo "build first: blood build arterial.main -o arterial"; exit 2; }
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+cd "$tmp" || exit 2
+bad=0 count=0
+# check NAME STATUS OUT ERR: what the last run gave. The texts are compared with every newline.
+check() {
+  count=$((count + 1))
+  printf '%b' "$3" >want.out; printf '%b' "$4" >want.err
+  if [ $code != "$2" ] || ! cmp -s want.out out || ! cmp -s want.err err; then
+    bad=$((bad + 1)); echo "FAIL $1: status $code, not $2"; diff want.out out | head -5; diff want.err err | head -5
+  fi
+}
+run() { : >out; : >err; timeout 20 "$program" "$@" >out 2>err; code=$?; }
+
+printf '%s' '(princ "a") (list 1 2) (warn "w") (car 5) (princ "b")' >p.lisp
+report='p.lisp:1: TYPE-ERROR: 5 has the wrong type\n  p.lisp:1: top level\n'
+run p.lisp; check "without values" 0 'ab' "WARNING: w\n$report"
+run --print-values p.lisp; check "with values" 0 'a\n"a"\n(1 2)\nNIL\nERROR TYPE-ERROR\nb\n"b"\n' "WARNING: w\n$report"
+
+# A report begins a line of its own, and a refusal keeps what was written before it.
+printf '%s' "(princ \"e\" *error-output*) (car 5)" >p.lisp
+run p.lisp; check "report after an open line" 0 '' "e\n$report"
+printf '%s' "(princ \"a\") (find-class 'x)" >r.lisp
+run r.lisp; check "refusal" 3 'a' 'r.lisp:1: refused: FIND-CLASS is not supported here\n'
+
+usage='usage: arterial [--print-values] FILE\n'
+run; check "no file" 2 '' "$usage"
+run --print-values; check "an option alone" 2 '' "$usage"
+run --values r.lisp; check "an unknown option" 2 '' "$usage"
+run -x; check "an unknown option alone" 2 '' "$usage"
+run r.lisp --print-values; check "an option behind the file" 2 '' "$usage"
+run nothing.lisp; check "no such file" 2 '' 'arterial: cannot read nothing.lisp\n'
+
+# Output that cannot be written ends the program at once.
+echo '(princ "a") (princ "b" *error-output*)' >w.lisp
+none='arterial: the output cannot be written\n'
+: >out; timeout 20 "$program" w.lisp >&- 2>err; code=$?; check "closed output" 2 '' "$none"
+if [ -e /dev/full ]; then
+  timeout 20 "$program" w.lisp >/dev/full 2>err; code=$?; check "full output" 2 '' "$none"
+  echo '1 2' >v.lisp
+  timeout 20 "$program" --print-values v.lisp >/dev/full 2>err; code=$?; check "values to a full output" 2 '' "$none"
+fi
+# A report that cannot be written changes nothing.
+echo "(car 5) (princ 1) (find-class 'x)" >c.lisp
+: >err; timeout 20 "$program" c.lisp >out 2>&-; code=$?; check "closed error output" 3 '1' ''
+
+# Longer than one write, with characters of one to four bytes across its end.
+echo '(defun f (n) (let ((l nil)) (dotimes (i n) (setq l (cons "aé€𝄞" l))) (format t "~{~A~}" l))) (princ (with-output-to-string (*standard-output*) (f 30001)))' >l.lisp
+run l.lisp; for ((i = 0; i < 30001; i++)); do printf 'aé€𝄞'; done >want.out
+count=$((count + 1)); cmp want.out out || { bad=$((bad + 1)); echo "FAIL a long text"; }
+echo "output: $count checks, $bad wrong"
+[ $bad = 0 ]
