@@ -12,7 +12,7 @@ How a limit shows:
 | Limit | Beyond it | Why, and a way round |
 | --- | --- | --- |
 | 1 GiB of live data ✓, about 67 million conses | error `HEAP-EXHAUSTED` | Fixed size of the heap. The collector copies, so up to 2 GiB of memory can be in use. No setting yet. |
-| 64 MiB of stack: about 2 million nested calls of a small function ✓ | error `STACK-EXHAUSTED` | Fixed size. A call in tail position takes stack, too: write long loops with `dotimes`, `dolist` or `tagbody`. |
+| 64 MiB of stack: about 2 million nested calls of a small function ✓ | error `STACK-EXHAUSTED` | Fixed size. A call in tail position takes stack, too: write long loops with `dotimes`, `dolist` or `tagbody`. We mean to turn a function's calls of itself in tail position into loops later; other calls will keep taking stack, so that error reports stay complete. |
 | 500,000 symbols ✓, a few of them arterial's own | refused | Symbols are never freed, not even those from `gensym`, and every collection visits each. Use strings or integers as keys for data. |
 | 256 MiB of compiled code: between 2 and 3 million definitions of one small function ✓ | refused | Replaced definitions are not given back yet. We mean to change that. Restart a program that redefines without end. |
 | Integers from -4611686018427387904 to 4611686018427387903 (63 bits) ✓ | refused, never wrapped | Larger integers are planned. |
