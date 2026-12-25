@@ -19,6 +19,8 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
 ## What works
 
 - Fixnums (63-bit), symbols, keywords, conses, lists, and backquote. Symbol escapes (`\a`, `|a b|`).
+- Characters and strings of any Unicode characters: `char`, `stringp`, `string`, `string-upcase`, and `length` and
+  `reverse` of strings. Strings can't be changed yet.
 - `if`, `cond`, `and`, `or`, `when`, `unless`, `let`, `let*`, `setq` on lexical variables, `progn`,
   `block`, `return-from`, `tagbody`, `go`, `dotimes`, `dolist`.
 - `defun` and `defmacro` with full lambda lists (`&optional`, `&rest`, `&key`, `&aux`, and nested patterns
@@ -28,7 +30,7 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
 - functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`
 
-Not yet: bignums, floats, strings, characters, packages, closures (a `lambda` may not use
+Not yet: bignums, floats, packages, closures (a `lambda` may not use
 variables, blocks or tags of the function around it),
 special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
 
