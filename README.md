@@ -28,7 +28,7 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 
 ## What works
 
-- Fixnums (63-bit), symbols, keywords, conses, lists, and backquote. Symbol escapes (`\a`, `|a b|`).
+- Integers of any size up to 1,048,576 bits: `+`, `-`, `*`, comparisons, printing in any base and `parse-integer`. Symbols, keywords, conses, lists, and backquote. Symbol escapes (`\a`, `|a b|`).
 - Characters and strings of any Unicode characters: `char`, `stringp`, `string`, `string-upcase`, and `length` and
   `reverse` of strings. `fill` and `replace` change them.
 - `if`, `cond`, `and`, `or`, `when`, `unless`, `let`, `let*`, `setq` on lexical variables, `progn`,
@@ -57,7 +57,7 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - Hash tables, conditions (`define-condition`, `handler-case`, `handler-bind`, `restart-case`), `setf`,
   `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format`, `intern`, `eval-when`, and part of `loop`.
 
-Not yet: integers beyond 63 bits, ratios, floats, arrays with other than one dimension, CLOS, input, files, `load`,
+Not yet: division and bit operations of integers beyond 63 bits, ratios, floats, arrays with other than one dimension, CLOS, input, files, `load`,
 `macrolet`, the package functions that change a package, threads and compiled files. `spec/symbols.tsv` lists every standard name.
 
 ## Test

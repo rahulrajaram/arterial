@@ -83,6 +83,13 @@ const MAX_PARAMETERS: u64 = 8191
 
 /// Where a check goes that fails. `is_left` says that the value at fault is in rdx, not rax.
 @derive(Copy) struct Stub { error: u64, label: x64.Label, is_left: bool, place: u64, ready: u64, want: u64 }
+/// Where an operation on integers goes when the fixnums don't suffice: the host does it instead, and the code goes on at
+/// `back` with the result in rax. An overflow has changed the operands, so it goes to `overflow`, which restores them.
+/// The numbers of the arguments, for reports, are the `count` from `first` in `Fn.arguments`.
+@derive(Copy) struct Slow { entry: x64.Label, overflow: x64.Label, back: x64.Label, calculation: Calculation, operands: Operands, count: u64, first: u64, place: u64, ready: u64 }
+/// Where the operands are: in rax, in rdx and rax, all on the stack, or on the stack but for the first, which is in rdx
+/// and belongs in the slot of this depth.
+@derive(Copy) enum Operands { One, Two, Pushed, Begun(u64) }
 /// An allocation: `full` is where it goes without room, and `retry` where it starts again.
 @derive(Copy) struct Room { full: x64.Label, retry: x64.Label, bytes: u64 }
 
@@ -109,6 +116,8 @@ struct Fn {
     first_tag: u64 = 0
     stubs: Vec<Stub> = []
     rooms: Vec<Room> = []
+    slow: Vec<Slow> = []
+    arguments: Vec<u8> = []
     /// Where the code contains the address of a symbol.
     addresses: Vec<u64> = []
     /// The place of the node being compiled, and how many of the parameters have their value.
@@ -317,6 +326,62 @@ fn emit_cons(mut f: Fn) {
     trap_child(mut f, t, args, i, .NotEqual, row, 0)
 }
 
+/// A way out for an operation on integers, in which the arguments from `from` on take part.
+@inline(never) fn slow_way(mut f: Fn, t: Tree, args: List, from: u64, calculation: Calculation, operands: Operands) -> Slow {
+    let way = Slow { entry: f.a.new_label(), overflow: f.a.new_label(), back: f.a.new_label(), calculation: calculation, operands: operands, count: args.len - from, first: f.arguments.len(), place: f.place, ready: f.ready }
+    for i in from..args.len { f.arguments.push(argument_of(f, t, args, i).to_u8()) }
+    f.slow.push(way)
+    way
+}
+
+/// Goes to `way` unless rax is a fixnum.
+fn unless_fixnum(mut f: Fn, way: Slow) {
+    f.a.test8_imm(.Rax, 1)
+    f.a.jump_if(.NotEqual, way.entry)
+}
+
+/// Pops the left operand into rdx, and goes the way returned unless both are fixnums.
+@inline(never) fn integer_pair(mut f: Fn, t: Tree, args: List, calculation: Calculation) -> Slow {
+    pop_left(mut f)
+    let way = slow_way(mut f, t, args, 0, calculation, .Two)
+    unless_fixnum(mut f, way)
+    f.a.test8_imm(.Rdx, 1)
+    f.a.jump_if(.NotEqual, way.entry)
+    way
+}
+
+/// The code of all these ways. Behind the call stand the calculation, as `Pushed` says, how many arguments it has, in two
+/// bytes, and the number of each. The code goes on behind those.
+@inline(never) fn emit_slow_ways(mut f: Fn) {
+    for i in 0..f.slow.len() {
+        let way = f.slow[i]
+        if way.calculation.can_overflow() {
+            f.a.bind(way.overflow)
+            match way.calculation {
+                .Add => f.a.alu(.Sub, .Rax, .Rdx)
+                .Subtract => if way.count > 1 { f.a.alu(.Add, .Rdx, .Rax) } // the smallest number is its own opposite here
+                .Multiply => { f.a.alu(.Add, .Rdx, .Rdx); f.a.mov(.Rax, .Rcx) }
+                .Increment => f.a.alu_imm(.Sub, .Rax, 2)
+                _ => f.a.alu_imm(.Add, .Rax, 2)
+            }
+        }
+        f.a.bind(way.entry)
+        let is_pushed = match way.operands {
+            .One => { f.a.push(.Rax); true }
+            .Two => { f.a.push(.Rdx); f.a.push(.Rax); true }
+            .Pushed => false
+            .Begun(depth) => { f.a.store(slot(depth), .Rdx); false }
+        }
+        f.a.call_mem(field(CTX_CALCULATE))
+        f.a.raw([(way.calculation.number() | (if is_pushed { PUSHED_HERE } else { 0u64 })).to_u8(), (way.count & 255).to_u8(), (way.count >> 8).to_u8()])
+        f.a.raw(f.arguments[way.first..way.first + way.count])
+        f.records.add(Record { offset: f.a.len(), place: way.place, ready: way.ready })
+        // The host says how the first compares with the second as a number below, equal to or above 0.
+        if way.calculation is .Order { f.a.alu_imm(.Cmp, .Rax, 0) }
+        f.a.jump(way.back)
+    }
+}
+
 /// Pops the left operand into rdx and requires fixnums in rdx and rax.
 @inline(never) fn fixnum_pair(mut f: Fn, t: Tree, args: List) {
     pop_left(mut f)
@@ -376,8 +441,14 @@ fn compare_character(mut f: Fn) {
 /// sure that both are strings. What follows an odd last character is always zero, so whole words can be compared.
 @inline(never) fn compare_strings(mut f: Fn) {
     let done = f.a.new_label()
-    let next = f.a.new_label()
     pop_left(mut f)
+    compare_words(mut f, done)
+    f.a.bind(done)
+}
+
+/// Compares the headers and raw bytes of the objects in rdx and rax, which have no values. Goes on, or to `done`, with the answer in the flags.
+fn compare_words(mut f: Fn, done: x64.Label) {
+    let next = f.a.new_label()
     // The headers are the same if the lengths are.
     f.a.load(.Rcx, object_cell(.Rdx, 0))
     f.a.alu_load(.Cmp, .Rcx, object_cell(.Rax, 0))
@@ -393,7 +464,6 @@ fn compare_character(mut f: Fn) {
     f.a.jump_if(.NotEqual, done)
     f.a.alu_imm(.Sub, .Rcx, 1)
     f.a.jump_if(.NotEqual, next)
-    f.a.bind(done)
 }
 
 /// A cell of an object of kind "other", whose value is in `r`.
@@ -456,12 +526,11 @@ fn emit_structure(mut f: Fn, type_: u64, n: u64) {
 
 /// Leaves the number in rax there if comparing the one on the stack with it gives `keeps`, and that one otherwise.
 @inline(never) fn emit_better(mut f: Fn, t: Tree, args: List, keeps: x64.Cond) {
-    let done = f.a.new_label()
-    fixnum_pair(mut f, t, args)
+    let way = integer_pair(mut f, t, args, if keeps == x64.Cond.LessEqual { .Maximum } else { .Minimum })
     f.a.alu(.Cmp, .Rdx, .Rax)
-    f.a.jump_if(keeps, done)
+    f.a.jump_if(keeps, way.back)
     f.a.mov(.Rax, .Rdx)
-    f.a.bind(done)
+    f.a.bind(way.back)
 }
 
 /// Loads a symbol, a fixnum or a character.
@@ -937,13 +1006,39 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
     f.a.alu32_imm(.And, .Rcx, marks.to_i64())
 }
 
+/// Whether an argument is known to be no integer but a fixnum.
+fn is_no_big(t: Tree, args: List, i: u64) -> bool {
+    let node = t.nodes[t.children[args.at + i]].node
+    node is .Literal(_) || node is .Nil
+}
+
+/// The flags say Equal if rdx and rax are the same word. Makes that so too for two integers with the same digits.
+@inline(never) fn compare_integers(mut f: Fn) {
+    let done = f.a.new_label()
+    f.a.jump_if(.Equal, done)
+    // The tag, in the fewest instructions: most values that differ end here.
+    f.a.lea(.Rcx, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+    f.a.test8_imm(.Rcx, 15)
+    f.a.jump_if(.NotEqual, done)
+    f.a.load8(.Rcx, x64.at(.Rcx, 0))
+    f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    f.a.jump_if(.NotEqual, done)
+    f.a.mov32(.Rcx, .Rdx)
+    f.a.alu32_imm(.And, .Rcx, 15)
+    f.a.alu32_imm(.Cmp, .Rcx, TAG_OBJECT.to_i64())
+    f.a.jump_if(.NotEqual, done)
+    compare_words(mut f, done)
+    f.a.bind(done)
+}
+
 /// Leaves the answer in the flags and returns the condition for true.
 @inline(never) fn gen_flags(mut f: Fn, t: Tree, predicate: Predicate, args: List) -> x64.Cond fails { Refused } {
     match predicate {
         .Compare(c) => {
             gen_pair(mut f, t, args)?
-            fixnum_pair(mut f, t, args)
+            let way = integer_pair(mut f, t, args, .Order)
             f.a.alu(.Cmp, .Rdx, .Rax)
+            f.a.bind(way.back)
             c
         }
         .Eq => {
@@ -953,10 +1048,29 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
             .Equal
         }
         .Null => { gen_child(mut f, t, args, 0)?; compare_nil(mut f); .Equal }
-        .Integerp => { gen_child(mut f, t, args, 0)?; f.a.test8_imm(.Rax, 1); .Equal }
+        .Eql => {
+            gen_pair(mut f, t, args)?
+            pop_left(mut f)
+            f.a.alu(.Cmp, .Rdx, .Rax)
+            // Only two integers that are no fixnums can be EQL without being EQ.
+            if !is_no_big(t, args, 0) && !is_no_big(t, args, 1) { compare_integers(mut f) }
+            .Equal
+        }
+        .Fixnump => { gen_child(mut f, t, args, 0)?; f.a.test8_imm(.Rax, 1); .Equal }
+        .Integerp => {
+            gen_child(mut f, t, args, 0)?
+            let done = f.a.new_label()
+            f.a.test8_imm(.Rax, 1)
+            f.a.jump_if(.Equal, done)
+            compare_kind(mut f, KIND_INTEGER)
+            f.a.bind(done)
+            .Equal
+        }
         .Evenp | .Oddp => {
             gen_child(mut f, t, args, 0)?
-            check_fixnum(mut f, t, args, 0, AN_INTEGER)
+            let way = slow_way(mut f, t, args, 0, .LowBit, .One)
+            unless_fixnum(mut f, way)
+            f.a.bind(way.back)
             f.a.test8_imm(.Rax, 2)
             if predicate is .Evenp { .Equal } else { .NotEqual }
         }
@@ -1321,23 +1435,28 @@ fn emit_pop_list(mut f: Fn) {
             if args.len > 2 { gen_sum(mut f, t, a, args)?; return }
             if args.len == 2 {
                 gen_pair(mut f, t, args)?
-                fixnum_pair(mut f, t, args)
-                emit_arithmetic(mut f, a)
+                let way = integer_pair(mut f, t, args, a.calculation())
+                emit_arithmetic(mut f, a, way)
+                f.a.bind(way.back)
                 return
             }
             gen_child(mut f, t, args, 0)?
-            check_fixnum(mut f, t, args, 0, A_NUMBER)
+            let way = slow_way(mut f, t, args, 0, a.calculation(), .One)
+            unless_fixnum(mut f, way)
             if a == Arithmetic.Subtract {
                 f.a.unary(.Neg, .Rax)
-                trap_if(mut f, .Overflow, ERR_BIGNUM)
+                f.a.jump_if(.Overflow, way.overflow)
             }
+            f.a.bind(way.back)
         }
         .Chain(c) => gen_chain(mut f, t, args, c)?
         .Increment | .Decrement => {
             gen_child(mut f, t, args, 0)?
-            check_fixnum(mut f, t, args, 0, A_NUMBER)
+            let way = slow_way(mut f, t, args, 0, if operation is .Increment { .Increment } else { .Decrement }, .One)
+            unless_fixnum(mut f, way)
             f.a.alu_imm(if operation is .Increment { .Add } else { .Sub }, .Rax, 2)
-            trap_if(mut f, .Overflow, ERR_BIGNUM)
+            f.a.jump_if(.Overflow, way.overflow)
+            f.a.bind(way.back)
         }
         .Remainder | .Modulo | .Quotient => { gen_pair(mut f, t, args)?; emit_division(mut f, t, args, operation) }
         .Bits(op) => { gen_pair(mut f, t, args)?; fixnum_pair(mut f, t, args); f.a.alu(op, .Rax, .Rdx) }
@@ -1410,9 +1529,9 @@ fn emit_pop_list(mut f: Fn) {
             trap_child(mut f, t, args, 0, .NotEqual, A_STRING, 0)
             f.a.mov(.Rdx, .Rax)
             f.a.mov(.Rax, .Rsi)
-            check_fixnum(mut f, t, args, 1, AN_INTEGER)
             f.a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
             f.a.shift(.Right, .Rcx, 37)
+            check_fixnum(mut f, t, args, 1, AN_INDEX)
             // Unsigned, so that a negative index is too large.
             f.a.alu(.Cmp, .Rax, .Rcx)
             trap_child(mut f, t, args, 1, .AboveEqual, AN_INDEX, 0)
@@ -1509,9 +1628,9 @@ fn emit_vector_length(mut f: Fn, r: x64.Reg) {
     trap_child(mut f, t, args, 0, .NotEqual, A_SIMPLE_VECTOR, 0)
     f.a.mov(.Rdx, .Rax)
     f.a.mov(.Rax, .Rsi)
-    check_fixnum(mut f, t, args, 1, AN_INTEGER)
     f.a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
     emit_vector_length(mut f, .Rcx)
+    check_fixnum(mut f, t, args, 1, AN_INDEX)
     // Unsigned, so that a negative index is too large.
     f.a.alu(.Cmp, .Rax, .Rcx)
     trap_child(mut f, t, args, 1, .AboveEqual, AN_INDEX, 0)
@@ -1521,9 +1640,9 @@ fn emit_vector_length(mut f: Fn, r: x64.Reg) {
 fn emit_character_index(mut f: Fn, t: Tree, args: List) {
     f.a.mov(.Rdx, .Rax)
     f.a.mov(.Rax, .Rsi)
-    check_fixnum(mut f, t, args, 1, AN_INTEGER)
     f.a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
     f.a.shift(.Right, .Rcx, 37)
+    check_fixnum(mut f, t, args, 1, AN_INDEX)
     // Unsigned, so that a negative index is too large.
     f.a.alu(.Cmp, .Rax, .Rcx)
     trap_child(mut f, t, args, 1, .AboveEqual, AN_INDEX, 0)
@@ -1586,17 +1705,27 @@ fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
     f.a.jump_if(.NotEqual, slow)
     f.a.mov(.R8, .Rax)
     f.a.load(.R9, slot(f.depth - 2))
-    // EQ and EQL compare any key as a word; EQUAL and EQUALP only fixnums and symbols.
+    // EQ compares any key as a word, EQL all but big integers, EQUAL and EQUALP only fixnums and symbols.
     let is_word = f.a.new_label()
     f.a.load(.Rcx, object_cell(.R8, TABLE_TEST))
+    let is_eql = f.a.new_label()
     f.a.alu_imm(.Cmp, .Rcx, 2)
-    f.a.jump_if(.BelowEqual, is_word)
+    f.a.jump_if(.Below, is_word)
     f.a.mov32(.Rcx, .R9)
+    f.a.jump_if(.Equal, is_eql)
     f.a.alu32_imm(.And, .Rcx, 15)
     f.a.alu32_imm(.Cmp, .Rcx, TAG_SYMBOL.to_i64())
     f.a.jump_if(.Equal, is_word)
     f.a.alu32_imm(.And, .Rcx, 1)
     f.a.jump_if(.NotEqual, slow)
+    f.a.jump(is_word)
+    f.a.bind(is_eql)
+    f.a.alu32_imm(.And, .Rcx, 15)
+    f.a.alu32_imm(.Cmp, .Rcx, TAG_OBJECT.to_i64())
+    f.a.jump_if(.NotEqual, is_word)
+    f.a.load8(.Rcx, object_cell(.R9, 0))
+    f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    f.a.jump_if(.Equal, slow)
     f.a.bind(is_word)
     // The index is good if no hash depends on an address, or if nothing has moved since.
     let is_current = f.a.new_label()
@@ -1755,29 +1884,36 @@ fn steps_of(operation: Operator) -> Vec<i64> {
     f.a.lea(.Rax, x64.at_index(.Rdx, .Rdx, .One, 0))
 }
 
-/// rax = rdx OP rax, for fixnums.
-fn emit_arithmetic(mut f: Fn, a: Arithmetic) {
+/// rax = rdx OP rax, for fixnums. An overflow goes `way`, where both can be restored.
+fn emit_arithmetic(mut f: Fn, a: Arithmetic, way: Slow) {
     match a {
         .Add => f.a.alu(.Add, .Rax, .Rdx)
-        .Multiply => { f.a.shift(.RightSigned, .Rdx, 1); f.a.imul(.Rax, .Rdx) }
+        .Multiply => { f.a.mov(.Rcx, .Rax); f.a.shift(.RightSigned, .Rdx, 1); f.a.imul(.Rax, .Rdx) }
         .Subtract => f.a.alu(.Sub, .Rdx, .Rax)
     }
-    trap_if(mut f, .Overflow, ERR_BIGNUM)
+    f.a.jump_if(.Overflow, way.overflow)
     if a == Arithmetic.Subtract { f.a.mov(.Rax, .Rdx) }
 }
 
-/// Arithmetic on more than two arguments. All are evaluated before any is checked.
+/// Arithmetic on more than two arguments. All are evaluated before any is checked. Where the fixnums don't suffice, the
+/// host does all that is left, so that what is in rax here is always a fixnum.
 fn gen_sum(mut f: Fn, t: Tree, a: Arithmetic, args: List) fails { Refused } {
     let depth = f.depth
     gen_pushed(mut f, t, args)?
     f.a.load(.Rax, slot(depth + 1))
-    check_fixnum(mut f, t, args, 0, A_NUMBER)
+    let done = f.a.new_label()
+    let whole = slow_way(mut f, t, args, 0, a.calculation(), .Pushed)
+    unless_fixnum(mut f, whole)
     for i in 1..args.len {
         f.a.mov(.Rdx, .Rax)
         f.a.load(.Rax, slot(depth + i + 1))
-        check_fixnum(mut f, t, args, i, A_NUMBER)
-        emit_arithmetic(mut f, a)
+        let way = slow_way(mut f, t, args, i - 1, a.calculation(), .Begun(depth + i))
+        unless_fixnum(mut f, way)
+        emit_arithmetic(mut f, a, way)
+        f.slow[f.slow.len() - 1].back = done
     }
+    f.a.bind(whole.back)
+    f.a.bind(done)
     reset_depth(mut f, depth)
 }
 
@@ -1786,9 +1922,10 @@ fn gen_chain(mut f: Fn, t: Tree, args: List, c: x64.Cond) fails { Refused } {
     let n = args.len
     let depth = f.depth
     gen_pushed(mut f, t, args)?
+    let way = slow_way(mut f, t, args, 0, .Chain(c), .Pushed)
     for i in 0..n {
         f.a.load(.Rax, slot(depth + i + 1))
-        check_fixnum(mut f, t, args, i, A_NUMBER)
+        unless_fixnum(mut f, way)
     }
     let no = f.a.new_label()
     let end = f.a.new_label()
@@ -1803,6 +1940,7 @@ fn gen_chain(mut f: Fn, t: Tree, args: List, c: x64.Cond) fails { Refused } {
     f.a.bind(no)
     emit_nil(mut f)
     f.a.bind(end)
+    f.a.bind(way.back)
     reset_depth(mut f, depth)
 }
 
@@ -1937,6 +2075,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         f.records.add(Record { offset: f.a.len(), place: s.place, ready: s.ready })
         if s.error == ERR_TYPE { push_want(mut f.a, s.want) }
     }
+    emit_slow_ways(mut f)
     emit_landings(mut f)
     emit_protect_landings(mut f)
     for i in 0..f.rooms.len() {
@@ -1971,6 +2110,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
 /// Lisp code stopped at `address` with an error, which is one of the program or a limit of arterial.
 fn stop(mut rt: Rt, code: u64, datum: u64, address: u64) -> Outcome needs { std.Unsafe } fails { Refused } {
     let limit = if code == ERR_BIGNUM { "integer result needs a bignum" }
+        else if lacks_arithmetic(rt, code, datum) { "this operation on an integer beyond the fixnums is not supported" }
         else if code == ERR_UNDEFINED && may_lack_function(datum) { "the function ${shown(rt, datum)} is not supported" }
         else if code == ERR_UNBOUND && lacks_variable(datum) { "the variable ${shown(rt, datum)} is not supported" }
         else if (code == ERR_HEAP || code == ERR_STACK) && takes_storage(rt) { "no ${if code == ERR_HEAP { "memory" } else { "stack" }} is left, and a handler that would take this is not supported" }

@@ -210,7 +210,8 @@ const LIBRARY: [Definition; 406] = [
     (return-from %equal
       (cond ((eq a b) t)
             ((consp a) (when (and (consp b) (%equal (car a) (car b))) (setq a (cdr a)) (setq b (cdr b)) (go next)))
-            ((and (stringp a) (stringp b)) (%equal-strings a b))))))"# },
+            ((and (stringp a) (stringp b)) (%equal-strings a b))
+            (t (eql a b))))))"# },
     Definition { name: "MAPCAR", text: r#"(defun mapcar (f list &rest more)
   (let ((out nil))
     (if (not more) (dolist (x list (reverse out)) (setq out (cons (funcall f x) out)))
@@ -1200,7 +1201,7 @@ const LIBRARY: [Definition; 406] = [
                ((eq type 'restart) '(%structure-p %key 2))
                ((%condition-number type) (list '%is-condition '%key (%condition-number type)))
                ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
-               ((%memq type '(fixnum bit unsigned-byte boolean vector simple-vector array simple-array simple-string sequence)) (list 'typep '%key (list 'quote type)))
+               ((%memq type '(fixnum bignum bit unsigned-byte boolean vector simple-vector array simple-array simple-string sequence)) (list 'typep '%key (list 'quote type)))
                (t (%refuse "this type is not supported here, or not defined yet:" type))))
         ((not (consp type)) (%refuse "malformed type:" type))
         ((or (eq (car type) 'or) (eq (car type) 'and))
@@ -1224,7 +1225,9 @@ const LIBRARY: [Definition; 406] = [
                ((eq type 'list) (or (null object) (consp object)))
                ((eq type 'atom) (atom object))
                ((eq type 'string) (stringp object))
-               ((or (eq type 'integer) (eq type 'fixnum)) (integerp object))
+               ((eq type 'integer) (integerp object))
+               ((eq type 'fixnum) (%fixnump object))
+               ((eq type 'bignum) (and (integerp object) (not (%fixnump object))))
                ((eq type 'character) (%characterp object))
                ((eq type 'keyword) (%keywordp object))
                ((eq type 'function) (%functionp object))
@@ -1413,7 +1416,7 @@ const LIBRARY: [Definition; 406] = [
     Definition { name: "%all-different", text: r#"(defun %all-different (numbers)
   (dolist (x numbers) (= x))
   (tagbody next
-    (when numbers (if (%memq (car numbers) (cdr numbers)) (return-from %all-different nil)) (setq numbers (cdr numbers)) (go next)))
+    (when numbers (if (member (car numbers) (cdr numbers)) (return-from %all-different nil)) (setq numbers (cdr numbers)) (go next)))
   t)"# },
     Definition { name: "/=", text: r#"(defun /= (x &rest more) (%all-different (cons x more)))"# },
     Definition { name: "ABS", text: r#"(defun abs (x) (if (< x 0) (- x) x))"# },
@@ -1423,8 +1426,10 @@ const LIBRARY: [Definition; 406] = [
     Definition { name: "LOGNOT", text: r#"(defun lognot (x) (%xor x -1))"# },
     Definition { name: "ASH", text: r#"(defun ash (x count)
   (cond ((= x 0) (= count) 0)
-        ((< 62 count) (%refuse "integer result needs a bignum:" (list 'ash x count)))
-        ((< 0 count) (dotimes (i count x) (setq x (* x 2))))
+        ((eq count 0) x)
+        ((< 1048576 count) (%refuse "an integer can have at most 1048576 bits:" (list 'ash x count)))
+        ((< 0 count) (* x (expt 2 count)))
+        ((not (%fixnump x)) (%refuse "shifting an integer beyond the fixnums to the right is not supported:" (list 'ash x count)))
         ((< count -61) (if (< x 0) -1 0))
         (t (let ((n 1)) (dotimes (i (- count)) (setq n (* n 2))) (values (floor x n))))))"# },
     Definition { name: "EXPT", text: r#"(defun expt (x power)
@@ -1505,18 +1510,26 @@ const LIBRARY: [Definition; 406] = [
     Definition { name: "PARSE-INTEGER", text: r#"(defun parse-integer (string &key (start 0) end (radix 10) junk-allowed)
   (%bounded string start end)
   (unless (<= 2 radix 36) (%slot radix 0 0))
-  (let ((i start) (n 0) (sign 1) (digits nil) (end (or end (%string-length string))))
+  (let ((i start) (n 0) (part 0) (scale 1) (sign 1) (digits nil) (end (or end (%string-length string))))
     (flet ((skip () (tagbody next (when (and (< i end) (%memq (char string i) '(#\Space #\Tab #\Newline #\Return #\Page))) (setq i (1+ i)) (go next)))))
       (skip)
       (when (< i end)
         (cond ((char= (char string i) #\-) (setq sign -1) (setq i (1+ i))) ((char= (char string i) #\+) (setq i (1+ i)))))
       (tagbody next
         (let ((digit (if (< i end) (digit-char-p (char string i) radix))))
-          (when digit (setq digits t) (setq n (- (* n radix) digit)) (setq i (1+ i)) (go next))))
+          (when digit
+            (setq digits t)
+            ;; Several digits at once go to N, which may be long. PART and SCALE stay fixnums.
+            (when (< 72057594037927936 scale) (setq n (+ (* n scale) part)) (setq part 0) (setq scale 1))
+            (setq part (+ (* part radix) digit))
+            (setq scale (* scale radix))
+            (setq i (1+ i))
+            (go next))))
+      (setq n (* sign (+ (* n scale) part)))
       (unless junk-allowed
         (skip)
         (unless (and digits (= i end)) (error 'parse-error)))
-      (values (if digits (if (= sign 1) (- n) n)) i))))"# },
+      (values (if digits n) i))))"# },
     Definition { name: "CHAR=", text: r#"(defun char= (x &rest more)
   (let ((so (char= x x))) (dolist (y more so) (unless (char= x y) (setq so nil)))))"# },
     Definition { name: "CHAR-UPCASE", text: r#"(defun char-upcase (x)
@@ -1627,7 +1640,7 @@ const LIBRARY: [Definition; 406] = [
   (%check-list s)
   (if more (%walk f s more nil) (dolist (x s t) (unless (funcall f x) (return nil)))))"# },
     Definition { name: "EQUALP", text: r#"(defun equalp (a b) (%equalp a b))"# },
-    // Numbers are EQ if they are =, because all are fixnums so far.
+    // Numbers are EQL if they are =, because all are integers so far.
     Definition { name: "%equalp", text: r#"(defun %equalp (a b)
   (tagbody next
     (return-from %equalp
@@ -1639,6 +1652,7 @@ const LIBRARY: [Definition; 406] = [
             ((vectorp a)
              (and (vectorp b) (= (length a) (length b))
                   (dotimes (i (length a) t) (unless (%equalp (aref a i) (aref b i)) (return nil)))))
+            ((integerp a) (eql a b))
             ((hash-table-p a) (%same-tables a b nil))
             (t (let ((n (%same-structures a b)))
                  (when n
@@ -1751,7 +1765,7 @@ const LIBRARY: [Definition; 406] = [
     Definition { name: "%upgraded", text: r#"(defun %upgraded (type)
   (cond ((eq type t) t)
         ((%memq type '(character base-char standard-char extended-char)) 'character)
-        ((%memq type '(fixnum integer symbol keyword cons list atom function package hash-table string vector simple-vector simple-string sequence)) t)
+        ((%memq type '(fixnum bignum integer symbol keyword cons list atom function package hash-table string vector simple-vector simple-string sequence)) t)
         ((and type (symbolp type) (%structure-number type nil)) t)
         (t (%refuse "an array with this element type is not supported:" type))))"# },
     Definition { name: "MAKE-ARRAY", text: r#"(defun make-array (dimensions &key (element-type t) (initial-element nil given) (initial-contents nil listed) adjustable fill-pointer displaced-to displaced-index-offset)
