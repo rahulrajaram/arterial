@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 279] = [
+const LIBRARY: [Definition; 280] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -556,13 +556,15 @@ const LIBRARY: [Definition; 279] = [
            (%format-to-string (%condition-slot condition 'simple-condition :format-control)
                               (%condition-slot condition 'simple-condition :format-arguments)))
           (t nil))))"# },
-    // A stream that collects a string is a structure with a list of the parts, the last one first.
+    // A stream that collects a string is a structure with a list of the parts, the last one first. The stream of a ~( has
+    // no parts, and behind them the stream it writes to and the state of %CASED.
     Definition { name: "%string-stream", text: r#"(defun %string-stream () (%make-structure 1 (list nil)))"# },
     Definition { name: "%write", text: r#"(defun %write (stream string)
   (unless (%structure-p stream 1) (%refuse "output is supported only to a string stream, not to" stream))
   (let ((parts (%slot stream 1 0)))
-    (if (cdr parts) (%refuse "this stream is used after the WITH-OUTPUT-TO-STRING that made it:" stream))
-    (%set-car parts (cons string (car parts)))
+    (cond ((null (cdr parts)) (%set-car parts (cons string (car parts))))
+          ((consp (cdr parts)) (%write (car (cdr parts)) (%cased string (cdr (cdr parts)))))
+          (t (%refuse "this stream is used after the WITH-OUTPUT-TO-STRING or FORMAT that made it:" stream)))
     string))"# },
     // The stream has a variable of its own, as the program may assign to the one it named.
     Definition { name: "WITH-OUTPUT-TO-STRING", text: r#"(defmacro with-output-to-string ((variable &rest options) &rest body)
@@ -597,9 +599,10 @@ const LIBRARY: [Definition; 279] = [
     Definition { name: "TERPRI", text: r#"(defun terpri (&optional stream) (%write stream (string #\Newline)) nil)"# },
     Definition { name: "FRESH-LINE", text: r#"(defun fresh-line (&optional stream)
   (%write stream "")
-  (if (%begins-line (car (%slot stream 1 0))) nil (progn (terpri stream) t)))"# },
-    // Whether what comes after these parts, the last one first, begins a line.
-    Definition { name: "%begins-line", text: r#"(defun %begins-line (parts)
+  (if (%begins-line stream) nil (progn (terpri stream) t)))"# },
+    // Whether what is written next begins a line.
+    Definition { name: "%begins-line", text: r#"(defun %begins-line (stream &aux (state (%slot stream 1 0)) (parts (car state)))
+  (if (consp (cdr state)) (return-from %begins-line (%begins-line (car (cdr state)))))
   (tagbody next
     (when (and parts (= (%string-length (car parts)) 0)) (setq parts (cdr parts)) (go next)))
   (if parts (eq (char (car parts) (- (%string-length (car parts)) 1)) #\Newline) t))"# },
@@ -610,7 +613,9 @@ const LIBRARY: [Definition; 279] = [
   (prin1 object stream)
   (%write stream " ")
   object)"# },
-    Definition { name: "%stream-text", text: r#"(defun %stream-text (stream) (%join (car (%slot stream 1 0))))"# },
+    Definition { name: "%stream-text", text: r#"(defun %stream-text (stream)
+  (if (consp (cdr (%slot stream 1 0))) (%refuse "the text of a stream inside ~( of FORMAT cannot be taken:" stream))
+  (%join (car (%slot stream 1 0))))"# },
     Definition { name: "PRINC-TO-STRING", text: r#"(defun princ-to-string (object) (%shown object nil))"# },
     Definition { name: "PRIN1-TO-STRING", text: r#"(defun prin1-to-string (object) (%shown object t))"# },
     // Writes what PRIN1 writes, or PRINC. A report gets the stream itself: it can ask where a line begins, or use it by its name.
@@ -765,7 +770,7 @@ const LIBRARY: [Definition; 279] = [
      (%format-check parameters 1 control)
      (if (or colon at) (%refuse "this directive of FORMAT takes no : or @:" (list c control)))
      (let ((n (%format-count (car parameters) 1 control)))
-       (if (and (eq c #\&) (< 0 n) (%begins-line (car (%slot (car state) 1 0)))) (setq n (1- n)))
+       (if (and (eq c #\&) (< 0 n) (%begins-line (car state))) (setq n (1- n)))
        (%format-write state (%repeated (if (eq c #\~) c #\Newline) n))))
     (#\*
      (%format-check parameters 1 control)
@@ -892,16 +897,21 @@ const LIBRARY: [Definition; 279] = [
              (if (or (= n 0) (cdr (cdr clause))) (if (null chosen) (setq chosen clause)))
              (setq n (1- n)))
            (%format-clause control chosen state)))))"# },
-    // What the clause writes is taken back from the stream and written again in the other case.
+    // The clause writes to a stream that hands on each piece in the other case: what is written stays written, whatever ends the clause.
     Definition { name: "%format-recase", text: r#"(defun %format-recase (control clause parameters colon at state)
   (%format-check parameters 0 control)
-  (let* ((written (%slot (car state) 1 0)) (before (car written)) (rest nil) (parts nil) (ended (%format-clause control clause state)))
-    (setq rest (car written))
-    (tagbody next
-      (unless (eq rest before) (setq parts (cons (car rest) parts)) (setq rest (cdr rest)) (go next)))
-    (%set-car written before)
-    (%format-write state (%recase (%join (%reverse parts)) (if colon (if at 3 1) (if at 2 0))))
+  (let* ((stream (%make-structure 1 (%list* nil (car state) (if colon (if at 3 1) (if at 2 0)) nil)))
+         (ended (%format-clause control clause (cons stream (cdr state)))))
+    (%set-cdr (%slot stream 1 0) t)
     ended))"# },
+    // STRING in the case that STATE says, which is (HOW . whether the text before it ended inside a word): see %recase.
+    Definition { name: "%cased", text: r#"(defun %cased (string state)
+  (if (%memq (car state) '(0 3))
+      (%recase string (car state))
+      (let* ((start (if (cdr state) 1 0)) (end (+ start (%string-length string)))
+             (text (%recase (%join (list "a" string (if (cdr state) "a" ""))) (car state))))
+        (%set-cdr state (eq (char text end) #\a))
+        (%part text start end))))"# },
     Definition { name: "%format-iterate", text: r#"(defun %format-iterate (control clause parameters colon at once state)
   (%format-check parameters 1 control)
   (let ((n (%format-count (car parameters) nil control)) (inner state) (before nil))
