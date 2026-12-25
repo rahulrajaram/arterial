@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Checks that error messages are true and that their advice works: calls the library's functions with many values, reads what the
 reports say, and tries it. Usage: tests/messages.py [PROGRAM], after: blood build arterial.main -o arterial.
+With SAMPLE=1 it makes only some of the calls: see `sample`. Without, it also checks that these show every kind of message.
   - The value has not got the type that is asked for; no value of another type is taken in its place; and some value of that type is.
   - With the arguments in the other order, where that is advised, neither is of the wrong type.
   - #'NAME, where that is advised, is a function; and a name that was perhaps meant is one that can be called."""
@@ -31,6 +32,22 @@ def calls():
         keys=keys.split()
         yield from ((f,(*base,':'+k,v)) for k in keys for v in VALUES)
         yield from ((f,(*base,':'+a,v,':'+b,w)) for a,b in zip(keys,keys[1:]) if a.startswith('start') for v in('0','2','5') for w in('0','1','5'))
+
+# From each of these, one argument at a time takes every value. The calls in MORE show what is still missing then.
+FROM={2:[("#'car","'(1 2)"),('5',"'(1 2)"),('"abc"','"abc"'),('5','5'),("'(1 2)",'0'),('#\\a','#\\a')],
+  3:[("#'+","'(1 2)","'(1 2)"),("'list","'(1 2)","'(1 2)"),('5','5','5'),('"abc"','0','2'),("'a",'(make-hash-table)','5')]}
+MORE=[('maphash',('(make-hash-table)',"#'car")),('mapcar',("#'+","'(a 1)")),('concatenate',("'list","'(1 . 2)")),('gethash',('(make-hash-table)','nil')),
+  ('remhash',('(make-hash-table)','nil')),('nth',('nil','nil')),('subseq',('"abc"','nil','0')),('subseq',("'((a . 1))",'nil')),('subseq',('nil','nil')),
+  ('subseq',("'(1 2)",'nil','nil')),('subseq',('"abc"','nil','nil'))]
+
+def sample(all_):
+    def is_near(a,b): return sum(x!=y for x,y in zip(a,b))<2
+    return [(f,a) for f,a in all_ if len(a)==1 or f in KEYS and len(a)>len(KEYS[f][0]) and a[len(KEYS[f][0])][0]==':' or any(is_near(a,b) for b in FROM.get(len(a),[])) or (f,a) in MORE]
+
+def kind(f,r):
+    """What a result says, without the value that it is about."""
+    if not isinstance(r,dict): return f,r
+    return f,r['code'],r.get('operator')==f.upper() and r.get('argument'),re.sub(r', got .*','',r['message'],flags=re.S),re.sub(r'\W',' ',r.get('help',''))[:30]
 
 def fits(value,type_):
     """Whether the value is of the type: `(OR A B)`, `(INTEGER 0 3)`, `(MOD 3)` or a name."""
@@ -63,8 +80,17 @@ def run(forms):
 
 form=lambda f,a: f'({f} {" ".join(a)})'
 bad=collections.defaultdict(list)
-all_=list(dict.fromkeys(calls())); got=run(list(dict.fromkeys(form(*c) for c in all_)))
-result={c:got[form(*c)] for c in all_}
+all_=list(dict.fromkeys(calls())); chosen=sample(all_); is_sample=os.environ.get('SAMPLE')=='1'
+def results(calls):
+    got=run(list(dict.fromkeys(form(*c) for c in calls))); return {c:got[form(*c)] for c in calls}
+result=results(chosen if is_sample else all_)
+if is_sample: # the other order too, where that is advised
+    turned={(f,(a[1],a[0],*a[2:])) for (f,a),r in result.items() if isinstance(r,dict) and 'wrong order' in r.get('help','')}
+    result.update(results([c for c in all_ if c in turned and c not in result]))
+else:
+    shown={kind(c[0],result[c]) for c in chosen}
+    for c,r in result.items():
+        if (k:=kind(c[0],r)) not in shown: shown.add(k); bad['the sample has no such message',str(k[1:])].append(form(*c))
 near=collections.defaultdict(list)
 for f,a in all_:
     for i in range(len(a)): near[f,a[:i],a[i+1:]].append(a[i])
@@ -78,10 +104,10 @@ for (f,a),r in result.items():
     typed+=1; n=r['argument']-1; key=re.sub(r', got .*','',r['message']); t=r['expected']
     if n>=len(a) or a[n] not in VALUES: bad['there is no such argument',key].append(form(f,a)); continue
     if fits(a[n],t): bad['it has this type',key].append(form(f,a)); continue
-    others=[(v,result[f,(*a[:n],v,*a[n+1:])]) for v in near[f,a[:n],a[n+1:]] if v in VALUES]
+    others=[(v,result[f,(*a[:n],v,*a[n+1:])]) for v in near[f,a[:n],a[n+1:]] if v in VALUES and (f,(*a[:n],v,*a[n+1:])) in result]
     if wrong:=[v for v,q in others if q=='ok' and not fits(v,t)]: bad['another type is taken too',key].append(form(f,(*a[:n],wrong[0],*a[n+1:])))
     right=[q for v,q in others if fits(v,t)]
-    if right and all(isinstance(q,dict) and q.get('argument')==n+1 and q.get('operator')==f.upper() for q in right): bad['no value of this type is taken',key].append(f'{form(f,a)}: {right[0]["message"]}')
+    if right and len(others)==len(near[f,a[:n],a[n+1:]]) and all(isinstance(q,dict) and q.get('argument')==n+1 and q.get('operator')==f.upper() for q in right): bad['no value of this type is taken',key].append(f'{form(f,a)}: {right[0]["message"]}')
 
 names=[n.lower() for n in re.findall(r'Definition \{ name: "([^"%]+)"',open(here+'/../src/prelude.blood').read())]
 used=run([f'(list {n})' for n in names]); advised=[n for n in names if isinstance(used[f'(list {n})'],dict) and "#'" in used[f'(list {n})'].get('help','')]
