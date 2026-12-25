@@ -2,12 +2,22 @@
 /// exist, where it is read, as only there it is known what is a local function.
 namespace arterial
 
+/// How many variables the forms for one place can need. Each is an internal symbol, and there is a table of those.
+const MAX_PLACE_VARIABLES: u64 = 1000
+
 /// A place that can be read and stored into without evaluating anything twice: its subforms are in `bindings`,
 /// lists of a variable and a form.
 struct Place { bindings: Vec<u64> = [] }
 
 /// The place that is argument `i` of the ones held, after expanding macros, which can move everything.
 fn resolve_place(mut rt: Rt, t: Tree, args: Parts, i: u64) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let before = rt.nesting
+    expand_place(mut rt, t, args, i)?
+    rt.nesting = before
+}
+
+/// The same, one deeper in `Rt.nesting` for each macro and each place inside another, as neither need have an end.
+fn expand_place(mut rt: Rt, t: Tree, args: Parts, i: u64) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     while true {
         let place = part(rt, args, i)
         if !is_cons(place) || !is_symbol(car(place)) || find_name(t.function_names, car(place)) is .Some(_) { return }
@@ -15,7 +25,8 @@ fn resolve_place(mut rt: Rt, t: Tree, args: Parts, i: u64) needs { Sys, execmem.
             // Its first argument is a place itself.
             let at = rt.held.len()
             rt.held.push(car(cdr(place)))
-            resolve_place(mut rt, t, Parts { at: at, len: 1 }, 0)?
+            deeper(mut rt, t)?
+            expand_place(mut rt, t, Parts { at: at, len: 1 }, 0)?
             let whole = part(rt, args, i)
             let rest = cons(rt, rt.held[at], cdr(cdr(whole)))?
             rt.held[args.at + i] = cons(rt, car(whole), rest)?
@@ -26,7 +37,12 @@ fn resolve_place(mut rt: Rt, t: Tree, args: Parts, i: u64) needs { Sys, execmem.
         note_use(mut rt, car(place), USE_MACRO)
         let expansion = expand(mut rt, part(rt, args, i), t.nesting)?
         rt.held[args.at + i] = expansion
+        deeper(mut rt, t)?
     }
+}
+fn deeper(mut rt: Rt, t: Tree) fails { Refused } {
+    if rt.nesting + t.nesting >= MAX_NESTING { fail refuse("places are nested more than $MAX_NESTING deep after macro expansion") }
+    rt.nesting += 1
 }
 
 /// Whether evaluating `x` early, late or twice makes no difference, if all other forms around are like it. A variable
@@ -41,6 +57,7 @@ fn is_still(rt: Rt, t: Tree, x: u64) -> bool needs { std.Unsafe } {
 fn Place.once(mut p: Place, mut rt: Rt, x: u64, is_still: bool) -> u64 needs { std.Unsafe } fails { Refused } {
     if is_still { return x }
     // Each has a name of its own, as one rewriting can be inside another.
+    if rt.place_variables == MAX_PLACE_VARIABLES { fail refuse("a place with so many places inside is not supported") }
     let v = internal(mut rt, "%place${rt.place_variables}")?
     rt.place_variables += 1
     p.bindings.push(list_of(rt, [v, x])?)
@@ -97,14 +114,21 @@ fn store_form(mut rt: Rt, t: Tree, place: u64, value: u64) -> u64 needs { std.Un
     if n != 1 { fail refuse("$name needs 1 argument") }
     if name == "SYMBOL-VALUE" { return standard(mut rt, "SET", [parts[1], value])? }
     if index is .Some(i) { return helper(mut rt, "%store-nth", [i * 2, parts[1], value])? }
-    // (cadr x) is the car of the cdr.
+    // (cadr x) is the car of the cdr. X alone is a subform, so the cdr is taken after the value is there.
+    let p = Place {}
     let list = parts[1]
+    let stored = value
+    if path.len() > 1 && !is_still(rt, t, value) {
+        list = p.once(mut rt, list, false)?
+        stored = p.once(mut rt, value, false)?
+    }
     let i = path.len()
     while i > 1 {
         i -= 1
         list = standard(mut rt, if path.byte(i) == 65 { "CAR" } else { "CDR" }, [list])?
     }
-    helper(mut rt, if path.byte(0) == 65 { "%store-car" } else { "%store-cdr" }, [list, value])?
+    let form = helper(mut rt, if path.byte(0) == 65 { "%store-car" } else { "%store-cdr" }, [list, stored])?
+    p.around(mut rt, form)?
 }
 
 /// The letters between C and R, or "" if this is no such name.
