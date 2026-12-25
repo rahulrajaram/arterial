@@ -33,6 +33,10 @@ namespace arterial
     /// The same out of a function: `exit` is the variable with the exit object.
     LeaveOut { exit: u64, value: u64 }
     GoOut { exit: u64, tag: u64 }
+    Catch { tag: u64, body: u64 }
+    Throw { tag: u64, value: u64 }
+    /// UNWIND-PROTECT.
+    Protect { form: u64, cleanup: u64 }
     Tag(u64)
     Go(u64)
     Test { predicate: Predicate, args: List }
@@ -70,13 +74,13 @@ namespace arterial
 const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
 /// What leaves its answer in the processor's flags.
-@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Symbolp, Stringp, Packagep, Characterp, Keywordp, Functionp, Structure(u32), Boundp, Constantp }
+@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Symbolp, Stringp, Packagep, Listp, Characterp, Keywordp, Functionp, Structure(u32), Boundp, Constantp }
 
 @derive(Copy) enum Operator {
     Arithmetic(Arithmetic)
     /// A comparison of other than two numbers.
     Chain(x64.Cond)
-    Increment, Decrement, Remainder, Modulo, Cons, List, ListStar, Car, Cdr, Char
+    Increment, Decrement, Remainder, Modulo, Cons, List, ListStar, Car, Cdr, Second, Third, Caar, Cddr, Char
     /// The slots of a new structure of this type.
     MakeStructure(u32)
     /// A slot of what must be a structure: the type times `SLOTS_APART`, plus the index. These numbers have 32
@@ -84,8 +88,10 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
     Slot(u32)
     /// Of what is known to be a string.
     StringLength
-    /// Stores the second value into the cdr of the first, which is known to be a cons. The result is the second.
-    SetCdr
+    /// Of two fixnums.
+    Maximum
+    /// Store the second value into the car or cdr of the first, which is known to be a cons. The result is the second.
+    SetCar, SetCdr
     /// Of a symbol: its value, storing one, and taking it away.
     ValueOf, SetValue, Unbind
     /// The same as the first, but `Rt.undefined` if there is none.
@@ -131,8 +137,9 @@ struct Function {
     constant: u64 = 0
 }
 
-@derive(Copy) struct Block { is_left: bool = false, exit: u64 = NO_EXIT }
-@derive(Copy) struct Tagbody { tags: Range, exit: u64 = NO_EXIT }
+/// `protects` is how many UNWIND-PROTECTs are around it.
+@derive(Copy) struct Block { is_left: bool = false, exit: u64 = NO_EXIT, protects: u64 }
+@derive(Copy) struct Tagbody { tags: Range, exit: u64 = NO_EXIT, protects: u64 }
 
 struct Tree {
     /// Each function comes after the one it is written in.
@@ -151,6 +158,8 @@ struct Tree {
     /// For each block, whether anything in its own function leaves it early, and the variable of its exit object.
     blocks: Vec<Block> = []
     tagbodies: Vec<Tagbody> = []
+    /// How many UNWIND-PROTECTs are around the form being read, in all functions.
+    protects: u64 = 0
     tags: u64 = 0
     /// What can be seen from here, the innermost last.
     variable_names: Vec<Name> = []
@@ -528,8 +537,8 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
 @inline(never) fn operator_kind(name: str) -> OperatorKind {
     for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
     for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "LOCALLY", "PROGV"] { if name == x { return .Scope } }
-    for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO"] { if name == x { return .Control } }
-    for x in ["PUSH", "SECOND", "CAAR", "CDDR"] { if name == x { return .Composed } }
+    for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO", "CATCH", "THROW", "UNWIND-PROTECT"] { if name == x { return .Control } }
+    if name == "PUSH" { return .Composed }
     if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" { return .Values }
     for x in ["LIST", "BIND", "SETQ", "CALL", "PROG1"] { if name == "MULTIPLE-VALUE-$x" { return .Values } }
     .Other
@@ -564,6 +573,9 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         else if name == "FUNCTION" { read_named_function(mut rt, mut t, args)? }
         else if name == "TAGBODY" { read_tagbody(mut rt, mut t, args)? }
         else if name == "GO" { read_go(rt, mut t, args)? }
+        else if name == "CATCH" { read_catch(mut rt, mut t, args)? }
+        else if name == "THROW" { read_throw(mut rt, mut t, args)? }
+        else if name == "UNWIND-PROTECT" { read_protect(mut rt, mut t, args)? }
         else { read_call_of_value(mut rt, mut t, name, args)? })
 }
 
@@ -573,10 +585,9 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     read_literal(mut rt, mut t, v)?
 }
 
-/// Reads a form that stands for several operations. A function of its own, so that the frames above stay small.
+/// Reads a form that stands for several operations.
 @inline(never) fn read_composed(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    .Some(if name == "PUSH" { read_push(mut rt, mut t, args)? }
-        else { read_two_steps(mut rt, mut t, name, args)? })
+    .Some(read_push(mut rt, mut t, args)?)
 }
 
 /// Reads a call of a function that the compiler generates code for itself.
@@ -592,6 +603,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         let all = read_all(mut rt, mut t, args)?
         return .Some(t.add(.Test { predicate: p, args: all }))
     }
+    if name == "MAX" && n != 2 { return .None } // the library's function
     let .Some(operator) = operator_of(name) else { return read_structure_operator(mut rt, mut t, name, args)? }
     match operator {
         .Arithmetic(a) => {
@@ -601,21 +613,11 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
             }
         }
         .Remainder | .Modulo | .Cons | .Char => arity(name, args, 2)?
-        .Increment | .Decrement | .Car | .Cdr | .ValueOf => arity(name, args, 1)?
+        .Increment | .Decrement | .Car | .Cdr | .Second | .Third | .Caar | .Cddr | .ValueOf => arity(name, args, 1)?
         _ => {}
     }
     let all = read_all(mut rt, mut t, args)?
     .Some(t.add(.Operation { operation: operator, args: all }))
-}
-
-/// SECOND, CAAR and CDDR.
-@inline(never) fn read_two_steps(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    arity(name, args, 1)?
-    let argument = read_all(mut rt, mut t, args)?
-    let first = t.add(.Operation { operation: if name == "CAAR" { .Car } else { .Cdr }, args: argument })
-    t.waiting.push(first)
-    let step = t.take(t.waiting.len() - 1)
-    t.add(.Operation { operation: if name == "CDDR" { .Cdr } else { .Car }, args: step })
 }
 
 fn comparison(name: str) -> Option<x64.Cond> {
@@ -641,6 +643,7 @@ fn predicate(name: str) -> Option<Predicate> {
     if name == "%characterp" { return .Some(.Characterp) }
     if name == "%keywordp" { return .Some(.Keywordp) }
     if name == "%functionp" { return .Some(.Functionp) }
+    if name == "LISTP" { return .Some(.Listp) }
     if name == "BOUNDP" { return .Some(.Boundp) }
     if name == "%constantp" { return .Some(.Constantp) }
     .None
@@ -659,8 +662,14 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%list*" { return .Some(.ListStar) }
     if name == "CAR" || name == "FIRST" { return .Some(.Car) }
     if name == "CDR" || name == "REST" { return .Some(.Cdr) }
+    if name == "SECOND" { return .Some(.Second) }
+    if name == "THIRD" { return .Some(.Third) }
+    if name == "CAAR" { return .Some(.Caar) }
+    if name == "CDDR" { return .Some(.Cddr) }
     if name == "CHAR" { return .Some(.Char) }
     if name == "%string-length" { return .Some(.StringLength) }
+    if name == "MAX" { return .Some(.Maximum) }
+    if name == "%set-car" { return .Some(.SetCar) }
     if name == "%set-cdr" { return .Some(.SetCdr) }
     if name == "SYMBOL-VALUE" { return .Some(.ValueOf) }
     if name == "%set-value" { return .Some(.SetValue) }
@@ -673,9 +682,27 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%reverse-string" { return .Some(.Ask(.ReverseString)) }
     if name == "%refuse" { return .Some(.Ask(.Refuse)) }
     if name == "%symbol-from" { return .Some(.Ask(.SymbolFrom)) }
+    if name == "%same-structures" { return .Some(.Ask(.SameStructures)) }
+    if name == "%slot-of" { return .Some(.Ask(.SlotOf)) }
     if name == "%structure-number" { return .Some(.Ask(.StructureNumber)) }
     if name == "%has-own-macro" { return .Some(.Ask(.HasOwnMacro)) }
     if name == "%define-structure" { return .Some(.Ask(.DefineStructure)) }
+    if name == "%new-symbol" { return .Some(.Ask(.NewSymbol)) }
+    if name == "%define-condition" { return .Some(.Ask(.DefineCondition)) }
+    if name == "%condition-part" { return .Some(.Ask(.ConditionPart)) }
+    if name == "%condition-number" { return .Some(.Ask(.ConditionNumber)) }
+    if name == "%is-condition" { return .Some(.Ask(.IsCondition)) }
+    if name == "%new-condition" { return .Some(.Ask(.NewCondition)) }
+    if name == "%condition-slot" { return .Some(.Ask(.ConditionSlot)) }
+    if name == "%begin-report" { return .Some(.Ask(.BeginReport)) }
+    if name == "%end-report" { return .Some(.Ask(.EndReport)) }
+    if name == "%condition-type" { return .Some(.Ask(.ConditionType)) }
+    if name == "%join" { return .Some(.Ask(.Join)) }
+    if name == "%print" { return .Some(.Ask(.Print)) }
+    if name == "%part" { return .Some(.Ask(.Part)) }
+    if name == "%current-package" { return .Some(.Ask(.CurrentPackage)) }
+    if name == "%intern" { return .Some(.Ask(.Intern)) }
+    if name == "%find-status" { return .Some(.Ask(.FindStatus)) }
     if name == "%error" { return .Some(.Ask(.SignalError)) }
     if name == "%defpackage" { return .Some(.Ask(.DefinePackage)) }
     if name == "%in-package" { return .Some(.Ask(.InPackage)) }
@@ -745,6 +772,10 @@ fn operator_of(name: str) -> Option<Operator> {
     let variable = read_place(mut rt, mut t, "PUSH", place)?
     let form = part(rt, args, 0)
     let item = read_form(mut rt, mut t, form)?
+    t.add_push(place, variable, item)
+}
+
+@inline(never) fn Tree.add_push(mut t: Tree, place: u64, variable: u64, item: u64) -> u64 {
     let old = t.fetch(place, variable)
     t.waiting.push(item)
     t.waiting.push(old)
@@ -753,17 +784,56 @@ fn operator_of(name: str) -> Option<Operator> {
     t.assign(place, variable, value)
 }
 
-/// SETQ, and SETF of variables.
+/// `(setf (getf plist indicator default) form)`. The three forms are evaluated in this order, and the old list is read
+/// last. The default is of no use. The variables that keep the values have no names, so nothing can see them.
+@inline(never) fn read_put_property(mut rt: Rt, mut t: Tree, place: u64, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let args = hold(mut rt, cdr(place))?
+    if args.len != 2 && args.len != 3 { fail refuse("GETF needs 2 or 3 arguments") }
+    let plist = part(rt, args, 0)
+    let variable = read_place(mut rt, mut t, "SETF of GETF", plist)?
+    let start = t.waiting.len()
+    let indicator = t.variables.len()
+    for _ in 0..args.len { let _ = t.new_variable() }
+    let value = t.variables.len() - 1
+    for i in 1..args.len + 1 {
+        let x = if i < args.len { part(rt, args, i) } else { form }
+        let node = read_form(mut rt, mut t, x)?
+        t.waiting.push(indicator + i - 1)
+        t.waiting.push(node)
+    }
+    let bindings = t.take(start)
+    let old = t.fetch(plist, variable)
+    t.waiting.push(old)
+    for v in [indicator, value] {
+        let node = t.add(.Variable(v))
+        t.waiting.push(node)
+    }
+    let all = t.take(start)
+    let call = t.add(.Call { function: internal(mut rt, "%put-property")?, args: all })
+    let store = t.assign(plist, variable, call)
+    let result = t.add(.Variable(value))
+    t.waiting.push(store)
+    t.waiting.push(result)
+    let both = t.take(start)
+    let body = t.add(.Sequence(both))
+    t.add(.Let { bindings: bindings, body: body })
+}
+
+/// SETQ and SETF.
 @inline(never) fn read_setq(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len % 2 != 0 { fail refuse("odd number of arguments to $name") }
     if args.len == 0 { return t.add(.Nil) }
     let start = t.waiting.len()
     for i in 0..args.len / 2 {
         let s = part(rt, args, i * 2)
-        let variable = read_place(mut rt, mut t, name, s)?
         let form = part(rt, args, i * 2 + 1)
-        let value = read_form(mut rt, mut t, form)?
-        let node = t.assign(s, variable, value)
+        let node = if name == "SETF" && is_cons(s) && is_symbol(car(s)) && operator_name(rt, car(s)) == "GETF" {
+            read_put_property(mut rt, mut t, s, form)?
+        } else {
+            let variable = read_place(mut rt, mut t, name, s)?
+            let value = read_form(mut rt, mut t, form)?
+            t.assign(s, variable, value)
+        }
         if args.len == 2 { return node }
         t.waiting.push(node)
     }
@@ -1011,7 +1081,7 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
 @inline(never) fn read_block(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len == 0 || !is_symbol(part(rt, args, 0)) { fail refuse("BLOCK needs a name") }
     let block = t.blocks.len()
-    t.blocks.push(Block {})
+    t.blocks.push(Block { protects: t.protects })
     t.block_names.push(Name { symbol: part(rt, args, 0), number: block, function: t.current })
     let body = read_body(mut rt, mut t, rest_of(args, 1))?
     t.block_names.truncate(t.block_names.len() - 1)
@@ -1025,7 +1095,9 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
     let target = if from { part(rt, args, 0) } else { rt.nil }
     let found = find_name(t.block_names, target) ?? fail refuse("$name: no such block")
     let block = found.number
-    let is_near = found.function == t.current
+    // An exit that passes a cleanup takes the same way as one out of a function. So does one that begins in a
+    // cleanup: an exit in progress may have ended its target already.
+    let is_near = found.function == t.current && t.blocks[block].protects == t.protects
     if is_near { t.blocks[block].is_left = true } else { t.blocks[block].exit = t.exit_variable(t.blocks[block].exit, found.function) }
     let exit = t.blocks[block].exit
     let value = read_body(mut rt, mut t, rest_of(args, at))?
@@ -1038,13 +1110,13 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
     arity("GO", args, 1)?
     let x = part(rt, args, 0)
     let tag = find_name(t.tag_names, x) ?? fail refuse("GO: no such tag")
-    if tag.function == t.current { return t.add(.Go(tag.number)) }
     let home = t.tagbodies.len()
     while true {
         home -= 1
         let tags = t.tagbodies[home].tags
         if tag.number >= tags.from && tag.number < tags.to { break }
     }
+    if tag.function == t.current && t.tagbodies[home].protects == t.protects { return t.add(.Go(tag.number)) }
     let exit = t.exit_variable(t.tagbodies[home].exit, tag.function)
     t.tagbodies[home].exit = exit
     t.use_variable(exit)
@@ -1063,7 +1135,7 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
         t.tags += 1
     }
     let home = t.tagbodies.len()
-    t.tagbodies.push(Tagbody { tags: Range { from: first, to: t.tags } })
+    t.tagbodies.push(Tagbody { tags: Range { from: first, to: t.tags }, protects: t.protects })
     let start = t.waiting.len()
     let next = scope
     for i in 0..args.len {
