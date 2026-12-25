@@ -1,60 +1,92 @@
 /// Signals that end the program: what it has written comes out first.
 ///
 /// Text of standard output may wait in the buffer behind the context block (see output.blood) while Lisp code runs. The handler here
-/// is machine code, since the signal can come between any two instructions. It calls nothing but `write` and `kill`.
+/// is machine code, since the signal can come between any two instructions. It makes a few system calls and calls nothing else.
 namespace arterial
 
-/// HUP, INT, QUIT, ILL, ABRT, BUS, FPE, SEGV, TERM and XCPU of Linux. KILL cannot be handled.
-const ENDING_SIGNALS: [u64; 10] = [1, 2, 3, 4, 6, 7, 8, 11, 15, 24]
+/// The signals below 32 that end a program on Linux: HUP, INT, QUIT, ILL, TRAP, ABRT, BUS, FPE, USR1, SEGV, USR2, PIPE, ALRM, TERM, STKFLT, XCPU,
+/// XFSZ, VTALRM, PROF, IO, PWR and SYS. KILL cannot be handled.
+const ENDING_SIGNALS: [u64; 22] = [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 24, 25, 26, 27, 29, 30, 31]
 
 /// The C library's `struct sigaction` on x86-64 Linux: the handler, 128 bytes of signals to block, and the flags.
 const ACTION_BYTES: u64 = 152
 const ACTION_FLAGS: u64 = 136
-/// SA_SIGINFO | SA_ONSTACK | SA_NODEFER | SA_RESETHAND. By the last two the same signal ends the program if it comes again, even while the
-/// handler waits for a full pipe.
-const HANDLER_FLAGS: u64 = 0xc8000004
+/// SA_SIGINFO | SA_ONSTACK. Not SA_RESETHAND: that puts the default action back before the signal is blocked, and one more in between ends the
+/// program at once.
+const HANDLER_FLAGS: u64 = 0x08000004
+/// The most that the handler writes at once. A pipe that says it has room takes this much without waiting, and a terminal one byte.
+const PIECE: u64 = 4096
+/// How long, in milliseconds, the handler waits for room before each piece. Then it gives up, so that nothing can keep the program from ending.
+const PATIENCE: u64 = 1000
 const SIGNAL_IGNORED: u64 = 1
 
 const WRITE_CALL: u64 = 1
+const POLL_CALL: u64 = 7
+const ACTION_CALL: u64 = 13
+const MASK_CALL: u64 = 14
 const GETPID_CALL: u64 = 39
 const KILL_CALL: u64 = 62
-/// What the system gives for a call that a signal interrupted: -EINTR.
+/// What the system gives for a call that a signal interrupted, and for one that would have to wait: -EINTR and -EAGAIN.
 const INTERRUPTED: i64 = -4
+const WOULD_WAIT: i64 = -11
 
 fn emit_system_call(mut a: x64.Asm, number: u64) {
     a.mov_imm(.Rax, number)
     a.raw([0x0fu8, 0x05])
 }
 
-/// The handler: rdi is the signal, and rsi and rdx are for the handler that was there before.
-fn signal_stub(ctx: u64) -> Vec<u8> {
+/// The handler: rdi is the signal, and rsi and rdx are for the handler that was there before. The other signals wait until it has written:
+/// `timeout`, for example, sends its signal twice.
+fn signal_stub(ctx: u64, piece: u64) -> Vec<u8> {
     let a = x64.Asm.new()
     a.push(.Rdi)
     a.push(.Rsi)
     a.push(.Rdx)
     let _ = a.mov_imm64(.R8, ctx)
-    // Takes the length and leaves 0, in one step: xchg [r8+CTX_WAITING], r9. So no other signal writes the text again.
-    a.mov_imm(.R9, 0)
-    a.raw([0x4du8, 0x87, 0x88])
-    for i in 0..4u64 { a.raw([(CTX_WAITING >> i * 8 & 255).to_u8()]) }
+    a.load(.R9, x64.at(.R8, CTX_WAITING.to_i64()))
+    a.store_imm(x64.at(.R8, CTX_WAITING.to_i64()), 0)
     a.lea(.R10, x64.at(.R8, PAGE.to_i64()))
     let next = a.new_label()
     let done = a.new_label()
     a.bind(next)
     a.test(.R9, .R9)
     a.jump_if(.Equal, done)
-    a.mov_imm(.Rdi, STANDARD_OUTPUT)
-    a.mov(.Rsi, .R10)
-    a.mov(.Rdx, .R9)
-    emit_system_call(mut a, WRITE_CALL)
+    a.mov_imm(.Rax, STANDARD_OUTPUT | POLL_OUT << 32)
+    a.push(.Rax)
+    a.mov(.Rdi, .Rsp)
+    a.mov_imm(.Rsi, 1)
+    a.mov_imm(.Rdx, PATIENCE)
+    emit_system_call(mut a, POLL_CALL)
+    a.pop(.Rdx)
     a.alu_imm(.Cmp, .Rax, INTERRUPTED)
     a.jump_if(.Equal, next)
+    a.alu_imm(.Cmp, .Rax, 0)
+    a.jump_if(.LessEqual, done)
+    a.mov_imm(.Rdi, STANDARD_OUTPUT)
+    a.mov(.Rsi, .R10)
+    a.mov_imm(.Rdx, piece)
+    a.alu(.Cmp, .Rdx, .R9)
+    a.move_if(.Above, .Rdx, .R9)
+    emit_system_call(mut a, WRITE_CALL)
+    for again in [INTERRUPTED, WOULD_WAIT] {
+        a.alu_imm(.Cmp, .Rax, again)
+        a.jump_if(.Equal, next)
+    }
     a.alu_imm(.Cmp, .Rax, 0)
     a.jump_if(.LessEqual, done)
     a.alu(.Add, .R10, .Rax)
     a.alu(.Sub, .R9, .Rax)
     a.jump(next)
     a.bind(done)
+    // The default action again: the system's own form of it is four words of 0.
+    a.load(.Rdi, x64.at(.Rsp, 16))
+    a.mov_imm(.Rax, 0)
+    for _ in 0..4u64 { a.push(.Rax) }
+    a.mov(.Rsi, .Rsp)
+    a.mov_imm(.Rdx, 0)
+    a.mov_imm(.R10, 8)
+    emit_system_call(mut a, ACTION_CALL)
+    a.alu_imm(.Add, .Rsp, 32)
     a.pop(.Rdx)
     a.pop(.Rsi)
     a.pop(.Rdi)
@@ -65,23 +97,37 @@ fn signal_stub(ctx: u64) -> Vec<u8> {
     a.jump_if(.Equal, ends)
     a.jump_reg(.Rax)
     a.bind(ends)
-    // The default action is back, so the signal itself ends the program.
+    // The signal itself ends the program as soon as it no longer has to wait. Others still do, so the status is that of the first.
     a.push(.Rdi)
     emit_system_call(mut a, GETPID_CALL)
     a.mov(.Rdi, .Rax)
-    a.pop(.Rsi)
+    a.load(.Rsi, x64.at(.Rsp, 0))
     emit_system_call(mut a, KILL_CALL)
+    a.pop(.Rcx)
+    a.alu_imm(.Sub, .Rcx, 1)
+    a.mov_imm(.Rax, 1)
+    a.shift_by_cl(.Left, .Rax)
+    a.push(.Rax)
+    a.mov_imm(.Rdi, 1) // SIG_UNBLOCK
+    a.mov(.Rsi, .Rsp)
+    a.mov_imm(.Rdx, 0)
+    a.mov_imm(.R10, 8)
+    emit_system_call(mut a, MASK_CALL)
+    a.pop(.Rax)
     a.ret()
     a.finish()
 }
 
 /// Installs the handler for each of them that isn't ignored. Nothing may be waiting: the buffer holds the actions meanwhile.
 fn handle_signals(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let handler = install(mut rt, signal_stub(rt.ctx))?
+    let handler = install(mut rt, signal_stub(rt.ctx, if rt.is_terminal { 1 } else { PIECE }))?
     let own = rt.ctx + PAGE
     let old = own + ACTION_BYTES
     for i in 0..ACTION_BYTES / 8 { store(own + i * 8, 0) }
     store(own, handler)
+    let blocked: u64 = 0
+    for signal in ENDING_SIGNALS { blocked |= 1 << signal - 1 }
+    store(own + 8, blocked)
     store(own + ACTION_FLAGS, HANDLER_FLAGS)
     for signal in ENDING_SIGNALS {
         if Sys.action(signal.to_i32(), 0, old) != 0 { continue }

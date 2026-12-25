@@ -117,6 +117,10 @@ echo '(defun f (n) (+ 1 (f n))) (list (princ "before") (f 1))' >deep.lisp
 run deep.lisp; : >err; check "an exhausted stack" 1 'before' ''
 echo '(let ((l nil)) (princ "before") (tagbody again (setq l (cons (make-string-output-stream) l)) (go again)))' >heap.lisp
 run heap.lisp; : >err; check "an exhausted heap" 1 'before' ''
+# A text just under the limit of 64 MB, all in structures inside each other.
+echo '(defstruct a b) (let ((x nil)) (dotimes (i 7000000) (setq x (make-a :b x))) (princ x))' >long.lisp
+timeout 60 "$program" long.lisp 2>err | wc -c >out; code=${PIPESTATUS[0]}; check "a long text of structures" 0 '63000003\n' ''
+
 # If the host itself fails, Blood ends the program. Here it runs out of memory over the text of a list that goes round through its CAR.
 echo '(let ((c (list 1))) (setf (car c) c) (princ "before") (princ-to-string c))' >trap.lisp
 : >out; (ulimit -v 3350000; exec timeout 20 "$program" trap.lisp >out 2>err); code=$?
@@ -124,15 +128,19 @@ grep -q 'blood trap: arena_out_of_memory' err && : >err; check "a failure of the
 # until_waiting PID: waits until it runs in a loop, by its processor time.
 until_waiting() { for ((n = 0; n < 400; n++)); do [ "$(cut -d' ' -f14 "/proc/$1/stat" 2>/dev/null || echo 99)" -lt 5 ] || return; sleep 0.02; done; }
 echo '(let ((x 1)) (princ "before") (princ "é") (tagbody again (setq x (- x)) (go again)))' >loop.lisp
-for signal in HUP INT QUIT ABRT SEGV TERM; do
-  # A shell lets a program in the background ignore INT and QUIT, so this one is started by another.
-  : >out; : >err; python3 -c 'import os,signal,sys
-for s in (signal.SIGINT,signal.SIGQUIT,signal.SIGHUP): signal.signal(s,signal.SIG_DFL)
+for signal in HUP INT QUIT ILL TRAP ABRT BUS FPE USR1 SEGV USR2 PIPE ALRM TERM STKFLT XCPU XFSZ VTALRM PROF IO PWR SYS; do
+  # A shell lets a program in the background ignore INT and QUIT, and Python ignores PIPE and XFSZ.
+  : >out; : >err; python3 -c 'import os,resource,signal,sys
+resource.setrlimit(resource.RLIMIT_CPU,(10,10)) # if the signal does not end it
+for s in signal.valid_signals()-{signal.SIGKILL,signal.SIGSTOP}: signal.signal(s,signal.SIG_DFL)
 os.execv(sys.argv[1],sys.argv[1:])' "$program" loop.lisp >out 2>err & pid=$!
   until_waiting $pid; kill -$signal $pid; { wait $pid; code=$?; } 2>/dev/null
-  if [ $signal = SEGV ] || [ $signal = ABRT ]; then grep -q "SIG$signal" err || { bad=$((bad + 1)); echo "FAIL $signal is not named"; }; : >err; fi
+  if grep -q '^blood crash: SIG' err; then : >err; elif [ $signal = SEGV ]; then echo 'no word of the crash' >err; fi
   check "the signal $signal" $((128 + $(kill -l $signal))) 'beforeé' ''
 done
+# `timeout` signals the program and then its group, so the second comes while the handler writes.
+wrong=0; for _ in {1..20}; do : >out; timeout 0.15 "$program" loop.lisp >out 2>err; code=$?; [ "$code $(cat out err)" = "124 beforeé" ] || wrong=$((wrong + 1)); done
+count=$((count + 1)); [ $wrong = 0 ] || { bad=$((bad + 1)); echo "FAIL timeout: $wrong of 20 runs lose text"; }
 # An ignored signal stays ignored.
 (trap '' HUP; exec "$program" loop.lisp >out 2>err) & pid=$!
 until_waiting $pid; kill -HUP $pid; sleep 0.1; kill -TERM $pid; { wait $pid; code=$?; } 2>/dev/null; check "an ignored signal" 143 'beforeé' ''
@@ -150,13 +158,17 @@ r,w=os.pipe(); fcntl.fcntl(w,fcntl.F_SETFL,os.O_NONBLOCK)
 p=sp.Popen([sys.argv[1],'lines.lisp'],stdout=w); os.close(w); time.sleep(.3); got=b''
 while b:=os.read(r,65536): got+=b
 if (p.wait(20),got)!=(0,b'a line\n'*50000): fail('a pipe that does not wait',(p.returncode,len(got)))
-for second in (signal.SIGTERM,signal.SIGINT):
-    r,w=os.pipe(); os.write(w,b'x'*fcntl.fcntl(w,1032)) # F_GETPIPE_SZ
-    p=sp.Popen([sys.argv[1],'loop.lisp'],stdout=w); os.close(w); runs(p); p.send_signal(signal.SIGTERM); time.sleep(.2)
-    if p.poll() is not None: fail('a full pipe','the first signal ended it')
-    p.send_signal(second)
-    if p.wait(20)!=-second or b'before' in os.read(r,1<<20): fail('a second signal',p.returncode)
-    os.close(r)
+# One that a signal ends waits a second for room, and gets it or gives up. The status is that of the first signal.
+for waits in (True,False):
+    for reads in (True,False):
+        r,w=os.pipe(); full=fcntl.fcntl(w,1032); os.write(w,b'x'*full) # F_GETPIPE_SZ
+        if not waits: fcntl.fcntl(w,fcntl.F_SETFL,os.O_NONBLOCK)
+        p=sp.Popen([sys.argv[1],'loop.lisp'],stdout=w); os.close(w); runs(p); p.send_signal(signal.SIGTERM); time.sleep(.2); p.send_signal(signal.SIGINT)
+        got=b''
+        if not reads: p.wait(20)
+        while b:=os.read(r,65536): got+=b
+        if (p.wait(20),got[full:])!=(-signal.SIGTERM,'beforeé'.encode() if reads else b''): fail('a full pipe',(waits,reads,p.returncode,got[full:]))
+        os.close(r)
 # On a terminal each line comes at once, and the rest when the program asks for it.
 import pty
 open('t.lisp','w').write('(let ((x 1)) (write-line "one") (princ "two") (tagbody again (setq x (- x)) (go again)))')
@@ -166,6 +178,11 @@ for name,want in (('t.lisp',b'one\r\n'),('f.lisp',b'one')):
     os.set_blocking(m,False); got=os.read(m,999)
     p.terminate(); p.wait(20); rest=os.read(m,999)
     if (got,rest)!=(want,b'two'): fail('a terminal, '+name,(got,rest))
+# A terminal whose reader takes nothing does not keep the program from ending, however long the line is.
+open('w.lisp','w').write('(let ((x 1)) (dotimes (i 60000) (princ "x")) (tagbody again (setq x (- x)) (go again)))')
+m,s=pty.openpty(); p=sp.Popen([sys.argv[1],'w.lisp'],stdout=s); os.close(s); runs(p); p.terminate()
+try: p.wait(20)
+except sp.TimeoutExpired: fail('a terminal that takes nothing','no end'); p.kill()
 sys.exit(bad)
 P
 count=$((count + 1))

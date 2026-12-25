@@ -29,6 +29,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('object','write_bytes','.*','characters'),
  ('requests','.*',r'out .*|w\.at','characters of a string being made'),
  ('output','put_byte|has_room_to_write','.*','bytes for the system, outside the heap'),
+ ('signals','signal_stub',r'x64\.at\(\.R8, CTX_WAITING.*','the context'),
  ('signals','handle_signals','own.*','an action for the system, outside the heap'),
  ('output','output_stream','at.*','an object being made'),
  ('tables','.*',r'entries\.slot_at\(.*','the index of a table, which holds no values'),
