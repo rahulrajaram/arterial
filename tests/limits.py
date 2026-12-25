@@ -78,7 +78,7 @@ EVERYDAY=[
 ('`~f`','(format nil "~f" 1)','FORMAT does not support this directive'),('`~t`','(format nil "~t")','FORMAT does not support this directive'),
 ('`~<`','(format nil "~<a~>")','FORMAT does not support this directive'),('`~r` without a base','(format nil "~r" 1)','only with a base'),
 ('`*print-base*`','(let ((*print-base* 2)) 1)','binding the standard variable'),('`*standard-input*`','(let ((*standard-input* 1)) 1)','binding the standard variable'),
-*[('`%s`'%m,m+' 1','reader macro starting with #') for m in ('#+','#-','#.','#x','#p')],
+*[('`%s`'%m,m+' 1','reader macro starting with #') for m in ('#.','#p')],
 ]
 # What the third column says works, one program for each row that has it.
 WORKS=[
@@ -105,6 +105,8 @@ WORKS=[
 ('~? ~{ ~[ ~(','(format nil "~a ~s ~d ~x ~b ~o ~c ~p~*~?~{~a~}~[a~]~(A~)~&~%" 1 "a" 1 255 2 8 #\\a 2 0 "~a" (list 1) (list 1 2) 0)',''),
 ('Your own special variables','(defvar *v* 1) (defun g () *v*) (let ((*v* 2)) (g))','2'),
 ('`multiple-value-bind`',"(list (eval '(+ 1 2)) (funcall #'car '(1)) (apply #'+ '(1 2)) (multiple-value-bind (a b) (values 1 2) (list b a)))",'(3 1 3 (2 1))'),
+('`fboundp`, `fdefinition`',"(list (fboundp 'no-such) (funcall (fdefinition 'car) '(1)))",'(NIL 1)'),
+('`#+`, `#-`, `#x`','(list #+arterial 1 #-arterial 2 #xff)','(1 255)'),
 ('backquote',"(list #'car #\\a `(1 ,@(list 2)))",'(#<FUNCTION'),
 ]
 
