@@ -16,6 +16,10 @@ the code is wrong, unless an entry misstates the standard.
 | `forms.lisp` | Syntax and scope rules of the 25 special operators and of selected macros and functions | `tests/grammar.sh` |
 | `exits.lisp` | Dynamic bindings, transfers of control and cleanup order | `tests/grammar.sh` |
 | `multiple-values.lisp` | Producing, passing and collecting multiple values | `tests/grammar.sh` |
+| `strings.lisp` | String designators, character positions, lengths, reversal and case conversion | `tests/grammar.sh` |
+| `packages.lisp` | Package definitions, symbol lookup, identity and printing | `tests/grammar.sh` |
+| `eval.lisp` | EVAL, lexical and dynamic scope, function and macro definitions | `tests/grammar.sh` |
+| `places.lisp` | Place evaluation order, CASE and ECASE, equality, parity and extrema | `tests/grammar.sh` |
 | `values.tsv` | Which values of an inner form each form passes on | `tests/values.sh` |
 | `dependencies.tsv` | What a compiled definition depends on, and which changes make it out of date | the tests of slice 3, to come |
 | `reports.md` | What an error report looks like | `tests/reports.py` |
@@ -50,8 +54,8 @@ newline. `result` is what arterial prints, or `refused`.
 
 ## Grammars
 
-`tokens.lisp` and `literals.lisp` describe characters. `lambda-lists.lisp`, `calls.lisp`, `forms.lisp`, `exits.lisp`
-and `multiple-values.lisp` describe list elements. `tests/grammar.lisp` uses this notation to generate
+`tokens.lisp` and `literals.lisp` describe characters. The other grammars describe list elements
+or combine them with generated characters. `tests/grammar.lisp` uses this notation to generate
 examples and judge mutations.
 
 The `program` rows describe shapes for whole programs. The generator fills in names, values and forms,
@@ -59,6 +63,8 @@ checks the result against `forms.lisp` and uses `tests/model.lisp` to interpret 
 
 For each `call`, `literal` or `program` row, changing `refused` to `supported` checks the computed results.
 To try just those rows as supported, run `GRAMMAR_AS_SUPPORTED=1 ARTERIAL=/path/to/compiler tests/grammar.sh`.
+Set `GRAMMAR_IN_EVAL=1` to wrap each top-level form F of the call and program rows in `(eval 'F)`
+with the same expected answers (CLHS 3.8). Literal rows keep their original source text.
 
 | Notation | Matches |
 | --- | --- |
