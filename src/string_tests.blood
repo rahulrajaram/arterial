@@ -203,3 +203,68 @@ fn is_padded(v: u64) -> bool needs { std.Unsafe } {
     for i in n..object_size(load(at)) / 4 - 2 { if load(at + 8 + i / 2 * 8) >> i % 2 * 32 & 0xffff_ffff != 0 { return false } }
     true
 }
+
+/// The value of `text`, read as the library is, so that it can use what only the library may.
+fn value_of_internal(mut rt: Rt, text: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let r = Reader.new(text)
+    r.internal = true
+    let x = (read(mut rt, mut r) catch { _ => .None }) ?? 0
+    describe(rt, eval(mut rt, x) catch { _ => type_error(0) })
+}
+
+test "what the compiler generates for strings holds outside the library's own functions" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
+        // A request in the middle of a frame: later values must land where they are read.
+        assert value_of_internal(mut rt, "(let ((a (%string 'x)) (b (%string-upcase \"y\" 0 nil)) (c 3)) (list a b (%reverse-string \"zw\") c a))") == "(\"X\" \"Y\" \"wz\" 3 \"X\")"
+        // An object that is no string, and a string whose length sets the highest bit of its header.
+        let name = load(rt.nil - TAG_SYMBOL + SYMBOL_NAME)
+        assert value_of_form(mut rt, "STRINGP", name) == "NIL" && value_of_form(mut rt, "CHAR", name) == "ERROR TYPE-ERROR"
+        let at = alloc(rt, 16) catch { _ => 0 }
+        for n in [33554431u64, 33554432, MAX_STRING] {
+            store(at, header(KIND_STRING, 0, n * 4))
+            assert value_of_form(mut rt, "LENGTH", at + TAG_OBJECT) == "$n"
+        }
+        // So that nothing later walks over it.
+        store(at, header(KIND_STRING, 0, 0))
+    } }
+}
+
+/// What `(OPERATOR 'v)` gives, or `(CHAR 'v 0)`.
+fn value_of_form(mut rt: Rt, operator: str, v: u64) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let o = try {
+        let quoted = wrap(mut rt, "QUOTE", v)?
+        let head = intern(mut rt, operator)?
+        let form = if operator == "CHAR" { list_of(rt, [head, quoted, 0])? } else { list_of(rt, [head, quoted])? }
+        eval(mut rt, form)?
+    } catch { _ => type_error(0) }
+    describe(rt, o)
+}
+
+test "strings are counted as they are made" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.with("(let ((s \"abc\")) (dotimes (i 10000) (reverse s)))", Memory { bytes: 1048576 }) catch { _ => { assert false; return } }
+        assert (s.next() catch { _ => .None }) is .Some(_)
+        // The literal too. 3 characters take 12 bytes after the header, which makes 32 with the padding.
+        assert s.rt.made[KIND_STRING] == Made { objects: 10001, bytes: 10001 * 32 }
+    } }
+}
+
+test "a string that does not fit after a collection is HEAP-EXHAUSTED" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Three live strings of 1.2 MB leave more room than a collection must, but not enough for a fourth.
+        let program = "(let ((s \"${repeat("a", 300000)}\")) (let ((a (reverse s)) (b (reverse s))) (list (length (reverse a)) (length b)))) (length (reverse \"abc\"))"
+        assert result_with(program, Memory { bytes: 4194304 }) == "ERROR HEAP-EXHAUSTED\n3\n"
+    } }
+}
+
+test "requests alone use up the budget of a macro function" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(defmacro m (s) (tagbody again (reverse s) (go again))) (m \"${repeat("abcdefgh", 4000)}\")") catch { _ => { assert false; return } }
+        let _ = s.next() catch { _ => .None }
+        let before = ctx_get(s.rt, CTX_ALLOC)
+        assert (s.next() catch { Refused { what } => .Some(what) }) == .Some("expanding M signalled HEAP-EXHAUSTED")
+        let used = ctx_get(s.rt, CTX_ALLOC) - before
+        assert used <= EXPANDER_BYTES + LIBRARY_HEAP && used > EXPANDER_BYTES / 2
+    } }
+}
