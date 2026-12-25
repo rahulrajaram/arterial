@@ -1,0 +1,84 @@
+/// DEFUN and DEFMACRO inside other forms.
+namespace arterial
+
+test "a DEFUN inside another form defines when that form runs" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("(let ((n 0)) (defun bump () (setq n (+ n 1)))) (bump) (list (bump) (bump))", "BUMP 1 (2 3)"),
+            ("(let ((n 0)) (defun up () (setq n (+ n 1))) (defun down () (setq n (- n 1)))) (up) (up) (down) (up)", "DOWN 1 2 1 2"),
+            ("(when t (defun f () 1)) (f) (when nil (defun f () 2)) (f) (if nil 1 (defun f () 3)) (f)", "F 1 NIL 1 F 3"),
+            ("(defun outer (x) (defun inner () x)) (outer 1) (inner) (let ((old #'inner)) (outer 2) (list (inner) (funcall old)))", "OUTER INNER 1 (2 1)"),
+            ("(list (defun f (a &optional (b a) &key (c 7)) (return-from f (list a b c)) 9) (f 1) (f 1 2 :c 3))", "(F (1 1 7) (1 2 3))"),
+            ("(let ((x 1)) (defun f () x) (setq x 2)) (f) (defun f () 5) (f)", "2 2 F 5"),
+            ("(flet ((f () 1)) (defun f () (list 'global (f))) (f)) (f)", "1 (GLOBAL 1)"),
+            ("(labels ((g () 1)) (defun f (n) (if (= n 0) (g) (f (- n 1))))) (f 3)", "F 1"),
+            ("(let ((n 0)) (defun f (&optional (m (setq n (+ n 1)))) m)) (f) (f 9) (f)", "F 1 9 2"),
+            ("(dotimes (i 3) (defun f () i)) (funcall #'f)", "NIL 3"),
+            ("(progn (let () (defun a () (b)) (defun b () 3)) (a))", "3"),
+            ("(multiple-value-list (let () (values 1 2) (defun f () 1)))", "(F)"),
+            ("(defvar *v* 1) (let ((*v* 2)) (defun f () *v*) (f)) (f)", "*V* 2 1"),
+            ("(catch 'k (defun f () 1) (throw 'k 2) (defun f () 3)) (f)", "2 1"),
+            ("(eval '(let ((x 4)) (defun f () x))) (f)", "F 4"),
+            ("(let ((x 1)) \"text\" (defun f () \"doc\" (declare (ignorable x)) x)) (f)", "F 1")
+        ] { assert "$program ${result_of(program).replace("\n", " ")}" == "$program $want " }
+    } }
+}
+
+test "a DEFMACRO inside another form is there for the forms read after it ran" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("(let ((n 5)) (defmacro m (x) (list '+ n x))) (m 2)", "M 7"),
+            ("(let ((n 0)) (defmacro m () (setq n (+ n 1)))) (list (m) (m)) (list (m))", "M (1 2) (3)"),
+            ("(let () (defmacro m ((a &rest b) &body c) (list 'quote (list a b c)))) (m (1 2 3) 4)", "M (1 (2 3) (4))"),
+            ("(let () (defmacro m () 1) (m))", "ERROR UNDEFINED-FUNCTION"),
+            ("(defun m () 1) (list (m) (progn (defmacro m () 2)) (eval '(m)))", "M (1 M 2)"),
+            ("(defmacro m () 2) (let () (defun m () 1)) (m)", "M M 1"),
+            ("(defmacro m () 2) (if nil (defun m () 1)) (m) (if nil (defmacro n () 1)) (n)", "M NIL 2 NIL ERROR UNDEFINED-FUNCTION")
+        ] { assert "$program ${result_of(program).replace("\n", " ")}".starts_with("$program $want") }
+    } }
+}
+
+test "what cannot be defined is found when the form is read" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, want) in [
+            ("(defun car (x) x)", "refused: CAR is standard"), ("(defmacro when (x) x)", "refused: WHEN is standard"), ("(defun nil ())", "refused: "), ("(defun t ())", "refused: "),
+            ("(defun (setf f) (v) v)", "refused: "), ("(defmacro (setf f) (v) v)", "ERROR PROGRAM-ERROR"), ("(defun 5 ())", "ERROR PROGRAM-ERROR"), ("(defun)", "ERROR PROGRAM-ERROR"),
+            ("(defun f)", "ERROR PROGRAM-ERROR"), ("(defmacro f)", "ERROR PROGRAM-ERROR"), ("(defun f 5 1)", "ERROR PROGRAM-ERROR"), ("(defun f (:k) 1)", "ERROR PROGRAM-ERROR"), ("(defun f () (if))", "ERROR PROGRAM-ERROR")
+        ] {
+            for p in ["(if nil $form)", "(let ((x 1)) $form x)", "(defun g () $form)"] { assert "$p ${result_with(p, Memory {})}".starts_with("$p $want") }
+        }
+        // The compiler must know these before it reads what uses them.
+        for form in ["(defstruct p x)", "(define-condition c (error) ())", "(deftype n () 'integer)"] { let p = "(let () $form)"; assert "$p ${result_with(p, Memory {})}".starts_with("$p refused: ") }
+    } }
+}
+
+test "the code and the variables of an inner definition live as long as its name has it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(defun many (n) (let ((sum 0)) (dotimes (i n) (let ((k (list i))) (defun f () (car k)) (list 1 2 3)) (setq sum (+ sum (f)))) sum)) (many 2000)") == "MANY\n1999000\n"
+        // Each LET is a form of its own, whose code would be dropped if nothing had got out.
+        let forms = ""
+        for i in 0..60u64 { forms.push("(let ((k (list $i))) (defun f$i () (car k))) (progn (list 1 2) 3) (f${i / 2}) ") }
+        let out = result_of(forms)
+        for i in 0..60u64 { assert out.contains("F$i\n3\n${i / 2}\n") }
+    } }
+}
+
+test "an inner definition that is out of date is named, with its place" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let text = "(defmacro m () 1)\n(let ((n 0))\n  (defun bump () (setq n (+ n (m))))\n  (defun other () n))\n(defun top () (m))\n(defun free () 1)"
+        let s = Session.new(text) catch { _ => { assert false; return } }
+        let _ = load_all(mut s, text)
+        let found = stale(s.rt, [Change { name: named(mut s.rt, "M"), role: false }])
+        let all: Vec<str> = []
+        for u in found { all.push("${symbol_name(u.name)} ${u.is_inner} ${line_at(text, start_of(u.place) - 1)}") }
+        // OTHER is named too: the record is that of the form around both.
+        assert joined(all, ", ") == "M false 1, OTHER true 4, BUMP true 3, TOP false 5"
+    } }
+}
+
+/// The number of the line that holds byte `at`.
+fn line_at(text: str, at: u64) -> u64 {
+    let line: u64 = 1
+    for i in 0..at { if text.byte(i) == 10 { line += 1 } }
+    line
+}
