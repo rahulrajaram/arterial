@@ -40,6 +40,7 @@ special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compi
     tests/stress.sh PROGRAM   # all of the above with a collection at every allocation, each one checked;
                               # PROGRAM comes from: blood build arterial_stress.main -o PROGRAM
     tests/values.sh           # which forms pass on multiple values, from spec/values.tsv; no SBCL needed
+    tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
     tests/ansi.sh             # the ANSI suite; needs SBCL, and ANSI_TEST=/path/to/ansi-test
 
 A script that lacks a tool it needs prints SKIP and exits 77. That is not a pass.

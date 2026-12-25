@@ -13,6 +13,7 @@ the code is wrong, unless an entry misstates the standard.
 | `lambda-lists.lisp` | The ten kinds of lambda list; two are checked so far, DEFUN's and DEFMACRO's | `tests/grammar.sh` |
 | `forms.lisp` | Syntax and scope rules of the 25 special operators and of the macros arterial has | `tests/grammar.sh` |
 | `values.tsv` | Which values of an inner form each form passes on | `tests/values.sh` |
+| `reports.md` | What an error report looks like | `tests/reports.py` |
 
 Entries say how firm the standard is. `required`: it fixes the behaviour. `permitted`: it leaves a choice, and
 the entry records ours. `undefined`: it says nothing or calls it undefined, so any safe behaviour will do.
