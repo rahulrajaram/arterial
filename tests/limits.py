@@ -127,11 +127,20 @@ for what,source,want in WORKS:
     r=run(source); check(what,r[0]==0 and 'ERROR' not in r[1] and (r[1].startswith(want) or r[1]==want),r)
 # Known wrong answers, as they are today. When one is repaired this fails: then its row goes from the document, and its line from here.
 FAILS='(define-condition c (error) () (:report (lambda (c s) (declare (ignore c)) %s (error "x")))) (with-output-to-string (s) (ignore-errors (format s "%s" (make-condition \'c))))'
+READERS='(define-condition a (error) ((m :initarg :m :reader msg))) (define-condition b (error) ((n :initarg :n :reader msg))) '
 for what,source,wrong in [
     ('`(format nil "a~a" (handler-case (error "~&x") (error (c) c)))`','(format nil "a~a" (handler-case (error "~&x") (error (c) c)))','"ax"'),
     ('A report that writes `IN` and then fails',FAILS%('(princ "IN" s)','a~a'),'"a"'),
-    ('An error inside `~(` and `~)`',FAILS%('','~(AB~a~)'),'"AB"')]:
+    ('An error inside `~(` and `~)`',FAILS%('','~(AB~a~)'),'"AB"'),
+    ('with a slot of the same `:reader` name',READERS+"(handler-case (msg (make-condition 'a :m 1)) (error (e) (type-of e)))",'TYPE-ERROR'),
+    ('that function would be replaced, too',"(defun msg (x) (list x)) "+READERS+"(handler-case (msg 5) (error (e) (type-of e)))",'TYPE-ERROR')]:
     r=run(source); check(what,r[:2]==(0,wrong),r)
+# Known crashes, in the same way.
+NEST="(defvar *l* 'x) (dotimes (i %d) (setq *l* (list *l*))) "
+for form in ["(eval (list 'defmacro 'm *l* 1))","(eval (list 'destructuring-bind *l* nil 1))"]:
+    r=run(NEST%4000+form); check('up to 4,000 lists inside each other',r[0]==3,r)
+    r=run(NEST%4200+form); check('4,200 crash',r[0] in (101,-11),r)
+    r=run(NEST%100000+form); check('exit status 101 or 139',r[0] in (101,-11),r) # a shell shows signal 11 as 139
 r=run('(defun k (n) (let ((l nil)) (dotimes (i n) (setq l (list l))) l)) (equal (k 1000000) (k 1000000))'); check('nested 1,000,000 deep',r[:2]==(0,'T'),r)
 r=run(DOWN+'(down 9000000)'); check('50 calls',r[2].count('(DOWN ')==50 and ' more' in r[2],r)
 r=run('(car (format nil "~300a" 1))'); check('200 characters of each value',re.search('1 {190,199}\\.\\.\\.',r[2]) is not None,r)

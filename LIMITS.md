@@ -71,14 +71,24 @@ Operations: 400,000 turns of a loop (2 million new keys), processor time without
 
 ## Known wrong answers
 
-arterial should refuse what it can't do. In these cases it gives a wrong answer without a message ✓. All three are about text that a condition's report writes, or that is
-written while an error leaves `format`. A repair is being checked.
+arterial should refuse what it can't do. In these cases it gives a wrong answer without a message ✓. The first three are about text that a condition's report writes, or that is
+written while an error leaves `format`; the last is about `:reader` in `define-condition`. Repairs are being checked or written.
 
 | Case | arterial | Right |
 | --- | --- | --- |
 | `~&` at the start of a report: `(format nil "a~a" (handler-case (error "~&x") (error (c) c)))` | `ax`: the line break is lost | `a`, a new line, `x` |
 | A report that writes `IN` and then fails, printed to a stream after `a` | `a`: what the report wrote is lost | `aIN` |
 | An error inside `~(` and `~)`, after `AB` was written to a stream | `AB`: still in capitals | `ab` |
+| Two condition types, `a` and later `b`, with a slot of the same `:reader` name, called with a condition of type `a` | `TYPE-ERROR`: only the last definition is kept | the slot of `a` |
+
+Until then, give each condition type reader names of its own, and none that a function of the program has: that function would be replaced, too.
+
+## Known crashes
+
+Here arterial itself ends with a backtrace and exit status 101 or 139, instead of refusing the program ✓. Forms after it don't run. A repair is being checked.
+
+- **A very deep pattern in a macro's lambda list**, in `defmacro` or `destructuring-bind`: up to 4,000 lists inside each other are accepted or refused, 4,200 crash. Only
+  a program that builds such a list and gives it to `eval` meets this, because in the text more than 1,000 are refused.
 
 ## Missing
 
