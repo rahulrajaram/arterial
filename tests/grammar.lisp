@@ -434,10 +434,10 @@
          (invalid (and (or named (alpha-char-p c)) (chance 4)))
          (text (if named (map 'string (lambda (ch) (if (chance 2) (char-upcase ch) (char-downcase ch))) x) x)))
     (assert (fits (fifth rule) items))
-    ;; A constituent or a non-terminating # extends the same token (2.2).
+    ;; A constituent or a non-terminating # extends the same token (2.2). Which other names there are is up to each Lisp (13.1.7).
     (values (format nil "~a~a~a~a" (first items) (second items) text
                     (if invalid (pick '("NoSuchName" "#\\b")) ""))
-            (cond (invalid "ERROR READER-ERROR") ((supported-p rule) (printed-character c)) (t "refused"))
+            (if (and (not invalid) (supported-p rule)) (printed-character c) "refused")
             (cond (invalid 'unknown-name) (named 'named) (t 'single)))))
 
 ;;; Operators.
