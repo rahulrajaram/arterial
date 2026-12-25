@@ -67,6 +67,15 @@
 (defun circular-p (x &aux (budget 200000))
   (labels ((walk (x) (loop while (consp x) do (when (minusp (decf budget)) (return-from circular-p t)) (walk (pop x)))))
     (walk x) nil))
+(defun names-one-symbol-twice-p (x &aux (seen '()))
+  "True if a symbol without a package stands in X more than once. Without labels it would be read as several."
+  (labels ((walk (x)
+             (cond ((sb-impl::comma-p x) (walk (sb-impl::comma-expr x)))
+                   ((consp x) (loop while (consp x) do (walk (pop x))) (when x (walk x)))
+                   ((and x (symbolp x) (null (symbol-package x)))
+                    (when (member x seen) (return-from names-one-symbol-twice-p t))
+                    (push x seen)))))
+    (walk x) nil))
 (defun needed (form)
   "The definitions FORM depends on, in the order the suite makes them."
   (let ((seen (make-hash-table)) (found '()))
@@ -86,7 +95,7 @@
   (with-open-file (out (format nil "~a/~d.lisp" *work* id) :direction :output :external-format :utf-8)
     (with-suite-syntax
       (dolist (x (append definitions (list form)))
-        (let ((*print-circle* (circular-p x))) (prin1 x out) (terpri out))))))
+        (let ((*print-circle* (or (circular-p x) (names-one-symbol-twice-p x)))) (prin1 x out) (terpri out))))))
 
 ;;; Judging. OUTPUT holds a line for each definition and one for the test itself.
 (defun matches (line values)
