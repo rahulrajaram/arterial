@@ -32,10 +32,12 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
 - An error or a refusal is reported on standard error with its file and line, the calls that led to it and their arguments.
 - A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
-- functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`
+- Packages: `defpackage`, `in-package`, `find-package` and names with `:` and `::`. `*package*` is not a variable yet.
+- `first`, `rest`, `equal`, `mapcar`, `reduce`, and `error` with a string: nothing can handle the error yet.
+- functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`, and closures; `flet` and `labels`
 
-Not yet: bignums, floats, packages, closures (a `lambda` may not use
-variables, blocks or tags of the function around it),
+Not yet: bignums, floats, `intern` and the rest of packages beyond `defpackage` and `in-package`,
+leaving a block or tagbody from inside a function written in it,
 special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
 
 ## Test

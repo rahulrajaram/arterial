@@ -24,7 +24,7 @@ let code: Vec<u8> = a.finish()
 - Plain names are 64-bit. A `32` suffix is the 32-bit form, and an `8` suffix reads or writes one byte.
 - An immediate or displacement that does not fit its field traps, and so does a label that is used but
   never bound, or bound twice.
-- The code runs at any address, unless it uses `load_absolute`; then `finish_at` needs to know where it will run. Use the `execmem` package, or your own memory, to run it.
+- The code runs at any address, unless it uses `load_absolute`, `lea_absolute` or `call_absolute`; then `finish_at` needs to know where it will run. Use the `execmem` package, or your own memory, to run it.
 
 It covers integer moves, arithmetic, shifts, comparisons, calls and jumps. There are no floating-point
 or vector instructions yet; `raw` appends bytes for anything missing. Jumps to labels always use the

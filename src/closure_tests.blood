@@ -1,0 +1,132 @@
+/// Functions written inside others. Expectations are written from the language definition.
+namespace arterial
+
+/// How many bytes each turn of a loop around `form` allocates.
+fn bytes_each_turn(form: str) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
+    let s = Session.with("(defun f (g) g) (dotimes (i 10000) (f 1)) (dotimes (i 10000) $form)", Memory {}) catch { _ => { assert false; return 0 } }
+    let _ = next_of(mut s)
+    let _ = next_of(mut s)
+    let before = conses_made(s.rt).bytes
+    assert next_of(mut s) == "NIL"
+    // Compiling the loop takes less than one byte a turn.
+    (conses_made(s.rt).bytes - before) / 10000
+}
+
+test "only what a closure needs is allocated" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, bytes) in [
+            // Nothing captured: one object for good.
+            ("(f (lambda () 1))", 0u64),
+            ("(flet ((g (x) x)) (g 1) (f #'g))", 0),
+            ("(labels ((g (x) (if (= x 0) 0 (g (- x 1))))) (g 3))", 0),
+            ("(labels ((g (x) (if (= x 0) #'g (g (- x 1))))) (f (g 3)))", 0),
+            ("(let ((x i)) (setq x 2) (f x))", 0),
+            // A header, the entry and the values, in units of 16.
+            ("(let ((x i)) (f (lambda () x)))", 32),
+            ("(let ((x i) (y 1)) (f (lambda () (list x y))))", 32),
+            ("(let ((x i) (y 1) (z 2)) (f (lambda () (list x y z))))", 48),
+            ("(let ((x i)) (f (lambda () (f (lambda () x)))))", 32),
+            // An assigned variable has a box of 16, whoever assigns it, and closures share it.
+            ("(let ((x i)) (setq x 2) (f (lambda () x)))", 48),
+            ("(let ((x i)) (f (lambda () (setq x 2))))", 48),
+            ("(let ((x i)) (f (lambda () (setq x 2))) (f (lambda () x)))", 80),
+            // Each of these holds the other.
+            ("(labels ((g (x) (if (= x 0) 0 (h (- x 1)))) (h (x) (g x))) (g 3))", 64)] {
+            assert bytes_each_turn(form) == bytes
+        }
+    } }
+}
+
+test "closures share what they assign and keep what they copy" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, value) in [
+            ("(let ((x 1)) (let ((get (lambda () x))) (setq x (list 2)) (cons 0 0) (funcall get)))", "(2)"),
+            ("(let ((x (list 1)) (y (list 2)) (z (list 3)) (w (list 4))) (let ((f (lambda () (list w z y x)))) (list 5 6) (funcall f)))", "((4) (3) (2) (1))"),
+            ("(let ((x 0)) (labels ((up () (setq x (+ x 1)) (if (< x 5) (up) x))) (list (up) x)))", "(5 5)"),
+            ("(let ((x 0)) (funcall (lambda () (funcall (lambda () (setq x (cons 1 x)))) (setq x (cons 2 x)))) x)", "(2 1 . 0)"),
+            // Three levels, and the middle one only passes the variable on.
+            ("(let ((x (list 1))) (funcall (funcall (lambda () (lambda () (setq x (cons 0 x)) x)))))", "(0 1)"),
+            // An assigned parameter of each kind.
+            ("(funcall (funcall (lambda (a) (lambda () (setq a (list a)))) 1))", "(1)"),
+            ("(funcall (funcall (lambda (a &optional (b (lambda () a))) (setq a (list a)) b) 1))", "(1)"),
+            ("(funcall (funcall (lambda (&rest r) (lambda () (setq r (cons 0 r)))) 1 2))", "(0 1 2)"),
+            ("(funcall (funcall (lambda (&key (k 1) (l (lambda () k))) (setq k (list k)) l) :k 2))", "(2)"),
+            // A function of its own for each turn or call.
+            ("(let ((l nil)) (dolist (x '(1 2 3)) (setq l (cons (lambda () (setq x (+ x 10))) l))) (list (funcall (car l)) (funcall (car l)) (funcall (car (cdr l)))))", "(13 23 12)"),
+            // SETQ in one LET variable's value does not reach another variable of that name.
+            ("(let ((x 1)) (let ((x 5) (f (lambda () (setq x (+ x 1))))) (list (funcall f) x)))", "(2 5)"),
+            ("(let ((n 0)) (tagbody a (setq n (+ n 1)) (funcall (lambda () (tagbody b (setq n (+ n 1)) (if (< n 5) (go b))))) (if (< n 9) (go a))) n)", "9"),
+        ] { assert result_of(program) == "$value\n" }
+    } }
+}
+
+test "local functions find each other, whichever comes first, and hide global ones" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, value) in [
+            ("(labels ((a (n) (if (= n 0) 'a (b (- n 1)))) (b (n) (if (= n 0) 'b (c (- n 1)))) (c (n) (if (= n 0) 'c (a (- n 1))))) (list (a 3) (a 4) (a 5) (b 2) (c 2)))", "(A B C A B)"),
+            ("(let ((k (list 9))) (labels ((a (n) (if (= n 0) k (b (- n 1)))) (b (n) (a n))) (list 1) (b 4)))", "(9)"),
+            // A function used from inside another one of the same LABELS.
+            ("(labels ((a (n) (funcall (lambda () (if (= n 0) 'end (a (- n 1))))))) (a 3))", "END"),
+            ("(labels ((a () #'a)) (eq (a) #'a))", "T"),
+            ("(labels ((sum (l acc) (if l (sum (cdr l) (+ acc (car l))) acc))) (sum '(1 2 3) 0))", "6"),
+            ("(flet ((f (&optional (a 1) &rest r) (list a r))) (list (f) (f 2) (f 2 3 4)))", "((1 NIL) (2 NIL) (2 (3 4)))"),
+            ("(let ((x 1)) (flet ((x (y) (+ x y))) (x 2)))", "3"),
+            ("(flet ((f () 1)) (let ((f 2)) (list f (f))))", "(2 1)"),
+            ("(flet ((f () 1)) (flet ((g () (f)) (f () 2)) (list (f) (g))))", "(2 1)"),
+            ("(labels ((f (n) (if (= n 0) 0 (+ 1 (f (- n 1)))))) (f 5000))", "5000"),
+        ] { assert result_of(program) == "$value\n" }
+        assert result_of("(defun f () 'global) (list (flet ((f () 'local)) (f)) (f) (labels ((f () 'inner)) (f)) (funcall #'f))") == "F\n(LOCAL GLOBAL INNER GLOBAL)\n"
+        assert result_of("(defun f () 'global) (flet ((f () 'local)) (f)) (f)") == "F\nLOCAL\nGLOBAL\n"
+    } }
+}
+
+test "calls of local functions check their arguments" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(flet ((f (x) x)) (f)) (flet ((f (x) x)) (f 1 2)) (labels ((f (x) (if x (f) 1))) (f 1))
+(labels ((a () (b)) (b (x) x)) (a)) (labels ((a (x) x) (b () (a 1 2))) (b)) (flet ((f (x &rest r) r)) (f)) (let ((y 1)) (flet ((f () y)) (f 1)))"
+        assert result_of(program) == repeat("ERROR PROGRAM-ERROR\n", 7)
+        assert result_of("(labels ((f (n) (+ 1 (f n)))) (f 1)) 5") == "ERROR STACK-EXHAUSTED\n5\n"
+    } }
+}
+
+test "malformed and unsupported local functions are refused" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (p, what) in [("(flet)", "FLET and LABELS need a list of functions"), ("(labels (f) 1)", "FLET and LABELS need functions with a symbol for a name"),
+            ("(flet ((f)) 1)", "a function in FLET or LABELS needs a lambda list"), ("(flet (((setf f) (x) x)) 1)", "FLET and LABELS need functions with a symbol for a name"),
+            ("(flet ((car (x) x)) (car 1))", "CAR is standard and cannot name a local function"), ("(flet ((nil () 1)) 2)", "NIL is standard and cannot name a local function"), ("(labels ((t () 1)) 2)", "T is standard and cannot name a local function"),
+            ("(labels ((f () 1) (f () 2)) (f))", "F is defined twice in one FLET or LABELS"),
+            ("(block b (flet ((f () (return-from b 1))) (f)))", "using the block B from inside a function written in it is not supported yet"),
+            ("(tagbody a (labels ((f () (go a))) (f)))", "using the tag A from inside a function written in it is not supported yet")] {
+            assert result_of(p) == "refused: $what"
+        }
+        // A function is a block of its name.
+        assert result_of("(flet ((f (x) (return-from f x) 2)) (f 1)) (labels ((f (x) (dolist (y x) (if y (return-from f y))))) (f '(nil 3 4)))") == "1\n3\n"
+    } }
+}
+
+test "a full heap is noticed when a closure or box is made" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for make in ["(lambda () (setq l l) i)", "(let ((x i)) (lambda () (setq x l)))", "(let ((x l)) (lambda () x))"] {
+            let s = Session.with("(let ((l nil)) (dotimes (i 1000000000) (setq l (cons $make l)))) (cons 1 2)", SMALL) catch { _ => { assert false; return } }
+            assert next_of(mut s) == "ERROR HEAP-EXHAUSTED"
+            assert next_of(mut s) == "(1 . 2)"
+        }
+    } }
+}
+
+test "the unused word of a closure is cleared, also in memory that was used before" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
+        let form = read_one(mut rt, "(let ((x 1) (y 2) (z 3)) (list (lambda () x) (lambda () (list x y)) (lambda () (list x y z))))") catch { _ => 0 }
+        let entry = compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [form] }) catch { _ => 0 }
+        for i in 0..200u64 { store(ctx_get(rt, CTX_ALLOC) + i * 8, 0xffff_ffff_ffff_ffff) }
+        let .Value(v) = call(mut rt, entry) catch { _ => .Error { code: 0, datum: 0 } } else { assert false; return }
+        for captured in 1..4u64 {
+            let at = car(v) - TAG_FUNCTION
+            assert header_values(load(at)) == captured + 1
+            for i in 0..captured { assert load(at + FUNCTION_CAPTURES + i * 8) == (i + 1) * 2 }
+            if captured % 2 == 1 { assert load(at + FUNCTION_CAPTURES + captured * 8) == 0 }
+            v = cdr(v)
+        }
+    } }
+}
