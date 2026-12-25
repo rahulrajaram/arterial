@@ -43,7 +43,7 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
   `locally` and `declare`. Of the declarations only `special` has an effect (see KNOWN-DIFFERENCES.md).
 
 Not yet: bignums, floats, `intern` and the rest of packages beyond `defpackage` and `in-package`,
-conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
+conditions, CLOS, `format`, `loop`, threads and compiled files.
 
 ## Test
 
@@ -58,6 +58,7 @@ conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
                               # PROGRAM comes from: blood build arterial_stress.main -o PROGRAM --lto full
     tests/values.sh           # which forms pass on multiple values, from spec/values.tsv; no SBCL needed
     tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
+    tests/stores.py           # every store into an object goes through one function; reads the sources, needs Python
     tests/ansi.sh             # the ANSI suite; needs SBCL, and ANSI_TEST=/path/to/ansi-test
 
 A script that lacks a tool it needs prints SKIP and exits 77. That is not a pass.
@@ -74,6 +75,7 @@ SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 
 | `src/lambda_list.blood` | Lambda lists, and the core forms they turn into |
 | `src/standard.blood` | The names Common Lisp defines |
 | `src/tree.blood` | Lisp data to a tree, with macros expanded and names resolved |
+| `src/setf.blood` | Places: what SETF, PUSH, POP and the like store into |
 | `src/compile.blood` | The tree to machine code |
 | `src/entries.blood` | Running and leaving code: top-level forms, `eval` and macro functions |
 | `src/asm.blood` | Register conventions and the runtime entry stubs |
