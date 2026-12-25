@@ -32,8 +32,9 @@ FILE:LINE:COLUMN: error[CODE]: message
   When a function that was given to another, such as MAPCAR, meets the value, the message names that function.
 - **A name without a meaning** is marked where it stands, if the form at fault has it as its operator or a part, or only once deeper inside; otherwise the form is. A help line
   offers the one name that is at most 2 letters away (1 if it has fewer than 5, none if fewer than 3) and nearer than every other: of the variables or local functions that the text shows
-  around that place, then of the functions that the current package can use. It also says if a variable is used as a function, a function or macro as a variable, a macro as a function, if a macro was defined
+  around that place, then of the functions that the package of the code can use. It also says if a variable is used as a function, a function or macro as a variable, a macro as a function, if a macro was defined
   only after the call was compiled, or if another package has the function. Nothing is offered from outside of what EVAL runs. Without a sure advice there is none.
+  A name is written as the code there must write it, with its package and `|` where needed. Of the names in one top-level form that nothing defines, only the first 10 get advice.
   Functions are those of the package in which the form was read. After 20 million comparisons in one run (each close one counts 50) no function is offered any more.
 - **Accessors of structures** are like built-in functions: the call is at fault, not the DEFSTRUCT.
 - **Standard functions** check the number of their arguments when the call runs, like others, after the arguments are evaluated.
@@ -84,7 +85,7 @@ The others have `"event":"diagnostic"` and:
 | `caused_by` | the place of the error that left the name undefined; only if this error has no report of its own in the text |
 
 Warnings are written before each form that can do more than define something, so they are there even if it never ends. A later form may settle one:
-then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, or `happened` if an error has named it, also as a definition that failed. Those left at the end are the ones in the text.
+then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, also if a later form gives the name to FBOUNDP or another of those above, or `happened` if an error has named it, also as a definition that failed. Those left at the end are the ones in the text.
 
 Keys may be added. A program that reads the file should ignore keys and events that it doesn't know.
 

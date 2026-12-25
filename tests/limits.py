@@ -52,7 +52,8 @@ REFUSED=[
 ('or a file','(open "x")','OPEN is not supported'),
 ('output to the terminal','(print 1)','only to a string stream'),
 ('`compile-file`','(compile-file "x")','COMPILE-FILE is not supported'),
-('not by `rplaca`','(rplaca (list 1) 2)','RPLACA is not supported'),
+('`rplaca` and `rplacd` are missing','(rplaca (list 1) 2)','RPLACA is not supported'),
+('`rplaca` and `rplacd` are missing','(rplacd (list 1) 2)','RPLACD is not supported'),
 ("Strings can't be changed",'(let ((s "a")) (setf (char s 0) #\\b))','not supported'),
 ("A structure can't be redefined with other slots",'(defstruct s a) (defstruct s a b)','structure'),
 ]
@@ -83,6 +84,7 @@ EVERYDAY=[
 ]
 # What the third column says works, one program for each row that has it.
 WORKS=[
+('by `setf`, `push` and the like and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
 ('`defvar` and `defparameter` anywhere','(progn (defun f () 1) (defmacro m () 2)) (let ((x 3)) (defvar *a* x) (defparameter *b* x)) (list (f) (m) *a* *b*)','(1 2 3 3)'),
 ('slots of structures, `getf` and `gethash`',"(defstruct s a) (let ((l (list 1 2)) (p nil) (h (make-hash-table)) (s (make-s :a 5))) (push 0 (cadr l)) (setf (getf p :a) 2 (gethash 1 h) 3) (incf (car l)) (decf (s-a s)) (pushnew 7 p) (list (pop p) l p (gethash 1 h) (s-a s)))",'(7 (2 (0 . 2)) (:A 2) 3 4)'),
 ('`collect` and `always`',"(list (loop for x in '(1 2) for y on '(3 4) collect (cons x y)) (loop for x in '(1 2) always x))",'(((1 3 4) (2 4)) T)'),

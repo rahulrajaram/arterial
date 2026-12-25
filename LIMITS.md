@@ -105,4 +105,4 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Files and tools | `load`, `require`, `compile-file`, `use-package`, `trace`, `time`, `sleep`, `get-universal-time` | |
 | Reader | `#+`, `#-`, `#.`, `#x`, `#p` | `#'`, `#\a`, backquote |
 
-No threads. Strings can't be changed, and conses only by `setf` and the like, not by `rplaca` ✓. A structure can't be redefined with other slots ✓.
+No threads. Strings can't be changed ✓. Lists can be, by `setf`, `push` and the like and by `nreverse` ✓; `rplaca` and `rplacd` are missing ✓. A structure can't be redefined with other slots ✓.
