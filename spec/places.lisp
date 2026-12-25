@@ -38,7 +38,7 @@
       (list eql :a (or :a :b))
       (list eql letter-value (or letter-value n))
       (list evenp n) (refused (list oddp n))
-      (refused (list max n (* (or n m k))))
+      (list max n (* (or n m k)))
       (refused (list min n (* (or n m k))))))
 
 (program places "5.1.1.1" required supported
@@ -58,5 +58,5 @@
 (operator eql "5.3" supported (seq form form))
 (operator evenp "12.2" supported form)
 (operator oddp "12.2" refused form)
-(operator max "12.2" refused (+ form))
+(operator max "12.2" supported (* form)) ; without arguments it is an error only when it runs
 (operator min "12.2" refused (+ form))
