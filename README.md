@@ -43,6 +43,7 @@ the program needs something arterial does not support. That stops the program, a
 - `first`, `rest`, `equal`, `mapcar`, `reduce`, and `error`.
 - `eval`, with exits, handlers and all values through it. Macro functions can do anything other functions can.
 - `read-from-string`, for the syntax that a file can have. A mistake in the text is a `reader-error` or an `end-of-file`.
+- `fboundp`, `fmakunbound`, and `symbol-function` and `fdefinition`, also with `setf`; not for macros, special operators and names like `(setf car)`.
 - functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`, and closures; `flet` and `labels`;
   `return-from` and `go` out of closures, `catch`, `throw` and `unwind-protect`. Cleanups also run after an error that ends a top-level form
 - Special variables: `defvar`, `defparameter`, `defconstant`, `progv`, `symbol-value`, `set`, `boundp`, `makunbound`; `declaim`, `proclaim`,
@@ -96,6 +97,7 @@ changed; write `v[i].x = 1` to change the element.
 | Path | Contents |
 | --- | --- |
 | `src/reader.blood` | Text to Lisp data |
+| `src/functions.blood` | The function of a symbol as a value |
 | `src/reading.blood` | `read-from-string` |
 | `src/lambda_list.blood` | Lambda lists, and the core forms they turn into |
 | `src/standard.blood` | The names Common Lisp defines |
