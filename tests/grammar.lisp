@@ -451,7 +451,9 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
       (t
         (destructuring-bind (name . args) x
           (case name
-            ((quote declare) t)
+            (quote t)
+            ;; A standard name declared special is undefined (11.1.2.1.2), and refused.
+            (declare (notany (lambda (n) (gethash (symbol-name n) *names*)) (declared-special (list x))))
             (locally (every (lambda (y) (scoped-p y blocks tags (append (declared-special args) variables))) args))
             (function (or (atom (car args)) *as-supported* (function-scoped-p (cdar args) blocks tags variables)))
             ((flet labels)
