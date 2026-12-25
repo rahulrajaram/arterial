@@ -14,6 +14,7 @@ test "handlers take what the program and arterial signal, also with a collection
             ("(handler-case (in-package nowhere) (package-error () 1))", " 1"),
             ("(defconstant k 1) (handler-case (defconstant k 2) (type-error () 1) (error () 2))", " K 2"),
             ("(define-condition e (error) ((x :reader ex))) (handler-case (ex (make-condition 'e)) (unbound-slot (c) (cell-error-name c)))", " E X"),
+            ("(defun f (x) x) (defun g (h l) (list (handler-case (apply h l) (program-error () 1)) (handler-case (multiple-value-call h (values-list l)) (program-error () 2)) (handler-case (funcall h) (program-error () 3)) (handler-case (apply h 1 2 l) (program-error () 4)))) (list (g #'f '(1 2 3)) (g 'f nil) (g #'cons '(1 2 3)) (g 'car nil) (g (lambda (x y) x) '(1)))", " F G ((1 2 3 4) (1 2 3 4) (1 2 3 4) (1 2 3 4) (1 2 3 4))"),
             // Each handler runs with only those outside its cluster.
             ("(let ((l nil)) (handler-case (handler-bind ((error (lambda (c) (push 'a l))) (error (lambda (c) (push 'b l)))) (handler-bind ((type-error (lambda (c) (push 'c l) (error \"new\"))) (error (lambda (c) (push 'd l)))) (car 1))) (simple-error () (push 'e l))) l)", " (E B A C)"),
             ("(let ((l nil)) (handler-bind ((error (lambda (c) (push 1 l) (handler-case (car 2) (error () (push 2 l)))))) (handler-case (car 1) (error () (push 3 l)))) l)", " (3)"),
@@ -32,8 +33,8 @@ test "handlers take what the program and arterial signal, also with a collection
             ("(princ-to-string (make-condition 'simple-error :format-control \"x\"))", " \"x\""),
             ("(let ((n 0)) (dotimes (i 200) (ignore-errors (string i) (setq n -1000)) (setq n (+ n 1))) n)", " 200"),
             // Never an answer where arterial lacks something or cannot know.
-            ("(ignore-errors (eval 1))", " refused"),
-            ("(handler-case (funcall 'eval 1) (t () 1))", " refused"),
+            ("(ignore-errors (sleep 1))", " refused"),
+            ("(handler-case (funcall 'sleep 1) (t () 1))", " refused"),
             ("(ignore-errors (* 4611686018427387903 4))", " refused"),
             ("(handler-case (car 1) (type-error (c) (type-error-expected-type c)))", " refused"),
             ("(handler-case 1 (no-such-type () 1))", " refused"),
@@ -53,8 +54,16 @@ test "a handler that would take an exhausted stack or heap is refused, and other
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         for (type_, takes) in [("error", false), ("type-error", false), ("(or error warning)", false), ("(and error condition)", false), ("nil", false),
             ("t", true), ("condition", true), ("serious-condition", true), ("storage-condition", true), ("(or error storage-condition)", true), ("(not error)", true), ("atom", true)] {
-            let want = if takes { "refused" } else { "ERROR STACK-EXHAUSTED" }
-            assert "$type_${all_lines("(defun f (n) (+ 1 (f n))) (handler-case (f 1) ($type_ () 'caught))", Memory {})}" == "$type_ F $want"
+            let got = result_with_stack("(defun f (n) (+ 1 (f n))) (handler-case (f 1) ($type_ () 'caught))", 1048576)
+            assert "$type_ $got".starts_with(if takes { "$type_ F\nrefused" } else { "$type_ F\nERROR STACK-EXHAUSTED\n" })
+        }
+    } }
+}
+
+test "a handler that would take an exhausted stack is refused where it is not the innermost, or not the first" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for form in ["(handler-case (handler-case (f 1) (type-error () 1)) (storage-condition () 2))", "(handler-case (f 1) (type-error () 1) (t () 2))"] {
+            assert "$form ${result_with_stack("(defun f (n) (+ 1 (f n))) $form", 1048576)}".starts_with("$form F\nrefused")
         }
     } }
 }
@@ -71,18 +80,173 @@ test "near the end of the stack an error is caught, or the stack is exhausted" {
             }
         }
         assert caught > 0 && exhausted > 0
+        // Also when what makes the condition is compiled already: there has to be room for all that it may call.
+        assert result_with_stack("(ignore-errors (car 1)) (defun f (n) (if (= n 0) (car 2) (+ 1 (f (- n 1))))) (list (ignore-errors (f 5000)))", 3 * LIBRARY_STACK) == "NIL\nF\nERROR STACK-EXHAUSTED\n"
     } }
 }
 
 test "a refusal says that handlers are not for it, but only where there are any" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        for (program, noted) in [("(ignore-errors (eval 1))", true), ("(progn (ignore-errors 1) (eval 1))", false), ("(eval 1)", false),
-            ("(handler-case (funcall 'eval 1) (error () 1))", true), ("(progn (handler-case 1 (error () 2)) (funcall 'eval 1))", false), ("(handler-case 1 (error () (eval 1)))", false)] {
+        for (program, noted) in [("(ignore-errors (sleep 1))", true), ("(progn (ignore-errors 1) (sleep 1))", false), ("(sleep 1)", false),
+            ("(handler-case (funcall 'sleep 1) (error () 1))", true), ("(progn (handler-case 1 (error () 2)) (funcall 'sleep 1))", false), ("(handler-case 1 (error () (sleep 1)))", false)] {
             let s = Session.with(program, Memory {}) catch { _ => { assert false; return } }
             let refused = false
             let _ = s.next() catch { Refused { .. } => { refused = true; .None } }
             assert refused
             assert "$program${refusal_note(s.rt) != ""}" == "$program$noted"
+        }
+    } }
+}
+
+/// A type; objects of it; objects that are not, close to its edges. From CLHS 4.4, 12.2 and chapter 9, not from what arterial
+/// says. OBJECTS makes those that cannot be written, such as (a-table).
+const MEMBERS: str = r#"
+t | nil 1 a "" |
+nil | | nil t 1 a (nil)
+null | nil | t (nil) 0 "" "NIL"
+symbol | a nil t :a | "a" 1 #\a (a)
+keyword | :a :nil | a nil t ":a"
+boolean | t nil | :t :nil 0 1 a
+atom | nil a 1 "" #\a | (1) (nil) (1 . 2)
+cons | (1) (nil) (1 . 2) | nil a 1 "(1)"
+list | nil (1) (1 . 2) | t 1 "" a
+string | "" "a" "abc" | a #\a nil (#\a) 1
+character | #\a #\Space #\1 | "a" a 97 1
+integer | 0 -1 1 2305843009213693951 -2305843009213693952 | a nil "1" #\1 (1)
+fixnum | 0 -1 1 2305843009213693951 -2305843009213693952 | a nil "1" #\1 (1)
+bit | 0 1 | 2 -1 3 7 a nil t
+unsigned-byte | 0 1 2 2305843009213693951 | -1 -2 -2305843009213693952 a nil "1"
+function | (a-function) (a-closure) | car nil (lambda (x) x) "CAR"
+package | (a-package) | "KEYWORD" :keyword keyword nil
+hash-table | (a-table) | nil ((a . 1)) (a-package) (a-point)
+restart | (a-restart) | r nil (a-point) (made type-error)
+point | (a-point) | (a-line) nil point (0 0) (a-table) (a-restart) (made error)
+line | (a-line) | (a-point) line nil
+(and) | nil 1 a |
+(and integer (not bit)) | 2 -1 | 0 1 a nil
+(and symbol list) | nil | t a (1)
+(or) | | nil t 1
+(or string bit) | "" 0 1 | 2 -1 a nil #\a
+(not integer) | nil a "1" | 0 -1
+(not nil) | nil t 0 |
+(eql 3) | 3 | 2 4 a nil (3)
+(eql nil) | nil | t 0 a
+(member 1 a nil) | 1 a nil | 0 2 b t (1) (1 a nil)
+(member) | | nil 1
+(satisfies evenp) | 0 2 -2 | 1 -1 3
+(integer 0 4) | 0 1 4 | -1 5 a nil
+(integer (0) (4)) | 1 3 | 0 4 -1 5
+(integer 3) | 3 4 | 2 -3 a
+(integer * 3) | 3 -4 0 | 4 a
+(integer -1 -1) | -1 | 0 -2 1
+(cons integer) | (1) (1 . 2) (0 a) | (a 1) nil 1 (nil)
+(cons * null) | (a) (nil) | (a . b) (a b) nil
+(cons (eql a) (cons bit null)) | (a 0) (a 1) | (a 2) (b 0) (a 0 0) (a) (a . 0)
+condition | (made condition) (made error) (made warning) (made simple-condition) | condition nil "" (a-restart) (a-point)
+serious-condition | (made serious-condition) (made error) (made storage-condition) | (made condition) (made warning) (made simple-condition) nil
+error | (made error) (made simple-error) (made type-error) (made program-error) (made end-of-file) (made reader-error) (made unbound-slot) (made division-by-zero) (made control-error) (made package-error) | (made serious-condition) (made storage-condition) (made warning) (made simple-condition) error
+warning | (made warning) (made simple-warning) | (made condition) (made error) (made simple-condition)
+storage-condition | (made storage-condition) | (made serious-condition) (made error)
+simple-condition | (made simple-condition) (made simple-error) (made simple-warning) (made simple-type-error) | (made condition) (made error) (made warning) (made type-error)
+simple-error | (made simple-error) | (made error) (made simple-condition) (made simple-warning) (made simple-type-error)
+simple-warning | (made simple-warning) | (made warning) (made simple-condition) (made simple-error)
+type-error | (made type-error) (made simple-type-error) | (made error) (made simple-error) (made program-error)
+simple-type-error | (made simple-type-error) | (made type-error) (made simple-error)
+program-error | (made program-error) | (made error) (made control-error) (made type-error)
+control-error | (made control-error) | (made error) (made program-error)
+package-error | (made package-error) | (made error) (made cell-error)
+cell-error | (made cell-error) (made unbound-variable) (made undefined-function) (made unbound-slot) | (made error) (made type-error)
+unbound-variable | (made unbound-variable) | (made cell-error) (made undefined-function) (made unbound-slot)
+undefined-function | (made undefined-function) | (made cell-error) (made unbound-variable) (made unbound-slot)
+unbound-slot | (made unbound-slot) | (made cell-error) (made unbound-variable) (made undefined-function)
+arithmetic-error | (made arithmetic-error) (made division-by-zero) | (made error) (made type-error)
+division-by-zero | (made division-by-zero) | (made arithmetic-error)
+stream-error | (made stream-error) (made end-of-file) (made reader-error) | (made error) (made parse-error)
+end-of-file | (made end-of-file) | (made stream-error) (made reader-error)
+parse-error | (made parse-error) (made reader-error) | (made error) (made stream-error) (made end-of-file)
+reader-error | (made reader-error) | (made parse-error) (made stream-error) (made end-of-file)
+"#
+
+const OBJECTS: str = "(defstruct point x) (defstruct line x) (defun object (x) (if (consp x) (case (car x) (made (make-condition (second x)))
+    (a-function #'car) (a-closure (let ((n 0)) (lambda () (setq n (+ n 1))))) (a-package (find-package \"KEYWORD\")) (a-table (make-hash-table)) (a-restart (find-restart 'r))
+    (a-point (make-point)) (a-line (make-line)) (t x)) x))"
+
+test "each type has the objects that the standard gives it, and no others" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // These begin a list.
+        let names: Vec<str> = ["AND", "OR", "NOT", "EQL", "MEMBER", "SATISFIES"]
+        for line in MEMBERS.lines() {
+            if line == "" { continue }
+            let parts = line.split("|")
+            let type_ = parts[0].trim()
+            names.push(std.text.ascii_upper_str(type_))
+            let wrong = "(let ((wrong nil)) (dolist (x '(${parts[1]})) (let ((o (object x))) (unless (and (typep o '$type_) (typecase o ($type_ t))) (push x wrong))))
+                (dolist (x '(${parts[2]}) wrong) (let ((o (object x))) (if (or (typep o '$type_) (typecase o ($type_ t))) (push x wrong)))))"
+            assert "$type_ ${last_line("$OBJECTS (restart-case $wrong (r ()))")}" == "$type_ NIL"
+        }
+        // One that arterial learns needs a line above.
+        for name in std.text.split_whitespace(TYPE_NAMES) {
+            if names.contains(name) { continue }
+            assert "$name ${last_line("(typep 1 '$name)")}" == "$name refused"
+            assert "$name ${last_line("(typecase 1 ($name t))")}" == "$name refused"
+        }
+        assert last_line("(restart-case (find-restart 'r) (r ()))") == "#<RESTART R>"
+    } }
+}
+
+test "TYPEP and TYPECASE agree on every type and every kind of object" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let types = ["t", "nil", "null", "symbol", "cons", "list", "atom", "string", "integer", "fixnum", "bit", "unsigned-byte", "boolean", "character", "keyword", "function", "package",
+            "hash-table", "p", "q", "condition", "error", "type-error", "warning", "(or)", "(and)", "(or p string)", "(and list (not null))", "(member 1 a nil)", "(member)", "(eql 1)", "(eql :a)",
+            "(integer 1)", "(integer 0 0)", "(integer (0) *)", "(integer * (1))", "(integer)", "(cons)", "(cons integer)", "(cons * null)", "(cons (eql 1) (cons * *))", "(satisfies atom)", "(not (or symbol integer))"]
+        let objects = "(list nil t 'a :a 0 1 -1 7 #\\a \"\" '(1) '(1 2) '(a . 1) #'car (lambda ()) (find-package 'cl) (make-hash-table) (make-p) (make-q) (make-condition 'type-error) (make-condition 'warning) (make-string-output-stream))"
+        for type_ in types {
+            let program = "(defstruct p x) (defstruct q x) (let ((bad nil)) (dolist (x $objects bad) (if (not (eq (typep x '$type_) (typecase x ($type_ t)))) (push x bad))))"
+            assert "$type_ ${last_line(program)}" == "$type_ NIL"
+        }
+        // A type that is not known must not look like one that nothing has.
+        for type_ in ["number", "nowhere", "(integer 1 2 3)", "(string 1)", "(not)", "(eql 1 2)", "(satisfies)", "vector", "(cons nowhere)"] { assert "$type_ ${last_line("(typep '(1) '$type_)")}" == "$type_ refused" }
+    } }
+}
+
+test "IGNORE-ERRORS returns the condition too, and a report runs without the handlers that did not take it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("(multiple-value-bind (a b) (ignore-errors (car 1)) (list a (typecase b (type-error t))))", " (NIL T)"),
+            ("(define-condition a (error) () (:report (lambda (c s) (car 1)))) (handler-case (error 'a) (type-error () 'seen))", " A ERROR A"),
+        ] {
+            assert "$program${all_lines(program, Memory {})}" == "$program$want"
+            assert "$program${all_lines(program, STRESS)}" == "$program$want"
+        }
+    } }
+}
+
+test "a handler that takes no error leaves its report as it was, and the next error is a new one" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defun g (x)
+  (list
+    (car x)))
+(handler-bind ((error (lambda (c) c)))
+  (g 5))
+(handler-case (car 1) (error () 3))
+(handler-bind ((error (lambda (c)
+                        (car 2))))
+  (g 5))
+(defun p ()
+  (find-symbol \"A\" \"NOWHERE\"))
+(handler-bind ((error (lambda (c) c)))
+  (p))
+(handler-case (p) (package-error () (car 7)))
+(defvar *n* 0)
+(defun count-errors (f) (setq *n* 0) (handler-bind ((error (lambda (c) (setq *n* (+ *n* 1))))) (funcall f)))
+(count-errors (lambda () (error \"x\")))
+*n*"
+        let (results, reports) = results_and_reports(program, Memory {})
+        assert results == "G\nERROR TYPE-ERROR\n3\nERROR TYPE-ERROR\nP\nERROR PACKAGE-ERROR\nERROR TYPE-ERROR\n*N*\nCOUNT-ERRORS\nERROR SIMPLE-ERROR\n1\n"
+        for part in ["-:3: TYPE-ERROR: 5 has the wrong type\n  -:3: (G 5)\n  -:5: top level",
+            "-:8: TYPE-ERROR: 2 has the wrong type\n  -:8: (LAMBDA #<TYPE-ERROR>)\n  -:3: (G 5)\n  -:9: top level",
+            "-:11: PACKAGE-ERROR: there is no package NOWHERE\n  -:11: (P)\n  -:13: top level", "-:14: TYPE-ERROR: 7 has the wrong type"] {
+            assert reports.contains(part)
         }
     } }
 }

@@ -1,0 +1,91 @@
+/// READ-FROM-STRING (CLHS 23.2 and 2.4).
+namespace arterial
+
+/// What reading `text` gives, with and without :PRESERVE-WHITESPACE: values, or which error a handler gets.
+fn read_twice(text: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let quoted = text.replace("\\", "\\\\").replace("\"", "\\\"")
+    let kinds = "(end-of-file () 'end) (reader-error () 'reader)"
+    result_of("(list (handler-case (multiple-value-list (read-from-string \"$quoted\")) $kinds) (handler-case (multiple-value-list (read-from-string \"$quoted\" nil 0 :preserve-whitespace t)) $kinds))")
+}
+
+test "an object ends before what cannot belong to it, and one white character after it is read too" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (text, want) in [
+            ("a b", "((A 2) (A 1))"), ("a", "((A 1) (A 1))"), ("(a)  b", "(((A) 4) ((A) 3))"), ("\"x\" y", "((\"x\" 4) (\"x\" 3))"), ("a;c", "((A 1) (A 1))"), ("  a  ", "((A 4) (A 3))"),
+            ("a\nb", "((A 2) (A 1))"), ("(a . b)c", "(((A . B) 7) ((A . B) 7))"), ("a)b", "((A 1) (A 1))"), ("cl:car(", "((CAR 6) (CAR 6))"), ("#\\a b", "((#\\a 4) (#\\a 3))"), ("12 ", "((12 3) (12 2))"),
+            // Positions count characters, not bytes.
+            ("(\"éλ𝄞\" a) b", "(((\"éλ𝄞\" A) 10) ((\"éλ𝄞\" A) 9))"),
+            ("", "(END (0 0))"), ("   ", "(END (0 3))"), ("; é", "(END (0 3))"),
+        ] { assert "$text => ${read_twice(text)}" == "$text => $want\n" }
+    } }
+}
+
+test "READ-FROM-STRING at the end of an unfinished object is END-OF-FILE" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for text in ["(a", "(a .", "(a . b", "( .", "\"ab", "|ab", "a\\", "#\\", "#", "'", "#'", "`", "`(a ,", "(a ; b)"] { assert "$text => ${read_twice(text)}" == "$text => (END END)\n" }
+    } }
+}
+
+test "READ-FROM-STRING of what is no object is READER-ERROR, and what arterial lacks is refused" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for text in [")", "(a . )", "( . a)", "(a . b c)", ".", "...", ",a", "'(,a)", "nopkg:a", "cl:nosuch", "#\\nosuch", "#<a>", "# a", "#)", "(a #<b>)"] { assert "$text => ${read_twice(text)}" == "$text => (READER READER)\n" }
+        // Lisp has these and arterial does not, so no handler gets them.
+        for text in ["1.5", "1/2", "#(1)", "#.(car 1)", "``a", "11111111111111111111", "é"] { assert read_twice(text).starts_with("refused: READ-FROM-STRING: ") }
+    } }
+}
+
+test "bounds of READ-FROM-STRING that do not fit are a TYPE-ERROR" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (arguments, want) in [
+            ("\"abcd ef\" t nil :start 1 :end 3", "(BC 3)"), ("\"abcd ef\" t nil :start 5", "(EF 7)"), ("\"abcd\" nil 5 :start 4 :end nil", "(5 4)"), ("\"(a b)\" nil 5 :end 0", "(5 0)"),
+            ("\"abcd\" t nil :start 4", "END"), ("\"(a b)\" nil nil :end 3", "END"), ("\"é(b\" nil nil :start 1 :end 3", "END"),
+            ("\"abcd\" t nil :start 5", "TYPE"), ("\"abcd\" t nil :start 3 :end 2", "TYPE"), ("\"abcd\" t nil :end 5", "TYPE"), ("\"abcd\" t nil :start -1", "TYPE"), ("\"abcd\" t nil :end -1", "TYPE"),
+            ("\"abcd\" t nil :start nil", "TYPE"), ("\"abcd\" t nil :end 'a", "TYPE"), ("'abcd", "TYPE"), ("#\\a", "TYPE"), ("nil", "TYPE")
+        ] { assert "$arguments => ${result_of("(handler-case (multiple-value-list (read-from-string $arguments)) (end-of-file () 'end) (type-error () 'type))")}" == "$arguments => $want\n" }
+    } }
+}
+
+test "what READ-FROM-STRING reads is new each time, of the current package, and can be evaluated" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("(let ((s \"(a (b))\")) (list (equal (read-from-string s) (read-from-string s)) (eq (read-from-string s) (read-from-string s))))", "(T NIL)"),
+            ("(defpackage p (:use cl)) (in-package p) (eq (read-from-string \"x\") 'p::x) (eq (read-from-string \"cl-user::x\") 'x)", "#<PACKAGE \"P\">\n#<PACKAGE \"P\">\nT\nNIL"),
+            ("(eq (read-from-string \"#:a\") (read-from-string \"#:a\"))", "NIL"),
+            ("(let ((x 3)) (eval (read-from-string \"(defun f (x) `(,x ,@(list x x) y))\")) (f x))", "(3 3 3 Y)"),
+            ("(defun all (s) (let ((at 0) (l nil)) (block nil (tagbody again (multiple-value-bind (x n) (read-from-string s nil s :start at) (if (eq x s) (return (reverse l))) (setq l (cons (eval x) l)) (setq at n)) (go again))))) (all \"(defun g (n) (* n 2)) (g 4) ; end\n (g 5)\")", "ALL\n(G 8 10)"),
+            ("(handler-case (read-from-string \"(a\") (stream-error (c) (typecase c (end-of-file 1) (t 2)))) (handler-case (read-from-string \")\") (parse-error () 3)) (ignore-errors (read-from-string \")\"))", "1\n3\nNIL"),
+        ] { assert clean_result_of(program) == "$program => $want\n" }
+    } }
+}
+
+test "READ-FROM-STRING collects when the text needs it, and an object too large for the heap is an error" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Each reading makes about 1.3 MB of conses in a heap of 4 MB.
+        let text = "(${repeat("(a) ", 40000)})"
+        assert result_with("(defun f (s) (let ((n 0)) (dotimes (i 20) (setq n (+ n (length (read-from-string s))))) n)) (f \"$text\")", Memory { bytes: 4194304 }) == "F\n800000\n"
+        let nested = "(defun f (s) (handler-case (length (read-from-string s)) (storage-condition () 1))) (progn (read-from-string \"(${repeat("'a ", 60000)})\") 1) (list 2)"
+        assert result_with(nested, Memory { bytes: 2097152 }) == "F\nERROR HEAP-EXHAUSTED\n(2)\n"
+    } }
+}
+
+fn deep_list(n: u64) -> str { "${repeat("(", n)}${repeat(")", n)}" }
+
+test "READ-FROM-STRING cannot fill the host's stack, however deep the program is" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(progn (read-from-string \"${deep_list(990)}\") 1)") == "1\n"
+        assert result_of("(progn (read-from-string \"${deep_list(1001)}\") 1)").starts_with("refused: READ-FROM-STRING: forms are nested more than 1000 deep")
+        let program = "(defmacro m () (read-from-string \"${deep_list(300)}\") 1) ${repeat("(list ", 800)}(m)${repeat(")", 800)}"
+        let (last, taken) = stack_taken(program)
+        assert last == "refused" && taken < NESTING_STACK
+    } }
+}
+
+test "the report of a mistake in a string says what it is, at the line of the call" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(defun f (s)\n(list (read-from-string s)))\n(f \"(a\")\n(f \"no:a\")") catch { _ => { assert false; return } }
+        for want in ["", "-:2: END-OF-FILE: end of file inside a list\n  -:2: (F \"(a\")\n  -:3: top level", "-:2: READER-ERROR: there is no package NO\n  -:2: (F \"no:a\")\n  -:4: top level"] {
+            let _ = s.next() catch { _ => .None }
+            assert s.rt.report == want
+        }
+    } }
+}

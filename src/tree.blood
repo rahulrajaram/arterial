@@ -59,6 +59,8 @@ namespace arterial
     Values(List)
     /// The elements of a list as values.
     ValuesList(u64)
+    /// EVAL of a value.
+    Eval(u64)
     /// A new list of the values of a form.
     ListOfValues(u64)
     /// The value with this index, from 1 to `MAX_VALUES - 1`, or NIL.
@@ -74,7 +76,7 @@ namespace arterial
 const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
 /// What leaves its answer in the processor's flags.
-@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Oddp, SameCharacters, SameStrings, Symbolp, Stringp, Packagep, Listp, Characterp, Keywordp, HashTablep, Functionp, Structure(u32), Boundp, Constantp }
+@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Oddp, SameCharacters, SameStrings, Symbolp, Stringp, Packagep, Listp, Characterp, Keywordp, HashTablep, Functionp, Structure(u32), Boundp, Constantp, Lacking }
 
 @derive(Copy) enum Operator {
     Arithmetic(Arithmetic)
@@ -282,7 +284,7 @@ fn arity(name: str, args: Parts, n: u64) fails { Refused } {
 
 fn check_binding_name(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
     if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("cannot bind this as a variable") }
-    if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("binding the standard variable ${symbol_name(s)} is not supported") }
+    if lacks_variable(s) { fail refuse("binding the standard variable ${symbol_name(s)} is not supported") }
     if flags(s) & KEYWORD != 0 { fail refuse("a keyword cannot be a variable") }
     if flags(s) & CONSTANT != 0 { fail refuse("${symbol_name(s)} is a constant") }
     // Only those of COMMON-LISP mean something, but another one is more likely a misspelling than a variable.
@@ -292,7 +294,7 @@ fn check_binding_name(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
 /// Adds the tree of `x` and returns its number.
 fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     // Macros can nest without end even though the reader cannot.
-    if t.nesting >= MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
+    if rt.nesting + t.nesting >= MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
     t.nesting += 1
     let before = enter_form(mut rt, x)
     t.place = rt.place
@@ -314,7 +316,7 @@ fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
         t.use_variable(n.number)
         return t.add(.Variable(n.number))
     }
-    if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("${symbol_name(s)} is not supported yet") }
+    if lacks_variable(s) { fail refuse("${symbol_name(s)} is not supported yet") }
     note_use(mut rt, s, USE_VARIABLE)
     t.add(.SymbolValue(s))
 }
@@ -327,7 +329,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     // Before anything holds the arguments, which are of no more use after the expansion.
     if is_symbol(head) && macro_function(mut rt, head)? != 0 {
         note_use(mut rt, head, USE_MACRO)
-        let expansion = expand(mut rt, x)?
+        let expansion = expand(mut rt, x, t.nesting)?
         rt.place = made_by(rt, rt.place, head)
         return read_form(mut rt, mut t, expansion)?
     }
@@ -543,9 +545,9 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
     for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "LOCALLY", "PROGV"] { if name == x { return .Scope } }
     for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO", "CATCH", "THROW", "UNWIND-PROTECT"] { if name == x { return .Control } }
-    if name == "PUSH" || name == "%handling" || name == "%top-level" { return .Composed }
-    if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" { return .Values }
-    for x in ["LIST", "BIND", "SETQ", "CALL", "PROG1"] { if name == "MULTIPLE-VALUE-$x" { return .Values } }
+    if name == "PUSH" || name == "DESTRUCTURING-BIND" || name == "%handling" || name == "%top-level" { return .Composed }
+    if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" || name == "%eval" { return .Values }
+    for x in ["MULTIPLE-VALUE-LIST", "MULTIPLE-VALUE-BIND", "MULTIPLE-VALUE-SETQ", "MULTIPLE-VALUE-CALL", "MULTIPLE-VALUE-PROG1"] { if name == x { return .Values } }
     .Other
 }
 
@@ -592,7 +594,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
 
 /// Reads a form that stands for several operations.
 @inline(never) fn read_composed(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    .Some(if name == "PUSH" { read_push(mut rt, mut t, args)? } else if name == "%handling" { read_handling(mut rt, mut t, args)? } else { read_top_level(rt, args)? })
+    .Some(if name == "PUSH" { read_push(mut rt, mut t, args)? } else if name == "DESTRUCTURING-BIND" { read_destructuring(mut rt, mut t, args)? } else if name == "%handling" { read_handling(mut rt, mut t, args)? } else { read_top_level(rt, args)? })
 }
 
 /// Reads a call of a function that the compiler generates code for itself.
@@ -620,7 +622,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
             }
         }
         .Remainder | .Modulo | .Quotient | .Bits(_) | .Cons | .Char => arity(name, args, 2)?
-        .Increment | .Decrement | .Car | .Cdr | .Second | .Third | .Caar | .Cddr | .ValueOf | .CharCode | .CodeChar => arity(name, args, 1)?
+        .Increment | .Decrement | .Car | .Cdr | .Second | .Third | .Caar | .Cddr | .ValueOf | .CharCode | .CodeChar | .TableCell(_) => arity(name, args, 1)?
         _ => {}
     }
     let all = read_all(mut rt, mut t, args)?
@@ -677,8 +679,9 @@ fn predicate(name: str) -> Option<Predicate> {
     if name == "NUMBERP" || name == "REALP" || name == "RATIONALP" { return .Some(.Integerp) }
     if name == "VECTORP" { return .Some(.Stringp) }
     if name == "LISTP" { return .Some(.Listp) }
-    if name == "BOUNDP" { return .Some(.Boundp) }
+    if name == "%boundp" { return .Some(.Boundp) }
     if name == "%constantp" { return .Some(.Constantp) }
+    if name == "%lacking-variable-p" { return .Some(.Lacking) }
     .None
 }
 
@@ -736,6 +739,9 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%same-structures" { return .Some(.Ask(.SameStructures)) }
     if name == "%slot-of" { return .Some(.Ask(.SlotOf)) }
     if name == "%structure-number" { return .Some(.Ask(.StructureNumber)) }
+    if name == "%structure-type" { return .Some(.Ask(.StructureType)) }
+    if name == "%note-reader" { return .Some(.Ask(.NoteReader)) }
+    if name == "%structure-name" { return .Some(.Ask(.StructureName)) }
     if name == "%has-own-macro" { return .Some(.Ask(.HasOwnMacro)) }
     if name == "%define-structure" { return .Some(.Ask(.DefineStructure)) }
     if name == "%new-symbol" { return .Some(.Ask(.NewSymbol)) }
@@ -745,6 +751,7 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%is-condition" { return .Some(.Ask(.IsCondition)) }
     if name == "%new-condition" { return .Some(.Ask(.NewCondition)) }
     if name == "%condition-slot" { return .Some(.Ask(.ConditionSlot)) }
+    if name == "%warning" { return .Some(.Ask(.Warning)) }
     if name == "%end-report" { return .Some(.Ask(.EndReport)) }
     if name == "%condition-type" { return .Some(.Ask(.ConditionType)) }
     if name == "%join" { return .Some(.Ask(.Join)) }
@@ -753,6 +760,7 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%unhandled" { return .Some(.Ask(.Unhandled)) }
     if name == "%digits" { return .Some(.Ask(.Digits)) }
     if name == "%equal-folded" { return .Some(.Ask(.EqualFolded)) }
+    if name == "%read-from" { return .Some(.Ask(.ReadFrom)) }
     if name == "%recase" { return .Some(.Ask(.Recase)) }
     if name == "%part" { return .Some(.Ask(.Part)) }
     if name == "%current-package" { return .Some(.Ask(.CurrentPackage)) }
@@ -820,6 +828,12 @@ fn operator_of(name: str) -> Option<Operator> {
     SPECIAL_HERE
 }
 
+@inline(never) fn read_destructuring(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if args.len < 2 { fail refuse("DESTRUCTURING-BIND needs a lambda list and an expression") }
+    let form = destructuring_form(mut rt, rt.held[args.at..args.at + args.len])?
+    read_form(mut rt, mut t, form)?
+}
+
 /// `(push item place)`: the item comes first, and only then the old value.
 @inline(never) fn read_push(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     arity("PUSH", args, 2)?
@@ -839,9 +853,27 @@ fn operator_of(name: str) -> Option<Operator> {
     t.assign(place, variable, value)
 }
 
+/// Whether `f` is the reader of a slot with :READ-ONLY, and no local function.
+fn is_read_only(rt: Rt, t: Tree, f: u64) -> bool {
+    if find_name(t.function_names, f) is .Some(_) { return false }
+    let (type_, i) = rt.readers.get(f) ?? return false
+    let Structure { slots, read_only, .. } = rt.structures[type_]
+    read_only.contains(slots[i])
+}
+
+/// `(setf (f x...) form)` without a function (SETF F): what calls it is an error when it runs (CLHS 5.1.2.9).
+fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let name = wrap(mut rt, "QUOTE", car(place))?
+    let all: Vec<u64> = [name]
+    for x in elements(rt, cdr(place))? { all.push(x) }
+    all.push(form)
+    helper(mut rt, "%missing-setter", all)?
+}
+
 /// `(setf (getf plist indicator default) form)`. The three forms are evaluated in this order, and the old list is read
 /// last. The default is of no use. The variables that keep the values have no names, so nothing can see them.
-@inline(never) fn read_put_property(mut rt: Rt, mut t: Tree, place: u64, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+/// `form` says where the form is held, because a macro in the place can make it move. So it does for GETHASH.
+@inline(never) fn read_put_property(mut rt: Rt, mut t: Tree, place: u64, form: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let args = hold(mut rt, cdr(place))?
     if args.len != 2 && args.len != 3 { fail refuse("GETF needs 2 or 3 arguments") }
     let plist = part(rt, args, 0)
@@ -851,7 +883,7 @@ fn operator_of(name: str) -> Option<Operator> {
     for _ in 0..args.len { let _ = t.new_variable() }
     let value = t.variables.len() - 1
     for i in 1..args.len + 1 {
-        let x = if i < args.len { part(rt, args, i) } else { form }
+        let x = if i < args.len { part(rt, args, i) } else { part(rt, form, 0) }
         let node = read_form(mut rt, mut t, x)?
         t.waiting.push(indicator + i - 1)
         t.waiting.push(node)
@@ -875,13 +907,13 @@ fn operator_of(name: str) -> Option<Operator> {
 }
 
 /// `(setf (gethash key table default) form)`: a call with these four, which are evaluated in this order.
-@inline(never) fn read_put_entry(mut rt: Rt, mut t: Tree, place: u64, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_put_entry(mut rt: Rt, mut t: Tree, place: u64, form: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let args = hold(mut rt, cdr(place))?
     if args.len != 2 && args.len != 3 { fail refuse("GETHASH needs 2 or 3 arguments") }
     let start = t.waiting.len()
     for i in 0..4u64 {
         let node = if i < args.len || i == 3 {
-            let x = if i == 3 { form } else { part(rt, args, i) }
+            let x = if i == 3 { part(rt, form, 0) } else { part(rt, args, i) }
             read_form(mut rt, mut t, x)?
         } else { t.add(.Nil) }
         t.waiting.push(node)
@@ -899,9 +931,12 @@ fn operator_of(name: str) -> Option<Operator> {
         let s = part(rt, args, i * 2)
         let form = part(rt, args, i * 2 + 1)
         let node = if name == "SETF" && is_cons(s) && is_symbol(car(s)) && operator_name(rt, car(s)) == "GETF" {
-            read_put_property(mut rt, mut t, s, form)?
+            read_put_property(mut rt, mut t, s, rest_of(args, i * 2 + 1))?
         } else if name == "SETF" && is_cons(s) && is_symbol(car(s)) && operator_name(rt, car(s)) == "GETHASH" {
-            read_put_entry(mut rt, mut t, s, form)?
+            read_put_entry(mut rt, mut t, s, rest_of(args, i * 2 + 1))?
+        } else if name == "SETF" && is_cons(s) && is_read_only(rt, t, car(s)) {
+            let missing = missing_setter_form(mut rt, s, form)?
+            read_form(mut rt, mut t, missing)?
         } else {
             let variable = read_place(mut rt, mut t, name, s)?
             let value = read_form(mut rt, mut t, form)?
@@ -987,6 +1022,7 @@ fn Tree.bind_late(mut t: Tree, late: Vec<Name>) {
         else if name == "MULTIPLE-VALUE-PROG1" { read_keep_values(mut rt, mut t, args)? }
         else if name == "MULTIPLE-VALUE-LIST" { read_list_of_values(mut rt, mut t, args)? }
         else if name == "NTH-VALUE" { read_nth_value(mut rt, mut t, args)? }
+        else if name == "%eval" { let form = read_form(mut rt, mut t, part(rt, args, 0))?; t.add(.Eval(form)) }
         else { read_values_list(mut rt, mut t, args)? })
 }
 

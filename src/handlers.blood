@@ -18,22 +18,24 @@ fn takes_storage(rt: Rt) -> bool needs { std.Unsafe } {
     false
 }
 
+@derive(Copy) struct Found { code: u64, datum: u64 }
+
 /// Lisp code stopped at `address` with an error, and its values end at `rsp`. If there are handlers for errors, this
-/// prepares a call of `%error-found`, as if the code at `address` made it. Otherwise it reports the error and returns
-/// how the form ends.
+/// prepares a call of `%error-found`, as if the code at `address` made it. Otherwise it returns the error to
+/// report, which is another one if there is no room for that.
 ///
 /// The function offers the error to the handlers and never returns. If none exits, it asks for the report.
-fn error_found(mut rt: Rt, code: u64, datum: u64, address: u64, rsp: u64) -> Option<Outcome> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+fn error_found(mut rt: Rt, code: u64, datum: u64, address: u64, rsp: u64) -> Option<Found> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let declined = rt.declined
     rt.declined = false
     // ERROR has offered its own to the handlers before it stops.
     let is_signalled = declined || code == ERR_CONDITION || code == ERR_SIMPLE && is_string(datum)
-    let is_limit = code == ERR_BIGNUM || code == ERR_HEAP || code == ERR_STACK || code == ERR_UNDEFINED && may_lack_function(datum)
-    if load(value_cell_of(rt.handlers)) == rt.nil || is_signalled || is_limit { return .Some(stop(mut rt, code, datum, address)?) }
-    if rsp < ctx_get(rt, CTX_STACK_LIMIT) + LIBRARY_STACK { return .Some(stop(mut rt, ERR_STACK, rt.nil, address)?) }
+    let is_limit = code == ERR_BIGNUM || code == ERR_HEAP || code == ERR_STACK || code == ERR_UNDEFINED && may_lack_function(datum) || code == ERR_UNBOUND && lacks_variable(datum)
+    if load(value_cell_of(rt.handlers)) == rt.nil || is_signalled || is_limit { return .Some(Found { code: code, datum: datum }) }
+    if rsp < ctx_get(rt, CTX_STACK_LIMIT) + LIBRARY_STACK { return .Some(Found { code: ERR_STACK, datum: rt.nil }) }
     // What else is in rax when an error is raised need not be a value.
     let has_datum = code != ERR_ARGUMENTS && code != ERR_VALUES && code != ERR_DIVISION
-    let args = [standard_symbol(rt, error_name(code)), code * 2, if has_datum { datum } else { rt.nil }, address * 2, ctx_get(rt, CTX_SAVED_RBP)]
+    let args = [standard_symbol(mut rt, error_name(code))?, code * 2, if has_datum { datum } else { rt.nil }, address * 2, ctx_get(rt, CTX_SAVED_RBP)]
     let at = rsp
     for v in args { at -= 8; store(at, v) }
     at -= 8
@@ -43,7 +45,7 @@ fn error_found(mut rt: Rt, code: u64, datum: u64, address: u64, rsp: u64) -> Opt
     let s = intern_in(mut rt, INTERNAL_PACKAGE, "%error-found")?
     if function_of(s) != rt.undefined { ctx_set(rt, CTX_SAVED_RAX, function_of(s)); return .None }
     let error = first_call(mut rt, s)?
-    if error != 0 { return .Some(stop(mut rt, error, rt.nil, address)?) }
+    if error != 0 { return .Some(Found { code: error, datum: rt.nil }) }
     .None
 }
 
@@ -56,6 +58,10 @@ fn handler_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } 
         for c in detail.chars() { codes.push(c.to_u64().to_u32()) }
         if !has_room_for_string(mut rt, codes.len()) { return heap_error(rt) }
         return .Value(new_string(mut rt, codes)?)
+    }
+    if r is .Warning {
+        rt.warnings.push(designated_name(argument(rt, 1, 0)) ?? "?")
+        return .Value(rt.nil)
     }
     // (%unhandled CODE DATUM DETAIL ADDRESS RBP): no handler took this error. It is reported from where it was.
     let detail = argument(rt, 5, 2)

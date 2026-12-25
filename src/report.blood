@@ -35,15 +35,41 @@ fn frame_at(rt: Rt, address: u64, rbp: u64) -> Option<Frame> needs { std.Unsafe 
     .Some(Frame { unit: unit, address: address, rbp: rbp })
 }
 
-/// The frame that called `f`.
+/// The frame that called `f`, or had it evaluated.
 fn caller_of(rt: Rt, f: Frame) -> Option<Frame> needs { std.Unsafe } {
+    if is_outermost(f) {
+        let e = waiting_for(rt, f) ?? return .None
+        return frame_at(rt, e.resume, e.rbp)
+    }
     let rbp = load(f.rbp)
     if rbp <= f.rbp { return .None }
     frame_at(rt, load(f.rbp + 8), rbp)
 }
 
-/// The outermost frame belongs to the form itself.
+/// The outermost frame of an entry belongs to the form itself.
 fn is_outermost(f: Frame) -> bool needs { std.Unsafe } { load(f.rbp) == 0 }
+
+/// Code that waits: where it goes on, and its frame.
+@derive(Copy) struct Stopped { resume: u64, rbp: u64, rsp: u64 }
+
+/// Where the nearest code stopped that waits for the entry with the frame `f`, or for one further out.
+fn waiting_for(rt: Rt, f: Frame) -> Option<Stopped> needs { std.Unsafe } {
+    let i = rt.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = rt.entries[i]
+        if e.record > f.rbp && e.waits { return .Some(Stopped { resume: e.resume, rbp: e.rbp, rsp: e.rsp }) }
+    }
+    .None
+}
+
+/// The place of the call for which the newest entry was opened.
+fn place_of_waiting(rt: Rt) -> u64 needs { std.Unsafe } {
+    let e = rt.entries[rt.entries.len() - 1]
+    let .Some(f) = frame_at(rt, e.resume, e.rbp) else { return rt.place }
+    let .Some(user) = skip_library(rt, f) else { return rt.place }
+    place_of(rt, user)
+}
 
 /// The first frame from `f` outwards that is not the library's.
 fn skip_library(rt: Rt, f: Frame) -> Option<Frame> needs { std.Unsafe } {
@@ -123,17 +149,23 @@ fn push_frames(rt: Rt, innermost: Option<Frame>, mut text: str) needs { std.Unsa
             break
         }
         let outermost = is_outermost(f)
+        let outer: Option<Stopped> = if outermost { waiting_for(rt, f) } else { Option.None }
         if !f.unit.is_library {
             if shown == MAX_FRAMES { more += 1 } else {
                 shown += 1
                 let line = std.bytes.Bytes.new()
                 line.push_str("  ${rt.file}:${line_of(place_of(rt, f))}: ")
-                if outermost { line.push_str("top level") } else { push_call(rt, f, mut line) }
+                if !outermost { push_call(rt, f, mut line) } else if outer is .Some(e) && f.unit.code != rt.expand_at {
+                    // The argument of the request is on top of the stack.
+                    line.push_str("(EVAL ")
+                    push_value_shown(rt, load(e.rsp), mut line)
+                    line.push_str(")")
+                } else { line.push_str(if outer is .Some(_) { "the compiler" } else { "top level" }) }
                 text.push("\n")
                 text.push(one_line(line))
             }
         }
-        if outermost { break }
+        if outermost && outer is .None { break }
         at = caller_of(rt, f)
     }
     if more > 0 { text.push("\n  $more more") }

@@ -12,5 +12,6 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 "$sbcl" --noinform --no-sysinit --no-userinit --disable-debugger --load tests/ansi.lisp --quit --end-toplevel-options \
   "$PWD" "$ANSI_TEST/" "$tmp" "$(realpath -m "${1:-$tmp/results}")" 2>"$tmp/err"
 status=$?
-[ $status -le 1 ] || tail -20 "$tmp/err"
+# SBCL ends with 1 as well if the runner itself fails; the report leaves its results then unwritten.
+if [ $status -gt 1 ] || [ ! -s "$tmp/done" ]; then tail -20 "$tmp/err"; exit 2; fi
 exit $status

@@ -21,12 +21,13 @@ struct Condition {
 struct ConditionSlot { name: u64, initargs: Vec<u64>, init: u64 }
 
 /// The standard types that a program can meet, each after its supertypes, with the initargs of their slots.
-const STANDARD_CONDITIONS: [str; 20] = [
+const STANDARD_CONDITIONS: [str; 23] = [
     "CONDITION", "SERIOUS-CONDITION CONDITION", "ERROR SERIOUS-CONDITION", "WARNING CONDITION", "STORAGE-CONDITION SERIOUS-CONDITION",
     "SIMPLE-CONDITION CONDITION :FORMAT-CONTROL :FORMAT-ARGUMENTS", "SIMPLE-ERROR SIMPLE-CONDITION ERROR", "SIMPLE-WARNING SIMPLE-CONDITION WARNING",
-    "TYPE-ERROR ERROR :DATUM :EXPECTED-TYPE", "SIMPLE-TYPE-ERROR SIMPLE-CONDITION TYPE-ERROR", "PROGRAM-ERROR ERROR", "CONTROL-ERROR ERROR", "PARSE-ERROR ERROR",
+    "TYPE-ERROR ERROR :DATUM :EXPECTED-TYPE", "SIMPLE-TYPE-ERROR SIMPLE-CONDITION TYPE-ERROR", "PROGRAM-ERROR ERROR", "CONTROL-ERROR ERROR",
     "PACKAGE-ERROR ERROR :PACKAGE", "CELL-ERROR ERROR :NAME", "UNBOUND-VARIABLE CELL-ERROR", "UNDEFINED-FUNCTION CELL-ERROR", "UNBOUND-SLOT CELL-ERROR :INSTANCE",
     "ARITHMETIC-ERROR ERROR :OPERATION :OPERANDS", "DIVISION-BY-ZERO ARITHMETIC-ERROR",
+    "STREAM-ERROR ERROR :STREAM", "END-OF-FILE STREAM-ERROR", "PARSE-ERROR ERROR", "READER-ERROR PARSE-ERROR STREAM-ERROR",
 ]
 
 /// Adds them, when a program first has to do with conditions. A slot of a standard type has its initarg for a name,
@@ -40,8 +41,8 @@ fn add_standard_conditions(mut rt: Rt) needs { std.Unsafe } fails { Refused } {
             if word.starts_with(":") {
                 let key = intern_in(mut rt, KEYWORD_PACKAGE, word.strip_prefix(":") ?? word)?
                 // Without arguments for the control string there are none, for which (LIST) stands.
-                own.push(ConditionSlot { name: key, initargs: [key], init: if word == ":FORMAT-ARGUMENTS" { standard_symbol(rt, "LIST") } else { rt.nil } })
-            } else if name == 0 { name = standard_symbol(rt, word) } else { supers.push(structure_number(rt, standard_symbol(rt, word))) }
+                own.push(ConditionSlot { name: key, initargs: [key], init: if word == ":FORMAT-ARGUMENTS" { standard_symbol(mut rt, "LIST")? } else { rt.nil } })
+            } else if name == 0 { name = standard_symbol(mut rt, word)? } else { let above = standard_symbol(mut rt, word)?; supers.push(structure_number(rt, above)) }
         }
         let _ = add_condition(mut rt, name, supers, own, rt.nil, rt.nil)?
     }
@@ -50,7 +51,7 @@ fn add_standard_conditions(mut rt: Rt) needs { std.Unsafe } fails { Refused } {
 fn is_condition(rt: Rt, v: u64) -> bool needs { std.Unsafe } { is_structure(v) && rt.structures[structure_type(v)].condition is .Some(_) }
 
 /// Whether `v` is a structure for arterial only, which prints without its slots.
-fn is_opaque(rt: Rt, v: u64) -> bool needs { std.Unsafe } { structure_type(v) == STREAM_TYPE || is_condition(rt, v) }
+fn is_opaque(rt: Rt, v: u64) -> bool needs { std.Unsafe } { structure_type(v) <= RESTART_TYPE || is_condition(rt, v) }
 
 fn condition_of(rt: Rt, n: u64) -> Condition {
     if rt.structures[n].condition is .Some(c) { return c.clone() }
@@ -62,6 +63,13 @@ fn condition_of(rt: Rt, n: u64) -> Condition {
 fn condition_number(rt: Rt, name: u64) -> u64 {
     let n = structure_number(rt, name)
     if n != 0 && rt.structures[n].condition is .Some(_) { n } else { 0 }
+}
+
+/// The number of a standard type, once there are any conditions.
+fn standard_condition(rt: Rt, name: str) -> u64 needs { std.Unsafe } {
+    for i in rt.conditions..rt.structures.len() { if symbol_name(rt.structures[i].name) == name { return i } }
+    assert false
+    0
 }
 
 /// Whether `v` is a condition of the type `n` or of one below it.
@@ -151,6 +159,7 @@ fn define_condition(mut rt: Rt, name: u64, definition: u64) -> u64 needs { std.U
     if !is_symbol(name) || name == rt.nil || name == rt.t { fail refuse("DEFINE-CONDITION needs a symbol to define") }
     let called = symbol_name(name)
     if flags(name) & STANDARD != 0 { fail refuse("$called is standard and cannot name a new condition type") }
+    check_type_name(rt, name)?
     let parts = elements(rt, definition)?
     let supers: Vec<u64> = []
     for s in elements(rt, parts[0])? {
@@ -160,7 +169,7 @@ fn define_condition(mut rt: Rt, name: u64, definition: u64) -> u64 needs { std.U
         if supers.contains(n) { fail refuse("$called has the supertype $shown twice") }
         supers.push(n)
     }
-    if supers.len() == 0 { supers.push(condition_number(rt, standard_symbol(rt, "CONDITION"))) }
+    if supers.len() == 0 { supers.push(standard_condition(rt, "CONDITION")) }
     let own: Vec<ConditionSlot> = []
     let has_init: Vec<bool> = []
     for x in elements(rt, parts[1])? {
@@ -281,12 +290,18 @@ fn unbound_marker(mut rt: Rt) -> u64 needs { std.Unsafe } fails { Refused } { in
 /// those, and otherwise by its own name.
 fn value_line(rt: Rt, c: u64) -> str needs { std.Unsafe } {
     for name in ["UNDEFINED-FUNCTION", "UNBOUND-VARIABLE"] {
-        if !has_condition_type(rt, c, condition_number(rt, standard_symbol(rt, name))) { continue }
+        if !has_condition_type(rt, c, standard_condition(rt, name)) { continue }
         for i in 0..rt.structures[structure_type(c)].slots.len() {
             let slot = rt.structures[structure_type(c)].slots[i]
-            if flags(slot) & KEYWORD != 0 && symbol_name(slot) == "NAME" { return "$name ${designated_name(slot_of(c, i)) ?? "?"}" }
+            if flags(slot) & KEYWORD != 0 && symbol_name(slot) == "NAME" {
+                let named = slot_of(c, i)
+                if is_symbol(named) { return "$name ${symbol_name(named)}" }
+                let shown = std.bytes.Bytes.new()
+                print(rt, named, mut shown)
+                return "$name ${shown.to_str() ?? "?"}"
+            }
         }
     }
-    for name in ["DIVISION-BY-ZERO", "TYPE-ERROR", "PROGRAM-ERROR"] { if has_condition_type(rt, c, condition_number(rt, standard_symbol(rt, name))) { return name.clone() } }
+    for name in ["DIVISION-BY-ZERO", "TYPE-ERROR", "PROGRAM-ERROR"] { if has_condition_type(rt, c, standard_condition(rt, name)) { return name.clone() } }
     symbol_name(rt.structures[structure_type(c)].name)
 }

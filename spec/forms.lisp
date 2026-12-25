@@ -5,6 +5,7 @@
 ;;; `var` is a symbol that may be bound; `tag` is a symbol or an integer.
 ;;; These must also be visible where they stand, and arterial refuses them if not (the standard leaves that undefined):
 ;;; `block-name` names an enclosing block, `go-tag` a tag of an enclosing TAGBODY, `lexical` a lexical variable.
+;;; `case-key` is an atom other than T and OTHERWISE.
 
 ;; Declarations (3.3). Arterial checks their form and acts on SPECIAL only; a type is not looked at, which 3.3 permits.
 (define declaration
@@ -26,7 +27,7 @@
 
 ;; (operator NAME SECTION ARTERIAL GRAMMAR-OF-THE-ARGUMENTS)
 (operator block "5.3" supported (seq symbol (* form)))
-(operator catch "5.3" refused (seq form (* form)))
+(operator catch "5.3" supported (seq form (* form)))
 (operator eval-when "3.8" refused
   (seq (list (* (or :compile-toplevel :load-toplevel :execute compile load eval))) (* form)))
 (operator flet "5.3" supported (seq local-functions body))
@@ -49,8 +50,8 @@
 (operator symbol-macrolet "3.8" refused (seq (list (* (list var form))) body))
 (operator tagbody "5.3" supported tagged-body)                    ; a tag used twice: undefined, refused
 (operator the "3.8" refused (seq object form))
-(operator throw "5.3" refused (seq form form))
-(operator unwind-protect "5.3" refused (seq form (* form)))
+(operator throw "5.3" supported (seq form form))
+(operator unwind-protect "5.3" supported (seq form (* form)))
 
 (operator and "5.3" supported (* form))
 (operator cond "5.3" supported (* (list (+ form))))
