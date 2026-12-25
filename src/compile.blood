@@ -18,11 +18,13 @@ const ERR_PACKAGE: u64 = 9
 const ERR_SIMPLE: u64 = 10
 /// More values than there is room for.
 const ERR_VALUES: u64 = 11
-const LAST_ERROR: u64 = 11
 fn exit_cell(error: u64) -> u64 { if error <= 8 { CTX_EXITS + error * 8 } else { CTX_MORE_EXITS + (error - 9) * 8 } }
 const ERR_UNBOUND_SLOT: u64 = 12
 /// ERROR with a condition that the program made. `rt.unhandled` is what the value line says.
 const ERR_CONDITION: u64 = 13
+/// An exit to something that has ended.
+const ERR_CONTROL: u64 = 14
+const LAST_ERROR: u64 = 14
 /// Not an error: Lisp code has stopped until there is room.
 const WANTS_ROOM: u64 = 255
 /// Lisp code wants a request answered.
@@ -54,10 +56,13 @@ struct Fn {
     /// Whether every value of the block is wanted.
     blocks_all: Vec<bool> = []
     tags: Vec<x64.Label> = []
-    /// The bindings of special variables made so far, and how many there were where each block and tag is.
+    /// What is to be undone here, and how much of it there was where each block and tag is.
     bound: Vec<Bound> = []
     blocks_bound: Vec<u64> = []
     tags_bound: Vec<u64> = []
+    landings: Vec<Landing> = []
+    protects: Vec<Protect> = []
+    first_tag: u64 = 0
     stubs: Vec<Stub> = []
     rooms: Vec<Room> = []
     /// Where the code contains the address of a symbol.
@@ -71,8 +76,9 @@ struct Fn {
     records: Records = Records {}
 }
 
-/// A binding: the symbol, or 0 for those of a PROGV, and the depth after its record was pushed.
-@derive(Copy) struct Bound { symbol: u64, depth: u64 }
+/// What a form has to undo at its end: the kind of its record, the symbol if that is a binding, and the depth after
+/// the record was pushed.
+@derive(Copy) struct Bound { kind: u64, symbol: u64, depth: u64 }
 
 @derive(Copy) pub enum Outcome { Value(u64), Error { code: u64, datum: u64 } }
 
@@ -353,6 +359,12 @@ fn emit_symbol_value(mut f: Fn) {
 const RECORD_BIND: u64 = 2
 /// A list of pairs of a symbol and its old value.
 const RECORD_REBIND: u64 = 4
+/// An exit object, and the address where the form goes on.
+const RECORD_EXIT: u64 = 6
+/// The tag of a CATCH, and the same, or 0 once an exit has passed it.
+const RECORD_CATCH: u64 = 8
+/// An UNWIND-PROTECT: `VALUES_LOST` or 0, and the address of its cleanup.
+const RECORD_PROTECT: u64 = 10
 const RECORD_KIND: u64 = 8
 const RECORD_FIRST: u64 = 16
 const RECORD_SECOND: u64 = 24
@@ -374,14 +386,14 @@ fn emit_bind(mut f: Fn, s: u64) fails { Refused } {
     f.a.push_mem(symbol_value(.Rcx))
     f.a.push(.Rcx)
     emit_record(mut f, RECORD_BIND)
-    f.bound.push(Bound { symbol: s, depth: f.depth })
+    f.bound.push(Bound { kind: RECORD_BIND, symbol: s, depth: f.depth })
     emit_set(mut f, symbol_value(.Rcx), .Rax)
 }
 
 /// The word of the record pushed when the depth became `depth`.
 fn record_word(depth: u64, word: u64) -> x64.Mem { x64.at(.Rbp, word.to_i64() - depth.to_i64() * 8) }
 
-/// Undoes the bindings after the first `keep`, the newest first. The values of a form that has ended, and the carry
+/// Undoes what comes after the first `keep`, the newest first. The values of a form that has ended, and the carry
 /// flag, stay as they are. Clobbers rdx, rsi, r10 and r11.
 fn emit_unbind(mut f: Fn, keep: u64) {
     let i = f.bound.len()
@@ -389,7 +401,15 @@ fn emit_unbind(mut f: Fn, keep: u64) {
     while i > keep {
         i -= 1
         let b = f.bound[i]
-        if b.symbol == 0 { emit_unbind_list(mut f, b.depth); continue }
+        if b.kind == RECORD_REBIND { emit_unbind_list(mut f, b.depth); continue }
+        if b.kind == RECORD_EXIT {
+            f.a.load(.Rdx, record_word(b.depth, RECORD_FIRST))
+            f.a.mov_imm(.Rsi, 0)
+            emit_set(mut f, exit_target(.Rdx), .Rsi)
+            continue
+        }
+        // No plain exit passes an UNWIND-PROTECT.
+        if b.kind == RECORD_CATCH { continue }
         f.a.load(.Rdx, record_word(b.depth, RECORD_SECOND))
         emit_symbol(mut f, .Rsi, b.symbol)
         emit_set(mut f, symbol_value(.Rsi), .Rdx)
@@ -419,22 +439,6 @@ fn emit_unbind_list(mut f: Fn, depth: u64) {
     f.a.shift(.Right, .Rsi, 1)
 }
 
-/// The same after an error, for everything on the chain. The stack is as the error left it.
-fn unbind_all(rt: Rt) needs { std.Unsafe } {
-    let at = ctx_get(rt, CTX_CHAIN)
-    while at != 0 {
-        if load(at + RECORD_KIND) == RECORD_BIND { set_cell(value_cell_of(load(at + RECORD_FIRST)), load(at + RECORD_SECOND)) }
-        else {
-            let list = load(at + RECORD_FIRST)
-            while is_cons(list) {
-                set_cell(value_cell_of(car(car(list))), cdr(car(list)))
-                list = cdr(list)
-            }
-        }
-        at = load(at)
-    }
-}
-
 /// Compiles node `n` so that its value ends in rax. Nothing here runs or reads Lisp.
 fn gen(mut f: Fn, t: Tree, n: u64) fails { Refused } { gen_as(mut f, t, n, false)? }
 
@@ -452,12 +456,12 @@ fn gen_as(mut f: Fn, t: Tree, n: u64, all: bool) fails { Refused } {
 }
 
 /// Whether the values of the node are those of a node in it or of a call, or it has said itself how many there are.
-/// The code after the last two is never reached.
+/// The code after an exit is never reached.
 fn hands_on(n: Node) -> bool {
     match n {
         .Sequence(_) | .If { .. } | .Cond(_) | .And(_) | .Or(_) | .Let { .. } | .Block { .. } | .Labels { .. } | .BindValues { .. } => true
         .Call { .. } | .CallValue { .. } | .Apply { .. } | .CallLocal { .. } | .Values(_) | .ValuesList(_) | .CallWithValues { .. } => true
-        .Rebind { .. } | .Leave { .. } | .Go(_) => true
+        .Rebind { .. } | .Leave { .. } | .Go(_) | .LeaveOut { .. } | .GoOut { .. } | .Throw { .. } | .Catch { .. } | .Protect { .. } => true
         _ => false
     }
 }
@@ -551,7 +555,12 @@ enum NodeKind { Leaf, Call, Values, Other }
         .Let { bindings, body } => gen_let(mut f, t, bindings, body, wants_all)?
         .Block { block, body } => gen_block(mut f, t, block, body, wants_all)?
         .Leave { block, value } => gen_leave(mut f, t, block, value)?
-        .Tagbody(all) => gen_tagbody(mut f, t, all)?
+        .Tagbody { all, home } => gen_tagbody(mut f, t, all, t.tagbodies[home])?
+        .LeaveOut { exit, value } => gen_leave_out(mut f, t, exit, value)?
+        .GoOut { exit, tag } => gen_go_out(mut f, t, exit, tag)
+        .Catch { tag, body } => gen_catch(mut f, t, tag, body, wants_all)?
+        .Throw { tag, value } => gen_throw(mut f, t, tag, value)?
+        .Protect { form, cleanup } => gen_protect(mut f, t, form, cleanup, wants_all)?
         .Test { predicate, args } => gen_truth(mut f, t, predicate, args)?
         .Operation { operation, args } => gen_operation(mut f, t, operation, args)?
         .Labels { functions, body } => gen_labels(mut f, t, functions, body, wants_all)?
@@ -580,7 +589,7 @@ enum NodeKind { Leaf, Call, Values, Other }
     f.a.push(.Rax)
     f.a.push(.Rax)
     emit_record(mut f, RECORD_REBIND)
-    f.bound.push(Bound { symbol: 0, depth: f.depth })
+    f.bound.push(Bound { kind: RECORD_REBIND, symbol: 0, depth: f.depth })
     gen(mut f, t, set)?
     gen_as(mut f, t, body, wants_all)?
     end_bindings(mut f, f.bound.len() - 1)
@@ -598,9 +607,21 @@ fn end_bindings(mut f: Fn, keep: u64) {
     let index = block - t.functions[f.function].blocks.from
     f.blocks_all[index] = wants_all
     f.blocks_bound[index] = f.bound.len()
-    gen_as(mut f, t, body, wants_all)?
+    let exit = t.blocks[block].exit
+    if exit != NO_EXIT { gen_with_exit(mut f, t, exit, body, wants_all)? } else { gen_as(mut f, t, body, wants_all)? }
     f.a.bind(f.blocks[index])
     reset_depth(mut f, depth)
+}
+
+@inline(never) fn gen_with_exit(mut f: Fn, t: Tree, exit: u64, body: u64, wants_all: bool) fails { Refused } {
+    let bound = f.bound.len()
+    let landing = f.a.new_label()
+    let finish = f.a.new_label()
+    open_exit(mut f, t, exit, landing)?
+    f.landings.push(Landing { label: landing, finish: finish, depth: f.depth, wants_all: wants_all, tags: Range {} })
+    gen_as(mut f, t, body, wants_all)?
+    f.a.bind(finish)
+    end_bindings(mut f, bound)
 }
 
 @inline(never) fn gen_leave(mut f: Fn, t: Tree, block: u64, value: u64) fails { Refused } {
@@ -752,7 +773,6 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
     f.a.jump_if(.Equal, otherwise)
 }
 
-/// Leaves the answer in the flags and returns the condition for true.
 /// Sets the flags so that NotEqual means that the symbol in rax has a value, or that it is a constant.
 @inline(never) fn compare_symbol(mut f: Fn, for_value: bool) {
     check_symbol(mut f)
@@ -765,6 +785,7 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
     f.a.alu32_imm(.And, .Rcx, (CONSTANT | KEYWORD).to_i64())
 }
 
+/// Leaves the answer in the flags and returns the condition for true.
 @inline(never) fn gen_flags(mut f: Fn, t: Tree, predicate: Predicate, args: List) -> x64.Cond fails { Refused } {
     match predicate {
         .Compare(c) => {
@@ -906,6 +927,12 @@ fn value_cell(i: u64) -> x64.Mem { field(CTX_VALUES + i * 8) }
 
 @inline(never) fn gen_values_list(mut f: Fn, t: Tree, list: u64) fails { Refused } {
     gen(mut f, t, list)?
+    emit_spread(mut f)
+    f.a.set_carry()
+}
+
+/// The elements of the list in rax as values, and their number in ecx. Clobbers rdx and rdi.
+fn emit_spread(mut f: Fn) {
     f.a.mov_imm(.Rdi, 0)
     let again = f.a.new_label()
     let done = f.a.new_label()
@@ -926,7 +953,6 @@ fn value_cell(i: u64) -> x64.Mem { field(CTX_VALUES + i * 8) }
     f.a.mov32(.Rcx, .Rdi)
     f.a.test32(.Rcx, .Rcx)
     f.a.load_if(.NotEqual, .Rax, value_cell(0))
-    f.a.set_carry()
 }
 
 /// After a form of which all values were wanted: makes ecx their number also when there is one.
@@ -949,6 +975,11 @@ fn emit_value(mut f: Fn, i: u64) {
 fn gen_pushed_values(mut f: Fn, t: Tree, form: u64) fails { Refused } {
     gen_as(mut f, t, form, true)?
     emit_count(mut f)
+    emit_push_values(mut f)
+}
+
+/// Pushes the values in rax, ecx and the value cells, and leaves their number in rdi. Clobbers rsi.
+fn emit_push_values(mut f: Fn) {
     f.a.store(value_cell(0), .Rax)
     f.a.mov32(.Rdi, .Rcx)
     f.a.mov_imm(.Rsi, 0)
@@ -965,6 +996,11 @@ fn gen_pushed_values(mut f: Fn, t: Tree, form: u64) fails { Refused } {
 
 @inline(never) fn gen_list_of_values(mut f: Fn, t: Tree, form: u64) fails { Refused } {
     gen_pushed_values(mut f, t, form)?
+    emit_pop_list(mut f)
+}
+
+/// Makes a list of the rdi values on top of the stack, and takes them off it.
+fn emit_pop_list(mut f: Fn) {
     emit_nil(mut f)
     let again = f.a.new_label()
     let done = f.a.new_label()
@@ -1010,7 +1046,15 @@ fn gen_pushed_values(mut f: Fn, t: Tree, form: u64) fails { Refused } {
     reset_depth(mut f, depth)
 }
 
-@inline(never) fn gen_tagbody(mut f: Fn, t: Tree, all: List) fails { Refused } {
+@inline(never) fn gen_tagbody(mut f: Fn, t: Tree, all: List, home: Tagbody) fails { Refused } {
+    let start = f.depth
+    let bound = f.bound.len()
+    if home.exit != NO_EXIT {
+        let landing = f.a.new_label()
+        open_exit(mut f, t, home.exit, landing)?
+        // Whatever goes there goes to a tag.
+        f.landings.push(Landing { label: landing, finish: landing, depth: f.depth, wants_all: false, tags: home.tags })
+    }
     let depth = f.depth
     for i in 0..all.len {
         if t.nodes[t.children[all.at + i]].node is .Tag(tag) { f.tags_bound[tag - t.functions[f.function].tags.from] = f.bound.len() }
@@ -1020,6 +1064,10 @@ fn gen_pushed_values(mut f: Fn, t: Tree, form: u64) fails { Refused } {
             f.a.bind(f.tags[tag - t.functions[f.function].tags.from])
             reset_depth(mut f, depth)
         } else { gen_child(mut f, t, all, i)? }
+    }
+    if home.exit != NO_EXIT {
+        end_bindings(mut f, bound)
+        reset_depth(mut f, start)
     }
     emit_nil(mut f)
 }
@@ -1294,6 +1342,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
     if parameters.any(|p| p.holder is .Binding(_)) && t.nodes[body].node is .Let { bindings, .. } { f.parameter_bindings = bindings.at }
     for _ in first..t.functions[n].variables.to { f.variables.push(0) }
     for _ in t.functions[n].blocks.from..t.functions[n].blocks.to { f.blocks.push(f.a.new_label()); f.blocks_all.push(false); f.blocks_bound.push(0) }
+    f.first_tag = t.functions[n].tags.from
     for _ in t.functions[n].tags.from..t.functions[n].tags.to { f.tags.push(f.a.new_label()); f.tags_bound.push(0) }
     f.a.bind(f.entry)
     f.a.push(.Rbp)
@@ -1383,6 +1432,8 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         f.a.call_mem(field(exit_cell(s.error)))
         f.records.add(Record { offset: f.a.len(), place: s.place, ready: s.ready })
     }
+    emit_landings(mut f)
+    emit_protect_landings(mut f)
     for i in 0..f.rooms.len() {
         let room = f.rooms[i]
         f.a.bind(room.full)
@@ -1418,20 +1469,51 @@ fn before_lisp(rt: Rt) needs { std.Unsafe } {
     ctx_set(rt, CTX_HEAP_LIMIT, if rt.holding == 0 { rt.collect_at } else { rt.expander_limit })
 }
 
-/// Runs the Lisp function at `entry` without arguments. If it ends in an error, special variables get their old
-/// values back. Code that called for this while it was running keeps its bindings, whose chain waits here.
+/// Runs the Lisp function at `entry` without arguments. If it ends in an error, cleanups run and special variables
+/// get their old values back. Code that called for this while it was running keeps its bindings, whose chain waits here.
 fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let chain = ctx_get(rt, CTX_CHAIN)
     ctx_set(rt, CTX_CHAIN, 0)
-    let out = run_until_done(mut rt, entry)?
-    if out is .Error { .. } { unbind_all(rt) } else { assert ctx_get(rt, CTX_CHAIN) == 0 }
+    before_lisp(rt)
+    let v = execmem.call(rt.enter_at, entry, rt.ctx, 0)
+    let out = run_until_done(mut rt, v)?
+    if out is .Error { code, datum } && ctx_get(rt, CTX_CHAIN) != 0 { out = undo_all(mut rt, code, datum)? }
+    assert ctx_get(rt, CTX_CHAIN) == 0
     ctx_set(rt, CTX_CHAIN, chain)
     out
 }
 
-fn run_until_done(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    before_lisp(rt)
-    let v = execmem.call(rt.enter_at, entry, rt.ctx, 0)
+/// Undoes everything on the chain after an error, which has been reported. An error in a cleanup ends that cleanup,
+/// and is reported too, but what the form ends with is the first.
+@inline(never) fn undo_all(mut rt: Rt, code: u64, datum: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let reports = rt.report.clone()
+    let unhandled = rt.unhandled.clone()
+    // A cleanup can make the collector run.
+    rt.held.push(datum)
+    let at = rt.held.len() - 1
+    while ctx_get(rt, CTX_CHAIN) != 0 {
+        rt.unhandled = ""
+        rt.report = ""
+        before_lisp(rt)
+        let v = execmem.call(rt.unwind_at, 0, rt.ctx, 0)
+        let next = try { run_until_done(mut rt, v)? } catch {
+            Refused { what } => {
+                rt.report = "$reports\n${rt.report}"
+                fail Refused { what: move what }
+            }
+        }
+        if next is .Error { .. } { reports = "$reports\n${rt.report}" }
+    }
+    rt.report = reports
+    rt.unhandled = unhandled
+    let first = rt.held[at]
+    rt.held.truncate(at)
+    .Error { code: code, datum: first }
+}
+
+/// Answers whatever Lisp code stops for, until it has returned `v` or ends in an error.
+fn run_until_done(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let v = first
     while true {
         let stopped = ctx_get(rt, CTX_ERROR)
         if stopped == WANTS_ROOM {
@@ -1620,6 +1702,6 @@ fn eval_entered(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execme
 
 pub fn error_name(code: u64) -> str {
     let names: Vec<str> = ["", "TYPE-ERROR", "NEEDS-BIGNUM", "HEAP-EXHAUSTED", "PROGRAM-ERROR", "UNDEFINED-FUNCTION",
-        "UNBOUND-VARIABLE", "DIVISION-BY-ZERO", "STACK-EXHAUSTED", "PACKAGE-ERROR", "SIMPLE-ERROR", "PROGRAM-ERROR", "UNBOUND-SLOT", "CONDITION"]
+        "UNBOUND-VARIABLE", "DIVISION-BY-ZERO", "STACK-EXHAUSTED", "PACKAGE-ERROR", "SIMPLE-ERROR", "PROGRAM-ERROR", "UNBOUND-SLOT", "CONDITION", "CONTROL-ERROR"]
     names[code].clone()
 }

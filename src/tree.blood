@@ -28,7 +28,15 @@ namespace arterial
     Block { block: u64, body: u64 }
     Leave { block: u64, value: u64 }
     /// Forms, and a `Tag` wherever one stands between them.
-    Tagbody(List)
+    /// `home` is the number of the tagbody.
+    Tagbody { all: List, home: u64 }
+    /// The same out of a function: `exit` is the variable with the exit object.
+    LeaveOut { exit: u64, value: u64 }
+    GoOut { exit: u64, tag: u64 }
+    Catch { tag: u64, body: u64 }
+    Throw { tag: u64, value: u64 }
+    /// UNWIND-PROTECT.
+    Protect { form: u64, cleanup: u64 }
     Tag(u64)
     Go(u64)
     Test { predicate: Predicate, args: List }
@@ -129,6 +137,10 @@ struct Function {
     constant: u64 = 0
 }
 
+/// `protects` is how many UNWIND-PROTECTs are around it.
+@derive(Copy) struct Block { is_left: bool = false, exit: u64 = NO_EXIT, protects: u64 }
+@derive(Copy) struct Tagbody { tags: Range, exit: u64 = NO_EXIT, protects: u64 }
+
 struct Tree {
     /// Each function comes after the one it is written in.
     functions: Vec<Function> = []
@@ -143,8 +155,11 @@ struct Tree {
     variables: Vec<Variable> = []
     /// The declared types of variables, with a `Literal` or `Constant` for each.
     types: Vec<TypeOf> = []
-    /// For each block, whether anything leaves it early.
-    blocks: Vec<bool> = []
+    /// For each block, whether anything in its own function leaves it early, and the variable of its exit object.
+    blocks: Vec<Block> = []
+    tagbodies: Vec<Tagbody> = []
+    /// How many UNWIND-PROTECTs are around the form being read, in all functions.
+    protects: u64 = 0
     tags: u64 = 0
     /// What can be seen from here, the innermost last.
     variable_names: Vec<Name> = []
@@ -221,14 +236,6 @@ fn find_name(names: Vec<Name>, symbol: u64) -> Option<Name> {
         if names[i].symbol == symbol { return .Some(names[i]) }
     }
     .None
-}
-
-/// Leaving a function for a block or tag around it takes more than a jump.
-fn check_same_function(rt: Rt, t: Tree, n: Name, what: str) needs { std.Unsafe } fails { Refused } {
-    if n.function == t.current { return }
-    let name = std.bytes.Bytes.new()
-    print_atom(rt, n.symbol, mut name)
-    fail refuse("using the $what ${name.to_str() ?? "?"} from inside a function written in it is not supported yet")
 }
 
 /// The parts of a form, which the collector can find: a run of `rt.held`.
@@ -530,7 +537,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
 @inline(never) fn operator_kind(name: str) -> OperatorKind {
     for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
     for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "LOCALLY", "PROGV"] { if name == x { return .Scope } }
-    for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO"] { if name == x { return .Control } }
+    for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO", "CATCH", "THROW", "UNWIND-PROTECT"] { if name == x { return .Control } }
     if name == "PUSH" { return .Composed }
     if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" { return .Values }
     for x in ["LIST", "BIND", "SETQ", "CALL", "PROG1"] { if name == "MULTIPLE-VALUE-$x" { return .Values } }
@@ -566,6 +573,9 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         else if name == "FUNCTION" { read_named_function(mut rt, mut t, args)? }
         else if name == "TAGBODY" { read_tagbody(mut rt, mut t, args)? }
         else if name == "GO" { read_go(rt, mut t, args)? }
+        else if name == "CATCH" { read_catch(mut rt, mut t, args)? }
+        else if name == "THROW" { read_throw(mut rt, mut t, args)? }
+        else if name == "UNWIND-PROTECT" { read_protect(mut rt, mut t, args)? }
         else { read_call_of_value(mut rt, mut t, name, args)? })
 }
 
@@ -1073,11 +1083,11 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
 @inline(never) fn read_block(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len == 0 || !is_symbol(part(rt, args, 0)) { fail refuse("BLOCK needs a name") }
     let block = t.blocks.len()
-    t.blocks.push(false)
+    t.blocks.push(Block { protects: t.protects })
     t.block_names.push(Name { symbol: part(rt, args, 0), number: block, function: t.current })
     let body = read_body(mut rt, mut t, rest_of(args, 1))?
     t.block_names.truncate(t.block_names.len() - 1)
-    if t.blocks[block] { t.add(.Block { block: block, body: body }) } else { body }
+    if t.blocks[block].is_left || t.blocks[block].exit != NO_EXIT { t.add(.Block { block: block, body: body }) } else { body }
 }
 
 @inline(never) fn read_return(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
@@ -1086,23 +1096,38 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
     if args.len < at || args.len > at + 1 { fail refuse("wrong number of arguments to $name") }
     let target = if from { part(rt, args, 0) } else { rt.nil }
     let found = find_name(t.block_names, target) ?? fail refuse("$name: no such block")
-    check_same_function(rt, t, found, "block")?
     let block = found.number
-    t.blocks[block] = true
+    // An exit that passes a cleanup takes the same way as one out of a function. So does one that begins in a
+    // cleanup: an exit in progress may have ended its target already.
+    let is_near = found.function == t.current && t.blocks[block].protects == t.protects
+    if is_near { t.blocks[block].is_left = true } else { t.blocks[block].exit = t.exit_variable(t.blocks[block].exit, found.function) }
+    let exit = t.blocks[block].exit
     let value = read_body(mut rt, mut t, rest_of(args, at))?
-    t.add(.Leave { block: block, value: value })
+    if is_near { return t.add(.Leave { block: block, value: value }) }
+    t.use_variable(exit)
+    t.add(.LeaveOut { exit: exit, value: value })
 }
 
 @inline(never) fn read_go(rt: Rt, mut t: Tree, args: Parts) -> u64 needs { std.Unsafe } fails { Refused } {
     arity("GO", args, 1)?
     let x = part(rt, args, 0)
     let tag = find_name(t.tag_names, x) ?? fail refuse("GO: no such tag")
-    check_same_function(rt, t, tag, "tag")?
-    t.add(.Go(tag.number))
+    let home = t.tagbodies.len()
+    while true {
+        home -= 1
+        let tags = t.tagbodies[home].tags
+        if tag.number >= tags.from && tag.number < tags.to { break }
+    }
+    if tag.function == t.current && t.tagbodies[home].protects == t.protects { return t.add(.Go(tag.number)) }
+    let exit = t.exit_variable(t.tagbodies[home].exit, tag.function)
+    t.tagbodies[home].exit = exit
+    t.use_variable(exit)
+    t.add(.GoOut { exit: exit, tag: tag.number })
 }
 
 @inline(never) fn read_tagbody(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let scope = t.tag_names.len()
+    let first = t.tags
     for i in 0..args.len {
         let x = part(rt, args, i)
         if is_cons(x) { continue }
@@ -1111,6 +1136,8 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
         t.tag_names.push(Name { symbol: x, number: t.tags, function: t.current })
         t.tags += 1
     }
+    let home = t.tagbodies.len()
+    t.tagbodies.push(Tagbody { tags: Range { from: first, to: t.tags }, protects: t.protects })
     let start = t.waiting.len()
     let next = scope
     for i in 0..args.len {
@@ -1120,5 +1147,5 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
     }
     t.tag_names.truncate(scope)
     let all = t.take(start)
-    t.add(.Tagbody(all))
+    t.add(.Tagbody { all: all, home: home })
 }

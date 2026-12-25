@@ -378,7 +378,7 @@
   (load-grammar "spec/literals.lisp")
   (let ((source (loop for c being the hash-keys of *syntax* collect c)))
     (setf (gethash 'source *chars*) source
-          (gethash 'plain *chars*) (remove-if (lambda (c) (find c (gethash 'special *chars*))) source)
+          (gethash 'plain *chars*) (remove-if (lambda (c) (find c (gethash 'special-character *chars*))) source)
           (gethash 'named-character *chars*) (mapcar #'car *character-names*))))
 (defun printed-string (items)
   "Read a string (2.4.5), then escape just quotes and backslashes (22.1.3.4)."
@@ -429,7 +429,12 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
                  unless (or (marker-p head) (eq head 'dot)) do (push (if (consp head) (second head) head) own)
                  when flag do (push flag own))
            (= (length own) (length (remove-duplicates own)))
+           (progn (setf own (append (declared-special (cdr x)) own)) t)
            (every #'ok (cdr x))))))
+(defun declared-special (body)
+  "The variables that the declarations at the head of BODY make special, and so visible in it (3.3.4)."
+  (loop for x in body while (or (stringp x) (and (consp x) (eq (car x) 'declare)))
+        append (loop for d in (and (consp x) (cdr x)) when (eq (car d) 'special) append (cdr d))))
 (defun scoped-p (x blocks tags variables)
   "True if a form arterial's grammar accepts also keeps the rules about names in spec/forms.lisp."
   (labels ((all (xs) (every (lambda (y) (scoped-p y blocks tags variables)) xs))
@@ -443,7 +448,8 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
       (t
         (destructuring-bind (name . args) x
           (case name
-            (quote t)
+            ((quote declare) t)
+            (locally (every (lambda (y) (scoped-p y blocks tags (append (declared-special args) variables))) args))
             (function (or (atom (car args)) *as-supported* (function-scoped-p (cdar args) '() variables)))
             ((flet labels)
              (let ((names (mapcar #'car (car args))))
@@ -466,14 +472,14 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
              (destructuring-bind (names form . body) args
                (and (= (length names) (length (remove-duplicates names)))
                     (scoped-p form blocks tags variables)
-                    (every (lambda (y) (scoped-p y blocks tags (append names variables))) body))))
+                    (every (lambda (y) (scoped-p y blocks tags (append names (declared-special body) variables))) body))))
             (cond (every #'all args))
             ((dolist dotimes)
              (destructuring-bind ((v form . result) . body) args
                (let ((blocks (cons nil blocks)) (inner (cons v variables)))
                  (and (scoped-p form blocks tags variables)
-                      (or (null result) (scoped-p (car result) blocks tags inner))
-                      (tagged body blocks inner)))))
+                      (or (null result) (scoped-p (car result) blocks tags (append (declared-special body) inner)))
+                      (tagged body blocks (append (declared-special body) inner))))))
             ((let let*)
              (let ((names (loop for b in (car args) collect (if (consp b) (car b) b))) (inner variables))
                (and (or (eq name 'let*) (= (length names) (length (remove-duplicates names))))
@@ -481,7 +487,7 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
                           always (or (atom b) (null (cdr b))
                                      (scoped-p (second b) blocks tags (if (eq name 'let*) inner variables)))
                           do (push n inner))
-                    (every (lambda (y) (scoped-p y blocks tags inner)) (cdr args)))))
+                    (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) inner))) (cdr args)))))
             (t (all args))))))))
 (defun operator-case (operator &optional bare)
   "A use of OPERATOR, valid or mutated; or if BARE, without any arguments."
@@ -562,6 +568,8 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
       (write-cases "characters" #'literal-character-case)
       (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/exits.lisp")
       (write-cases "exits" #'exit-case)
+      (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/eval.lisp" "spec/variables.lisp")
+      (write-cases "variables" #'variables-case)
       (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/multiple-values.lisp")
       (write-cases "multiple-values" #'multiple-values-case)
       (load-grammar "spec/forms.lisp" "spec/strings.lisp")

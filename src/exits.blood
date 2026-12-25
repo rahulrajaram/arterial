@@ -1,0 +1,369 @@
+/// Exits that leave functions: RETURN-FROM and GO out of a closure, THROW, and the cleanups of UNWIND-PROTECT.
+///
+/// A block or tagbody that is left from a closure or past a cleanup makes an exit object, which the closure captures, and a record on the
+/// chain at CTX_CHAIN (see `emit_record`). The object holds the address of the record, or 0 once the form has
+/// ended. A CATCH has a record with its tag. Everything on the chain before the record is undone on the way there.
+namespace arterial
+
+/// The variable of a block or tagbody that needs no exit object.
+const NO_EXIT: u64 = 0xffff_ffff_ffff_ffff
+
+/// What comes to a form through the chain goes on at `finish`, or at the tag whose number is in rax.
+struct Landing { label: x64.Label, finish: x64.Label, depth: u64, wants_all: bool, tags: Range }
+
+fn exit_target(object: x64.Reg) -> x64.Mem { x64.at(object, EXIT_TARGET.to_i64() - TAG_OBJECT.to_i64()) }
+
+/// The variable that holds the exit object, which belongs to the function around the form.
+fn Tree.exit_variable(mut t: Tree, before: u64, owner: u64) -> u64 {
+    if before != NO_EXIT { return before }
+    t.variables.push(Variable { owner: owner })
+    t.variables.len() - 1
+}
+
+/// Makes the exit object and the record of a form. Clobbers rax and rdx.
+@inline(never) fn open_exit(mut f: Fn, t: Tree, variable: u64, landing: x64.Label) fails { Refused } {
+    if f.depth + 1 + RECORD_WORDS > MAX_DEPTH { fail refuse("a function needs too large a frame") }
+    emit_nil(mut f)
+    f.a.mov(.Rdx, .Rax)
+    emit_room(mut f, 16)
+    f.a.store_imm(x64.at(ALLOC, 0), header(KIND_EXIT, 1, 0).to_i64())
+    f.a.store_imm(x64.at(ALLOC, EXIT_TARGET.to_i64()), 0)
+    emit_made(mut f, TAG_OBJECT)
+    push_value(mut f)?
+    set_slot(mut f, t, variable, 0 - f.depth.to_i64() * 8)
+    f.a.lea_label(.Rdx, landing)
+    f.a.push(.Rdx)
+    f.a.push(.Rax)
+    emit_record(mut f, RECORD_EXIT)
+    f.bound.push(Bound { kind: RECORD_EXIT, symbol: 0, depth: f.depth })
+    emit_set(mut f, exit_target(.Rax), .Rsp)
+}
+
+/// Goes to a block or tag of a function around this one, with values as for `emit_count`.
+@inline(never) fn gen_leave_out(mut f: Fn, t: Tree, variable: u64, value: u64) fails { Refused } {
+    gen_as(mut f, t, value, true)?
+    emit_count(mut f)
+    emit_go_out(mut f, t, variable)
+}
+
+@inline(never) fn gen_go_out(mut f: Fn, t: Tree, variable: u64, tag: u64) {
+    f.a.mov_imm(.Rax, tag * 2)
+    f.a.mov_imm(.Rcx, 1)
+    emit_go_out(mut f, t, variable)
+}
+
+fn emit_go_out(mut f: Fn, t: Tree, variable: u64) {
+    emit_variable(mut f, t, .Rdx, variable)
+    f.a.load(.Rdx, exit_target(.Rdx))
+    f.a.mov_imm(.Rsi, NO_TARGET)
+    f.a.test(.Rdx, .Rdx)
+    f.a.move_if(.Equal, .Rdx, .Rsi)
+    // It never returns. The return address says where an exit to nowhere was.
+    f.a.call_mem(field(CTX_UNWIND))
+    record(mut f)
+}
+
+/// The code for all landings of a function. rdx is the address of the record.
+fn emit_landings(mut f: Fn) {
+    for i in 0..f.landings.len() {
+        let l = f.landings[i]
+        // The collector must be able to take the address for a fixnum.
+        if f.a.len() % 2 != 0 { f.a.raw([0x90u8]) }
+        f.a.bind(l.label)
+        f.a.lea(.Rbp, x64.at(.Rdx, l.depth.to_i64() * 8))
+        f.a.mov(.Rsp, .Rdx)
+        for tag in l.tags.from..l.tags.to {
+            f.a.alu_imm(.Cmp, .Rax, tag.to_i64() * 2)
+            f.a.jump_if(.Equal, f.tags[tag - f.first_tag])
+        }
+        if l.wants_all { emit_count_as_carry(mut f) }
+        f.a.jump(l.finish)
+    }
+}
+
+/// What a cleanup goes on to if its form ended normally: nothing. Records are at multiples of 8.
+const NO_TARGET: u64 = 2
+/// The first word of the record of an UNWIND-PROTECT while its values are being saved. If that fails, they are lost.
+const VALUES_LOST: u64 = 2
+/// Stands for the list of saved values if there is exactly one.
+const ONE_VALUE: u64 = 2
+
+@inline(never) fn read_catch(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if args.len == 0 { fail refuse("CATCH needs a tag") }
+    let form = part(rt, args, 0)
+    let tag = read_form(mut rt, mut t, form)?
+    let body = read_body(mut rt, mut t, rest_of(args, 1))?
+    t.add(.Catch { tag: tag, body: body })
+}
+
+@inline(never) fn read_throw(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    arity("THROW", args, 2)?
+    let form = part(rt, args, 0)
+    let tag = read_form(mut rt, mut t, form)?
+    let result = part(rt, args, 1)
+    let value = read_form(mut rt, mut t, result)?
+    t.add(.Throw { tag: tag, value: value })
+}
+
+@inline(never) fn read_protect(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if args.len == 0 { fail refuse("UNWIND-PROTECT needs a form") }
+    let protected = part(rt, args, 0)
+    if args.len == 1 { return read_form(mut rt, mut t, protected)? }
+    t.protects += 1
+    let form = read_form(mut rt, mut t, protected)?
+    let cleanup = read_body(mut rt, mut t, rest_of(args, 1))?
+    t.protects -= 1
+    t.add(.Protect { form: form, cleanup: cleanup })
+}
+
+@inline(never) fn gen_catch(mut f: Fn, t: Tree, tag: u64, body: u64, wants_all: bool) fails { Refused } {
+    let depth = f.depth
+    let bound = f.bound.len()
+    gen(mut f, t, tag)?
+    if f.depth + RECORD_WORDS > MAX_DEPTH { fail refuse("a function needs too large a frame") }
+    let landing = f.a.new_label()
+    let finish = f.a.new_label()
+    f.a.lea_label(.Rdx, landing)
+    f.a.push(.Rdx)
+    f.a.push(.Rax)
+    emit_record(mut f, RECORD_CATCH)
+    f.bound.push(Bound { kind: RECORD_CATCH, symbol: 0, depth: f.depth })
+    f.landings.push(Landing { label: landing, finish: finish, depth: f.depth, wants_all: wants_all, tags: Range {} })
+    gen_as(mut f, t, body, wants_all)?
+    f.a.bind(finish)
+    end_bindings(mut f, bound)
+    reset_depth(mut f, depth)
+}
+
+@inline(never) fn gen_throw(mut f: Fn, t: Tree, tag: u64, value: u64) fails { Refused } {
+    let depth = f.depth
+    gen(mut f, t, tag)?
+    push_value(mut f)?
+    gen_as(mut f, t, value, true)?
+    emit_count(mut f)
+    f.a.load(.Rdx, slot(depth + 1))
+    f.a.call_mem(field(CTX_THROW))
+    record(mut f)
+    f.depth = depth
+}
+
+/// The cleanup is compiled once. It runs after the form, or as the landing of the record, with three words below the
+/// record: where to go on, and the values that are on their way, as the first and a list if there is not one.
+@inline(never) fn gen_protect(mut f: Fn, t: Tree, form: u64, cleanup: u64, wants_all: bool) fails { Refused } {
+    let start = f.depth
+    let bound = f.bound.len()
+    if start + RECORD_WORDS + 3 > MAX_DEPTH { fail refuse("a function needs too large a frame") }
+    let landing = f.a.new_label()
+    let save = f.a.new_label()
+    f.a.lea_label(.Rdx, landing)
+    f.a.push(.Rdx)
+    f.a.mov_imm(.Rdx, 0)
+    f.a.push(.Rdx)
+    emit_record(mut f, RECORD_PROTECT)
+    let depth = f.depth
+    f.bound.push(Bound { kind: RECORD_PROTECT, symbol: 0, depth: depth })
+    f.a.mov_imm(.Rdx, 0)
+    for _ in 0..3u64 { f.a.push(.Rdx); f.depth += 1 }
+    let target = slot(depth + 1)
+    let value = slot(depth + 2)
+    let list = slot(depth + 3)
+    gen_as(mut f, t, form, true)?
+    emit_count(mut f)
+    f.a.load(.Rdx, record_word(depth, 0))
+    f.a.store(field(CTX_CHAIN), .Rdx)
+    f.a.mov_imm(.Rdx, NO_TARGET)
+    f.a.bind(save)
+    f.protects.push(Protect { landing: landing, save: save, depth: depth })
+    f.a.store(target, .Rdx)
+    f.a.store(value, .Rax)
+    emit_save_values(mut f, depth, list)
+    f.bound.truncate(bound)
+    gen(mut f, t, cleanup)?
+    // The values come back, and then whatever was going on goes on.
+    let one = f.a.new_label()
+    let back = f.a.new_label()
+    f.a.load(.Rax, list)
+    f.a.alu_imm(.Cmp, .Rax, ONE_VALUE.to_i64())
+    f.a.jump_if(.Equal, one)
+    emit_spread(mut f)
+    f.a.jump(back)
+    f.a.bind(one)
+    f.a.load(.Rax, value)
+    f.a.mov_imm(.Rcx, 1)
+    f.a.bind(back)
+    f.a.load(.Rdx, target)
+    f.a.alu_imm(.Cmp, .Rdx, NO_TARGET.to_i64())
+    let on = f.a.new_label()
+    f.a.jump_if(.Equal, on)
+    f.a.call_mem(field(CTX_UNWIND))
+    record(mut f)
+    f.a.bind(on)
+    if wants_all { emit_count_as_carry(mut f) }
+    reset_depth(mut f, start)
+}
+
+/// Puts the values where the collector finds them. Making a list can fail for want of memory. Then the cleanup still
+/// has to run, so the record is on the chain meanwhile.
+fn emit_save_values(mut f: Fn, depth: u64, list: x64.Mem) {
+    let saved = f.a.new_label()
+    f.a.store_imm(list, ONE_VALUE.to_i64())
+    f.a.alu32_imm(.Cmp, .Rcx, 1)
+    f.a.jump_if(.Equal, saved)
+    f.a.store_imm(record_word(depth, RECORD_FIRST), VALUES_LOST.to_i64())
+    f.a.lea(.Rdx, record_word(depth, 0))
+    f.a.store(field(CTX_CHAIN), .Rdx)
+    emit_push_values(mut f)
+    emit_pop_list(mut f)
+    f.a.store(list, .Rax)
+    f.a.load(.Rdx, record_word(depth, 0))
+    f.a.store(field(CTX_CHAIN), .Rdx)
+    f.a.bind(saved)
+}
+
+struct Protect { landing: x64.Label, save: x64.Label, depth: u64 }
+
+/// The code at which an exit enters cleanups. r10 is the address of the record, which is off the chain.
+fn emit_protect_landings(mut f: Fn) {
+    for i in 0..f.protects.len() {
+        let p = f.protects[i]
+        if f.a.len() % 2 != 0 { f.a.raw([0x90u8]) }
+        f.a.bind(p.landing)
+        f.a.lea(.Rbp, x64.at(.R10, p.depth.to_i64() * 8))
+        f.a.lea(.Rsp, x64.at(.R10, -24))
+        f.a.alu_mem_imm(.Cmp, x64.at(.R10, RECORD_FIRST.to_i64()), VALUES_LOST.to_i64())
+        f.a.jump_if(.NotEqual, p.save)
+        emit_nil(mut f)
+        f.a.mov_imm(.Rcx, 1)
+        f.a.jump(p.save)
+    }
+}
+
+/// The carry flag as `gen_as` wants it: whether ecx is another number than 1. Clobbers rsi.
+fn emit_count_as_carry(mut f: Fn) {
+    f.a.mov_imm(.Rsi, 0)
+    f.a.alu32_imm(.Cmp, .Rcx, 1)
+    f.a.set_if(.NotEqual, .Rsi)
+    f.a.shift(.Right, .Rsi, 1)
+}
+
+/// Goes to the landing of the record at rdx, and undoes what the chain has before it. The values are in rax, ecx and
+/// the value cells. Clobbers rsi, r10 and r11, and uses no stack.
+///
+/// The host enters at the start, to undo everything. The first offset is for exits. If the target is not on
+/// the chain, that is an error, and nothing has been undone; `NO_TARGET` stands for one that has ended. A cleanup that has done its part
+/// enters there as well. The second is for THROW, with the tag in rdx. Both are called, but do not return.
+fn unwind_stub(mut entries: Exits) -> Vec<u8> {
+    let a = x64.Asm.new()
+    let nowhere = a.new_label()
+    let enter = a.new_label()
+    let search = a.new_label()
+    let found = a.new_label()
+    let mark = a.new_label()
+    let not_exit = a.new_label()
+    let marked = a.new_label()
+    let undo = a.new_label()
+    let bind = a.new_label()
+    let protect = a.new_label()
+    let next = a.new_label()
+    let land = a.new_label()
+    let done = a.new_label()
+    let look = a.new_label()
+    let other = a.new_label()
+    let caught = a.new_label()
+    emit_enter(mut a)
+    a.mov(.Rax, NIL)
+    a.mov_imm(.Rcx, 1)
+    a.mov_imm(.Rdx, 0)
+    a.jump(found)
+
+    entries.offsets.push(a.len())
+    a.bind(enter)
+    a.load(.R10, field(CTX_CHAIN))
+    a.bind(search)
+    a.alu(.Cmp, .R10, .Rdx)
+    a.jump_if(.Equal, found)
+    a.test(.R10, .R10)
+    a.jump_if(.Equal, nowhere)
+    a.load(.R10, x64.at(.R10, 0))
+    a.jump(search)
+    a.bind(nowhere)
+    a.load(.Rax, field(CTX_UNDEFINED))
+    a.jump_mem(field(exit_cell(ERR_CONTROL)))
+
+    // What is passed can no more be a target, not even while the rest is undone.
+    a.bind(found)
+    a.load(.R10, field(CTX_CHAIN))
+    a.bind(mark)
+    a.alu(.Cmp, .R10, .Rdx)
+    a.jump_if(.Equal, undo)
+    a.alu_mem_imm(.Cmp, x64.at(.R10, RECORD_KIND.to_i64()), RECORD_EXIT.to_i64())
+    a.jump_if(.NotEqual, not_exit)
+    a.load(.R11, x64.at(.R10, RECORD_FIRST.to_i64()))
+    a.store_imm(exit_target(.R11), 0)
+    a.bind(not_exit)
+    a.alu_mem_imm(.Cmp, x64.at(.R10, RECORD_KIND.to_i64()), RECORD_CATCH.to_i64())
+    a.jump_if(.NotEqual, marked)
+    // It keeps its tag: a THROW from a cleanup in it must not take a CATCH further out.
+    a.store_imm(x64.at(.R10, RECORD_SECOND.to_i64()), 0)
+    a.bind(marked)
+    a.load(.R10, x64.at(.R10, 0))
+    a.jump(mark)
+
+    a.bind(undo)
+    a.load(.R10, field(CTX_CHAIN))
+    a.alu(.Cmp, .R10, .Rdx)
+    a.jump_if(.Equal, land)
+    a.load(.R11, x64.at(.R10, 0))
+    a.store(field(CTX_CHAIN), .R11)
+    a.load(.R11, x64.at(.R10, RECORD_FIRST.to_i64()))
+    a.alu_mem_imm(.Cmp, x64.at(.R10, RECORD_KIND.to_i64()), RECORD_BIND.to_i64())
+    a.jump_if(.Equal, bind)
+    a.alu_mem_imm(.Cmp, x64.at(.R10, RECORD_KIND.to_i64()), RECORD_PROTECT.to_i64())
+    a.jump_if(.Equal, protect)
+    a.alu_mem_imm(.Cmp, x64.at(.R10, RECORD_KIND.to_i64()), RECORD_REBIND.to_i64())
+    a.jump_if(.NotEqual, undo)
+    a.bind(next)
+    a.alu(.Cmp, .R11, NIL)
+    a.jump_if(.Equal, undo)
+    a.load(.R10, x64.at(.R11, 0 - TAG_CONS.to_i64()))
+    a.load(.Rsi, x64.at(.R10, 8 - TAG_CONS.to_i64()))
+    a.load(.R10, x64.at(.R10, 0 - TAG_CONS.to_i64()))
+    a.store(symbol_value(.R10), .Rsi)
+    a.load(.R11, x64.at(.R11, 8 - TAG_CONS.to_i64()))
+    a.jump(next)
+    a.bind(bind)
+    a.load(.R10, x64.at(.R10, RECORD_SECOND.to_i64()))
+    a.store(symbol_value(.R11), .R10)
+    a.jump(undo)
+    a.bind(protect)
+    a.jump_mem(x64.at(.R10, RECORD_SECOND.to_i64()))
+    a.bind(land)
+    a.test(.Rdx, .Rdx)
+    a.jump_if(.Equal, done)
+    a.jump_mem(x64.at(.Rdx, RECORD_SECOND.to_i64()))
+    a.bind(done)
+    emit_leave(mut a)
+
+    entries.offsets.push(a.len())
+    a.load(.R10, field(CTX_CHAIN))
+    a.bind(look)
+    a.test(.R10, .R10)
+    a.jump_if(.NotEqual, other)
+    a.mov(.Rax, .Rdx)
+    a.jump_mem(field(exit_cell(ERR_CONTROL)))
+    a.bind(other)
+    a.alu_mem_imm(.Cmp, x64.at(.R10, RECORD_KIND.to_i64()), RECORD_CATCH.to_i64())
+    let further = a.new_label()
+    a.jump_if(.NotEqual, further)
+    a.alu_load(.Cmp, .Rdx, x64.at(.R10, RECORD_FIRST.to_i64()))
+    a.jump_if(.Equal, caught)
+    a.bind(further)
+    a.load(.R10, x64.at(.R10, 0))
+    a.jump(look)
+    a.bind(caught)
+    a.alu_mem_imm(.Cmp, x64.at(.R10, RECORD_SECOND.to_i64()), 0)
+    a.jump_if(.Equal, nowhere)
+    a.mov(.Rdx, .R10)
+    a.jump(enter)
+    a.finish()
+}

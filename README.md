@@ -35,12 +35,12 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
 - Packages: `defpackage`, `in-package`, `find-package` and names with `:` and `::`. `*package*` is not a variable yet.
 - `defstruct` with the options `:constructor`, `:copier`, `:predicate` and `:conc-name`; the types of slots are accepted but not checked. `typecase` and `etypecase`.
 - `first`, `rest`, `equal`, `mapcar`, `reduce`, and `error` with a string: nothing can handle the error yet.
-- functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`, and closures; `flet` and `labels`
+- functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`, and closures; `flet` and `labels`;
+  `return-from` and `go` out of closures, `catch`, `throw` and `unwind-protect`. Cleanups also run after an error that ends a top-level form
 - Special variables: `defvar`, `defparameter`, `defconstant`, `progv`, `symbol-value`, `set`, `boundp`, `makunbound`; `declaim`, `proclaim`,
   `locally` and `declare`. Of the declarations only `special` has an effect (see KNOWN-DIFFERENCES.md).
 
 Not yet: bignums, floats, `intern` and the rest of packages beyond `defpackage` and `in-package`,
-leaving a block or tagbody from inside a function written in it,
 conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
 
 ## Test

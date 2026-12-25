@@ -15,6 +15,7 @@ the code is wrong, unless an entry misstates the standard.
 | `calls.lisp` | FUNCALL, APPLY and direct calls of lambda expressions | `tests/grammar.sh` |
 | `forms.lisp` | Syntax and scope rules of the 25 special operators and of selected macros and functions | `tests/grammar.sh` |
 | `exits.lisp` | Dynamic bindings, transfers of control and cleanup order | `tests/grammar.sh` |
+| `variables.lisp` | Lexical and special variables, SPECIAL declarations, PROGV | `tests/grammar.sh` |
 | `multiple-values.lisp` | Producing, passing and collecting multiple values | `tests/grammar.sh` |
 | `strings.lisp` | String designators, character positions, lengths, reversal and case conversion | `tests/grammar.sh` |
 | `packages.lisp` | Package definitions, symbol lookup, identity and printing | `tests/grammar.sh` |
