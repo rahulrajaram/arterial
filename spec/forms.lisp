@@ -23,7 +23,7 @@
 (operator eval-when "3.8" refused
   (seq (list (* (or :compile-toplevel :load-toplevel :execute compile load eval))) (* form)))
 (operator flet "5.3" refused (seq local-functions body))
-(operator function "5.3" refused (or function-name lambda-expression))
+(operator function "5.3" supported (or symbol (refused (list setf symbol)) lambda-expression))
 (operator go "5.3" supported go-tag)
 (operator if "5.3" supported (seq form form (? form)))
 (operator labels "5.3" refused (seq local-functions body))

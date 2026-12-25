@@ -68,13 +68,16 @@ test "the symbol space can be walked object by object, and holds every symbol wi
         assert (s.next() catch { _ => .None }) == .Some("F")
         let rt = s.rt
         let found: u64 = 0
-        let at = rt.symbol_space
-        let end = at + rt.symbol_bytes_used
+        let end = rt.symbol_space + rt.symbol_bytes_used
+        // The first object is the function of symbols that have none.
+        assert rt.undefined == rt.symbol_space + TAG_FUNCTION && header_kind(load(rt.symbol_space)) == KIND_FUNCTION
+        let at = rt.symbol_space + object_size(load(rt.symbol_space))
         while at < end {
             let h = load(at)
             assert is_header(h) && header_kind(h) == KIND_SYMBOL && header_values(h) == SYMBOL_VALUES
             let symbol = at + TAG_SYMBOL
-            for cell in [SYMBOL_ENTRY, SYMBOL_MACRO, SYMBOL_FLAGS] { assert is_fixnum(load(at + cell)) }
+            assert is_function(load(at + SYMBOL_FUNCTION)) && is_fixnum(load(at + SYMBOL_FLAGS))
+            assert load(at + SYMBOL_MACRO) == 0 || is_function(load(at + SYMBOL_MACRO))
             at += object_size(h)
             assert load(symbol - TAG_SYMBOL + SYMBOL_NAME) == at + TAG_OBJECT
             assert is_header(load(at)) && header_kind(load(at)) == KIND_BYTES && header_values(load(at)) == 0
@@ -154,8 +157,8 @@ test "each definition is a unit that says where its code and constants are; a fo
             assert u.constants_end - u.constants == [1u64, 1, 2][i]
             if i > 0 { assert u.code == rt.units[first + i - 1].code_end && u.constants == rt.units[first + i - 1].constants_end }
         }
-        assert function_entry(rt.units[first].name) == rt.units[first].code
-        assert macro_entry(rt.units[first + 1].name) == rt.units[first + 1].code
+        assert entry_of(function_of(rt.units[first].name)) == rt.units[first].code
+        assert entry_of(macro_of(rt.units[first + 1].name)) == rt.units[first + 1].code
         assert rt.units[first + 2].code_end == rt.code.next()
         // Code finds its constants relative to itself.
         assert rt.code.next() - rt.code.data() < 0x7fff_ffff
@@ -172,7 +175,7 @@ test "a form's code is dropped, unless something compiled after the form began i
             let begun = begin_form(mut rt)
             // What EVAL inside a form will do: the outer code runs, and a definition is compiled above it.
             let x = read_one(mut rt, "'(9 9)") catch { _ => 0 }
-            assert (compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] }) catch { _ => 0 }) == code
+            assert (compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] }, Outer {}) catch { _ => 0 }) == code
             if inner {
                 let d = read_one(mut rt, "(defun f () '(1 2))") catch { _ => 0 }
                 assert (eval(mut rt, d) catch { _ => .Error { code: 0, datum: 0 } }) is .Value(_)
@@ -205,5 +208,33 @@ test "100,000 redefinitions leave only their own code, constants and records" {
         assert s.rt.code.next() - code == 100000 * 64
         assert s.rt.constants == constants + 100000 && s.rt.units.len() == units + 100000 && s.rt.addresses.len() == addresses
         assert (s.next() catch { _ => .None }) == .Some("(1)")
+    } }
+}
+
+test "a new object is cleared, also in memory that was used before" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
+        let free = ctx_get(rt, CTX_ALLOC)
+        for i in 0..16u64 { store(free + i * 8, 0xffff_ffff_ffff_ffff) }
+        let before = rt.made[KIND_FUNCTION]
+        // A header, two values and 9 raw bytes, which end at the 33rd byte of 48.
+        let at = alloc_object(mut rt, KIND_FUNCTION, 2, 9) catch { _ => 0 }
+        assert at == free && ctx_get(rt, CTX_ALLOC) == free + 48 && load(at) == header(KIND_FUNCTION, 2, 9)
+        assert load(at + 8) == rt.nil && load(at + 16) == rt.nil
+        for i in 3..6u64 { assert load(at + i * 8) == 0 }
+        assert rt.made[KIND_FUNCTION] == Made { objects: before.objects + 1, bytes: before.bytes + 48 }
+    } }
+}
+
+test "a function has at most as many required parameters as its return can drop" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
+        for (count, is_refused) in [(8191u64, false), (8192, true)] {
+            let parameters: Vec<u64> = []
+            for _ in 0..count { parameters.push(rt.nil) }
+            let refused = false
+            let _ = compile_function(mut rt, 0, Lowered { required: parameters, rest: 0, body: [2] }, Outer {}) catch { _ => { refused = true; 0u64 } }
+            assert refused == is_refused
+        }
     } }
 }

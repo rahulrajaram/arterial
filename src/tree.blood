@@ -31,7 +31,14 @@ namespace arterial
     Go(u64)
     Test { predicate: Predicate, args: List }
     Operation { operation: Operator, args: List }
+    /// The function a symbol names, which must have one by the time this is evaluated.
+    Function(u64)
+    /// A call of the function that a symbol names.
     Call { function: u64, args: List }
+    /// A call of a function or symbol that is computed, before the arguments.
+    CallValue { function: u64, args: List }
+    /// The same, with the elements of the last argument as further arguments.
+    Apply { function: u64, args: List }
 }
 const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
@@ -50,7 +57,11 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 @derive(Copy) struct List { at: u64, len: u64 }
 @derive(Copy) struct Name { symbol: u64, number: u64 }
 
+/// The names a LAMBDA is written among but cannot use yet: that takes a closure.
+struct Outer { variables: Vec<u64> = [], blocks: Vec<u64> = [], tags: Vec<u64> = [], nesting: u64 = 0 }
+
 struct Tree {
+    outer: Outer
     nodes: Vec<Node> = []
     children: Vec<u64> = []
     /// Nodes whose parent does not exist yet.
@@ -94,6 +105,22 @@ fn find_name(names: Vec<Name>, symbol: u64) -> Option<u64> {
         if names[i].symbol == symbol { return .Some(names[i].number) }
     }
     .None
+}
+
+/// What a LAMBDA written here can see.
+fn Tree.seen(t: Tree) -> Outer {
+    let out = Outer { variables: t.outer.variables.clone(), blocks: t.outer.blocks.clone(), tags: t.outer.tags.clone(), nesting: t.nesting }
+    for n in t.variable_names { out.variables.push(n.symbol) }
+    for n in t.block_names { out.blocks.push(n.symbol) }
+    for n in t.tag_names { out.tags.push(n.symbol) }
+    out
+}
+
+fn check_not_captured(rt: Rt, outer: Vec<u64>, what: str, x: u64) needs { std.Unsafe } fails { Refused } {
+    if !outer.contains(x) { return }
+    let name = std.bytes.Bytes.new()
+    print_atom(rt, x, mut name)
+    fail refuse("using the $what ${name.to_str() ?? "?"} from inside a LAMBDA is not supported yet")
 }
 
 /// The parts of a form, which the collector can find: a run of `rt.held`.
@@ -144,25 +171,66 @@ fn read_symbol(rt: Rt, mut t: Tree, s: u64) -> u64 needs { std.Unsafe } fails { 
     if s == rt.t || flags(s) & KEYWORD != 0 { return t.add(.Literal(s)) }
     if find_name(t.variable_names, s) is .Some(v) { return t.add(.Variable(v)) }
     if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("${symbol_name(s)} is not supported yet") }
+    check_not_captured(rt, t.outer.variables, "variable", s)?
     t.add(.Unbound(s))
 }
 
 fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let head = car(x)
-    if !is_symbol(head) { fail refuse("the head of a call must be a symbol") }
     let args = hold(mut rt, cdr(x))?
+    if !is_symbol(head) {
+        if !is_lambda(rt, head) { fail refuse("the head of a call must be a symbol or a LAMBDA expression") }
+        let function = read_lambda(mut rt, mut t, head)?
+        let all = read_all(mut rt, mut t, args)?
+        return t.add(.CallValue { function: function, args: all })
+    }
     let name = operator_name(rt, head)
+    if name == "LAMBDA" { return read_lambda(mut rt, mut t, x)? }
     if name != "" {
         let node = read_operator(mut rt, mut t, name, args)?
         if node is .Some(n) { return n }
     }
-    if macro_entry(head) != 0 {
+    if macro_of(head) != 0 {
         let expansion = expand(mut rt, x)?
         return read_form(mut rt, mut t, expansion)?
     }
     if flags(head) & STANDARD != 0 && is_undefined(rt, head) { fail refuse("$name is not supported here") }
     let all = read_all(mut rt, mut t, args)?
     t.add(.Call { function: head, args: all })
+}
+
+fn is_lambda(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
+    is_cons(x) && is_symbol(car(x)) && operator_name(rt, car(x)) == "LAMBDA"
+}
+
+/// Compiles a LAMBDA expression, below the code of the function it is written in. Since it can use no variable
+/// of that function, one function object serves every time it is evaluated.
+fn read_lambda(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let parts = elements(rt, cdr(x))?
+    if parts.len() == 0 { fail refuse("LAMBDA needs a lambda list") }
+    let lowered = lower_function(mut rt, parts[0], parts[1..parts.len()], 0)?
+    let entry = compile_function(mut rt, 0, lowered, t.seen())?
+    let function = new_function(mut rt, entry)?
+    t.add(.Constant(add_constant(mut rt, function)?))
+}
+
+fn read_named_function(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    arity("FUNCTION", args, 1)?
+    let x = part(rt, args, 0)
+    if is_lambda(rt, x) { return read_lambda(mut rt, mut t, x)? }
+    if !is_symbol(x) { fail refuse("FUNCTION needs a symbol or a LAMBDA expression") }
+    if is_undefined(rt, x) && flags(x) & STANDARD != 0 { fail refuse("#'${symbol_name(x)} is not supported") }
+    t.add(.Function(x))
+}
+
+/// FUNCALL and APPLY.
+fn read_call_of_value(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let is_apply = name == "APPLY"
+    if args.len < (if is_apply { 2 } else { 1 }) { fail refuse("$name needs more arguments") }
+    let first = part(rt, args, 0)
+    let function = read_form(mut rt, mut t, first)?
+    let all = read_all(mut rt, mut t, rest_of(args, 1))?
+    t.add(if is_apply { .Apply { function: function, args: all } } else { .CallValue { function: function, args: all } })
 }
 
 /// The trees of all of `forms`, as children for one node.
@@ -207,10 +275,16 @@ fn read_operator(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64>
     if name == "SETQ" { return .Some(read_setq(mut rt, mut t, args)?) }
     if name == "BLOCK" { return .Some(read_block(mut rt, mut t, args)?) }
     if name == "RETURN-FROM" || name == "RETURN" { return .Some(read_return(mut rt, mut t, name, args)?) }
+    if name == "FUNCTION" { return .Some(read_named_function(mut rt, mut t, args)?) }
+    if name == "FUNCALL" || name == "APPLY" { return .Some(read_call_of_value(mut rt, mut t, name, args)?) }
     if name == "TAGBODY" { return .Some(read_tagbody(mut rt, mut t, args)?) }
     if name == "GO" {
         arity(name, args, 1)?
-        let .Some(tag) = find_name(t.tag_names, part(rt, args, 0)) else { fail refuse("GO: no such tag") }
+        let x = part(rt, args, 0)
+        let .Some(tag) = find_name(t.tag_names, x) else {
+            check_not_captured(rt, t.outer.tags, "tag", x)?
+            fail refuse("GO: no such tag")
+        }
         return .Some(t.add(.Go(tag)))
     }
     read_function(mut rt, mut t, name, args)?
@@ -323,6 +397,7 @@ fn read_setq(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.S
         let s = part(rt, args, i * 2)
         check_binding_name(rt, s)?
         let .Some(variable) = find_name(t.variable_names, s) else {
+            check_not_captured(rt, t.outer.variables, "variable", s)?
             fail refuse("SETQ of ${symbol_name(s)}: only lexical variables are supported")
         }
         let form = part(rt, args, i * 2 + 1)
@@ -382,7 +457,10 @@ fn read_return(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { S
     let at: u64 = if from { 1 } else { 0 }
     if args.len < at || args.len > at + 1 { fail refuse("wrong number of arguments to $name") }
     let target = if from { part(rt, args, 0) } else { rt.nil }
-    let .Some(block) = find_name(t.block_names, target) else { fail refuse("$name: no such block") }
+    let .Some(block) = find_name(t.block_names, target) else {
+        check_not_captured(rt, t.outer.blocks, "block", target)?
+        fail refuse("$name: no such block")
+    }
     t.blocks[block] = true
     let value = read_body(mut rt, mut t, rest_of(args, at))?
     t.add(.Leave { block: block, value: value })
