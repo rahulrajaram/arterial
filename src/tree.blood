@@ -62,7 +62,7 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 @derive(Copy) struct Name { symbol: u64, number: u64 }
 
 /// The names a LAMBDA is written among but cannot use yet: that takes a closure.
-struct Outer { variables: Vec<u64> = [], blocks: Vec<u64> = [], tags: Vec<u64> = [], nesting: u64 = 0 }
+struct Outer { variables: Vec<u64> = [], blocks: Vec<u64> = [], tags: Vec<u64> = [], nesting: u64 = 0, is_lambda: bool = false }
 
 struct Tree {
     outer: Outer
@@ -96,7 +96,8 @@ fn Tree.take(mut t: Tree, start: u64) -> List {
     out
 }
 
-fn Tree.declare(mut t: Tree, symbol: u64) -> u64 {
+fn Tree.declare(mut t: Tree, mut rt: Rt, symbol: u64) -> u64 needs { std.Unsafe } {
+    note_use(mut rt, symbol, USE_BOUND)
     let number = t.variables
     t.variables += 1
     t.variable_names.push(Name { symbol: symbol, number: number })
@@ -115,7 +116,7 @@ fn find_name(names: Vec<Name>, symbol: u64) -> Option<u64> {
 
 /// What a LAMBDA written here can see.
 fn Tree.seen(t: Tree) -> Outer {
-    let out = Outer { variables: t.outer.variables.clone(), blocks: t.outer.blocks.clone(), tags: t.outer.tags.clone(), nesting: t.nesting }
+    let out = Outer { variables: t.outer.variables.clone(), blocks: t.outer.blocks.clone(), tags: t.outer.tags.clone(), nesting: t.nesting, is_lambda: true }
     for n in t.variable_names { out.variables.push(n.symbol) }
     for n in t.block_names { out.blocks.push(n.symbol) }
     for n in t.tag_names { out.tags.push(n.symbol) }
@@ -165,7 +166,7 @@ fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     t.nesting += 1
     let before = enter_form(mut rt, x)
     t.place = rt.place
-    let node = if is_cons(x) { read_call(mut rt, mut t, x)? } else if is_symbol(x) { read_symbol(rt, mut t, x)? } else { read_literal(mut rt, mut t, x)? }
+    let node = if is_cons(x) { read_call(mut rt, mut t, x)? } else if is_symbol(x) { read_symbol(mut rt, mut t, x)? } else { read_literal(mut rt, mut t, x)? }
     t.nesting -= 1
     rt.place = before
     t.place = before
@@ -176,12 +177,13 @@ fn read_literal(mut rt: Rt, mut t: Tree, v: u64) -> u64 needs { std.Unsafe } fai
     t.add(if is_symbol(v) || is_fixnum(v) || is_character(v) { .Literal(v) } else { .Constant(add_constant(mut rt, v)?) })
 }
 
-fn read_symbol(rt: Rt, mut t: Tree, s: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+fn read_symbol(mut rt: Rt, mut t: Tree, s: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     if s == rt.nil { return t.add(.Nil) }
     if s == rt.t || flags(s) & KEYWORD != 0 { return t.add(.Literal(s)) }
     if find_name(t.variable_names, s) is .Some(v) { return t.add(.Variable(v)) }
     if flags(s) & STANDARD_VARIABLE != 0 { fail refuse("${symbol_name(s)} is not supported yet") }
     check_not_captured(rt, t.outer.variables, "variable", s)?
+    note_use(mut rt, s, USE_VARIABLE)
     t.add(.Unbound(s))
 }
 
@@ -189,6 +191,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     let head = car(x)
     // Before anything holds the arguments, which are of no more use after the expansion.
     if is_symbol(head) && macro_function(mut rt, head)? != 0 {
+        note_use(mut rt, head, USE_MACRO)
         let expansion = expand(mut rt, x)?
         rt.place = made_by(rt, rt.place, head)
         return read_form(mut rt, mut t, expansion)?
@@ -208,6 +211,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     }
     if flags(head) & STANDARD != 0 && is_undefined(rt, head) && !is_library_function(head) { fail refuse("$name is not supported here") }
     let all = read_all(mut rt, mut t, args)?
+    note_use(mut rt, head, USE_FUNCTION)
     t.add(.Call { function: head, args: all })
 }
 
@@ -235,7 +239,19 @@ fn read_named_function(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys,
     if !is_symbol(x) { fail refuse("FUNCTION needs a symbol or a LAMBDA expression") }
     if is_library_function(x) { compile_library(mut rt, x)? }
     if is_undefined(rt, x) && flags(x) & STANDARD != 0 { fail refuse("#'${symbol_name(x)} is not supported") }
+    note_use(mut rt, x, USE_FUNCTION)
     t.add(.Function(x))
+}
+
+/// Notes what a call of the value of `x` uses. #'name is noted where it is read.
+fn note_called_value(mut rt: Rt, x: u64) needs { std.Unsafe } {
+    if is_lambda(rt, x) { return }
+    if is_cons(x) && is_symbol(car(x)) && is_cons(cdr(x)) {
+        let head = operator_name(rt, car(x))
+        if head == "FUNCTION" { return }
+        if head == "QUOTE" && is_symbol(car(cdr(x))) { note_use(mut rt, car(cdr(x)), USE_FUNCTION); return }
+    }
+    note_unknown(mut rt)
 }
 
 /// FUNCALL and APPLY.
@@ -243,6 +259,7 @@ fn read_call_of_value(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 ne
     let is_apply = name == "APPLY"
     if args.len < (if is_apply { 2 } else { 1 }) { fail refuse("$name needs more arguments") }
     let first = part(rt, args, 0)
+    note_called_value(mut rt, first)
     let function = read_form(mut rt, mut t, first)?
     let all = read_all(mut rt, mut t, rest_of(args, 1))?
     t.add(if is_apply { .Apply { function: function, args: all } } else { .CallValue { function: function, args: all } })
@@ -446,7 +463,7 @@ fn read_let(mut rt: Rt, mut t: Tree, args: Parts, sequential: bool) -> u64 needs
             if parts.len > 1 { fail refuse("malformed LET binding") }
             read_body(mut rt, mut t, parts)?
         } else { t.add(.Nil) }
-        let variable = t.declare(symbol)
+        let variable = t.declare(mut rt, symbol)
         if !sequential {
             // LET's variables become visible together, after the last value.
             t.variable_names.truncate(t.variable_names.len() - 1)

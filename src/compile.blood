@@ -588,10 +588,12 @@ fn gen_chain(mut f: Fn, t: Tree, args: List, c: x64.Cond) fails { Refused } {
 /// defines, or 0. `outer` is what a LAMBDA can see but not use.
 fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let constants = rt.constants
+    let start_of_uses = rt.using.len()
+    let is_inner = outer.is_lambda
     let t = Tree { nesting: outer.nesting, outer: move outer, place: rt.place }
-    for symbol in l.required { let _ = t.declare(symbol) }
+    for symbol in l.required { let _ = t.declare(mut rt, symbol) }
     let has_rest = l.rest != 0
-    if has_rest { let _ = t.declare(l.rest) }
+    if has_rest { let _ = t.declare(mut rt, l.rest) }
     let start = rt.held.len()
     for x in l.body { rt.held.push(x) }
     let body = read_body(mut rt, mut t, Parts { at: start, len: l.body.len() })?
@@ -693,7 +695,9 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64
     let entry = install(mut rt, a.finish_at(origin))?
     assert entry == origin
     for offset in addresses { rt.addresses.push(entry + offset) }
-    rt.units.push(Unit { name: name, code: entry, code_end: rt.code.next(), constants: constants, constants_end: rt.constants, table: table, table_end: rt.table.len(), is_library: rt.loading })
+    let uses = rt.uses.len()
+    if !rt.loading && !is_inner { install_uses(mut rt, start_of_uses) }
+    rt.units.push(Unit { name: name, code: entry, code_end: rt.code.next(), constants: constants, constants_end: rt.constants, table: table, table_end: rt.table.len(), uses: uses, uses_end: rt.uses.len(), is_library: rt.loading })
     entry
 }
 
@@ -739,10 +743,10 @@ fn stop(mut rt: Rt, code: u64, datum: u64, address: u64) -> Outcome needs { std.
 }
 
 /// How much was compiled when a form began.
-struct Begun { code: execmem.Mark, units: u64, constants: u64, addresses: u64, table: u64 }
+struct Begun { code: execmem.Mark, units: u64, constants: u64, addresses: u64, table: u64, uses: u64 }
 
 fn begin_form(mut rt: Rt) -> Begun {
-    Begun { code: rt.code.mark(), units: rt.units.len(), constants: rt.constants, addresses: rt.addresses.len(), table: rt.table.len() }
+    Begun { code: rt.code.mark(), units: rt.units.len(), constants: rt.constants, addresses: rt.addresses.len(), table: rt.table.len(), uses: rt.uses.len() }
 }
 
 /// Drops the unit of a form that has ended. If anything compiled after the form began is still there,
@@ -757,6 +761,7 @@ fn drop_units(mut rt: Rt, b: Begun, most: u64) {
     rt.constants = b.constants
     rt.addresses.truncate(b.addresses)
     rt.table.truncate(b.table)
+    rt.uses.truncate(b.uses)
 }
 
 /// Compiles `x` as a throwaway function, runs it, and reclaims its code and what belongs to it.
@@ -806,6 +811,12 @@ fn expand(mut rt: Rt, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } f
 pub fn eval(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let begun = begin_form(mut rt)
     let held = rt.held.len()
+    let base = rt.using_base
+    rt.using_base = rt.using.len()
+    defer {
+        rt.using.truncate(rt.using_base)
+        rt.using_base = base
+    }
     let out = try { eval_nested(mut rt, x, 0)? } catch {
         Refused { what } => {
             let .Some(error) = rt.expander_error else { fail Refused { what: move what } }
@@ -834,7 +845,12 @@ fn eval_entered(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execme
         let macro = car(x)
         let expansion = expand(mut rt, x)?
         rt.place = made_by(rt, rt.place, macro)
-        return eval_nested(mut rt, expansion, nesting + 1)?
+        // Every definition in the expansion uses the macro.
+        let start = rt.using.len()
+        note_use(mut rt, macro, USE_MACRO)
+        let out = eval_nested(mut rt, expansion, nesting + 1)?
+        rt.using.truncate(start)
+        return out
     }
     let head = operator_name(rt, car(x))
     if head == "PROGN" {

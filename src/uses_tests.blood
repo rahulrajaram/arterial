@@ -1,0 +1,294 @@
+/// The record of what definitions use. The main test does not look at the record: it compiles a program before and
+/// after a change, and every definition whose code differs must be among those the record calls out of date.
+namespace arterial
+
+const NONE: Outcome = .Error { code: 0, datum: 0 }
+
+fn load_byte(at: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(at).read().to_u64() }
+fn load_u32(at: u64) -> u64 needs { std.Unsafe } { load_byte(at) | load_byte(at + 1) << 8 | load_byte(at + 2) << 16 | load_byte(at + 3) << 24 }
+
+/// Reads and evaluates all of `text`, going on after errors and refusals. Returns how many forms gave a value.
+fn load_all(mut s: Session, text: str) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
+    s.reader = Reader.new(text)
+    let good: u64 = 0
+    while true {
+        let r = try { s.next()? } catch { _ => .Some("ERROR") }
+        let .Some(shown) = r else { break }
+        if !shown.starts_with("ERROR") { good += 1 }
+    }
+    good
+}
+
+fn joined(all: [str], between: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..all.len() {
+        if i > 0 { out.push_str(between) }
+        out.push_str(all[i])
+    }
+    out.to_str() ?? "?"
+}
+
+fn named(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } { intern(mut rt, name) catch { _ => { assert false; 0 } } }
+
+/// The current unit of `name`.
+fn unit_of(rt: Rt, s: u64) -> Option<Unit> needs { std.Unsafe } {
+    for u in rt.units { if u.name == s && is_current(u) { return .Some(u) } }
+    .None
+}
+
+/// The uses of `name` by kind and name, in alphabetical order.
+fn uses_of(mut rt: Rt, name: str) -> str needs { std.Unsafe } {
+    let s = named(mut rt, name)
+    let u = unit_of(rt, s) ?? return "no unit"
+    let kinds: [str; 6] = ["", "macro", "function", "variable", "bound", "unknown"]
+    let all: Vec<str> = []
+    for i in u.uses..u.uses_end {
+        let use_ = rt.uses[i]
+        let kind = kinds[use_ & USE_KIND].clone()
+        all.push(if use_ & USE_KIND == USE_UNKNOWN { kind } else { "$kind ${symbol_name((use_ & ~USE_KIND) | TAG_SYMBOL)}" })
+    }
+    all.sort()
+    joined(all, ", ")
+}
+
+/// What is out of date after `change`, a name with a `!` before it if its role changed.
+fn stale_after(mut rt: Rt, change: str) -> str needs { std.Unsafe } {
+    let role = change.starts_with("!")
+    let name = named(mut rt, change.replace("!", ""))
+    let names: Vec<str> = []
+    for s in stale(rt, [Change { name: name, role: role }]) { names.push(symbol_name(s)) }
+    joined(names, " ")
+}
+
+struct Recorded { program: str, want: str }
+
+test "every use is recorded once" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // The program defines F, after a function G and macros M and DROP.
+        let before = "(defun g (x) x) (defmacro m (x) x) (defmacro drop (x) nil) (defmacro twice (x) (list 'm (list 'm x)))"
+        let cases: Vec<Recorded> = [
+            Recorded { program: "(defun f () (g (g 1)) (g 2))", want: "function G" },
+            Recorded { program: "(defun f () (m (m 1)))", want: "macro M" },
+            Recorded { program: "(defun f () (drop (m 1)))", want: "macro DROP" },
+            Recorded { program: "(defun f () (twice 1))", want: "macro M, macro TWICE" },
+            Recorded { program: "(defun f () (f))", want: "function F" },
+            Recorded { program: "(defun f () (later 1))", want: "function LATER" },
+            Recorded { program: "(defun f () #'g)", want: "function G" },
+            Recorded { program: "(defun f () (funcall #'g 1))", want: "function G" },
+            Recorded { program: "(defun f () (funcall 'g 1))", want: "function G" },
+            Recorded { program: "(defun f () (apply 'g '(1)))", want: "function G" },
+            Recorded { program: "(defun f () (list 'g '(m 1)))", want: "" },
+            Recorded { program: "(defun f (a) (funcall a 1))", want: "bound A, unknown" },
+            Recorded { program: "(defun f () (apply (m 'g) '(1)))", want: "macro M, unknown" },
+            Recorded { program: "(defun f () (funcall (lambda (y) (g y)) (m 1)))", want: "bound Y, function G, macro M" },
+            Recorded { program: "(defun f () (list (lambda () (lambda (z) (m (g z))))))", want: "bound Z, function G, macro M" },
+            Recorded { program: "(defun f () v)", want: "variable V" },
+            Recorded { program: "(defun f (a &optional (b (g 1) c) &rest d) a)", want: "bound A, bound B, bound C, bound D, function G" },
+            Recorded { program: "(defun f (&key (k (m 1) l) &aux (n (g 2))) k)", want: "bound K, bound L, bound N, function G, macro M" },
+            Recorded { program: "(defun f () (let ((a 1) (b (g 1))) (let* ((c a)) c)))", want: "bound A, bound B, bound C, function G" },
+            Recorded { program: "(defun f (l) (dolist (e l) (m e)) (dotimes (i 3) (g i)))", want: "bound E, bound I, bound L, function G, macro M" },
+            Recorded { program: "(defmacro f (a &body b) (g a) `(m ,@b))", want: "bound A, bound B, function G" },
+            Recorded { program: "(defmacro definer () '(defun f () 1)) (definer)", want: "macro DEFINER" },
+            Recorded { program: "(defmacro definer () '(progn (defun e () (m 1)) (defun f () (g 1)))) (definer)", want: "function G, macro DEFINER" },
+            Recorded { program: "(progn (m 1) (defun f () 1))", want: "" }
+        ]
+        for c in cases {
+            let s = Session.new("") catch { _ => { assert false; return } }
+            let _ = load_all(mut s, "$before ${c.program}")
+            assert uses_of(mut s.rt, "F") == c.want
+        }
+        // In every place where a form can stand.
+        for form in ["(progn 1 @)", "(if @ 1 2)", "(if 1 @ 2)", "(if 1 2 @)", "(when @ 1)", "(when 1 @)", "(unless @ 1)", "(unless 1 @)", "(cond (@ 1))",
+            "(cond (1 @))", "(cond (@))", "(and 1 @)", "(or @ 1)", "(let ((x @)) x)", "(let* ((x @)) x)", "(let ((x 1)) @)", "(let ((x 1)) (setq x @))",
+            "(block b @)", "(block b (return-from b @))", "(block nil (return @))", "(tagbody @)", "(tagbody a @ (go a))", "(list @)", "(cons 1 @)", "(car @)",
+            "(+ 1 @)", "(= 1 @)", "(< 1 2 @)", "(eq @ 1)", "(not @)", "(funcall 'list @)", "(funcall @)", "(apply 'list 1 @)", "(funcall (lambda (x) @) 1)",
+            "((lambda (x) @) 1)", "((lambda (x) x) @)", "(char @ 1)", "(string-upcase @)", "(dolist (x @) x)", "(dotimes (i @) i)", "(dotimes (i 1 @) 1)",
+            "(append @ 1)", "`(1 ,@)", "`(1 ,@@)", "(funcall (lambda (&optional (x @)) x))"] {
+            let s = Session.new("") catch { _ => { assert false; return } }
+            assert load_all(mut s, "$before (defun f () ${form.replace("@)", "(m (g 1)))").replace("@ ", "(m (g 1)) ")})") == 5
+            let uses = uses_of(mut s.rt, "F")
+            assert uses.contains("function G") && uses.contains("macro M")
+        }
+    } }
+}
+
+test "library names and local functions leave no entry" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("") catch { _ => { assert false; return } }
+        let _ = load_all(mut s, "(defun f () (dolist (x '(1)) (length (reverse (list x)))) (funcall 'car '(1)) #'+)")
+        assert uses_of(mut s.rt, "F") == "bound X"
+        compile_whole_library(mut s.rt)
+        for u in s.rt.units { assert !u.is_library || u.uses == u.uses_end }
+        assert s.rt.using.len() == 0
+    } }
+}
+
+test "a name that becomes a macro or special makes stale what named it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defun g (x) x) (defun h () (k)) (defun k () (g 1)) (defmacro m (x) (list 'g x)) (defun u () (m 1))
+            (defmacro e (x) (k) x) (defun w () (e 1)) (defun n () #'g) (defmacro any (f) (funcall f)) (defun p () (any h))
+            (defun l1 () (let ((v 1)) (g v))) (defun l2 (v) v) (defun l3 (&aux v) v) (defun l4 (&key (v 1)) v) (defun l5 () v) (defun l6 () 'v)
+            (defmacro mv (v) 1) (defun uv () (mv 1))"
+        let cases: Vec<Recorded> = [
+            // K reaches the expander of E through a function, ANY may call anything, and P uses it.
+            Recorded { program: "G", want: "G W P" },
+            Recorded { program: "K", want: "K W P" },
+            Recorded { program: "H", want: "H P" },
+            Recorded { program: "M", want: "M U P" },
+            Recorded { program: "U", want: "U P" },
+            Recorded { program: "E", want: "E W P" },
+            Recorded { program: "V", want: "P" },
+            // As a macro or a function, G is in the code of every definition that names it, U's by the expansion of M.
+            Recorded { program: "!G", want: "G K U W N P L1" },
+            Recorded { program: "!M", want: "M U P" },
+            Recorded { program: "!V", want: "P L1 L2 L3 L4 L5 MV" }
+        ]
+        let s = Session.new("") catch { _ => { assert false; return } }
+        let _ = load_all(mut s, program)
+        for c in cases { assert stale_after(mut s.rt, c.program) == c.want }
+        assert stale(s.rt, []).len() == 0
+    } }
+}
+
+test "redefinition keeps one list" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("") catch { _ => { assert false; return } }
+        let _ = load_all(mut s, "(defun g () 1) (defmacro m () 1) (defun f () (g)) (defun f () (m))")
+        assert uses_of(mut s.rt, "F") == "macro M" && stale_after(mut s.rt, "!G") == "G" && stale_after(mut s.rt, "M") == "M F"
+        let _ = load_all(mut s, "(defmacro f () (g))")
+        assert uses_of(mut s.rt, "F") == "function G" && stale_after(mut s.rt, "M") == "M"
+        // Forms that have ended, and definitions that failed, leave nothing.
+        let uses = s.rt.uses.len()
+        let _ = load_all(mut s, "(g) (list (g) (m)) (defmacro bad () (car 1)) (defun e () 1)")
+        let _ = load_all(mut s, "(defun h () (g) (m) (list 'a #'g (bad)))")
+        assert uses_of(mut s.rt, "H") == "no unit"
+        let _ = load_all(mut s, "(defun h () (g) (m) (list 'a #'g (values)))")
+        let _ = load_all(mut s, "(defun i () 1)")
+        assert uses_of(mut s.rt, "I") == "" && s.rt.uses.len() == uses && s.rt.using.len() == 0
+    } }
+}
+
+// The main test.
+
+struct Random { state: u64 }
+
+fn Random.below(mut r: Random, n: u64) -> u64 {
+    r.state = r.state * 48271 % 2147483647
+    r.state / 7 % n
+}
+
+/// A form with an integer value, for the definition number `at`, which may use those before it. `x` is a form too.
+fn random_form(mut r: Random, at: u64, depth: u64, x: str) -> str {
+    let choice = if depth == 0 { r.below(2) } else { r.below(14) }
+    if choice == 0 { return "${r.below(9)}" }
+    if choice == 1 { return x.clone() }
+    let a = random_form(mut r, at, depth - 1, x)
+    if choice == 2 || at == 0 { return "(+ $a ${r.below(9)})" }
+    let other = "d${r.below(at)}"
+    if choice == 3 { return "(let ((y $a)) (+ y ($other y)))" }
+    if choice == 4 { return "(funcall #'$other $a)" }
+    if choice == 5 { return "(funcall '$other $a)" }
+    if choice == 6 { return "(funcall (lambda (z) ($other z)) $a)" }
+    if choice == 7 { return "(if (= $a 1) ($other 1) (length '(a b)))" }
+    if choice == 8 && r.below(6) == 0 { return "(funcall (if (= $a 1) '$other 'd0) 1)" }
+    "($other $a)"
+}
+
+/// A definition of one parameter. Whether it is a function or a macro, a call to it has an integer value.
+fn random_definition(mut r: Random, at: u64) -> str {
+    if r.below(2) == 0 { return "(defun d$at (x) ${random_form(mut r, at, 2, "x")})" }
+    let known = random_form(mut r, at, 2, "3")
+    let other = if at == 0 { "1+" } else { "d${r.below(at)}" }
+    let choice = r.below(4)
+    let body = if choice == 0 { known } else if choice == 1 { "(list '$other x)" } else if choice == 2 { "(list '+ x $known)" } else { "(list '$other (list '+ x $known))" }
+    "(defmacro d$at (x) $body)"
+}
+
+/// The code of a unit, with names for the addresses of symbols and printed values for constants.
+fn code_as_text(rt: Rt, u: Unit, addresses: Set<u64>) -> str needs { std.Unsafe } {
+    let out = std.bytes.Bytes.new()
+    let at = u.code
+    while at < u.code_end {
+        if addresses.contains(at) {
+            out.push_str(" ${symbol_name(load(at))} ")
+            at += 8
+            continue
+        }
+        if at + 4 <= u.code_end {
+            let distance = load_u32(at)
+            let target = at + 4 + distance
+            if distance >= 0x8000_0000 { target -= 0x1_0000_0000 }
+            if target >= constant_at(rt, u.constants) && target < constant_at(rt, u.constants_end) && target % 8 == 0 {
+                let v = load(target)
+                let inner: Option<Unit> = .None
+                if is_function(v) { for i in rt.units { if i.code == entry_of(v) { inner = .Some(i) } } }
+                if inner is .Some(i) { out.push_str(" [${code_as_text(rt, i, addresses)}] ") } else { out.push_str(" <${describe(rt, .Value(v))}> ") }
+                at += 4
+                continue
+            }
+        }
+        out.push_str("${load_byte(at)}.")
+        at += 1
+    }
+    out.to_str() ?? "?"
+}
+
+/// The code of each `d` of a program that is defined.
+fn all_code(mut rt: Rt, count: u64) -> Vec<str> needs { std.Unsafe } {
+    let addresses: Set<u64> = Set.new()
+    for a in rt.addresses { let _ = addresses.insert(a) }
+    let out: Vec<str> = []
+    for i in 0..count {
+        let s = named(mut rt, "D$i")
+        out.push(if unit_of(rt, s) is .Some(u) { "${macro_of(s) != 0} ${code_as_text(rt, u, addresses)}" } else { "" })
+    }
+    out
+}
+
+test "what changes is stale" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let count: u64 = 10
+        let programs: u64 = 200
+        let altering: u64 = 0
+        let differing: u64 = 0
+        let called: u64 = 0
+        let missed = ""
+        for seed in 1..programs + 1 {
+            let r = Random { state: seed * 7919 }
+            let definitions: Vec<str> = []
+            for i in 0..count { definitions.push(random_definition(mut r, i)) }
+            let old = Session.new("") catch { _ => { assert false; return } }
+            let _ = load_all(mut old, joined(definitions, "\n"))
+            let changed = r.below(count / 2)
+            let was_macro = definitions[changed].starts_with("(defmacro")
+            definitions[changed] = random_definition(mut r, changed)
+            let role = was_macro != definitions[changed].starts_with("(defmacro")
+            let new = Session.new("") catch { _ => { assert false; return } }
+            let _ = load_all(mut new, joined(definitions, "\n"))
+            let name = named(mut old.rt, "D$changed")
+            let before = all_code(mut old.rt, count)
+            let after = all_code(mut new.rt, count)
+            // One that did not compile before and does now is a change too, which whoever compiles it again will see.
+            let changes: Vec<Change> = [Change { name: name, role: role }]
+            for i in 0..count {
+                if before[i] == "" && after[i] != "" { changes.push(Change { name: named(mut old.rt, "D$i"), role: after[i].starts_with("true") }) }
+            }
+            let found = stale(old.rt, changes)
+            let alters = false
+            for i in 0..count {
+                if i == changed { continue }
+                let is_stale = found.contains(named(mut old.rt, "D$i"))
+                if is_stale { called += 1 }
+                if before[i] == after[i] { continue }
+                alters = true
+                differing += 1
+                if !is_stale && before[i] != "" { missed = "seed $seed, change of D$changed: D$i differs\n${joined(definitions, "\n")}" }
+            }
+            if alters { altering += 1 }
+        }
+        assert missed == ""
+        // When written: 126 changes altered another definition, 297 definitions differed, and 322 were called stale.
+        assert altering * 3 >= programs
+        assert called <= differing * 4
+    } }
+}
