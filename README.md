@@ -104,7 +104,8 @@ changed; write `v[i].x = 1` to change the element.
 | `src/lambda_list.blood` | Lambda lists, and the core forms they turn into |
 | `src/standard.blood` | The names Common Lisp defines |
 | `src/tree.blood` | Lisp data to a tree, with macros expanded and names resolved |
-| `src/output.blood` | What a program writes to standard output and to the error output |
+| `src/output.blood` | What a program writes to standard output and to the error output, and the buffer |
+| `src/signals.blood` | The handler that writes the buffer when a signal ends the program |
 | `src/setf.blood` | Places: what SETF, PUSH, POP and the like store into |
 | `src/compile.blood` | The tree to machine code |
 | `src/entries.blood` | Running and leaving code: top-level forms, `eval` and macro functions |

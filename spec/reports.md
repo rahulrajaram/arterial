@@ -74,7 +74,7 @@ The others have `"event":"diagnostic"` and:
 |---|---|
 | `severity` | `error`, `refused` or `warning` |
 | `id` | the number of a warning |
-| `code`, `condition` | CODE and the condition type. A refusal has no condition, and an empty code unless it is the reader's |
+| `code`, `condition` | CODE and the condition type. A refusal has no condition, and an empty code unless it is the reader's. `output` is the code if standard output takes no more, which also ends the run |
 | `file`, `start`, `end` | `[LINE,COLUMN]`; `end` is after the last character. Without a known place there is no `start` or `end` |
 | `form` | where the form at fault begins, if `start` is a part of it |
 | `operator`, `argument`, `expected`, `got` | for a TYPE-ERROR, as far as they are known: the function, the number of the argument from 1, the type that was needed as a type specifier, and the value |

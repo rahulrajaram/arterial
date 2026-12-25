@@ -4,6 +4,8 @@ namespace arterial
 const STANDARD_OUTPUT: u64 = 1
 const ERROR_OUTPUT: u64 = 2
 const OUTPUT_BUFFER: u64 = 65536
+const POLL_OUT: u64 = 4
+const OUTPUT_FAILED: str = "the output cannot be written"
 
 /// What has been written to one of the two.
 struct Output {
@@ -13,45 +15,124 @@ struct Output {
     kept: Option<str> = .None
 }
 
-/// Writes `text` at once, so that it is there whatever happens next.
-fn write_text(mut rt: Rt, to: u64, text: str) needs { Sys, std.Unsafe } fails { Refused } {
+/// The one of `Rt.outputs` that knows whether a line begins. If both lead to the same place, that is one for both.
+fn line_state(rt: Rt, to: u64) -> u64 { if rt.has_one_output { 0 } else { to - 1 } }
+fn begins_line(rt: Rt, to: u64) -> bool { rt.outputs[line_state(rt, to)].begins_line }
+
+/// Writes `text`. For standard output it goes into the buffer, and to the system when that is full, with each line on a terminal, before
+/// anything is written to the error output, and before the host does more than write (see `keeps_waiting`). The error output never waits.
+///
+/// If standard output takes no more, `output_failed` says so. Nobody could be told that the error output takes nothing.
+fn write_text(mut rt: Rt, to: u64, text: str) needs { Sys, std.Unsafe } {
     if text == "" { return }
-    rt.outputs[to - 1].begins_line = text.ends_with("\n")
-    if rt.outputs[to - 1].kept is .Some(before) {
-        rt.outputs[to - 1].kept = .Some("$before$text")
-        return
-    }
-    let buffer = rt.ctx + PAGE
-    let bytes = std.bytes.of_str(text)
-    let done: u64 = 0
-    while done < bytes.len() {
-        let n = if bytes.len() - done < OUTPUT_BUFFER { bytes.len() - done } else { OUTPUT_BUFFER }
-        let word: u64 = 0
-        for i in 0..n {
-            word |= bytes[done + i].to_u64() << i % 8 * 8
-            if i % 8 == 7 || i + 1 == n { store(buffer + i / 8 * 8, word); word = 0 }
-        }
-        let written: u64 = 0
-        while written < n {
-            let now = Sys.write(to.to_i32(), buffer + written, n - written)
-            if now <= 0 { rt.output_failed = true; fail refuse("the output cannot be written") }
-            written += now.to_u64()
-        }
-        done += n
-    }
-}
-/// The same on a new line, and with a newline behind it.
-fn write_on_own_line(mut rt: Rt, to: u64, text: str) needs { Sys, std.Unsafe } fails { Refused } {
-    write_text(mut rt, to, "${if rt.outputs[to - 1].begins_line { "" } else { "\n" }}$text\n")?
+    let state = line_state(rt, to)
+    rt.outputs[state].begins_line = text.ends_with("\n")
+    // A test may keep the text.
+    if rt.outputs[to - 1].kept is .Some(before) { rt.outputs[to - 1].kept = .Some("$before$text"); return }
+    if to == ERROR_OUTPUT { send_waiting(mut rt) }
+    let at = ctx_get(rt, CTX_WAITING)
+    for b in std.bytes.of_str(text) { put_byte(mut rt, to, mut at, b) }
+    end_writing(mut rt, to, at, text.contains("\n"))
 }
 
-/// (%write-out OUTPUT STRING) and (%line-begins OUTPUT).
+@inline fn put_byte(mut rt: Rt, to: u64, mut at: u64, b: u8) needs { Sys, std.Unsafe } {
+    if at == OUTPUT_BUFFER { send(mut rt, to, at); at = 0 }
+    std.ffi.MutPtr.from_raw<u8>(rt.ctx + PAGE + at).write(b)
+    at += 1
+}
+
+fn end_writing(mut rt: Rt, to: u64, at: u64, has_line: bool) needs { Sys, std.Unsafe } {
+    if to == ERROR_OUTPUT { send(mut rt, to, at); return }
+    // Only now, as a signal can come at any time: the bytes before it are complete.
+    ctx_set(rt, CTX_WAITING, at)
+    if rt.is_terminal && has_line { send_waiting(mut rt) }
+}
+
+/// Hands what waits to the system.
+@inline fn send_waiting(mut rt: Rt) needs { Sys, std.Unsafe } {
+    let n = ctx_get(rt, CTX_WAITING)
+    if n != 0 { send(mut rt, STANDARD_OUTPUT, n) }
+}
+
+/// Hands the first `n` bytes of the buffer to the system. A signal that comes meanwhile finds nothing waiting, so it writes none twice.
+@inline(never) fn send(mut rt: Rt, to: u64, n: u64) needs { Sys, std.Unsafe } {
+    ctx_set(rt, CTX_WAITING, 0)
+    if rt.output_failed && to == STANDARD_OUTPUT { return }
+    let buffer = rt.ctx + PAGE
+    let written: u64 = 0
+    while written < n {
+        let now = try { Sys.write(to.to_i32(), buffer + written, n - written)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR || code == std.os.EAGAIN && has_room_to_write(rt, to) { continue }
+                0i64
+            }
+        }
+        if now <= 0 {
+            if to == STANDARD_OUTPUT { rt.output_failed = true }
+            return
+        }
+        written += now.to_u64()
+    }
+}
+
+/// Waits until an output that does not wait by itself takes more. The request of `poll` lies behind the buffer.
+fn has_room_to_write(rt: Rt, to: u64) -> bool needs { Sys, std.Unsafe } {
+    let request = rt.ctx + PAGE + OUTPUT_BUFFER
+    store(request, to | POLL_OUT << 32)
+    try { let _ = Sys.poll(request, 1, -1)?; true } catch { std.os.Errno { code } => code == std.os.EINTR }
+}
+
+/// The same as `write_text` on a new line, and with a newline behind it.
+fn write_on_own_line(mut rt: Rt, to: u64, text: str) needs { Sys, std.Unsafe } {
+    write_text(mut rt, to, "${if begins_line(rt, to) { "" } else { "\n" }}$text\n")
+}
+
+/// Whether text for standard output may go on waiting while the host does what Lisp code has stopped for: only if that is writing, or making
+/// text of something small. If the host itself fails, Blood ends the program at once, and what waits is lost. So it never waits
+/// while the host compiles, collects, reports or prints a list.
+fn keeps_waiting(rt: Rt, stopped: u64) -> bool needs { std.Unsafe } {
+    if stopped != WANTS_ANSWER { return false }
+    match REQUESTS[ctx_get(rt, CTX_REQUEST)] {
+        .WriteOut | .LineBegins | .StringOf | .Part | .Join | .Digits | .Recase | .IsCondition | .ConditionNumber | .ConditionType => true
+        .Print => { let x = argument(rt, 2, 0); !is_cons(x) && !is_structure(x) }
+        _ => false
+    }
+}
+
+/// (%write-out OUTPUT STRING), (%line-begins OUTPUT) and (%send-out NIL), before which everything waiting has been sent.
 fn output_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
-    if r is .LineBegins { return .Value(if rt.outputs[argument(rt, 1, 0) / 2 - 1].begins_line { rt.t } else { rt.nil }) }
+    if r is .SendOut { return .Value(rt.nil) }
+    if r is .LineBegins { return .Value(if begins_line(rt, argument(rt, 1, 0) / 2) { rt.t } else { rt.nil }) }
     let s = argument(rt, 2, 1)
-    let text = designated_name(s) ?? fail refuse("the output is no text")
-    write_text(mut rt, argument(rt, 2, 0) / 2, text)?
+    let to = argument(rt, 2, 0) / 2
+    if !is_string(s) || rt.outputs[to - 1].kept is .Some(_) {
+        let text = designated_name(s) ?? fail refuse("the output is no text")
+        write_text(mut rt, to, text)
+    } else if string_length(s) > 0 { write_string(mut rt, to, s) }
+    if rt.output_failed { fail refuse(OUTPUT_FAILED.clone()) }
     .Value(s)
+}
+
+/// Writes a string of Lisp, which has at least one character, in UTF-8.
+fn write_string(mut rt: Rt, to: u64, s: u64) needs { Sys, std.Unsafe } {
+    if to == ERROR_OUTPUT { send_waiting(mut rt) }
+    let at = ctx_get(rt, CTX_WAITING)
+    let has_line = false
+    let c: u32 = 0
+    for i in 0..string_length(s) {
+        c = string_code(s, i)
+        if c < 128 { put_byte(mut rt, to, mut at, c.to_u8()); if c == 10 { has_line = true }; continue }
+        if c < 2048 { put_byte(mut rt, to, mut at, (192 | c >> 6).to_u8()) }
+        else {
+            if c < 65536 { put_byte(mut rt, to, mut at, (224 | c >> 12).to_u8()) }
+            else { put_byte(mut rt, to, mut at, (240 | c >> 18).to_u8()); put_byte(mut rt, to, mut at, (128 | c >> 12 & 63).to_u8()) }
+            put_byte(mut rt, to, mut at, (128 | c >> 6 & 63).to_u8())
+        }
+        put_byte(mut rt, to, mut at, (128 | c & 63).to_u8())
+    }
+    let state = line_state(rt, to)
+    rt.outputs[state].begins_line = c == 10
+    end_writing(mut rt, to, at, has_line)
 }
 
 /// The stream that writes there. It lies where nothing moves; it holds no other object.

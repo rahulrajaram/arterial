@@ -1,0 +1,93 @@
+/// Signals that end the program: what it has written comes out first.
+///
+/// Text of standard output may wait in the buffer behind the context block (see output.blood) while Lisp code runs. The handler here
+/// is machine code, since the signal can come between any two instructions. It calls nothing but `write` and `kill`.
+namespace arterial
+
+/// HUP, INT, QUIT, ILL, ABRT, BUS, FPE, SEGV, TERM and XCPU of Linux. KILL cannot be handled.
+const ENDING_SIGNALS: [u64; 10] = [1, 2, 3, 4, 6, 7, 8, 11, 15, 24]
+
+/// The C library's `struct sigaction` on x86-64 Linux: the handler, 128 bytes of signals to block, and the flags.
+const ACTION_BYTES: u64 = 152
+const ACTION_FLAGS: u64 = 136
+/// SA_SIGINFO | SA_ONSTACK | SA_NODEFER | SA_RESETHAND. By the last two the same signal ends the program if it comes again, even while the
+/// handler waits for a full pipe.
+const HANDLER_FLAGS: u64 = 0xc8000004
+const SIGNAL_IGNORED: u64 = 1
+
+const WRITE_CALL: u64 = 1
+const GETPID_CALL: u64 = 39
+const KILL_CALL: u64 = 62
+/// What the system gives for a call that a signal interrupted: -EINTR.
+const INTERRUPTED: i64 = -4
+
+fn emit_system_call(mut a: x64.Asm, number: u64) {
+    a.mov_imm(.Rax, number)
+    a.raw([0x0fu8, 0x05])
+}
+
+/// The handler: rdi is the signal, and rsi and rdx are for the handler that was there before.
+fn signal_stub(ctx: u64) -> Vec<u8> {
+    let a = x64.Asm.new()
+    a.push(.Rdi)
+    a.push(.Rsi)
+    a.push(.Rdx)
+    let _ = a.mov_imm64(.R8, ctx)
+    // Takes the length and leaves 0, in one step: xchg [r8+CTX_WAITING], r9. So no other signal writes the text again.
+    a.mov_imm(.R9, 0)
+    a.raw([0x4du8, 0x87, 0x88])
+    for i in 0..4u64 { a.raw([(CTX_WAITING >> i * 8 & 255).to_u8()]) }
+    a.lea(.R10, x64.at(.R8, PAGE.to_i64()))
+    let next = a.new_label()
+    let done = a.new_label()
+    a.bind(next)
+    a.test(.R9, .R9)
+    a.jump_if(.Equal, done)
+    a.mov_imm(.Rdi, STANDARD_OUTPUT)
+    a.mov(.Rsi, .R10)
+    a.mov(.Rdx, .R9)
+    emit_system_call(mut a, WRITE_CALL)
+    a.alu_imm(.Cmp, .Rax, INTERRUPTED)
+    a.jump_if(.Equal, next)
+    a.alu_imm(.Cmp, .Rax, 0)
+    a.jump_if(.LessEqual, done)
+    a.alu(.Add, .R10, .Rax)
+    a.alu(.Sub, .R9, .Rax)
+    a.jump(next)
+    a.bind(done)
+    a.pop(.Rdx)
+    a.pop(.Rsi)
+    a.pop(.Rdi)
+    // Blood has handlers of its own for some, which say where it was.
+    a.load(.Rax, x64.at_index(.R8, .Rdi, .Eight, CTX_HANDLERS.to_i64()))
+    let ends = a.new_label()
+    a.test(.Rax, .Rax)
+    a.jump_if(.Equal, ends)
+    a.jump_reg(.Rax)
+    a.bind(ends)
+    // The default action is back, so the signal itself ends the program.
+    a.push(.Rdi)
+    emit_system_call(mut a, GETPID_CALL)
+    a.mov(.Rdi, .Rax)
+    a.pop(.Rsi)
+    emit_system_call(mut a, KILL_CALL)
+    a.ret()
+    a.finish()
+}
+
+/// Installs the handler for each of them that isn't ignored. Nothing may be waiting: the buffer holds the actions meanwhile.
+fn handle_signals(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let handler = install(mut rt, signal_stub(rt.ctx))?
+    let own = rt.ctx + PAGE
+    let old = own + ACTION_BYTES
+    for i in 0..ACTION_BYTES / 8 { store(own + i * 8, 0) }
+    store(own, handler)
+    store(own + ACTION_FLAGS, HANDLER_FLAGS)
+    for signal in ENDING_SIGNALS {
+        if Sys.action(signal.to_i32(), 0, old) != 0 { continue }
+        let before = load(old)
+        if before == SIGNAL_IGNORED { continue }
+        ctx_set(rt, CTX_HANDLERS + signal * 8, before)
+        let _ = Sys.action(signal.to_i32(), own, 0)
+    }
+}

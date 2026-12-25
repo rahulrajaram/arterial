@@ -82,18 +82,16 @@ fn add_refusal(mut rt: Rt, what: str) {
     rt.reports.push(d)
 }
 
-/// Writes a line to standard error, below what the program has written there. If that fails, nobody is there to be told.
-fn say(mut rt: Rt, text: str) needs { Sys, std.Unsafe } {
-    write_on_own_line(mut rt, ERROR_OUTPUT, text) catch { _ => { rt.output_failed = false } }
-}
+/// Writes a line to standard error, below what the program has written there.
+fn say(mut rt: Rt, text: str) needs { Sys, std.Unsafe } { write_on_own_line(mut rt, ERROR_OUTPUT, text) }
 
 /// Writes a report to standard error, and to the file `out` if that isn't empty. Only records of errors without a text have `caused_by`.
-fn publish(mut rt: Rt, report: Diagnostic, out: str) needs { Sys, std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+fn publish(mut rt: Rt, report: Diagnostic, out: str) needs { Sys, std.Unsafe, std.sys.Fs } {
     let d = report.clone()
     d.caused_by = 0
     let text = as_text(rt, d)
     say(mut rt, text)
-    if out != "" { append(out, as_json(rt, d)) }
+    if out != "" { let line = as_json(rt, d); append(mut rt, out, line) }
 }
 
 /// What has been said about names so far. `next` is the first use of a name that hasn't been looked at.
@@ -110,7 +108,7 @@ struct Follower { name: str, cause: u64, line: u64 }
 
 /// Brings the file up to date before a form runs that may never end: withdraws the warnings that no longer hold and
 /// adds new ones, which a later form may settle.
-fn update_warnings(mut rt: Rt, mut said: Said, out: str) needs { std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+fn update_warnings(mut rt: Rt, mut said: Said, out: str) needs { Sys, std.Unsafe, std.sys.Fs } {
     let kept: u64 = 0
     if said.open.len() > 0 || rt.open_names.len() > said.next { look_through(mut rt) }
     let settled = rt.reported.len() + rt.failed.len() + rt.looked_up.len()
@@ -120,7 +118,7 @@ fn update_warnings(mut rt: Rt, mut said: Said, out: str) needs { std.Unsafe, std
         let _ = said.names.remove(name_key(w.symbol, w.is_function))
         // A definition that failed has a report, which names it.
         let is_defined = !is_settled(rt, w.symbol, w.is_function)
-        append(out, "{\"event\":\"withdrawn\",\"id\":${w.number},\"reason\":\"${if is_defined { "defined" } else { "happened" }}\"}\n")
+        append(mut rt, out, "{\"event\":\"withdrawn\",\"id\":${w.number},\"reason\":\"${if is_defined { "defined" } else { "happened" }}\"}\n")
     }
     said.open.truncate(kept)
     said.settled = settled
@@ -130,7 +128,8 @@ fn update_warnings(mut rt: Rt, mut said: Said, out: str) needs { std.Unsafe, std
         said.written += 1
         d.id = said.written
         said.open.push(Warned { symbol: w.symbol, is_function: w.is_function, number: d.id })
-        append(out, as_json(rt, d))
+        let line = as_json(rt, d)
+        append(mut rt, out, line)
     }
     said.next = rt.open_names.len()
 }
@@ -164,14 +163,24 @@ fn report_followers(mut rt: Rt, said: Said) needs { Sys, std.Unsafe } {
     }
 }
 
-/// Each line is complete on its own, so whoever reads the file meanwhile never waits for the rest of one.
-fn append(path: str, line: str) needs { std.sys.Stdio, std.sys.Fs } {
+/// Each line is complete on its own, so whoever reads the file meanwhile never waits for the rest of one. The program goes on if
+/// one cannot be written, but the status says so in the end.
+fn append(mut rt: Rt, path: str, line: str) needs { Sys, std.Unsafe, std.sys.Fs } {
+    if rt.diagnostics_failed { return }
     try {
         let file = std.sys.Fs.open(path, .Append)?
         let written = try std.sys.Fs.write_all(file, std.bytes.of_str(line))
         std.sys.Fs.close(move file)?
         written?
-    } catch { _ => std.sys.Stdio.eprintln("arterial: cannot write $path") }
+    } catch { _ => { rt.diagnostics_failed = true; say(mut rt, "arterial: cannot write $path") } }
+}
+
+/// The end of a run whose output cannot be written. What was known before is reported first.
+fn end_without_output(mut rt: Rt, out: str) -> u8 needs { Sys, std.Unsafe, std.sys.Fs } {
+    for i in 0..rt.reports.len() { if rt.reports[i].is_error() { let d = rt.reports[i].clone(); publish(mut rt, d, out) } }
+    say(mut rt, "arterial: $OUTPUT_FAILED")
+    if out != "" { let line = as_json(rt, Diagnostic { code: "output", condition: "", message: OUTPUT_FAILED.clone() }); append(mut rt, out, line) }
+    2
 }
 
 /// Whether two paths lead to one file, through links too.
@@ -194,6 +203,10 @@ fn run(file: str, text: str, out: str, memory: Memory, shows_values: bool) -> u8
         if is_same_file(file, out) { std.sys.Stdio.eprintln("arterial: $out is the program itself"); return 2 }
         try { std.sys.Fs.write(out, std.bytes.of_str(run_event(s.rt)))? } catch { _ => { std.sys.Stdio.eprintln("arterial: cannot write $out"); return 2 } }
     }
+    s.rt.has_one_output = is_same_file("/dev/fd/1", "/dev/fd/2")
+    s.rt.is_terminal = std.sys.Stdio.is_tty(1)
+    let handled = try { handle_signals(mut s.rt)?; "" } catch { Refused { what, .. } => what }
+    if handled != "" { std.sys.Stdio.eprintln("arterial: $handled"); return 3 }
     let said = Said {}
     while true {
         let result: Option<str> = try {
@@ -202,7 +215,7 @@ fn run(file: str, text: str, out: str, memory: Memory, shows_values: bool) -> u8
             if form is .Some(f) { Option<str>.Some(s.evaluate(f)?) } else { Option<str>.None }
         } catch {
             Refused { what, .. } => {
-                if s.rt.output_failed { std.sys.Stdio.eprintln("arterial: $what"); return 2 }
+                if s.rt.output_failed { return end_without_output(mut s.rt, out) }
                 add_refusal(mut s.rt, what)
                 let note = refusal_note(s.rt)
                 if note != "" { s.rt.reports[s.rt.reports.len() - 1].notes.push(note) }
@@ -210,22 +223,27 @@ fn run(file: str, text: str, out: str, memory: Memory, shows_values: bool) -> u8
                 // What was not read may define the names, so the text says nothing of them.
                 if out != "" { update_warnings(mut s.rt, mut said, out) }
                 report_followers(mut s.rt, said)
-                return 3
+                return if s.rt.diagnostics_failed { 2 } else { 3 }
             }
         }
         // An error in a cleanup can come after another one. Then the form failed for more than one reason.
         if s.rt.reports.len() == 1 && s.rt.reports[0].caused_by != 0 {
             let d = s.rt.reports[0].clone()
-            if out != "" { append(out, as_json(s.rt, d)) }
+            if out != "" { let line = as_json(s.rt, d); append(mut s.rt, out, line) }
             said.followers.push(Follower { name: d.missing.clone(), cause: d.caused_by, line: position(s.rt.source, s.rt.positions, s.reader.form_at).line })
         } else { for i in 0..s.rt.reports.len() { let d = s.rt.reports[i].clone(); publish(mut s.rt, d, out) } }
         let .Some(line) = result else { break }
-        if shows_values { write_on_own_line(mut s.rt, STANDARD_OUTPUT, line) catch { Refused { what, .. } => { std.sys.Stdio.eprintln("arterial: $what"); return 2 } } }
+        if shows_values {
+            write_on_own_line(mut s.rt, STANDARD_OUTPUT, line)
+            send_waiting(mut s.rt)
+            s.rt.reports.clear() // they have been published
+            if s.rt.output_failed { return end_without_output(mut s.rt, out) }
+        }
     }
     if out != "" { update_warnings(mut s.rt, mut said, out) }
     report_followers(mut s.rt, said)
     for w in name_warnings(mut s.rt, 0) { let text = as_text(s.rt, w.report); say(mut s.rt, text) }
-    if s.failed { 1 } else { 0 }
+    if s.rt.diagnostics_failed { 2 } else if s.failed { 1 } else { 0 }
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
@@ -241,7 +259,7 @@ pub fn run_file(memory: Memory) -> u8 needs { Sys, execmem.Sys, std.Unsafe, std.
             std.sys.Stdio.eprintln("arterial: there is no code ${args[1]}")
             return 2
         }
-        try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { _ => { return 2 } }
+        try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { _ => { std.sys.Stdio.eprintln("arterial: $OUTPUT_FAILED"); return 2 } }
         return 0
     }
     let shows_values = false

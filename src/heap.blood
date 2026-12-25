@@ -9,7 +9,9 @@ pub extern service Sys {
     fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
     fn advise(addr: u64, len: u64, advice: i32) -> i32 = "madvise";
     fn protect(addr: u64, len: u64, prot: i32) -> i32 = "mprotect";
-    fn write(fd: i32, addr: u64, len: u64) -> i64 = "write";
+    fn write(fd: i32, addr: u64, len: u64) -> i64 fails { std.os.Errno } = "write";
+    fn poll(addr: u64, count: u64, milliseconds: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn action(signal: i32, new: u64, old: u64) -> i32 = "sigaction";
 }
 
 /// Something arterial does not implement, or a malformed program. Never a wrong answer.
@@ -45,11 +47,11 @@ const STACK_MARGIN: u64 = 65536
 /// `CELLS`, so that no two can share one: a new cell is a line here, one there and a constant. A constant without a place doesn't compile.
 @derive(Copy, Eq) enum Cell {
     Rsp, Error, Datum, StackLimit, HeapLimit, Alloc, Nil, T, Exits, SavedRsp, SavedRbp, Needed, Undefined, Count, Raise, StackTop, Resume, SavedRax,
-    SavedRdx, SavedRsi, SavedRdi, Ask, Request, RoomSized, Chain, MoreExits, Undo, Length, Throw, Unwind, Values
+    SavedRdx, SavedRsi, SavedRdi, Ask, Request, RoomSized, Chain, MoreExits, Undo, Length, Throw, Unwind, Values, Waiting, Handlers
 }
 /// How many words a cell has.
 struct Place { cell: Cell, words: u64 = 1 }
-const CELLS: [Place; 31] = [
+const CELLS: [Place; 33] = [
     // Generated code uses these the most, down to `Exits`: a distance below 128 makes its instructions shorter.
     Place { cell: .Rsp }
     Place { cell: .Error }
@@ -82,6 +84,8 @@ const CELLS: [Place; 31] = [
     Place { cell: .Throw }
     Place { cell: .Unwind }
     Place { cell: .Values, words: MAX_VALUES }
+    Place { cell: .Waiting }
+    Place { cell: .Handlers, words: 32 }
 ]
 fn cell(c: Cell) -> u64 {
     let at: u64 = 0
@@ -148,6 +152,10 @@ const CTX_UNWIND: u64 = cell(.Unwind)
 const CTX_VALUES: u64 = cell(.Values)
 /// How many there is room for. MULTIPLE-VALUES-LIMIT, which is exclusive, will be one more.
 const MAX_VALUES: u64 = 64
+/// How many bytes for standard output wait in the buffer behind the context block: see output.blood.
+const CTX_WAITING: u64 = cell(.Waiting)
+/// By the number of a signal, the handler that ours goes on to, or 0: see signals.blood.
+const CTX_HANDLERS: u64 = cell(.Handlers)
 
 // The constants that belong to no definition: the macro function being called and its form, and the object that `Rt.failing` is about.
 const CALLED_MACRO: u64 = 0
@@ -292,9 +300,14 @@ struct Rt {
     readers: Map<u64, (u64, u64)> = Map.new()
     /// The type and the code of a function made by DEFINE-CONDITION for a slot. The program may have redefined it since.
     condition_readers: Map<u64, (u64, u64)> = Map.new()
-    /// Standard output and the error output: see output.blood. The flag says that the system refused to write for the program.
+    /// Standard output and the error output: see output.blood. They may lead to the same place, and the first to a terminal.
+    /// `output_failed` says that the system refused to write to standard output.
     outputs: Vec<Output> = [Output {}, Output {}]
+    has_one_output: bool = false
+    is_terminal: bool = false
     output_failed: bool = false
+    /// Whether the file of diagnostics could not be written.
+    diagnostics_failed: bool = false
     /// Whether the error that Lisp code has just stopped for has been offered to all handlers.
     declined: bool = false
     /// How many forms with handlers of their own are around the form being read.
@@ -334,8 +347,8 @@ fn map_or_refuse(len: u64, prot: i32) -> u64 needs { Sys, execmem.Sys, std.Unsaf
 }
 
 fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    // The bytes that output.blood hands to the system lie behind it.
-    let ctx = map_or_refuse(PAGE + OUTPUT_BUFFER, PROT_READ_WRITE)?
+    // The buffer of output.blood lies behind it.
+    let ctx = map_or_refuse(PAGE + OUTPUT_BUFFER + PAGE, PROT_READ_WRITE)?
     let mapped = if memory.stress { STRESS_RANGE } else { memory.bytes * 2 }
     let heap = map_or_refuse(mapped, if memory.stress { PROT_NONE } else { PROT_READ_WRITE })?
     if memory.stress && Sys.protect(heap, memory.bytes, PROT_READ_WRITE) != 0 { fail Refused { what: "mprotect failed" } }

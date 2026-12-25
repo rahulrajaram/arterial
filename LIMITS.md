@@ -7,6 +7,12 @@ How a limit shows:
 - **Refused:** the program stops with a message on standard error and exit status 3. No handler can catch it, and nothing wrong is returned.
 - **Error:** the form ends with a Lisp error and a report, and the next form runs. The exit status at the end is 1 ✓.
 
+What a program writes to standard output waits in a buffer of 64 KiB while its own code runs. It is written before a report, at the end of each
+top-level form, by `finish-output` and `force-output`, for each line on a terminal, and also when the program fails or a signal ends it. The last text, at most 64 KiB, is lost only
+- if the signal is KILL, which no program can handle;
+- if another signal comes just while the buffer is being written: then what is not yet written is lost, rather than some of it written twice;
+- if arterial itself breaks (`blood trap`) while it makes the text of a number, a name or a string.
+
 ## Sizes
 
 | Limit | Beyond it | Why, and a way round |

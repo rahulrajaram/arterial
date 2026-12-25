@@ -82,6 +82,94 @@ case $(cat code)$(cat out) in "141a line" | "2a line") ;; *) bad=$((bad + 1)); e
 echo "(car 5) (princ 1) (find-class 'x)" >c.lisp
 : >err; timeout 20 "$program" c.lisp >out 2>&-; code=$?; check "closed error output" 3 '1' ''
 
+# So does a warning of the program, and what it writes there itself.
+echo '(warn "w") (princ "x" *error-output*) (princ 1)' >c.lisp
+: >err; timeout 20 "$program" c.lisp >out 2>&-; code=$?; check "warning to a closed error output" 0 '1' ''
+
+# If both outputs lead to one place, a report begins a line there too, and all is in the order in which it was written.
+printf '%s' '(princ "a") (car 5) (princ "b") (princ "c" *error-output*) (princ "d")' >o.lisp
+timeout 20 "$program" o.lisp >out 2>&1; code=$?; : >err
+check "both in one place" 1 'a\no.lisp:1:18: error[type-error/argument]: argument 1 of CAR must be a list, got 5
+  1 | (princ "a") (car 5) (princ "b") (princ "c" *error-output*) (princ "d")
+    |                  ^\nbcd' ''
+
+if [ -e /dev/full ]; then
+  # What is known is reported before the failure to write, which has a record of its own.
+  echo '(unwind-protect (car 5) (princ "x"))' >u.lisp; : >out
+  timeout 20 "$program" --diagnostics d.json u.lisp >/dev/full 2>err; code=$?
+  check "an error before a full output" 2 '' 'u.lisp:1:22: error[type-error/argument]: argument 1 of CAR must be a list, got 5
+  1 | (unwind-protect (car 5) (princ "x"))
+    |                      ^\narterial: the output cannot be written\n'
+  got=$(grep -o '"code":"[a-z/-]*"' d.json | tr '\n' ' '); count=$((count + 1))
+  [ "$got" = '"code":"type-error/argument" "code":"output" ' ] || { bad=$((bad + 1)); echo "FAIL the record of a full output: $got"; }
+  printf '%s' '(princ "b" *error-output*) (princ "a")' >m.lisp
+  timeout 20 "$program" m.lisp >/dev/full 2>err; code=$?; check "the message after an open line" 2 '' 'b\narterial: the output cannot be written\n'
+  timeout 20 "$program" --explain type-error >/dev/full 2>err; code=$?; check "an explanation to a full output" 2 '' "$none"
+fi
+
+# The file of diagnostics can become impossible to write later. The program waits in its first form until the text is read.
+mkdir gone; echo '(dotimes (i 20000) (princ "a line")) (car 5) (car 6) (princ "end")' >k.lisp
+{ timeout 20 "$program" --diagnostics gone/d.json k.lisp 2>err; echo $? >code; } | { sleep 0.3; rm -r gone; tail -c 3; } >out
+code=$(cat code); grep -v '^ \|error' err >err2; mv err2 err; check "diagnostics that cannot be written later" 2 'end' 'arterial: cannot write gone/d.json\n'
+
+# Text that waits comes out first, whatever ends the program: an exhausted stack or heap, or a signal, whose status stays.
+echo '(defun f (n) (+ 1 (f n))) (list (princ "before") (f 1))' >deep.lisp
+run deep.lisp; : >err; check "an exhausted stack" 1 'before' ''
+echo '(let ((l nil)) (princ "before") (tagbody again (setq l (cons (make-string-output-stream) l)) (go again)))' >heap.lisp
+run heap.lisp; : >err; check "an exhausted heap" 1 'before' ''
+# If the host itself fails, Blood ends the program. Here it runs out of memory over the text of a list that goes round through its CAR.
+echo '(let ((c (list 1))) (setf (car c) c) (princ "before") (princ-to-string c))' >trap.lisp
+: >out; (ulimit -v 4000000; exec timeout 20 "$program" trap.lisp >out 2>err); code=$?
+grep -q 'blood trap: arena_out_of_memory' err && : >err; check "a failure of the host" 101 'before' ''
+# until_waiting PID: waits until it runs in a loop, by its processor time.
+until_waiting() { for ((n = 0; n < 400; n++)); do [ "$(cut -d' ' -f14 "/proc/$1/stat" 2>/dev/null || echo 99)" -lt 5 ] || return; sleep 0.02; done; }
+echo '(let ((x 1)) (princ "before") (princ "é") (tagbody again (setq x (- x)) (go again)))' >loop.lisp
+for signal in HUP INT QUIT ABRT SEGV TERM; do
+  # A shell lets a program in the background ignore INT and QUIT, so this one is started by another.
+  : >out; : >err; python3 -c 'import os,signal,sys
+for s in (signal.SIGINT,signal.SIGQUIT,signal.SIGHUP): signal.signal(s,signal.SIG_DFL)
+os.execv(sys.argv[1],sys.argv[1:])' "$program" loop.lisp >out 2>err & pid=$!
+  until_waiting $pid; kill -$signal $pid; { wait $pid; code=$?; } 2>/dev/null
+  if [ $signal = SEGV ] || [ $signal = ABRT ]; then grep -q "SIG$signal" err || { bad=$((bad + 1)); echo "FAIL $signal is not named"; }; : >err; fi
+  check "the signal $signal" $((128 + $(kill -l $signal))) 'beforeé' ''
+done
+# An ignored signal stays ignored.
+(trap '' HUP; exec "$program" loop.lisp >out 2>err) & pid=$!
+until_waiting $pid; kill -HUP $pid; sleep 0.1; kill -TERM $pid; { wait $pid; code=$?; } 2>/dev/null; check "an ignored signal" 143 'beforeé' ''
+# A pipe that is full, and takes no more: a program waits for room, whether or not the pipe makes it wait, and a second signal ends one that
+# waits to write its last text.
+python3 - "$program" <<'P' || bad=$((bad + 1))
+import fcntl,os,signal,subprocess as sp,sys,time
+bad=0
+def fail(what,got):
+    global bad; bad=1; print(f'FAIL {what}: {got}')
+def runs(p):
+    while int(open(f'/proc/{p.pid}/stat').read().rsplit(')',1)[1].split()[11])<5: time.sleep(.02)
+open('lines.lisp','w').write('(dotimes (i 50000) (write-line "a line"))')
+r,w=os.pipe(); fcntl.fcntl(w,fcntl.F_SETFL,os.O_NONBLOCK)
+p=sp.Popen([sys.argv[1],'lines.lisp'],stdout=w); os.close(w); time.sleep(.3); got=b''
+while b:=os.read(r,65536): got+=b
+if (p.wait(20),got)!=(0,b'a line\n'*50000): fail('a pipe that does not wait',(p.returncode,len(got)))
+for second in (signal.SIGTERM,signal.SIGINT):
+    r,w=os.pipe(); os.write(w,b'x'*fcntl.fcntl(w,1032)) # F_GETPIPE_SZ
+    p=sp.Popen([sys.argv[1],'loop.lisp'],stdout=w); os.close(w); runs(p); p.send_signal(signal.SIGTERM); time.sleep(.2)
+    if p.poll() is not None: fail('a full pipe','the first signal ended it')
+    p.send_signal(second)
+    if p.wait(20)!=-second or b'before' in os.read(r,1<<20): fail('a second signal',p.returncode)
+    os.close(r)
+# On a terminal each line comes at once, and the rest when the program asks for it.
+import pty
+open('t.lisp','w').write('(let ((x 1)) (write-line "one") (princ "two") (tagbody again (setq x (- x)) (go again)))')
+open('f.lisp','w').write('(let ((x 1)) (princ "one") (finish-output) (princ "two") (tagbody again (setq x (- x)) (go again)))')
+for name,want in (('t.lisp',b'one\r\n'),('f.lisp',b'one')):
+    m,s=pty.openpty(); p=sp.Popen([sys.argv[1],name],stdout=s); os.close(s); runs(p)
+    os.set_blocking(m,False); got=os.read(m,999)
+    p.terminate(); p.wait(20); rest=os.read(m,999)
+    if (got,rest)!=(want,b'two'): fail('a terminal, '+name,(got,rest))
+sys.exit(bad)
+P
+count=$((count + 1))
+
 # Longer than one write, with characters of one to four bytes across its end.
 echo '(defun f (n) (let ((l nil)) (dotimes (i n) (setq l (cons "aé€𝄞" l))) (format t "~{~A~}" l))) (princ (with-output-to-string (*standard-output*) (f 30001)))' >l.lisp
 run l.lisp; for ((i = 0; i < 30001; i++)); do printf 'aé€𝄞'; done >want.out
