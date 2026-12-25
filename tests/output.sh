@@ -144,6 +144,15 @@ count=$((count + 1)); [ $wrong = 0 ] || { bad=$((bad + 1)); echo "FAIL timeout: 
 # Without a timer the handler does not write, as it could hang. Here no signal may be pending, and a timer needs one.
 (ulimit -i 0; exec "$program" loop.lisp >out 2>err) & pid=$!
 until_waiting $pid; kill -TERM $pid; { wait $pid; code=$?; } 2>/dev/null; check "no timer" 143 '' ''
+# The first process of a container does not end by a signal of its own.
+if unshare -Urpf true 2>/dev/null; then
+  unshare -Urpf --kill-child "$program" loop.lisp >out 2>err & pid=$!
+  for ((n = 0; n < 100; n++)); do child=$(cat /proc/$pid/task/$pid/children 2>/dev/null); [ -z "$child" ] || break; sleep 0.02; done
+  child=${child% }; until_waiting $child; kill -TERM $child
+  for ((n = 0; n < 250; n++)); do [ -e /proc/$child ] || break; sleep 0.02; done
+  kill -KILL $child 2>/dev/null; { wait $pid; code=$?; } 2>/dev/null
+  check "the first process of a container" 143 'beforeé' ''
+else echo "SKIP the first process of a container: unshare -Urpf is not allowed here"; fi
 # An ignored signal stays ignored.
 (trap '' HUP; exec "$program" loop.lisp >out 2>err) & pid=$!
 until_waiting $pid; kill -HUP $pid; sleep 0.1; kill -TERM $pid; { wait $pid; code=$?; } 2>/dev/null; check "an ignored signal" 143 'beforeé' ''
