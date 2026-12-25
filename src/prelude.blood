@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 282] = [
+const LIBRARY: [Definition; 283] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -50,7 +50,17 @@ const LIBRARY: [Definition; 282] = [
     Definition { name: "%part-required", text: r#"(defun %part-required (list) (if (consp list) (car list) (%mismatch list)))"# },
     Definition { name: "%part-no-more", text: r#"(defun %part-no-more (list) (if list (%mismatch list) nil))"# },
     Definition { name: "%part-more", text: r#"(defun %part-more (list) (if (consp list) t (if list (%mismatch list) nil)))"# },
-    Definition { name: "%part-check-keys", text: r#"(defun %part-check-keys (list keys allow) (if (%has-bad-key list keys allow) (%mismatch list) nil))"# },
+    // A circular list can be no list of keys and values.
+    Definition { name: "%part-check-keys", text: r#"(defun %part-check-keys (list keys allow) (if (or (%circle list) (%has-bad-key list keys allow)) (%mismatch list) nil))"# },
+    // A cons of the circle that LIST leads into, or NIL. BEHIND takes one step where REST takes two, so they meet there.
+    Definition { name: "%circle", text: r#"(defun %circle (list)
+  (let ((rest list) (behind list))
+    (tagbody next
+      (when (and (consp rest) (consp (setq rest (cdr rest))))
+        (setq rest (cdr rest))
+        (setq behind (cdr behind))
+        (if (eq rest behind) (return-from %circle rest))
+        (go next)))))"# },
     // Handlers come first: they need no text, and the list may be long or circular.
     Definition { name: "%mismatch", text: r#"(defun %mismatch (rest)
   (let ((error (make-condition 'program-error)) (few nil) (n 0))
@@ -213,12 +223,17 @@ const LIBRARY: [Definition; 282] = [
     // The elements of a sequence from `start` to `end`, as a list.
     Definition { name: "%elements", text: r#"(defun %elements (s start end)
   (if (and (eq start 0) (null end) (not (stringp s))) s
-    (let ((n (length s)) (out nil) (i 0))
+    (let ((n 0) (out nil) (i 0) (at s))
+      ; With an END, what comes after it doesn't matter: the list may be circular.
+      (if (and (integerp end) (consp s))
+          (tagbody next (when (and (< n end) (consp at)) (setq at (cdr at)) (setq n (1+ n)) (go next)))
+          (setq n (length s)))
+      (unless (listp at) (if (consp s) (length s)))
       (unless end (setq end n))
       (%check-bounds start end n)
       (if (stringp s)
           (progn (setq i start) (tagbody next (when (< i end) (setq out (cons (char s i) out)) (setq i (1+ i)) (go next))))
-          (dolist (x s) (if (and (<= start i) (< i end)) (setq out (cons x out))) (setq i (1+ i))))
+          (tagbody next (when (< i end) (if (<= start i) (setq out (cons (car s) out))) (setq s (cdr s)) (setq i (1+ i)) (go next))))
       (reverse out))))"# },
     Definition { name: "REDUCE", text: r#"(defun reduce (f s &key key from-end (start 0) end (initial-value nil given))
   (let ((l (%elements s start end)))
@@ -740,7 +755,8 @@ const LIBRARY: [Definition; 282] = [
                   (case c
                     (#\' (setq x (char control (1+ i))) (setq i (+ i 2)))
                     ((#\V #\v) (setq x (%format-argument state)) (setq i (1+ i)))
-                    (#\# (setq x (length (car (cdr state)))) (setq i (1+ i)))
+                    (#\# (if (%circle (car (cdr state))) (%refuse "FORMAT cannot count a circular list of arguments:" control))
+                         (setq x (length (car (cdr state)))) (setq i (1+ i)))
                     (t (multiple-value-setq (x i) (%format-number control i end))))))
             (go next)))))
     (if some (%reverse (cons x out)) nil)))"# },
@@ -806,12 +822,23 @@ const LIBRARY: [Definition; 282] = [
              (%format-run inner (%list* (car state) arguments arguments))))))
     (t (%refuse "FORMAT does not support this directive:" (list c control)))))"# },
     Definition { name: "%format-skip", text: r#"(defun %format-skip (state n) (dotimes (i n) (%format-argument state)))"# },
+    // In a circle a place comes again and again, but FORMAT does not count the rounds. That matters only if the place to go
+    // back to is before the circle.
     Definition { name: "%format-back", text: r#"(defun %format-back (state n control)
-  (let ((all (cdr (cdr state))))
-    (let ((index (- (- (length all) (length (car (cdr state)))) n)))
-      (if (< index 0) (%refuse "FORMAT goes back to before the first argument in" control))
-      (%set-car (cdr state) all)
-      (%format-skip state index))))"# },
+  (let ((all (cdr (cdr state))) (left (car (cdr state))) (index (- 0 n)) (target nil))
+    (let ((at all)) (tagbody next (unless (eq at left) (setq at (cdr at)) (setq index (1+ index)) (go next))))
+    (unless (< index 0) (setq target all) (dotimes (i index) (setq target (cdr target))))
+    (let ((circle (%circle left)) (has-left nil) (has-target nil))
+      (when circle
+        (let ((at circle))
+          (tagbody next
+            (if (eq at left) (setq has-left t))
+            (if (eq at target) (setq has-target t))
+            (setq at (cdr at))
+            (unless (eq at circle) (go next))))
+        (if (and has-left (not has-target)) (%refuse "FORMAT cannot go back this far in a circular list of arguments:" control))))
+    (if (< index 0) (%refuse "FORMAT goes back to before the first argument in" control))
+    (%set-car (cdr state) target)))"# },
     // The arguments that a directive takes from a list.
     // BEHIND takes one step where REST takes two, so they meet in a circular list, which is fine here.
     Definition { name: "%format-items", text: r#"(defun %format-items (list control)
@@ -1049,6 +1076,7 @@ const LIBRARY: [Definition; 282] = [
     // own form is outside their scope, so one that names such a variable is refused.
     Definition { name: "%positional-constructor", text: r#"(defun %positional-constructor (name lambda-list type specs)
   (let ((parameters nil) (bound nil) (used nil) (section nil) (rest lambda-list) (values nil))
+    (if (%circle lambda-list) (%refuse "circular lambda list in" 'defstruct))
     (tagbody next
       (when (consp rest)
         (let ((x (car rest)))
