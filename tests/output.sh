@@ -102,6 +102,20 @@ if [ -e /dev/full ]; then
     |                      ^\narterial: the output cannot be written\n'
   got=$(grep -o '"code":"[a-z/-]*"' d.json | tr '\n' ' '); count=$((count + 1))
   [ "$got" = '"code":"type-error/argument" "code":"output" ' ] || { bad=$((bad + 1)); echo "FAIL the record of a full output: $got"; }
+  # So is what is found out while text still waits: an error, a warning, a refusal, and a name that nothing defines.
+  # full NAME PROGRAM CODES ERR: runs it on one line, with that text and those codes in the file.
+  full() {
+    printf '%s' "$2" >full.lisp; : >out; timeout 20 "$program" --diagnostics d.json full.lisp >/dev/full 2>err; code=$?
+    got=$(grep -o '"code":"[a-z/-]*"' d.json | cut -d'"' -f4 | tr '\n' ' ')
+    [ "$got" = "$3" ] || { bad=$((bad + 1)); echo "FAIL the records of $1: $got"; }
+    grep -v '^ ' err >lines; mv lines err; check "$1, then a full output" 2 '' "$4$none"
+  }
+  full "an error" '(let ((x 5)) (princ "abc") (car x))' 'type-error/argument output ' 'full.lisp:1:33: error[type-error/argument]: argument 1 of CAR must be a list, got 5\n'
+  full "an error of the library" '(let ((x 5)) (princ "abc") (length x))' 'type-error/argument output ' 'full.lisp:1:36: error[type-error/argument]: argument 1 of LENGTH must be a list or a string, got 5\n'
+  full "a warning" '(let ((x 5)) (princ "abc") (warn "~D is odd" x) (princ "d") (warn "not this"))' 'output ' 'WARNING: 5 is odd\n'
+  full "a refusal" "(let ((x 'c)) (princ \"abc\") (eval (list 'find-class x)))" ' output ' 'full.lisp:1:29: refused: FIND-CLASS is not supported here\n'
+  full "a name" '(defun f () (nowhere)) (princ "abc")' 'undefined-function output ' 'full.lisp:1:14: warning[undefined-function]: there is no function NOWHERE\n'
+  full "a name defined later" '(defun f () (nowhere)) (princ "abc") (defun nowhere () 1)' 'undefined-function output ' ''
   printf '%s' '(princ "b" *error-output*) (princ "a")' >m.lisp
   timeout 20 "$program" m.lisp >/dev/full 2>err; code=$?; check "the message after an open line" 2 '' 'b\narterial: the output cannot be written\n'
   timeout 20 "$program" --explain type-error >/dev/full 2>err; code=$?; check "an explanation to a full output" 2 '' "$none"
