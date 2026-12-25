@@ -56,6 +56,7 @@
     ((tag go-tag) (or (symbolp item) (integerp item)))
     (lexical (variable-p item))
     (object t)
+    (case-key (and (atom item) (not (member item '(t otherwise)))))
     (string (stringp item))
     (form (form-p item))
     (compound (and (consp item) (form-p item)))
@@ -120,6 +121,7 @@
                (go-tag (pick '(a0 5 5 3)))
                (lexical (pick (list* 'w 'w *variables*)))
                (object (pick '(nil 7 (a . b) (if) integer)))
+               (case-key (pick '(nil 7 b0 :k)))
                (string "text")
                (specializer 'integer)
                (t x))))))
@@ -419,18 +421,18 @@
             (cond (invalid 'unknown-name) (named 'named) (t 'single)))))
 
 ;;; Operators.
-(defun function-scoped-p (x blocks variables)
-  "True if the lambda list and body in X keep the rules about names. A function can use the VARIABLES around it, but of
-blocks and tags only those inside it and BLOCKS, which holds its own name if it has one."
+(defun function-scoped-p (x blocks tags variables &optional (body-blocks blocks))
+  "True if the lambda list and body in X keep the rules about names. The implicit block of a named function
+is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS can have one more than BLOCKS."
   (let ((own '()))
-    (flet ((ok (form) (scoped-p form blocks '() (append own variables))))
+    (flet ((ok (form &optional (blocks blocks)) (scoped-p form blocks tags (append own variables))))
       (and (loop for spec in (flat (first x)) for (head default flag) = (if (consp spec) spec (list spec))
                  always (ok default)
                  unless (or (marker-p head) (eq head 'dot)) do (push (if (consp head) (second head) head) own)
                  when flag do (push flag own))
            (= (length own) (length (remove-duplicates own)))
            (progn (setf own (append (declared-special (cdr x)) own)) t)
-           (every #'ok (cdr x))))))
+           (every (lambda (form) (ok form body-blocks)) (cdr x))))))
 (defun declared-special (body)
   "The variables that the declarations at the head of BODY make special, and so visible in it (3.3.4)."
   (loop for x in body while (or (stringp x) (and (consp x) (eq (car x) 'declare)))
@@ -444,19 +446,19 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
                     (every (lambda (y) (or (atom y) (scoped-p y blocks (append own tags) variables))) xs)))))
     (cond
       ((atom x) t)
-      ((consp (car x)) (and (or *as-supported* (function-scoped-p (cdar x) '() variables)) (all (cdr x))))
+      ((consp (car x)) (and (or *as-supported* (function-scoped-p (cdar x) blocks tags variables)) (all (cdr x))))
       (t
         (destructuring-bind (name . args) x
           (case name
             ((quote declare) t)
             (locally (every (lambda (y) (scoped-p y blocks tags (append (declared-special args) variables))) args))
-            (function (or (atom (car args)) *as-supported* (function-scoped-p (cdar args) '() variables)))
+            (function (or (atom (car args)) *as-supported* (function-scoped-p (cdar args) blocks tags variables)))
             ((flet labels)
              (let ((names (mapcar #'car (car args))))
                (and (= (length names) (length (remove-duplicates names)))
                     (notany (lambda (n) (gethash (symbol-name n) *names*)) names) ; undefined (11.1.2.1.2), refused
                     (or *as-supported*
-                        (every (lambda (d) (function-scoped-p (cdr d) (list (car d)) variables)) (car args)))
+                        (every (lambda (d) (function-scoped-p (cdr d) blocks tags variables (cons (car d) blocks))) (car args)))
                     (all (cdr args)))))
             (block (every (lambda (y) (scoped-p y (cons (car args) blocks) tags variables)) (cdr args)))
             (return-from (and (member (car args) blocks) (all (cdr args))))
@@ -474,6 +476,7 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
                     (scoped-p form blocks tags variables)
                     (every (lambda (y) (scoped-p y blocks tags (append names (declared-special body) variables))) body))))
             (cond (every #'all args))
+            ((case ecase) (and (all (list (car args))) (every (lambda (clause) (all (cdr clause))) (cdr args))))
             ((dolist dotimes)
              (destructuring-bind ((v form . result) . body) args
                (let ((blocks (cons nil blocks)) (inner (cons v variables)))

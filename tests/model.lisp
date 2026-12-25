@@ -183,6 +183,7 @@
           (symbol-package
            (let ((s (one a)))
              (list (if (null s) (namespace :cl) (cdr (assoc s *homes*))))))
+          (find-package (list (namespace (one a))))
           (package-name (list (namespace-name (one a))))
           (gensym (list (make-symbol "G")))
           (progn (body args))
