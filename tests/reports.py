@@ -69,16 +69,30 @@ def report(source):
         events=[json.loads(l) for l in open(d+'/out')] if os.path.exists(d+'/out') else []
     failed=any(l.startswith('ERROR ') for l in r.stdout.splitlines())
     if r.returncode!=3 and r.returncode!=failed: return None,f'exit status {r.returncode}, but {"an" if failed else "no"} error was printed'
-    if not events or events[0]['event']!='run' or any(e['event']!='diagnostic' for e in events[1:]): return None,'the file of diagnostics is not as described'
-    given=events[1:]
+    if not events or events[0]['event']!='run' or any(e['event'] not in('diagnostic','withdrawn') for e in events[1:]): return None,'the file of diagnostics is not as described'
+    open_={}
+    for e in events[1:]:
+        if e['event']=='withdrawn':
+            if e['id'] not in open_: return None,f'withdraws {e["id"]}, which is not open'
+            del open_[e['id']]
+        elif e['severity']=='warning': open_[e['id']]=e
+    given=[e for e in events[1:] if e['event']=='diagnostic' and e['severity']!='warning']
     if (given[-1]['severity']=='refused' if given else False)!=(r.returncode==3): return None,f'exit status {r.returncode} does not go with the report'
     texts=[]
     for l in r.stderr.splitlines():
         if l.startswith('p.lisp:'): texts.append([])
         if not texts: return None,'not a report: '+l
         texts[-1].append(l)
-    if len(texts)!=len(given): return None,f'{len(texts)} reports as text, {len(given)} in the file'
-    for g,t in zip(given,texts):
+    # Errors that follow from a failed definition have no text of their own, but one line for each definition.
+    followers=[g for g in given if 'caused_by' in g]; seen=[g for g in given if 'caused_by' not in g]
+    lines=[t for t in texts if re.match(r'p\.lisp: \d+ later form',t[0])]
+    if sum(int(t[0].split()[1]) for t in lines)!=len(followers): return None,f'{len(followers)} errors follow from others, but the text says {lines}'
+    warned=[t for t in texts if re.match(r'p\.lisp:\d+:\d+: warning\[',t[0])]
+    want=[] if r.returncode==3 else [f'p.lisp:{w["start"][0]}:{w["start"][1]}: warning[{w["code"]}]: {w["message"]}' for w in open_.values()]
+    if sorted(t[0] for t in warned)!=sorted(want): return None,f'want the warnings {want}, got {warned}'
+    texts=[t for t in texts if t not in lines and t not in warned]; given_text=seen
+    if len(texts)!=len(given_text): return None,f'{len(texts)} reports as text, {len(given_text)} in the file'
+    for g,t in zip(given_text,texts):
         if w:=wrong_text(g,t,source): return None,w
     return [x for g in given for x in old_form(g)] or None,''
 

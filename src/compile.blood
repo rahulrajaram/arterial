@@ -29,7 +29,7 @@ const MAX_PARAMETERS: u64 = 8191
 const EXPANDER_BYTES: u64 = 268435456
 
 /// Where a check goes that fails. `is_left` says that the value at fault is in rdx, not rax.
-@derive(Copy) struct Stub { error: u64, label: x64.Label, is_left: bool, place: u64, ready: u64, want: Want }
+@derive(Copy) struct Stub { error: u64, label: x64.Label, is_left: bool, place: u64, ready: u64, want: u64 }
 /// An allocation: `full` is where it goes without room, and `retry` where it starts again.
 @derive(Copy) struct Room { full: x64.Label, retry: x64.Label, bytes: u64 }
 
@@ -63,12 +63,11 @@ struct Fn {
 fn refuse(move what: str) -> Refused { Refused { what: what } }
 
 /// The way out of the code for `error`. Neighbouring checks in one place share it.
-fn stub(mut f: Fn, error: u64, is_left: bool, want: Want) -> x64.Label {
+fn stub(mut f: Fn, error: u64, is_left: bool, want: u64) -> x64.Label {
     let n = f.stubs.len()
     if n > 0 {
         let s = f.stubs[n - 1]
-        let is_same_want = s.want.row == want.row && s.want.argument == want.argument && s.want.detail == want.detail
-        if s.place == f.place && s.error == error && s.is_left == is_left && s.ready == f.ready && is_same_want { return s.label }
+        if s.place == f.place && s.error == error && s.is_left == is_left && s.ready == f.ready && s.want == want { return s.label }
     }
     let label = f.a.new_label()
     f.stubs.push(Stub { error: error, label: label, is_left: is_left, place: f.place, ready: f.ready, want: want })
@@ -78,7 +77,7 @@ fn stub(mut f: Fn, error: u64, is_left: bool, want: Want) -> x64.Label {
 /// Says that the address reached is one that a backtrace may ask about.
 fn record(mut f: Fn) { f.records.add(Record { offset: f.a.len(), place: f.place, ready: f.ready }) }
 
-@inline(never) fn plain_stub(mut f: Fn, error: u64) -> x64.Label { stub(mut f, error, false, Want { row: 0, argument: 0 }) }
+@inline(never) fn plain_stub(mut f: Fn, error: u64) -> x64.Label { stub(mut f, error, false, 0) }
 
 fn trap_if(mut f: Fn, c: x64.Cond, error: u64) {
     let l = plain_stub(mut f, error)
@@ -86,7 +85,7 @@ fn trap_if(mut f: Fn, c: x64.Cond, error: u64) {
 }
 
 /// Stops with a TYPE-ERROR for the value in rax.
-@inline(never) fn trap_type(mut f: Fn, c: x64.Cond, want: Want) {
+@inline(never) fn trap_type(mut f: Fn, c: x64.Cond, want: u64) {
     let l = stub(mut f, ERR_TYPE, false, want)
     f.a.jump_if(c, l)
 }
@@ -94,7 +93,7 @@ fn trap_if(mut f: Fn, c: x64.Cond, error: u64) {
 /// Stops with a TYPE-ERROR for the value in rax, that of child `i`. A function of its own, because every value made in
 /// `gen_operation` would make its frame larger, and there is one for each level of nested forms.
 @inline(never) fn trap_child(mut f: Fn, t: Tree, args: List, i: u64, c: x64.Cond, row: u64, detail: u64) {
-    trap_type(mut f, c, Want { row: row, argument: argument_of(f, t, args, i), detail: detail })
+    trap_type(mut f, c, packed_want(row, argument_of(f, t, args, i), detail))
 }
 
 /// Which argument child `i` of `args` is, for a check of its value, or 0. In a program they are those of the form at
@@ -246,7 +245,7 @@ fn emit_cons(mut f: Fn) {
     pop_left(mut f)
     check_fixnum(mut f, t, args, 1, A_NUMBER)
     f.a.test8_imm(.Rdx, 1)
-    let l = stub(mut f, ERR_TYPE, true, Want { row: A_NUMBER, argument: argument_of(f, t, args, 0) })
+    let l = stub(mut f, ERR_TYPE, true, packed_want(A_NUMBER, argument_of(f, t, args, 0), 0))
     f.a.jump_if(.NotEqual, l)
 }
 
@@ -450,7 +449,7 @@ fn emit_designated(mut f: Fn, argument: u64) {
     compare_tag(mut f, TAG_FUNCTION)
     f.a.jump_if(.Equal, ready)
     f.a.alu32_imm(.Cmp, .Rcx, TAG_SYMBOL.to_i64())
-    trap_type(mut f, .NotEqual, Want { row: A_FUNCTION, argument: argument })
+    trap_type(mut f, .NotEqual, packed_want(A_FUNCTION, argument, 0))
     f.a.load(.Rbx, SYMBOL_FUNCTION_CELL)
     f.a.bind(ready)
 }
@@ -470,7 +469,7 @@ fn gen_apply(mut f: Fn, t: Tree, function: u64, args: List) fails { Refused } {
     f.a.jump_if(.Equal, done)
     compare_tag(mut f, TAG_CONS)
     // This may be the end of a dotted list, not the argument.
-    trap_type(mut f, .NotEqual, Want { row: A_PROPER_LIST, argument: 0 })
+    trap_type(mut f, .NotEqual, packed_want(A_PROPER_LIST, 0, 0))
     f.a.alu_load(.Cmp, .Rsp, field(CTX_STACK_LIMIT))
     trap_if(mut f, .Below, ERR_STACK)
     f.a.push_mem(x64.at(.Rax, 0 - TAG_CONS.to_i64()))
@@ -933,7 +932,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         if s.is_left { f.a.mov(.Rax, .Rdx) }
         // How many there were, as a fixnum. The collector sees this value.
         if s.error == ERR_ARGUMENTS { f.a.lea(.Rax, x64.at_index(.Rcx, .Rcx, .One, 0)) }
-        if s.want.row == AN_INDEX { f.a.store(field(CTX_LENGTH), .Rcx) }
+        if s.want & 255 == AN_INDEX { f.a.store(field(CTX_LENGTH), .Rcx) }
         f.a.call_mem(field(CTX_EXITS + s.error * 8))
         f.records.add(Record { offset: f.a.len(), place: s.place, ready: s.ready })
         if s.error == ERR_TYPE { push_want(mut f.a, s.want) }
@@ -1010,6 +1009,7 @@ fn stop(mut rt: Rt, code: u64, datum: u64, address: u64) -> Outcome needs { std.
     if rt.positions.len() == 0 { rt.positions = known_positions(rt.source) }
     rt.report = .Some(report(rt, code, datum, address, limit))
     rt.detail = ""
+    if code == ERR_UNDEFINED || code == ERR_UNBOUND { let _ = rt.reported.insert(datum) }
     if limit != "" { fail refuse(limit) }
     Outcome.Error { code: code, datum: datum }
 }

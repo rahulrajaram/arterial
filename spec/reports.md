@@ -14,7 +14,7 @@ FILE:LINE:COLUMN: error[CODE]: message
   N more
 ```
 
-- **First line.** LINE and COLUMN, both from 1, are where the form at fault begins; for a variable, where the form around it begins. Columns count
+- **First line.** LINE and COLUMN, both from 1, are where the form at fault begins. Columns count
   characters. If a macro made the form, it is the macro call. The message holds the offending value or name, printed readably.
 - **CODE** names the kind of error, and never changes its meaning: the condition type in small letters, for some followed by `/` and a finer name.
   `arterial --explain CODE` prints what it means and exits with 0, or with 2 if there is no such code. Programs should ignore finer names they don't know.
@@ -28,6 +28,9 @@ FILE:LINE:COLUMN: error[CODE]: message
   shows what a call or a variable there gave. An argument given by keyword is named by it.
   If the value isn't surely the argument as it was given, but may be a part of it, the message is `NAME needed A TYPE, got VALUE`; if a macro made the form, `expected A TYPE, got VALUE`.
   The code is `type-error/nil` if the value is NIL. If exactly one other argument has the type, a help line asks whether the order is wrong.
+- **A name without a meaning** is marked where it stands, if the form at fault has it as its operator or a part, or only once deeper inside; otherwise the form is. A help line
+  offers the one name that is at most 2 letters away (1 if it has fewer than 5, none if fewer than 3) and nearer than every other: of the variables or local functions that the text shows
+  around that place, then of the functions that the current package can use. It also says if a variable is used as a function, a function as a variable, or if another package has the function.
 - **Accessors of structures** are like built-in functions: the call is at fault, not the DEFSTRUCT.
 - **Standard functions** check the number of their arguments when the call runs, like others, after the arguments are evaluated.
 - **Arguments** show what the parameters hold now. Optional parameters that got their default are shown; `&rest` arguments are written out one by one.
@@ -41,6 +44,11 @@ FILE:LINE:COLUMN: error[CODE]: message
 - **A redefined function** that is still running keeps its old places.
 - **A refusal** has the word `refused` in place of `error[CODE]`. No handler sees it. Exit status 3, even after errors.
 - **After an error** in a top-level form the program goes on with the next form. The exit status at the end is 1, and 0 only if no form ended in an error.
+- **Warnings** come at the end of the run, on standard error: `warning[undefined-function]` and `warning[unbound-variable]` for each name that a form uses, that nothing has defined by then
+  and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, and
+  everything if the program was refused, as the rest of it may define the names.
+- **A definition that ended in an error** has a note: `so NAME is not defined`, or `the older definition of NAME still stands`. If later forms fail because exactly that name is not
+  defined, they get no report of their own, but one line for all: `FILE: N later forms failed only because NAME is not defined (see LINE:COLUMN): lines ...`.
 - **The reader** stops the program with `refused[reader]` at the character where it stopped. At the end of the file the message ends with
   `the form that began on line N is not finished`, N being the outermost one.
 
@@ -52,7 +60,8 @@ The others have `"event":"diagnostic"` and:
 
 | Key | Value |
 |---|---|
-| `severity` | `error` or `refused` |
+| `severity` | `error`, `refused` or `warning` |
+| `id` | the number of a warning |
 | `code`, `condition` | CODE and the condition type. A refusal has no condition, and an empty code unless it is the reader's |
 | `file`, `start`, `end` | `[LINE,COLUMN]`; `end` is after the last character. Without a known place there is no `start` or `end` |
 | `form` | where the form at fault begins, if `start` is a part of it |
@@ -61,6 +70,10 @@ The others have `"event":"diagnostic"` and:
 | `expansion` | the macros that made the form |
 | `frames`, `more` | up to 50 of `{"call":TEXT,"at":[LINE,COLUMN],"times":M}`, with `times` if it is more than 1, and how many are left out |
 | `notes` | the other notes |
+| `caused_by` | the place of the error that left the name undefined |
+
+Warnings are written before each form that can do more than define something, so they are there even if it never ends. A later form may settle one:
+then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, or `happened` if an error has named it. Those left at the end are the ones in the text.
 
 Keys may be added. A program that reads the file should ignore keys and events that it doesn't know.
 
