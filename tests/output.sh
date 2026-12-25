@@ -119,7 +119,7 @@ echo '(let ((l nil)) (princ "before") (tagbody again (setq l (cons (make-string-
 run heap.lisp; : >err; check "an exhausted heap" 1 'before' ''
 # If the host itself fails, Blood ends the program. Here it runs out of memory over the text of a list that goes round through its CAR.
 echo '(let ((c (list 1))) (setf (car c) c) (princ "before") (princ-to-string c))' >trap.lisp
-: >out; (ulimit -v 4000000; exec timeout 20 "$program" trap.lisp >out 2>err); code=$?
+: >out; (ulimit -v 3350000; exec timeout 20 "$program" trap.lisp >out 2>err); code=$?
 grep -q 'blood trap: arena_out_of_memory' err && : >err; check "a failure of the host" 101 'before' ''
 # until_waiting PID: waits until it runs in a loop, by its processor time.
 until_waiting() { for ((n = 0; n < 400; n++)); do [ "$(cut -d' ' -f14 "/proc/$1/stat" 2>/dev/null || echo 99)" -lt 5 ] || return; sleep 0.02; done; }

@@ -591,44 +591,50 @@ fn list_of(rt: Rt, xs: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
 
 /// Appends `v` as the reader would accept it. Lists are walked with an explicit stack, so depth is no limit.
 fn print(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } fails { Refused } {
-    print_up_to(rt, v, MAX_PRINTED, mut out)
-    if out.len() > MAX_PRINTED { fail Refused { what: "printing an object that is circular, or takes more than $MAX_PRINTED bytes, is not supported" } }
+    if !print_up_to(rt, v, MAX_PRINTED, mut out) || out.len() > MAX_PRINTED { fail Refused { what: "printing an object that is circular, or takes more than $MAX_PRINTED bytes, is not supported" } }
 }
 
 /// A circular list has no end, so there has to be a limit.
 const MAX_PRINTED: u64 = 67108864
 
-/// The same, but stops soon after `limit` bytes.
-fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
-    let open: Vec<Open> = []
+/// The same, but stops soon if the text will have more than `limit` bytes. Tells whether it is complete.
+///
+/// `open` has what is being printed: for a list what follows the current element, and for a structure the structure and, above it, the
+/// number of its next slot, counted from 1, with a tag that no value has. Each will still need a parenthesis. A list that goes round through
+/// its CAR opens one with every byte, so they must be small.
+fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) -> bool needs { std.Unsafe } {
+    let open: Vec<u64> = []
     let at = v
-    while out.len() <= limit {
+    while out.len() + open.len() <= limit {
         if is_cons(at) {
             out.push_str("(")
-            open.push(Open { rest: cdr(at), slot: 0 })
+            open.push(cdr(at))
             at = car(at)
             continue
         }
         if is_structure(at) && !is_opaque(rt, at) {
             out.push_str("#S(")
             print_symbol(rt, rt.structures[structure_type(at)].name, mut out)
-            open.push(Open { rest: at, slot: 1 })
+            open.push(at)
+            open.push(1 << 4 | TAG_SLOT)
         } else { print_atom(rt, at, mut out) }
         // Close what is complete, and find the next element.
         let found = false
         while !found && open.len() > 0 {
             let last = open.len() - 1
-            let Open { rest, slot } = open[last]
+            let slot = if open[last] & 15 == TAG_SLOT { open[last] >> 4 } else { 0 }
+            if slot > 0 { last -= 1 }
+            let rest = open[last]
             if slot == 0 && is_cons(rest) {
                 out.push_str(" ")
-                open[last].rest = cdr(rest)
+                open[last] = cdr(rest)
                 at = car(rest)
                 found = true
             } else if slot > 0 && slot <= rt.structures[structure_type(rest)].slots.len() {
                 out.push_str(" :")
                 push_name(symbol_name(rt.structures[structure_type(rest)].slots[slot - 1]), mut out)
                 out.push_str(" ")
-                open[last].slot = slot + 1
+                open[last + 1] = slot + 1 << 4 | TAG_SLOT
                 at = slot_of(rest, slot - 1)
                 found = true
             } else {
@@ -636,7 +642,7 @@ fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) needs { std
                     out.push_str(" . ")
                     if is_structure(rest) && !is_opaque(rt, rest) {
                         // It is the last element of this list, after a dot.
-                        open[last].rest = rt.nil
+                        open[last] = rt.nil
                         at = rest
                         found = true
                         continue
@@ -647,13 +653,12 @@ fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) needs { std
                 open.truncate(last)
             }
         }
-        if !found { return }
+        if !found { return true }
     }
+    false
 }
 
-/// A list or structure that is being printed: what follows the current element, or the structure and the number
-/// of its next slot, counted from 1.
-@derive(Copy) struct Open { rest: u64, slot: u64 }
+const TAG_SLOT: u64 = 13
 
 fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
     if is_fixnum(v) { out.push_i64(v.to_i64() / 2); return }
