@@ -1,0 +1,160 @@
+/// Where forms were written, from the reader to the table that belongs to each unit of code.
+///
+/// A place is one word: the line in its low half and, above it, a number for the macro that made the form,
+/// or 0 if the user wrote it. The place 0 is none, which is what everything in the library has.
+namespace arterial
+
+/// A list that the program contains as code, by the address of its first cons.
+@derive(Copy) struct Note { at: u64, line: u64 }
+
+/// Which value a parameter's frame slot holds: that of a variable, or that of a binding of the LET* that
+/// `lower_function` and `lower_macro` make.
+@derive(Copy) enum Holder { Variable(u64), Binding(u64) }
+@derive(Copy) enum ParameterKind { Positional, Rest, Key(u64) }
+@derive(Copy) struct Parameter { kind: ParameterKind, holder: Holder }
+
+/// An address in the code that can turn up in a backtrace, and how many parameters had their value there.
+@derive(Copy) struct Record { offset: u64, place: u64, ready: u64 }
+
+fn line_of(place: u64) -> u64 { place & 0xffff_ffff }
+
+/// `place`, for the forms that `macro` made there. Of macros inside macros, the one that the user wrote stays.
+fn made_by(rt: Rt, place: u64, macro: u64) -> u64 {
+    if place == 0 || place >> 32 != 0 { place } else { place | symbol_number(rt, macro) << 32 }
+}
+
+/// Symbols never move. No symbol has the number 0, as another object comes before them.
+fn symbol_number(rt: Rt, s: u64) -> u64 { (s - rt.symbol_space) / 16 }
+fn numbered_symbol(rt: Rt, n: u64) -> u64 { rt.symbol_space + n * 16 + TAG_SYMBOL }
+
+/// Notes the line of a list just read. Its first cons is the newest, so the notes stay in order of address,
+/// unless it is part of another list or was noted before.
+fn note(mut rt: Rt, list: u64, line: u64) {
+    if !is_cons(list) { return }
+    let at = list - TAG_CONS
+    if rt.notes.len() > 0 && rt.notes[rt.notes.len() - 1].at >= at { return }
+    rt.notes.push(Note { at: at, line: line })
+}
+
+/// Makes `x` the current form, and returns the place that was current. A form without a note keeps that place:
+/// a macro made it, or it is not a list.
+fn enter_form(mut rt: Rt, x: u64) -> u64 {
+    let before = rt.place
+    if !is_cons(x) { return before }
+    let at = x - TAG_CONS
+    let low: u64 = 0
+    let high = rt.notes.len()
+    // What a macro has just made is newer than everything that was read.
+    if high == 0 || rt.notes[high - 1].at < at { return before }
+    while low < high {
+        let middle = (low + high) / 2
+        if rt.notes[middle].at < at { low = middle + 1 } else { high = middle }
+    }
+    if low < rt.notes.len() && rt.notes[low].at == at { rt.place = rt.notes[low].line }
+    before
+}
+
+/// Follows the noted lists to where the collector has just copied them, and drops the notes of those it left.
+fn forward_notes(mut rt: Rt) needs { std.Unsafe } {
+    let kept: Vec<Note> = []
+    for n in rt.notes {
+        let first = load(n.at)
+        if first & 15 == TAG_FORWARDED { kept.push(Note { at: first - TAG_FORWARDED, line: n.line }) }
+    }
+    kept.sort_by(|a, b| a.at.cmp(b.at))
+    rt.notes = move kept
+}
+
+// Tables. Each unit has a run of `rt.table`: the number of its parameters, each of them, then its records in
+// order of offset. Small numbers take one byte, and records hold differences, so most take three bytes.
+
+fn put_number(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left > 127 {
+        out.push((left & 127 | 128).to_u8())
+        left >>= 7
+    }
+    out.push(left.to_u8())
+}
+
+fn take_number(table: Vec<u8>, mut at: u64) -> u64 {
+    let out: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b = table[at].to_u64()
+        at += 1
+        out |= (b & 127) << shift
+        if b < 128 { break }
+        shift += 7
+    }
+    out
+}
+
+/// A signed number as an unsigned one that is small when it is near zero.
+fn fold_sign(n: i64) -> u64 { if n < 0 { (0 - n).to_u64() * 2 - 1 } else { n.to_u64() * 2 } }
+fn unfold_sign(n: u64) -> i64 { if n % 2 == 1 { 0 - ((n + 1) / 2).to_i64() } else { (n / 2).to_i64() } }
+
+/// The records of a unit while its code is written.
+struct Records { bytes: Vec<u8> = [], last: Record = Record { offset: 0, place: 0, ready: 0 } }
+
+fn Records.add(mut t: Records, r: Record) {
+    let last = t.last
+    t.last = r
+    if r.place == last.place && r.ready == last.ready {
+        put_number(mut t.bytes, r.offset - last.offset)
+        t.bytes.push(0)
+        return
+    }
+    let step = fold_sign(line_of(r.place).to_i64() - line_of(last.place).to_i64())
+    put_number(mut t.bytes, r.offset - last.offset)
+    if r.place >> 32 == last.place >> 32 && r.ready == last.ready { put_number(mut t.bytes, step * 2); return }
+    put_number(mut t.bytes, step * 2 + 1)
+    put_number(mut t.bytes, r.place >> 32)
+    put_number(mut t.bytes, r.ready)
+}
+
+/// Appends a unit's table. `slots` says where each parameter is, in words from rbp.
+fn put_table(mut rt: Rt, parameters: Vec<Parameter>, slots: Vec<i64>, records: Records) {
+    put_number(mut rt.table, parameters.len())
+    for i in 0..parameters.len() {
+        let kind = match parameters[i].kind { .Positional => 0, .Rest => 1, .Key(k) => symbol_number(rt, k) + 2 }
+        put_number(mut rt.table, kind)
+        put_number(mut rt.table, fold_sign(slots[i]))
+    }
+    for b in records.bytes { rt.table.push(b) }
+}
+
+/// A parameter as its unit's table describes it. `key` is 0, or the keyword.
+@derive(Copy) struct Shown { slot: i64, is_rest: bool, key: u64 }
+
+fn shown_parameters(rt: Rt, u: Unit, mut at: u64) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    at = u.table
+    for _ in 0..take_number(rt.table, mut at) {
+        let kind = take_number(rt.table, mut at)
+        let slot = unfold_sign(take_number(rt.table, mut at))
+        out.push(Shown { slot: slot, is_rest: kind == 1, key: if kind < 2 { 0 } else { numbered_symbol(rt, kind - 2) } })
+    }
+    out
+}
+
+/// What the table of `u` says of the address at `offset` in its code. The address must be one it records.
+fn recorded(rt: Rt, u: Unit, offset: u64) -> Option<Record> {
+    let at: u64 = 0
+    let _ = shown_parameters(rt, u, mut at)
+    let r = Record { offset: 0, place: 0, ready: 0 }
+    while at < u.table_end {
+        r.offset += take_number(rt.table, mut at)
+        let step = take_number(rt.table, mut at)
+        let line = (line_of(r.place).to_i64() + unfold_sign(step / 2)).to_u64()
+        let maker = r.place >> 32
+        if step % 2 == 1 {
+            maker = take_number(rt.table, mut at)
+            r.ready = take_number(rt.table, mut at)
+        }
+        r.place = maker << 32 | line
+        if r.offset == offset { return .Some(r) }
+        if r.offset > offset { return .None }
+    }
+    .None
+}

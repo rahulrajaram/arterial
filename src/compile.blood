@@ -7,11 +7,11 @@ namespace arterial
 
 const ERR_TYPE: u64 = 1
 const ERR_BIGNUM: u64 = 2
-const ERR_DIVISION: u64 = 3
+const ERR_HEAP: u64 = 3
 const ERR_ARGUMENTS: u64 = 4
 const ERR_UNDEFINED: u64 = 5
 const ERR_UNBOUND: u64 = 6
-const ERR_HEAP: u64 = 7
+const ERR_DIVISION: u64 = 7
 const ERR_STACK: u64 = 8
 /// Not an error: Lisp code has stopped until there is room.
 const WANTS_ROOM: u64 = 255
@@ -25,7 +25,8 @@ const MAX_PARAMETERS: u64 = 8191
 /// What the macro expanders for one top-level form may allocate between them. Nothing is collected until they end.
 const EXPANDER_BYTES: u64 = 268435456
 
-@derive(Copy) struct Stub { error: u64, label: x64.Label }
+/// Where a check goes that fails. `is_left` says that the value at fault is in rdx, not rax.
+@derive(Copy) struct Stub { error: u64, label: x64.Label, is_left: bool, place: u64, ready: u64 }
 /// An allocation: `full` is where it goes without room, and `retry` where it starts again.
 @derive(Copy) struct Room { full: x64.Label, retry: x64.Label }
 
@@ -40,22 +41,35 @@ struct Fn {
     rooms: Vec<Room> = []
     /// Where the code contains the address of a symbol.
     addresses: Vec<u64> = []
+    /// The place of the node being compiled, and how many of the parameters have their value.
+    place: u64 = 0
+    ready: u64 = 0
+    parameters: Vec<Parameter> = []
+    /// The bindings of the LET* that gives parameters their values, if there is one.
+    parameter_bindings: u64 = NO_BODY
+    records: Records = Records {}
 }
 
-pub enum Outcome { Value(u64), Error { code: u64, datum: u64 } }
+@derive(Copy) pub enum Outcome { Value(u64), Error { code: u64, datum: u64 } }
 
 fn refuse(move what: str) -> Refused { Refused { what: what } }
 
-/// The out-of-line raise for `error`, shared within a function. rax carries the datum.
-fn stub(mut f: Fn, error: u64) -> x64.Label {
-    for s in f.stubs { if s.error == error { return s.label } }
+/// The way out of the code for `error`. Neighbouring checks in one place share it.
+fn stub(mut f: Fn, error: u64, is_left: bool) -> x64.Label {
+    let n = f.stubs.len()
+    if n > 0 && f.stubs[n - 1].place == f.place && f.stubs[n - 1].error == error && f.stubs[n - 1].is_left == is_left && f.stubs[n - 1].ready == f.ready {
+        return f.stubs[n - 1].label
+    }
     let label = f.a.new_label()
-    f.stubs.push(Stub { error: error, label: label })
+    f.stubs.push(Stub { error: error, label: label, is_left: is_left, place: f.place, ready: f.ready })
     label
 }
 
+/// Says that the address reached is one that a backtrace may ask about.
+fn record(mut f: Fn) { f.records.add(Record { offset: f.a.len(), place: f.place, ready: f.ready }) }
+
 fn trap_if(mut f: Fn, c: x64.Cond, error: u64) {
-    let l = stub(mut f, error)
+    let l = stub(mut f, error, false)
     f.a.jump_if(c, l)
 }
 
@@ -90,6 +104,7 @@ fn emit_cons(mut f: Fn) {
     let room = Room { full: f.a.new_label(), retry: f.a.new_label() }
     f.rooms.push(room)
     f.a.bind(room.retry)
+    record(mut f)
     f.a.lea(.Rcx, x64.at(ALLOC, 16))
     f.a.alu_load(.Cmp, .Rcx, field(CTX_HEAP_LIMIT))
     f.a.jump_if(.Above, room.full)
@@ -109,7 +124,8 @@ fn fixnum_pair(mut f: Fn) {
     pop_left(mut f)
     check_fixnum(mut f)
     f.a.test8_imm(.Rdx, 1)
-    trap_if(mut f, .NotEqual, ERR_TYPE)
+    let l = stub(mut f, ERR_TYPE, true)
+    f.a.jump_if(.NotEqual, l)
 }
 
 /// Sets the flags so that Equal means rax has this tag. Clobbers rcx.
@@ -137,14 +153,21 @@ fn emit_literal(mut f: Fn, v: u64) {
 
 /// Compiles node `n` so that its value ends in rax. Nothing here runs or reads Lisp.
 fn gen(mut f: Fn, t: Tree, n: u64) fails { Refused } {
-    match t.nodes[n] {
+    let before = f.place
+    f.place = t.nodes[n].place
+    gen_node(mut f, t, n)?
+    f.place = before
+}
+
+fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
+    match t.nodes[n].node {
         .Nil => emit_nil(mut f)
         .Literal(v) => emit_literal(mut f, v)
         .Constant(at) => f.a.load_absolute(.Rax, at)
         .Variable(v) => f.a.load(.Rax, x64.at(.Rbp, f.variables[v]))
         .Unbound(s) => {
             emit_literal(mut f, s)
-            let l = stub(mut f, ERR_UNBOUND)
+            let l = stub(mut f, ERR_UNBOUND, false)
             f.a.jump(l)
         }
         .Assign { variable, value } => {
@@ -212,7 +235,10 @@ fn gen(mut f: Fn, t: Tree, n: u64) fails { Refused } {
 const SYMBOL_FUNCTION_CELL: x64.Mem = x64.at(.Rax, SYMBOL_FUNCTION.to_i64() - TAG_SYMBOL.to_i64())
 
 /// Calls the function object in rbx. ecx holds the number of arguments, which are gone from the stack afterwards.
-fn emit_call(mut f: Fn) { f.a.call_mem(x64.at(.Rbx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64())) }
+fn emit_call(mut f: Fn) {
+    f.a.call_mem(x64.at(.Rbx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64()))
+    record(mut f)
+}
 
 /// Puts the function object that rax designates in rbx (CLHS 1.4.1.5): a function, or a symbol's global one.
 /// Leaves rax alone, so that a symbol without a function can be reported. Clobbers rcx.
@@ -276,8 +302,11 @@ fn gen_pair(mut f: Fn, t: Tree, args: List) fails { Refused } {
 
 /// Jumps to `otherwise` when the value of `n` is NIL, without materialising a boolean.
 fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } {
-    if t.nodes[n] is .Test { predicate, args } {
+    if t.nodes[n].node is .Test { predicate, args } {
+        let before = f.place
+        f.place = t.nodes[n].place
         let c = gen_flags(mut f, t, predicate, args)?
+        f.place = before
         f.a.jump_if(c.negate(), otherwise)
         return
     }
@@ -361,6 +390,8 @@ fn gen_let(mut f: Fn, t: Tree, bindings: List, body: u64) fails { Refused } {
         gen_child(mut f, t, bindings, i * 2 + 1)?
         push_value(mut f)?
         f.variables[t.children[bindings.at + i * 2]] = 0 - f.depth.to_i64() * 8
+        if bindings.at != f.parameter_bindings { continue }
+        if f.ready < f.parameters.len() && f.parameters[f.ready].holder is .Binding(b) && b == i { f.ready += 1 }
     }
     gen(mut f, t, body)?
     reset_depth(mut f, depth)
@@ -369,7 +400,7 @@ fn gen_let(mut f: Fn, t: Tree, bindings: List, body: u64) fails { Refused } {
 fn gen_tagbody(mut f: Fn, t: Tree, all: List) fails { Refused } {
     let depth = f.depth
     for i in 0..all.len {
-        if t.nodes[t.children[all.at + i]] is .Tag(tag) {
+        if t.nodes[t.children[all.at + i]].node is .Tag(tag) {
             f.a.bind(f.tags[tag])
             reset_depth(mut f, depth)
         } else { gen_child(mut f, t, all, i)? }
@@ -557,7 +588,7 @@ fn gen_chain(mut f: Fn, t: Tree, args: List, c: x64.Cond) fails { Refused } {
 /// defines, or 0. `outer` is what a LAMBDA can see but not use.
 fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let constants = rt.constants
-    let t = Tree { nesting: outer.nesting, outer: move outer }
+    let t = Tree { nesting: outer.nesting, outer: move outer, place: rt.place }
     for symbol in l.required { let _ = t.declare(symbol) }
     let has_rest = l.rest != 0
     if has_rest { let _ = t.declare(l.rest) }
@@ -566,7 +597,8 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64
     let body = read_body(mut rt, mut t, Parts { at: start, len: l.body.len() })?
     rt.held.truncate(start)
 
-    let f = Fn {}
+    let f = Fn { place: rt.place, parameters: l.parameters.clone() }
+    if l.parameters.len() > 0 && t.nodes[body].node is .Let { bindings, .. } && l.parameters.any(|p| p.holder is .Binding(_)) { f.parameter_bindings = bindings.at }
     for _ in 0..t.variables { f.variables.push(0) }
     for _ in t.blocks { f.blocks.push(f.a.new_label()) }
     for _ in 0..t.tags { f.tags.push(f.a.new_label()) }
@@ -574,10 +606,14 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64
     if k > MAX_PARAMETERS { fail refuse("a function can have at most $MAX_PARAMETERS required parameters") }
     f.a.push(.Rbp)
     f.a.mov(.Rbp, .Rsp)
-    f.a.alu_load(.Cmp, .Rsp, field(CTX_STACK_LIMIT))
-    trap_if(mut f, .Below, ERR_STACK)
+    // The arguments come first, so that whatever stops the function later can show them.
     f.a.alu32_imm(.Cmp, .Rcx, k.to_i64())
     trap_if(mut f, if has_rest { .Below } else { .NotEqual }, ERR_ARGUMENTS)
+    let given: u64 = 0
+    for p in l.parameters { if p.holder is .Variable(v) && v < k { given += 1 } }
+    if !has_rest { f.ready = given }
+    f.a.alu_load(.Cmp, .Rsp, field(CTX_STACK_LIMIT))
+    trap_if(mut f, .Below, ERR_STACK)
     if has_rest {
         // The count, as a fixnum, for the way out.
         f.a.lea(.Rax, x64.at_index(.Rcx, .Rcx, .One, 0))
@@ -593,6 +629,7 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64
             f.variables[j] = 8 + (k - j).to_i64() * 8
         }
     }
+    f.ready = given
     if has_rest {
         // rsi walks up from the last argument; edi counts the ones left.
         f.a.lea(.Rsi, x64.at(.Rbp, 16))
@@ -612,6 +649,7 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64
         f.a.bind(done)
         push_value(mut f)?
         f.variables[k] = 0 - f.depth.to_i64() * 8
+        if given < f.parameters.len() && f.parameters[given].holder is .Variable(_) { f.ready += 1 }
     }
     gen(mut f, t, body)?
     // From here on nothing may touch the carry flag, which will say whether there is exactly one value.
@@ -630,7 +668,9 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64
     for i in 0..f.stubs.len() {
         let s = f.stubs[i]
         f.a.bind(s.label)
-        emit_raise(mut f.a, s.error)
+        if s.is_left { f.a.mov(.Rax, .Rdx) }
+        f.a.call_mem(field(CTX_EXITS + s.error * 8))
+        f.records.add(Record { offset: f.a.len(), place: s.place, ready: s.ready })
     }
     for i in 0..f.rooms.len() {
         let room = f.rooms[i]
@@ -638,13 +678,22 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered, move outer: Outer) -> u64
         f.a.lea_label(.Rcx, room.retry)
         f.a.jump_mem(field(CTX_ROOM))
     }
+    let table = rt.table.len()
+    if !rt.loading {
+        let slots: Vec<i64> = []
+        for p in l.parameters {
+            let variable = match p.holder { .Variable(v) => v, .Binding(b) => t.children[f.parameter_bindings + b * 2] }
+            slots.push(f.variables[variable] / 8)
+        }
+        put_table(mut rt, l.parameters, slots, f.records)
+    }
     let Fn { a, addresses, .. } = move f
     // Macro calls inside have run and dropped code of their own, so only now is it known where this will go.
     let origin = rt.code.next()
     let entry = install(mut rt, a.finish_at(origin))?
     assert entry == origin
     for offset in addresses { rt.addresses.push(entry + offset) }
-    rt.units.push(Unit { name: name, code: entry, code_end: rt.code.next(), constants: constants, constants_end: rt.constants })
+    rt.units.push(Unit { name: name, code: entry, code_end: rt.code.next(), constants: constants, constants_end: rt.constants, table: table, table_end: rt.table.len(), is_library: rt.loading })
     entry
 }
 
@@ -660,53 +709,58 @@ fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe 
     while true {
         let stopped = ctx_get(rt, CTX_ERROR)
         if stopped == WANTS_ROOM {
-            if !make_room(mut rt) { return Outcome.Error { code: ERR_HEAP, datum: rt.nil } }
+            if !make_room(mut rt) { return stop(mut rt, ERR_HEAP, rt.nil, ctx_get(rt, CTX_RESUME))? }
             before_lisp(rt)
             v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
         } else if stopped == WANTS_ANSWER {
-            if answer(mut rt)? is .Some(error) { return error }
+            if answer(mut rt)? is .Error { code, datum } { return stop(mut rt, code, datum, ctx_get(rt, CTX_RESUME))? }
             before_lisp(rt)
             v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
         } else if stopped == ERR_UNDEFINED && is_library_function(ctx_get(rt, CTX_DATUM)) {
             let error = first_call(mut rt, ctx_get(rt, CTX_DATUM))?
-            if error != 0 { return Outcome.Error { code: error, datum: rt.nil } }
+            if error != 0 { return stop(mut rt, error, rt.nil, load(ctx_get(rt, CTX_SAVED_RSP)))? }
             before_lisp(rt)
             v = execmem.call(rt.begin_at, 0, rt.ctx, 0)
         } else { break }
     }
     let code = ctx_get(rt, CTX_ERROR)
-    if code != 0 {
-        let datum = ctx_get(rt, CTX_DATUM)
-        if code == ERR_UNDEFINED && may_lack_function(datum) { fail refuse("the function ${symbol_name(datum)} is not supported") }
-        return Outcome.Error { code: code, datum: datum }
-    }
+    if code != 0 { return stop(mut rt, code, ctx_get(rt, CTX_DATUM), load(ctx_get(rt, CTX_SAVED_RSP)))? }
     Outcome.Value(v)
 }
 
+/// Lisp code stopped at `address` with an error, which is one of the program or a limit of arterial.
+fn stop(mut rt: Rt, code: u64, datum: u64, address: u64) -> Outcome needs { std.Unsafe } fails { Refused } {
+    let limit = if code == ERR_BIGNUM { "integer result needs a bignum" }
+        else if code == ERR_UNDEFINED && may_lack_function(datum) { "the function ${symbol_name(datum)} is not supported" }
+        else { "" }
+    rt.report = report(rt, code, datum, address, limit)
+    if limit != "" { fail refuse(limit) }
+    Outcome.Error { code: code, datum: datum }
+}
+
 /// How much was compiled when a form began.
-struct Begun { code: execmem.Mark, units: u64, constants: u64, addresses: u64 }
+struct Begun { code: execmem.Mark, units: u64, constants: u64, addresses: u64, table: u64 }
 
 fn begin_form(mut rt: Rt) -> Begun {
-    Begun { code: rt.code.mark(), units: rt.units.len(), constants: rt.constants, addresses: rt.addresses.len() }
+    Begun { code: rt.code.mark(), units: rt.units.len(), constants: rt.constants, addresses: rt.addresses.len(), table: rt.table.len() }
 }
 
 /// Drops the unit of a form that has ended. If anything compiled after the form began is still there,
 /// it lies above that unit, so the unit has to stay too.
-fn end_form(mut rt: Rt, b: Begun) {
-    if rt.units.len() > b.units + 1 { rt.code.keep(b.code); return }
+fn end_form(mut rt: Rt, b: Begun) { drop_units(mut rt, b, 1) }
+
+/// Drops what was compiled since `b`, if that is not more than `most` units.
+fn drop_units(mut rt: Rt, b: Begun, most: u64) {
+    if rt.units.len() > b.units + most { rt.code.keep(b.code); return }
     rt.code.rewind(b.code)
     rt.units.truncate(b.units)
     rt.constants = b.constants
     rt.addresses.truncate(b.addresses)
+    rt.table.truncate(b.table)
 }
 
 /// Compiles `x` as a throwaway function, runs it, and reclaims its code and what belongs to it.
-///
-/// `holds` says whether anything above this call still needs a value it holds, other than in `rt.held`.
-/// If so, nothing is collected: the collector could not find that value, or tell its owner where it went.
-fn run_form(mut rt: Rt, x: u64, holds: bool) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    if holds { rt.holding += 1 }
-    defer { if holds { rt.holding -= 1 } }
+fn run_form(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let begun = begin_form(mut rt)
     let entry = compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] }, Outer {})?
     let out = call(mut rt, entry)?
@@ -714,19 +768,28 @@ fn run_form(mut rt: Rt, x: u64, holds: bool) -> Outcome needs { Sys, execmem.Sys
     out
 }
 
+/// Calls the macro function in the first constant. Whatever asked for that may hold values, other than in `rt.held`,
+/// that the collector could not find or move, so nothing is collected.
+fn call_expander(mut rt: Rt) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    rt.holding += 1
+    defer { rt.holding -= 1 }
+    call(mut rt, rt.expand_at)?
+}
+
 /// Expands the macro call `form` once. The caller may hold no value that can move, except in `rt.held`.
 fn expand(mut rt: Rt, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    // The macro function is called through a private symbol, on the quoted form.
     let macro = car(form)
-    let expander = internal(mut rt, "%expander")?
-    set_function(expander, macro_of(macro))
-    let quoted = wrap(mut rt, "QUOTE", form)?
-    let call_form = list_of(rt, [expander, quoted])?
+    store(constant_at(rt, 0), macro_of(macro))
+    store(constant_at(rt, 1), form)
     let before = ctx_get(rt, CTX_ALLOC)
     rt.expander_limit = std.num.min(rt.heap_end, before + EXPANDER_BYTES - rt.expanders_used)
-    let outcome = run_form(mut rt, call_form, true)?
+    let outcome = call_expander(mut rt)?
     rt.expanders_used += ctx_get(rt, CTX_ALLOC) - before
+    store(constant_at(rt, 0), rt.nil)
+    store(constant_at(rt, 1), rt.nil)
     let .Value(expansion) = outcome else {
+        if flags(macro) & STANDARD == 0 && !(outcome is .Error { code, .. } && code == ERR_HEAP) { rt.expander_error = .Some(outcome) }
+        else { rt.report = "" }
         let what = if outcome is .Error { code, .. } { error_name(code) } else { "" }
         fail refuse("expanding ${symbol_name(macro)} signalled $what")
     }
@@ -738,14 +801,39 @@ fn expand(mut rt: Rt, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } f
 }
 
 /// Evaluates one top-level form. PROGN and macro calls pass their top-level status on (CLHS 3.2.3.1).
-pub fn eval(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } { eval_nested(mut rt, x, 0)? }
+///
+/// An error in a macro function ends the form that contains the call.
+pub fn eval(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let begun = begin_form(mut rt)
+    let held = rt.held.len()
+    let out = try { eval_nested(mut rt, x, 0)? } catch {
+        Refused { what } => {
+            let .Some(error) = rt.expander_error else { fail Refused { what: move what } }
+            rt.expander_error = .None
+            rt.held.truncate(held)
+            drop_units(mut rt, begun, 0)
+            return error
+        }
+    }
+    rt.code.keep(begun.code)
+    out
+}
 
 fn eval_nested(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let before = enter_form(mut rt, x)
+    let out = eval_entered(mut rt, x, nesting)?
+    rt.place = before
+    out
+}
+
+fn eval_entered(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if nesting > MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
     if nesting == 0 { rt.expanders_used = 0 }
-    if !is_cons(x) || !is_symbol(car(x)) { return run_form(mut rt, x, false)? }
+    if !is_cons(x) || !is_symbol(car(x)) { return run_form(mut rt, x)? }
     if macro_function(mut rt, car(x))? != 0 {
+        let macro = car(x)
         let expansion = expand(mut rt, x)?
+        rt.place = made_by(rt, rt.place, macro)
         return eval_nested(mut rt, expansion, nesting + 1)?
     }
     let head = operator_name(rt, car(x))
@@ -763,7 +851,7 @@ fn eval_nested(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem
         rt.held.truncate(at)
         return last
     }
-    if head != "DEFUN" && head != "DEFMACRO" { return run_form(mut rt, x, false)? }
+    if head != "DEFUN" && head != "DEFMACRO" { return run_form(mut rt, x)? }
     let parts = elements(rt, cdr(x))?
     if parts.len() < 2 { fail refuse("$head needs a name and a lambda list") }
     let s = parts[0]
@@ -785,7 +873,7 @@ fn eval_nested(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem
 }
 
 pub fn error_name(code: u64) -> str {
-    let names: Vec<str> = ["", "TYPE-ERROR", "NEEDS-BIGNUM", "DIVISION-BY-ZERO", "PROGRAM-ERROR", "UNDEFINED-FUNCTION",
-        "UNBOUND-VARIABLE", "HEAP-EXHAUSTED", "STACK-EXHAUSTED"]
+    let names: Vec<str> = ["", "TYPE-ERROR", "NEEDS-BIGNUM", "HEAP-EXHAUSTED", "PROGRAM-ERROR", "UNDEFINED-FUNCTION",
+        "UNBOUND-VARIABLE", "DIVISION-BY-ZERO", "STACK-EXHAUSTED"]
     names[code].clone()
 }
