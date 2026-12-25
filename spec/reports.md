@@ -21,7 +21,8 @@ FILE:LINE:COLUMN: error[CODE]: message
 - **Source line.** The carets mark the form, up to the end of its first line. Of a long line, 120 bytes around the fault are shown. A fault at the end
   of the text has no source line.
 - **Frames**, innermost first. Each has the place of the form in its caller that called it. Built-in functions have no frame. The form at top level has none either.
-  A form that EVAL runs has the frame `(EVAL FORM)`. The place of what goes wrong in it is that of the call of EVAL.
+  A form that EVAL runs has the frame `(EVAL FORM)`. The place of what goes wrong in it is that of the call of EVAL,
+  or where it is written if a macro passes on a part of the form that is being compiled.
 - **Wrong arguments** belong to the caller. The message has the number needed and the number given; the label names the parameters that are
   missing; if there are too many and the call is written as `(NAME ARG...)`, the place is the first argument that does not fit. A note shows the lambda list, and
   where the definition begins. A keyword that the function does not take is marked where it stands, with a similar name of a parameter if there is just one.
