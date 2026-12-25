@@ -58,12 +58,13 @@ while [ ${#name[@]} -gt 0 ]; do
       run values tests/values.sh
       run symbols tests/symbols.sh
       run compare tests/compare.sh 4 300
-      run grammar tests/grammar.sh 200 ;;
+      run grammar tests/grammar.sh 200
+      run function-values tests/function-values.sh 300 ;;
     build-stress)
       run standard-stress "$out/stress/tests/standard.sh"
       run values-stress "$out/stress/tests/values.sh" ;;
   esac
 done
 echo "quick: $(since) s; slowest part: $slowest, $(seconds $longest) s."
-echo "Left out: grammar.sh past 200 cases a grammar, compare.sh past 4 seeds, the rest of stress.sh, ansi.sh, benchmarks."
+echo "Left out: grammar.sh past 200 cases a grammar, function-values.sh past 300, compare.sh past 4 seeds, the rest of stress.sh, ansi.sh, benchmarks."
 exit $status
