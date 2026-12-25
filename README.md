@@ -24,7 +24,7 @@ the program needs something arterial does not support. That stops the program, a
 
 - Fixnums (63-bit), symbols, keywords, conses, lists, and backquote. Symbol escapes (`\a`, `|a b|`).
 - Characters and strings of any Unicode characters: `char`, `stringp`, `string`, `string-upcase`, and `length` and
-  `reverse` of strings. Strings can't be changed yet.
+  `reverse` of strings. `fill` and `replace` change them.
 - `if`, `cond`, `and`, `or`, `when`, `unless`, `let`, `let*`, `setq` on lexical variables, `progn`,
   `block`, `return-from`, `tagbody`, `go`, `dotimes`, `dolist`.
 - `defun` and `defmacro` with full lambda lists (`&optional`, `&rest`, `&key`, `&aux`, and nested patterns
