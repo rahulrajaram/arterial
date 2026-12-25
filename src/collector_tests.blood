@@ -16,12 +16,12 @@ test "shared and circular structure keeps its shape, and garbage is dropped" {
         store(ring - TAG_CONS + 8, ring)
         let _ = cons(rt, shared, ring) catch { _ => 0 }
         let top = cons(rt, shared, shared) catch { _ => 0 }
-        rt.pending = [top, ring, shared]
+        rt.held = [top, ring, shared]
         assert collect(mut rt, false, 0)
-        let moved = rt.pending[0]
-        assert moved != top && car(moved) == cdr(moved) && car(moved) == rt.pending[2]
+        let moved = rt.held[0]
+        assert moved != top && car(moved) == cdr(moved) && car(moved) == rt.held[2]
         assert car(car(moved)) == 2 && cdr(car(moved)) == 4
-        assert rt.pending[1] != ring && cdr(rt.pending[1]) == rt.pending[1] && car(rt.pending[1]) == 6
+        assert rt.held[1] != ring && cdr(rt.held[1]) == rt.held[1] && car(rt.held[1]) == 6
         assert ctx_get(rt, CTX_ALLOC) == rt.heap + 3 * 16
         assert rt.kept_end == rt.heap + 3 * 16
     } }
@@ -40,13 +40,13 @@ test "an object's values are followed and its raw bytes are not" {
         store(at + 40, 201)
         let after = cons(rt, 14, at + TAG_OBJECT) catch { _ => 0 }
         // A second and a third way to reach the object, after the first has moved it.
-        rt.pending = [after, at + TAG_OBJECT, at + TAG_OBJECT]
+        rt.held = [after, at + TAG_OBJECT, at + TAG_OBJECT]
         // The raw copies of the old address are intended here, so only the collector itself runs.
         rt.stress = false
         assert collect(mut rt, false, 0)
-        let moved = cdr(rt.pending[0])
+        let moved = cdr(rt.held[0])
         assert moved & 15 == TAG_OBJECT && load(moved - TAG_OBJECT) == h
-        assert rt.pending[1] == moved && rt.pending[2] == moved
+        assert rt.held[1] == moved && rt.held[2] == moved
         let first = load(moved - TAG_OBJECT + 8)
         assert first != item && car(first) == 10 && cdr(first) == 12 && load(moved - TAG_OBJECT + 16) == first
         assert load(moved - TAG_OBJECT + 24) == item && load(moved - TAG_OBJECT + 32) == item && load(moved - TAG_OBJECT + 40) == 201
@@ -139,7 +139,7 @@ test "a top-level PROGN keeps the forms still to come" {
         assert result_of(program) == "(6 A B)\n"
         assert result_of("(progn (list 1) (car 1) (list 2)) (progn (list 3) (list 4))") == "ERROR TYPE-ERROR\n(4)\n"
         let s = Session.with(program, STRESS) catch { _ => { assert false; return } }
-        assert next_of(mut s) == "(6 A B)" && s.rt.pending.len() == 0
+        assert next_of(mut s) == "(6 A B)" && s.rt.held.len() == 0
     } }
 }
 
@@ -178,5 +178,31 @@ test "the count of callers that hold values nests, and comes back after an error
                 assert s.rt.holding == 1 && s.rt.collections == collections
             }
         }
+    } }
+}
+
+test "a form's expanders may allocate 256 MB between them, and more is refused with the macro's name" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Each cons is 16 bytes, so 1,000,000 are 16 MB.
+        let defs = "(defmacro use (n &rest forms) (let ((x nil)) (dotimes (i (* n 1000000)) (setq x (cons i nil)))) (cons 'list forms))\n"
+        let s = Session.new("$defs (use 15 1) (use 7 1 (use 8 2)) (progn (use 14 1) (use 14 2)) (use 8 1 (use 9 2))") catch { _ => { assert false; return } }
+        for want in ["USE", "(1)", "(1 (2))", "(2)", "refused: expanding USE signalled HEAP-EXHAUSTED"] { assert next_of(mut s) == want }
+    } }
+}
+
+test "everything the compiler still needs survives a collection after each macro call" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defmacro twice (x) (list 'list x x))
+(defmacro same (&rest forms) (cons 'progn forms))
+(defmacro is-null (x) (list 'null x))
+(defun f (a &optional (b (twice a)) &key (c (same '(1 (2)) (twice b))))
+  (let ((d (twice '(3))) (e (same 1 '(4 . 5))))
+    (cond ((is-null a) '(6)) ((same nil)) ((same '(7)) (same a) (list a b c d e (same '(8) '(9)))))))
+(f 1)
+(same (twice '(10)) (if (same (is-null '(11))) (twice '(12)) (list '(13) (twice (twice '(14))) '(15))))
+(progn (same (same (defun g () (twice '(16))))) (list (g) '(17)))
+(let ((n 0)) (tagbody (setq n (same (same 1) 2)) (go b) a (setq n (same '(18))) b (same (go c)) c) (list n (block k (twice (return-from k (same '(19)))))))"
+        let want = "TWICE\nSAME\nIS-NULL\nF\n(1 (1 1) ((1 1) (1 1)) ((3) (3)) (4 . 5) (9))\n"
+        assert result_of(program) == "$want((13) (((14) (14)) ((14) (14))) (15))\n(((16) (16)) (17))\n(2 (19))\n"
     } }
 }
