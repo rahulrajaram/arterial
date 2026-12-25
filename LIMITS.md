@@ -98,7 +98,7 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Lists | `last`, `butlast`, `nconc`, `mapc`, `mapcan`, `maplist`, `acons`, `pairlis`, `union`, `list-length`, `assoc-if` | `append`, `reverse`, `nreverse`, `mapcar`, `member`, `assoc`, `getf` |
 | Sequences | `sort`, `position`, `find-if`, `remove-if-not`, `remove-duplicates`, `map` | `length`, `subseq`, `find`, `count`, `reduce`, `every`, `coerce` |
 | Arrays | `make-array` with other than one dimension, or with `:adjustable` or `:fill-pointer`; `vector-push-extend`; `setf` of an element | `make-array`, `vector`, `aref`, `svref`, `elt`, `fill`, `replace`, `make-string`, `#(1 2)` |
-| Numbers | floats, ratios; `sqrt`, `random`, `gcd`; division and bit operations of integers beyond 63 bits | `+`, `-`, `*`, `mod`, `rem`, `min`, `max`; `floor`, `truncate`, `round`, `abs`, `expt`, `logand`, `ash`; `/` if nothing is left over |
+| Numbers | floats, ratios; `sqrt`, `random`, `isqrt`; bit operations of integers beyond 63 bits | `+`, `-`, `*`, `mod`, `rem`, `min`, `max`; `floor`, `truncate`, `round`, `abs`, `expt`, `gcd`, `lcm`, `logand`, `ash`; `/` if nothing is left over |
 | Input and output | output to the terminal or a file: `(print 1)`, `(format t "a")`; `open`, `with-open-file`, `read-line`, `with-input-from-string` | Each top-level form's value is printed. `format nil`, `with-output-to-string`, `parse-integer` |
 | `format` | `~f`, `~t`, `~<`, `~r` without a base | `~a ~s ~d ~x ~b ~o ~c ~p ~% ~& ~* ~? ~{ ~[ ~(` |
 | Classes | `defclass`, `defgeneric`, `defmethod`, `make-instance`, `with-slots` | |
