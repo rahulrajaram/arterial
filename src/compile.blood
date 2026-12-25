@@ -1521,28 +1521,43 @@ fn run_until_done(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, s
             before_lisp(rt)
             v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
         } else if stopped == WANTS_ANSWER {
-            if answer(mut rt)? is .Error { code, datum } { return stop(mut rt, code, datum, ctx_get(rt, CTX_RESUME))? }
+            if answer(mut rt)? is .Error { code, datum } {
+                if error_found(mut rt, code, datum, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))? is .Some(end) { return end }
+                v = begin_library(rt)
+                continue
+            }
             before_lisp(rt)
             v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
         } else if stopped == ERR_UNDEFINED && is_library_function(ctx_get(rt, CTX_DATUM)) {
             let error = first_call(mut rt, ctx_get(rt, CTX_DATUM))?
             if error != 0 { return stop(mut rt, error, rt.nil, load(ctx_get(rt, CTX_SAVED_RSP)))? }
-            before_lisp(rt)
-            v = execmem.call(rt.begin_at, 0, rt.ctx, 0)
-        } else { break }
+            v = begin_library(rt)
+        } else if stopped == 0 { return .Value(v) } else {
+            let datum = ctx_get(rt, CTX_DATUM)
+            let rsp = ctx_get(rt, CTX_SAVED_RSP)
+            if error_found(mut rt, stopped, datum, load(rsp), rsp + 8)? is .Some(end) { return end }
+            v = begin_library(rt)
+        }
     }
-    let code = ctx_get(rt, CTX_ERROR)
-    if code != 0 { return stop(mut rt, code, ctx_get(rt, CTX_DATUM), load(ctx_get(rt, CTX_SAVED_RSP)))? }
-    Outcome.Value(v)
+    .Value(v)
+}
+
+/// Starts the library function that `first_call` or `error_found` has prepared.
+fn begin_library(rt: Rt) -> u64 needs { execmem.Sys, std.Unsafe } {
+    before_lisp(rt)
+    execmem.call(rt.begin_at, 0, rt.ctx, 0)
 }
 
 /// Lisp code stopped at `address` with an error, which is one of the program or a limit of arterial.
 fn stop(mut rt: Rt, code: u64, datum: u64, address: u64) -> Outcome needs { std.Unsafe } fails { Refused } {
     let limit = if code == ERR_BIGNUM { "integer result needs a bignum" }
         else if code == ERR_UNDEFINED && may_lack_function(datum) { "the function ${symbol_name(datum)} is not supported" }
+        else if (code == ERR_HEAP || code == ERR_STACK) && takes_storage(rt) { "no ${if code == ERR_HEAP { "memory" } else { "stack" }} is left, and a handler that would take this is not supported" }
         else { "" }
     // A report that fails must not hide the condition that it was for.
-    if rt.unhandled != "" && code != ERR_CONDITION && limit == "" {
+    let reporting = load(value_cell_of(rt.reporting))
+    if reporting != rt.nil { rt.unhandled = value_line(rt, reporting) }
+    if reporting != rt.nil && code != ERR_CONDITION && limit == "" {
         let failed = rt.unhandled.clone()
         rt.report = "${report(rt, code, datum, address, limit)}\n  while reporting $failed"
         rt.detail = ""
@@ -1590,7 +1605,12 @@ fn run_form(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe 
 fn call_expander(mut rt: Rt) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     rt.holding += 1
     defer { rt.holding -= 1 }
-    call(mut rt, rt.expand_at)?
+    // The handlers of a program that is running are not for errors in its macros.
+    let handlers = load(value_cell_of(rt.handlers))
+    set_cell(value_cell_of(rt.handlers), rt.nil)
+    let out = call(mut rt, rt.expand_at)?
+    set_cell(value_cell_of(rt.handlers), handlers)
+    out
 }
 
 /// Expands the macro call `form` once. The caller may hold no value that can move, except in `rt.held`.

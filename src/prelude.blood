@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 174] = [
+const LIBRARY: [Definition; 193] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -205,14 +205,103 @@ const LIBRARY: [Definition; 174] = [
     (dolist (x l initial-value)
       (if key (setq x (funcall key x)))
       (setq initial-value (if from-end (funcall f x initial-value) (funcall f initial-value x))))))"# },
-    // The report is written by a function of the program, so it runs before the host ends the form.
+    // The host knows how to report an error with a string, and no handler means no condition.
     Definition { name: "ERROR", text: r#"(defun error (datum &rest arguments)
-  (cond ((stringp datum) (%error datum arguments))
-        ((symbolp datum) (setq datum (%make-condition datum arguments)))
+  (if (and (stringp datum) (null %handlers)) (%error datum arguments))
+  (let ((condition (%to-condition datum 'simple-error arguments)))
+    (%signal condition)
+    (if (stringp datum) (%error datum arguments))
+    (%uncaught condition)))"# },
+    // The report is written by a function of the program, so it runs before the host ends the form. It can also
+    // leave to a place in the program that is still active.
+    Definition { name: "%uncaught", text: r#"(defun %uncaught (condition)
+  (let ((%handlers nil) (%reporting condition)) (%end-report (%report-text condition))))"# },
+    // CLHS 9.1.2.1.
+    Definition { name: "%to-condition", text: r#"(defun %to-condition (datum default arguments)
+  (cond ((stringp datum) (%make-condition default (list :format-control datum :format-arguments arguments)))
+        ((symbolp datum) (%make-condition datum arguments))
+        ((%functionp datum) (%refuse "a function as a format control is not supported:" datum))
         ((not (%is-condition datum (%condition-number 'condition))) (%condition-slot datum 'condition nil))
-        (arguments (%condition-slot arguments 'condition nil)))
-  (%begin-report datum)
-  (%end-report (%report-text datum)))"# },
+        (arguments (%condition-slot arguments 'condition nil))
+        (t datum)))"# },
+    // Handlers: see handlers.blood. Each runs with only those active that are outside its cluster (CLHS 9.1.4).
+    Definition { name: "%signal", text: r#"(defun %signal (condition)
+  (let ((clusters %handlers))
+    (tagbody next
+      (when clusters
+        (let ((cluster (car clusters)))
+          (setq clusters (cdr clusters))
+          (let ((%handlers clusters))
+            (dolist (entry cluster)
+              (if (funcall (car (cdr entry)) condition) (funcall (cdr (cdr entry)) condition)))))
+        (go next)))
+    nil))"# },
+    Definition { name: "SIGNAL", text: r#"(defun signal (datum &rest arguments) (%signal (%to-condition datum 'simple-condition arguments)))"# },
+    // The host calls this for an error that it has found, at the place where the error is.
+    Definition { name: "%error-found", text: r#"(defun %error-found (type code datum address frame)
+  (let ((detail (%error-detail)))
+    (%signal (%make-condition type
+                              (cond ((eq type 'type-error) (list :datum datum :expected-type '%unknown))
+                                    ((or (eq type 'unbound-variable) (eq type 'undefined-function)) (list :name datum))
+                                    ((eq type 'unbound-slot) (list :name datum :instance '%unknown))
+                                    ((eq type 'division-by-zero) (list :operation '%unknown :operands '%unknown))
+                                    ((eq type 'package-error) (list :package '%unknown))
+                                    ((eq type 'simple-error) (list :format-control "~A" :format-arguments (list detail))))))
+    (%unhandled code datum detail address frame)))"# },
+    Definition { name: "HANDLER-BIND", text: r#"(defmacro handler-bind (bindings &rest forms)
+  (let ((entries nil))
+    (dolist (b bindings)
+      (unless (and (consp b) (consp (cdr b)) (null (cdr (cdr b)))) (%refuse "malformed binding in HANDLER-BIND:" b))
+      (setq entries (cons (%handler-entry (car b) (car (cdr b))) entries)))
+    `(let ((%handlers (cons (list ,@(%reverse entries)) %handlers))) (%handling (progn ,@forms)))))"# },
+    Definition { name: "%handler-entry", text: r#"(defun %handler-entry (type handler)
+  (list '%list* (%takes-storage type) (list 'function (list 'lambda '(%key) '(declare (ignorable %key)) (%type-test type))) handler))"# },
+    // Whether an exhausted stack or heap, which is a STORAGE-CONDITION, may be of this type.
+    Definition { name: "%takes-storage", text: r#"(defun %takes-storage (type)
+  (cond ((null type) nil)
+        ((symbolp type)
+         (or (%memq type '(condition serious-condition storage-condition simple-condition)) (not (%condition-number type))))
+        ((and (consp type) (eq (car type) 'or)) (dolist (x (cdr type) nil) (if (%takes-storage x) (return t))))
+        ((and (consp type) (eq (car type) 'and)) (dolist (x (cdr type) t) (unless (%takes-storage x) (return nil))))
+        (t t)))"# },
+    // The exit comes before the clause, so that the clause runs outside the handlers and after all cleanups.
+    Definition { name: "HANDLER-CASE", text: r#"(defmacro handler-case (form &rest clauses)
+  (let ((entries nil) (places nil) (i 0))
+    (dolist (c clauses)
+      (unless (and (consp c) (consp (cdr c)) (listp (car (cdr c)))) (%refuse "malformed clause in HANDLER-CASE:" c))
+      (when (eq (car c) :no-error)
+        (unless (eq c (car (%reverse clauses))) (%refuse "in HANDLER-CASE, :NO-ERROR must be the last clause:" c))
+        (return-from handler-case
+          `(block %error-return
+             (multiple-value-call (function (lambda ,@(cdr c)))
+               (block %normal-return
+                 (return-from %error-return
+                   (handler-case (return-from %normal-return ,form) ,@(%reverse (cdr (%reverse clauses))))))))))
+      (if (cdr (car (cdr c))) (%refuse "a clause of HANDLER-CASE takes at most one variable:" c))
+      (let ((place (%symbol-from 0 (list "clause " (%digits i 10)))))
+        (setq i (1+ i))
+        (setq entries (cons (%handler-entry (car c) `(function (lambda (%c) (setq %condition %c) (go ,place)))) entries))
+        (setq places (cons `(return-from %case (let ,(if (car (cdr c)) (list (list (car (car (cdr c))) '%condition)) nil) ,@(cdr (cdr c))))
+                           (cons place places)))))
+    `(block %case
+       (let ((%condition nil))
+         (declare (ignorable %condition))
+         (tagbody
+           (return-from %case (let ((%handlers (cons (list ,@(%reverse entries)) %handlers))) (%handling ,form)))
+           ,@(%reverse places))))))"# },
+    Definition { name: "IGNORE-ERRORS", text: r#"(defmacro ignore-errors (&rest forms)
+  `(handler-case (progn ,@forms) (error (%c) (values nil %c))))"# },
+    Definition { name: "TYPE-ERROR-DATUM", text: r#"(defun type-error-datum (condition) (%condition-slot condition 'type-error :datum))"# },
+    Definition { name: "TYPE-ERROR-EXPECTED-TYPE", text: r#"(defun type-error-expected-type (condition) (%condition-slot condition 'type-error :expected-type))"# },
+    Definition { name: "CELL-ERROR-NAME", text: r#"(defun cell-error-name (condition) (%condition-slot condition 'cell-error :name))"# },
+    Definition { name: "UNBOUND-SLOT-INSTANCE", text: r#"(defun unbound-slot-instance (condition) (%condition-slot condition 'unbound-slot :instance))"# },
+    Definition { name: "PACKAGE-ERROR-PACKAGE", text: r#"(defun package-error-package (condition) (%condition-slot condition 'package-error :package))"# },
+    Definition { name: "ARITHMETIC-ERROR-OPERATION", text: r#"(defun arithmetic-error-operation (condition) (%condition-slot condition 'arithmetic-error :operation))"# },
+    Definition { name: "ARITHMETIC-ERROR-OPERANDS", text: r#"(defun arithmetic-error-operands (condition) (%condition-slot condition 'arithmetic-error :operands))"# },
+    Definition { name: "SIMPLE-CONDITION-FORMAT-CONTROL", text: r#"(defun simple-condition-format-control (condition)
+  (%condition-slot condition 'simple-condition :format-control))"# },
+    Definition { name: "SIMPLE-CONDITION-FORMAT-ARGUMENTS", text: r#"(defun simple-condition-format-arguments (condition)
+  (%condition-slot condition 'simple-condition :format-arguments))"# },
     // Conditions: see conditions.blood. The program's forms stand in functions whose own variables no program can
     // name.
     Definition { name: "DEFINE-CONDITION", text: r#"(defmacro define-condition (name supertypes slots &rest options)
@@ -857,16 +946,16 @@ const LIBRARY: [Definition; 174] = [
                ((eq type 'package) '(packagep %key))
                ((%condition-number type) (list '%is-condition '%key (%condition-number type)))
                ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
-               (t (%refuse "TYPECASE does not support this type, or it is not defined yet:" type))))
-        ((not (consp type)) (%refuse "malformed type in TYPECASE:" type))
+               (t (%refuse "this type is not supported here, or not defined yet:" type))))
+        ((not (consp type)) (%refuse "malformed type:" type))
         ((or (eq (car type) 'or) (eq (car type) 'and))
          (let ((tests nil)) (dolist (x (cdr type) (cons (car type) (%reverse tests))) (setq tests (cons (%type-test x) tests)))))
         ((eq (car type) 'member)
          (let ((tests nil)) (dolist (x (cdr type) (cons 'or tests)) (setq tests (cons (list 'eq '%key (list 'quote x)) tests)))))
-        ((or (not (consp (cdr type))) (cdr (cdr type))) (%refuse "TYPECASE does not support this type:" type))
+        ((or (not (consp (cdr type))) (cdr (cdr type))) (%refuse "this type is not supported here:" type))
         ((eq (car type) 'not) (list 'not (%type-test (car (cdr type)))))
         ((eq (car type) 'eql) (list 'eq '%key (list 'quote (car (cdr type)))))
-        (t (%refuse "TYPECASE does not support this type:" type))))"# },
+        (t (%refuse "this type is not supported here:" type))))"# },
     // Keys are not evaluated (CLHS CASE). NIL alone stands for no keys; T and OTHERWISE alone may only be last.
     Definition { name: "CASE", text: r#"(defmacro case (key &rest clauses)
   `(let ((%key ,key)) (cond ,@(%case-clauses clauses t))))"# },
