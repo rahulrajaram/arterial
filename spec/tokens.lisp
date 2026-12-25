@@ -28,11 +28,12 @@
 (token integer "2.3.2.1.1" required integer integer)
 (token ratio "2.3.2.1.2" required refused ratio)
 (token float "2.3.2.2" required refused float)
-(token dot "2.3.3" required refused ".")        ; an error except inside a dotted list, which is not a token's meaning
-(token dots "2.3.3" required refused (+ "."))
+(token dot "2.3.3" required reader-error ".")   ; except inside a dotted list, which is not a token's meaning
+(token dots "2.3.3" required reader-error (+ "."))
 (token reserved "2.3.4" permitted symbol potential-number)
 (token symbol "2.3.4" required symbol (+ any))  ; `any` is every element but an unescaped colon
 (token keyword-number "2.3.5" undefined keyword (seq ":" number))
 (token keyword "2.3.5" required keyword (seq ":" (+ any)))
-(token qualified "2.3.5" required refused (seq (+ any) ":" (? ":") (+ any)))
+(token qualified-number "2.3.5" undefined refused (seq (+ any) ":" (? ":") (or number (+ "."))))
+(token qualified "2.3.5" required reader-error (seq (+ any) ":" (? ":") (+ any))) ; no package has the name
 (token other-colons "2.3.5" undefined refused (+ (or any ":")))

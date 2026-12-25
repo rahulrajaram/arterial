@@ -288,7 +288,7 @@ fn read_structure_operator(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> O
 }
 
 fn arity(name: str, args: Parts, n: u64) fails { Refused } {
-    if args.len != n { fail malformed("$name needs $n argument(s), got ${args.len}") }
+    if args.len != n { fail malformed_part("$name needs $n argument(s), got ${args.len}", if args.len > n { n + 1 } else { 0 }) }
 }
 
 fn check_binding_name(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
@@ -350,7 +350,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     }
     let args = hold(mut rt, cdr(x))?
     if !is_symbol(head) {
-        if !is_lambda(rt, head) { fail malformed("the head of a call must be a symbol or a LAMBDA expression") }
+        if !is_lambda(rt, head) { fail not_a_function(rt, head) }
         return read_lambda_call(mut rt, mut t, head, args)?
     }
     let name = operator_name(rt, head)
@@ -365,6 +365,16 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     note_call(mut rt, head, args)
     if !rt.loading && is_undefined(rt, head) && !is_library_function(head) { note_open(mut rt, head, true) }
     t.add(.Call { function: head, args: all })
+}
+
+fn not_a_function(rt: Rt, head: u64) -> Refused needs { std.Unsafe } {
+    let what = "a call must begin with the name of a function or a LAMBDA expression"
+    if !is_cons(head) {
+        let out = std.bytes.Bytes.new()
+        push_value_shown(rt, head, mut out)
+        what = "${one_line(out)} cannot be called"
+    }
+    Refused { what: what, is_error: true, fault: .NotAFunction }
 }
 
 @inline(never) fn read_local_call(mut rt: Rt, mut t: Tree, variable: u64, args: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
@@ -458,8 +468,9 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
         let x = part(rt, definitions, i)
         if !is_cons(x) || !is_symbol(car(x)) { fail Refused { what: "FLET and LABELS need functions with a symbol for a name", is_error: !is_cons(x) || !names_function(rt, car(x)) } }
         let s = car(x)
-        // The consequences are undefined (CLHS 11.1.2.1.2).
-        if flags(s) & STANDARD != 0 || s == rt.nil || s == rt.t { fail refuse("${symbol_name(s)} is standard and cannot name a local function") }
+        // Undefined for what Lisp defines as a function or macro, but allowed for its other names (CLHS 11.1.2.1.2.1).
+        if flags(s) & STANDARD != 0 && (is_function_known(rt, s) || !may_lack_function(s)) { fail is_lisps_own("${symbol_name(s)} is a function or macro of Lisp itself and cannot name a local function", part_of_part(1, i)) }
+        if is_lisps_name(rt, s) { fail refuse("${symbol_name(s)} is standard and cannot name a local function") }
         for n in names { if n.symbol == s { fail refuse("${symbol_name(s)} is defined twice in one FLET or LABELS") } }
         names.push(Name { symbol: s, number: t.new_variable(), function: t.current })
     }
@@ -799,7 +810,7 @@ fn operator_of(name: str) -> Option<Operator> {
 }
 
 @inline(never) fn read_if(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    if args.len != 2 && args.len != 3 { fail malformed("IF needs 2 or 3 arguments") }
+    if args.len != 2 && args.len != 3 { fail malformed_part("IF needs a test and one or two forms", if args.len > 3 { 4 } else { 0 }) }
     let first = part(rt, args, 0)
     let condition = read_form(mut rt, mut t, first)?
     let second = part(rt, args, 1)
@@ -821,8 +832,8 @@ fn operator_of(name: str) -> Option<Operator> {
     let start = t.waiting.len()
     for i in 0..clauses.len {
         let clause = part(rt, clauses, i)
+        if !is_cons(clause) { fail malformed_part("a COND clause must be a list that begins with a test", i + 1) }
         let parts = hold(mut rt, clause)?
-        if parts.len == 0 { fail malformed("empty COND clause") }
         let first = part(rt, parts, 0)
         let condition = read_form(mut rt, mut t, first)?
         t.waiting.push(condition)
@@ -913,7 +924,9 @@ fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { std.Uns
 /// Reads the bindings and the declarations of a LET, and makes the variables visible to the body.
 @inline(never) fn read_bindings(mut rt: Rt, mut t: Tree, args: Parts, sequential: bool, mut declarations: u64) -> List needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let start = t.waiting.len()
-    let bindings = hold(mut rt, part(rt, args, 0))?
+    let all = part(rt, args, 0)
+    if !is_cons(all) && all != rt.nil { fail malformed_part("${if sequential { "LET*" } else { "LET" }} needs a list of variables", 1) }
+    let bindings = hold(mut rt, all)?
     let declared = take_declarations(mut rt, rest_of(args, 1))?
     declarations = declared.forms
     let fresh: Vec<Name> = []
@@ -922,7 +935,10 @@ fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { std.Uns
     for i in 0..bindings.len {
         let binding = part(rt, bindings, i)
         let symbol = if is_cons(binding) { car(binding) } else { binding }
-        check_binding_name(rt, symbol)?
+        if !is_symbol(symbol) || is_cons(binding) && is_cons(cdr(binding)) && cdr(cdr(binding)) != rt.nil {
+            fail malformed_part("${if sequential { "LET*" } else { "LET" }}: a binding must be NAME or (NAME VALUE)", part_of_part(1, i))
+        }
+        check_binding_name(rt, symbol) catch { Refused { what, is_error, fault, .. } => { fail Refused { what: what, is_error: is_error, fault: fault, part: part_of_part(1, i) } } }
         let value = read_first_value(mut rt, mut t, binding)?
         let special = is_special(declared, symbol)
         let variable = t.bind(mut rt, symbol, special)
@@ -1151,9 +1167,9 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
 @inline(never) fn read_return(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let from = name == "RETURN-FROM"
     let at: u64 = if from { 1 } else { 0 }
-    if args.len < at || args.len > at + 1 { fail malformed("wrong number of arguments to $name") }
+    if args.len < at || args.len > at + 1 { fail malformed_part("${if from { "RETURN-FROM needs the name of a block" } else { "RETURN needs no name" }} and takes at most one form", if args.len > at { at + 2 } else { 0 }) }
     let target = if from { part(rt, args, 0) } else { rt.nil }
-    let found = find_name(t.block_names, target) ?? fail malformed("$name: no such block")
+    let found = find_name(t.block_names, target) ?? fail Refused { what: "$name: no block named ${if is_symbol(target) { symbol_name(target) } else { "like this" }} is around this form", is_error: true, fault: .NoBlock, part: at }
     let block = found.number
     // An exit that passes a cleanup takes the same way as one out of a function. So does one that begins in a
     // cleanup: an exit in progress may have ended its target already.
@@ -1169,7 +1185,7 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
 @inline(never) fn read_go(rt: Rt, mut t: Tree, args: Parts) -> u64 needs { std.Unsafe } fails { Refused } {
     arity("GO", args, 1)?
     let x = part(rt, args, 0)
-    let tag = find_name(t.tag_names, x) ?? fail malformed("GO: no such tag")
+    let tag = find_name(t.tag_names, x) ?? fail malformed_part("GO: no TAGBODY around this form has this tag", 1)
     let home = t.tagbodies.len()
     while true {
         home -= 1

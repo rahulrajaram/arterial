@@ -44,7 +44,7 @@ struct Work { at: u64, left: Left, place: u64, nesting: u64, using: u64, is_doub
 /// `last` and `last_name` are of the newest error, which may be one in a cleanup.
 struct Failing { code: u64, unhandled: str, last: u64, last_name: str }
 
-enum Step { Enter(u64), Done, Crossed, Malformed(str) }
+enum Step { Enter(u64), Done, Crossed, Malformed(Refused) }
 
 /// A stretch of the stack with the frames of code that has stopped.
 @derive(Copy) struct Segment { rsp: u64, rbp: u64, top: u64 }
@@ -132,7 +132,7 @@ fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe 
 fn drive(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let below = rt.entries.len() - 1
     try { go(mut rt, first)? } catch {
-        Refused { what, .. } => {
+        Refused { what, is_error, fault, part } => {
             let place = rt.place
             let handling = rt.handling
             while rt.entries.len() > below { let _ = close(mut rt) }
@@ -144,6 +144,8 @@ fn drive(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe
                 add_refusal(mut rt, what)
                 rt.failing = .None
             }
+            // A macro that defines something: see `expand`. Whatever else a call refuses is no error of the form.
+            if fault == Malformation.StandardName { fail Refused { what: move what, is_error: is_error, fault: fault, part: part } }
             fail Refused { what: move what }
         }
     }
@@ -155,11 +157,11 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
     while true {
         if is_working {
             let step = try { advance(mut rt)? } catch {
-                Refused { what, is_error } => {
+                Refused { what, is_error, fault, part } => {
                     if rt.crossing {
                         rt.crossing = false
                         Step.Crossed
-                    } else if is_error && !(rt.is_doubtful && rt.place >> 32 != 0) { Step.Malformed(move what) }
+                    } else if is_error && !(rt.is_doubtful && rt.place >> 32 != 0) { Step.Malformed(Refused { what: move what, is_error: true, fault: fault, part: part }) }
                     else { fail Refused { what: move what } }
                 }
             }
@@ -177,14 +179,14 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
                     v = enter(rt, rt.go_on_at, 0)
                 }
                 // None of the form has run. The error is one of the call of EVAL, if there is one.
-                .Malformed(what) => {
+                .Malformed(wrong) => {
                     let place = rt.place
                     if !close(mut rt) {
                         know_positions(mut rt)
-                        rt.reports.push(malformed_report(rt, place, what))
+                        rt.reports.push(malformed_report(rt, place, wrong))
                         return .Error { code: ERR_ARGUMENTS, datum: rt.nil }
                     }
-                    rt.detail = move what
+                    rt.detail = wrong.what.clone()
                     v = raise(mut rt, ERR_ARGUMENTS, rt.nil, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))?
                 }
             }
@@ -366,8 +368,8 @@ fn define(mut rt: Rt, head: str, x: u64) -> u64 needs { Sys, execmem.Sys, std.Un
     if parts.len() < 2 { fail malformed("$head needs a name and a lambda list") }
     let s = parts[0]
     if !is_symbol(s) && !(head == "DEFUN" && names_function(rt, s)) { fail malformed("$head needs a symbol to define") }
-    if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("$head needs a symbol to define") }
-    if flags(s) & STANDARD != 0 && !rt.loading { fail refuse("${symbol_name(s)} is standard and cannot be redefined") }
+    if !is_symbol(s) { fail refuse("$head needs a symbol to define") }
+    if is_lisps_name(rt, s) && !rt.loading { fail is_lisps_own("${symbol_name(s)} is a name of Lisp itself and cannot be redefined", 1) }
     let body = parts[2..parts.len()]
     if head == "DEFUN" {
         let lowered = lower_function(mut rt, parts[1], body, s)?
@@ -387,6 +389,15 @@ fn define(mut rt: Rt, head: str, x: u64) -> u64 needs { Sys, execmem.Sys, std.Un
 /// has been checked.
 fn is_sure(macro: u64) -> bool needs { std.Unsafe } { flags(macro) & STANDARD == 0 || flags(macro) & HAS_GRAMMAR != 0 }
 
+/// Puts back what `expand` has changed. The handlers are in `rt.held[last]`.
+fn end_expansion(mut rt: Rt, is_standard: bool, last: u64, nesting: u64) needs { std.Unsafe } {
+    if is_standard { set_cell(value_cell_of(rt.handlers), rt.held[last]) }
+    rt.held.truncate(last)
+    rt.nesting -= nesting + EXPANDER_NESTING
+    store(constant_at(rt, CALLED_MACRO), rt.nil)
+    store(constant_at(rt, CALLED_FORM), rt.nil)
+}
+
 /// Expands the macro call `form` once, for a compiler that is `nesting` forms deep. The caller may hold no value that
 /// can move, except in `rt.held`: the macro function runs like any other code, so the collector does too.
 fn expand(mut rt: Rt, form: u64, nesting: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
@@ -397,19 +408,21 @@ fn expand(mut rt: Rt, form: u64, nesting: u64) -> u64 needs { Sys, execmem.Sys, 
     // An error in a standard macro says that arterial cannot read the call, which is a refusal and not for handlers.
     let handlers = value_cell_of(rt.handlers)
     let is_standard = flags(macro) & STANDARD != 0
+    let last = rt.held.len()
     rt.held.push(load(handlers))
     if is_standard { set_cell(handlers, rt.nil) }
     let reports = rt.reports.len()
     let before = rt.failing.clone()
     let _ = open(mut rt, false, false)
     rt.entries[rt.entries.len() - 1].keeps_errors = is_standard
-    let outcome = drive(mut rt, rt.expand_at)?
-    let last = rt.held.len() - 1
-    if is_standard { set_cell(handlers, rt.held[last]) }
-    rt.held.truncate(last)
-    rt.nesting -= nesting + EXPANDER_NESTING
-    store(constant_at(rt, CALLED_MACRO), rt.nil)
-    store(constant_at(rt, CALLED_FORM), rt.nil)
+    let outcome = drive(mut rt, rt.expand_at) catch {
+        Refused { what, is_error, fault, part } => {
+            // If that is an error the program goes on.
+            end_expansion(mut rt, is_standard, last, nesting)
+            fail Refused { what: what, is_error: is_error, fault: fault, part: part }
+        }
+    }
+    end_expansion(mut rt, is_standard, last, nesting)
     let .Value(expansion) = outcome else {
         if is_standard && rt.failing is .Some(f) && f.last != ERR_HEAP {
             let what = f.last_name.clone()

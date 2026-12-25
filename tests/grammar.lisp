@@ -168,7 +168,7 @@
                            (if (search "constituent" line :start2 b) :invalid :whitespace)
                            (intern (string-upcase (substitute #\- #\Space (subseq line (1+ b) c))) :keyword))))))))
 (defun tokenize (text)
-  "The elements of the one token in TEXT, :ERROR for an invalid one, or :OTHER if it is not one token."
+  "The elements of the one token in TEXT, :ERROR for an invalid one, :END if it does not end, or :OTHER if it is not one token."
   (let ((items '()) (multiple nil) (i 0) (n (length text)))
     (when (member (gethash (char text 0) *syntax*) '(:non-terminating-macro nil)) (return-from tokenize :other))
     (loop while (< i n)
@@ -176,7 +176,7 @@
                (case type
                  (:invalid (return-from tokenize :error))
                  (:single-escape (incf i)
-                  (when (>= i n) (return-from tokenize :error))
+                  (when (>= i n) (setf multiple t) (return))
                   (push (list :escaped (char text i)) items))
                  (:multiple-escape (setf multiple (not multiple))
                   (push (list :escaped) items)) ; keeps || and 1|| from being empty or a number
@@ -184,7 +184,7 @@
                           ((member type '(:constituent :non-terminating-macro)) (push (char-upcase c) items))
                           (t (return-from tokenize :other)))))
                (incf i)))
-    (if multiple :error (nreverse items))))
+    (cond ((not multiple) (nreverse items)) ((some #'escaped-invalid-p items) :error) (t :end))))
 (defun text-of (items)
   (with-output-to-string (out)
     (dolist (x items)
@@ -205,15 +205,17 @@
     (unless (eq items :other)
       (destructuring-bind (rule section level status grammar)
           (cond ((eq items :error) '(invalid "2.2" required refused nil))
+                ((eq items :end) '(unterminated "2.2" required end-of-file nil))
                 ((some #'escaped-invalid-p items) '(escaped-invalid "2.1.4.3" required refused nil))
                 (t (find-if (lambda (r) (fits (fifth r) items)) *rules*)))
         (declare (ignore section level grammar))
-        (let ((name (if (eq items :error) '() (name-of items))))
+        (let ((name (if (symbolp items) '() (name-of items))))
           (flet ((same (prefix name)
                    (format nil "(list (eq '~a '~a~a) (eq '~a '~a~a))" text prefix (quoted name)
                            text prefix (quoted (append name '(#\x))))))
             (ecase status
               (refused (values (format nil "'~a" text) "refused" rule))
+              ((reader-error end-of-file) (values (format nil "'~a" text) (format nil "ERROR ~a" status) rule))
               (integer (values (format nil "(list '~a)" text)
                                (format nil "(~d)" (parse-integer (coerce (remove #\. name) 'string))) rule))
               (symbol (values (same "" name) "(T NIL)" rule))
@@ -417,7 +419,7 @@
          (invalid (chance 6)))
     (assert (fits (fifth rule) items))
     (values (coerce (if invalid (butlast items) items) 'string)
-            (if (and (not invalid) (supported-p rule)) (printed-string items) "refused")
+            (cond (invalid "ERROR END-OF-FILE") ((supported-p rule) (printed-string items)) (t "refused"))
             (cond (invalid 'unterminated) ((= (length items) 2) 'empty)
                   ((member #\Newline items) 'multiline) ((member #\\ items) 'escaped) (t 'plain)))))
 (defun printed-character (c)
@@ -435,7 +437,7 @@
     ;; A constituent or a non-terminating # extends the same token (2.2).
     (values (format nil "~a~a~a~a" (first items) (second items) text
                     (if invalid (pick '("NoSuchName" "#\\b")) ""))
-            (if (and (not invalid) (supported-p rule)) (printed-character c) "refused")
+            (cond (invalid "ERROR READER-ERROR") ((supported-p rule) (printed-character c)) (t "refused"))
             (cond (invalid 'unknown-name) (named 'named) (t 'single)))))
 
 ;;; Operators.

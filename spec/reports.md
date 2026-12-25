@@ -48,6 +48,10 @@ FILE:LINE:COLUMN: error[CODE]: message
   expansion (CLHS 3.2.5), and evaluation may share its strategy (CLHS 3.1). SBCL defines the function, and the error comes when it is called.
 - **A malformed form**, one that no Lisp allows, is a `program-error` at the innermost form that is wrong, and nothing of the top-level form
   around it has run. If a standard macro made the wrong form and arterial cannot be sure that the program is at fault, it is a refusal.
+  The report marks the part of the form that is wrong if the text shows it. Codes: `program-error`, `/not-a-function` for a call that begins with
+  something else, `/no-block` for `return` and `return-from`, and `/standard-name` for a definition of a function, macro, structure or condition type with a name of Lisp
+  itself. The standard leaves that undefined (CLHS 11.1.2.1.2); arterial calls it an error. It allows a *local* function with a name that Lisp gives no function;
+  that is a refusal.
 - **An error in a cleanup**, after an error that ends the form, has a report of its own. The first error comes first, and the value line names it.
 - **A condition that the program signals** has the code `condition` (`control-error` or `program-error` if it is of exactly that type), and its message is `NAME: REPORT`. An error while that report is made is reported
   in its place, with the note `while reporting NAME`. Handlers and the value line still see NAME, and the exit status is 1.
@@ -56,13 +60,16 @@ FILE:LINE:COLUMN: error[CODE]: message
 - **After an error** in a top-level form the program goes on with the next form. The exit status at the end is 1, and 0 only if no form ended in an error.
 - **Warnings** come at the end of the run, on standard error: `warning[undefined-function]` and `warning[unbound-variable]` for each name that a form uses, that nothing has defined, given a value or declared special by then
   and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, variables that it gives to BOUNDP, SET, PROGV or a SPECIAL declaration, and
-  everything if the program was refused, as the rest of it may define the names.
+  everything if the program was refused or could not be read to its end, as the rest of it may define the names.
 - **A definition that ended in an error** has a note: `so NAME is not defined`, or `the older definition of NAME still stands`;
   for a variable, `so NAME has no value`, or `the older value of NAME still stands`. After a PROGN, nothing is said of names that mean something, as it may have defined them. If the only error of a later form is that exactly that name is not
   defined, it gets no report of its own, but all such forms get one line: `FILE: N later forms failed only because NAME is not defined (see LINE:COLUMN): lines ...`.
   The output still has the value line of each, and the file of diagnostics a record of each, with `caused_by`. Once the program has used MAKUNBOUND or PROGV, which can take a value away again, this is no longer said of variables, only of functions.
-- **The reader** stops the program with `refused[reader]` at the character where it stopped. At the end of the file the message ends with
-  `the form that began on line N is not finished`, N being the outermost one.
+- **A mistake in the text**, which no Lisp could read, is an error, and nothing after it is read. The forms before it have run. The value line is `ERROR READER-ERROR`, or `ERROR END-OF-FILE`
+  if the text ends inside a form; the exit status is 1. The report marks the character or name at fault, or where the innermost list, string or name began that is not finished.
+  A note says what was not run. Warnings about names are left out, as the rest may define them. Codes: `reader-error`, `end-of-file`, and
+  `reader-error/unmatched` for a closing parenthesis too many, `/comma` for a comma outside a template, `/no-package` and `/not-exported` for a name with a package prefix.
+- **A notation that arterial lacks** is a refusal, `refused[reader]`, at the character where the reader stopped. If it can't tell which of the two it is, it is a refusal.
 
 ## The file of diagnostics
 
@@ -74,7 +81,7 @@ The others have `"event":"diagnostic"` and:
 |---|---|
 | `severity` | `error`, `refused` or `warning` |
 | `id` | the number of a warning |
-| `code`, `condition` | CODE and the condition type. A refusal has no condition, and an empty code unless it is the reader's |
+| `code`, `condition` | CODE and the condition type. A refusal has no condition, and an empty code, or `reader` |
 | `file`, `start`, `end` | `[LINE,COLUMN]`; `end` is after the last character. Without a known place there is no `start` or `end` |
 | `form` | where the form at fault begins, if `start` is a part of it |
 | `operator`, `argument`, `expected`, `got` | for a TYPE-ERROR, as far as they are known: the function, the number of the argument from 1, the type that was needed as a type specifier, and the value |

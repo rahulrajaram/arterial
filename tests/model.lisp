@@ -84,7 +84,7 @@
                 (p (if colon (namespace (subseq prefix 0 colon)) *current*)))
            (if (and colon (= (1+ colon) (length prefix)))
                (multiple-value-bind (s status) (accessible name p)
-                 (if (eq status :external) s (throw 'reader-error "refused")))
+                 (if (eq status :external) s (throw 'reader-error :unread)))
                (ensure-symbol name p))))
         (t x)))
 (defun as-themselves (text)
@@ -285,15 +285,15 @@
     (assert (every #'form-p forms))
     (values (format nil "~{~a~^~%~}" (loop for f in forms collect (top-level (as-themselves (prin1-to-string f)))))
             (if (supported-p rule)
-                (catch 'reader-error
-                  (format nil "~{~a~^~%~}"
-                          (loop for form in forms
-                                for input = (if *current* (resolve-tokens form) form)
-                                collect (catch 'failed
-                                          (let ((r (interpret input nil nil)))
-                                            (cond ((not (transfer-p r)) (printed-value (car r)))
-                                                  ((eq (transfer-kind r) 'throw) "ERROR CONTROL-ERROR")
-                                                  (t (error "Lost exit ~s" r))))))))
+                (format nil "~{~a~^~%~}"
+                        (loop for form in forms
+                              for input = (if *current* (catch 'reader-error (resolve-tokens form)) form)
+                              when (eq input :unread) collect "ERROR READER-ERROR" and do (loop-finish) ; the rest is not read
+                              collect (catch 'failed
+                                        (let ((r (interpret input nil nil)))
+                                          (cond ((not (transfer-p r)) (printed-value (car r)))
+                                                ((eq (transfer-kind r) 'throw) "ERROR CONTROL-ERROR")
+                                                (t (error "Lost exit ~s" r)))))))
                 "refused")
             kind)))
 

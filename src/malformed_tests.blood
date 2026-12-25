@@ -15,7 +15,7 @@ test "EVAL signals a PROGRAM-ERROR for a malformed form, and the program goes on
 
 test "a malformed form in a cleanup or while an error is reported does not hide the first error" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        for (form, what) in [("(if)", "IF needs 2 or 3 arguments"), ("(dotimes 5)", "this is not how DOTIMES is called")] {
+        for (form, what) in [("(if)", "IF needs a test and one or two forms"), ("(dotimes 5)", "this is not how DOTIMES is called")] {
             let (out, reports) = results_and_reports("(unwind-protect (car 1) (eval '$form)) (list 'next)", Memory {})
             assert "$form $out" == "$form ERROR TYPE-ERROR\n(NEXT)\n"
             assert reports.contains("argument 1 of CAR") && reports.contains(what)
@@ -30,9 +30,9 @@ test "at top level nothing of a form with a malformed part runs, and the report 
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let (out, reports) = results_and_reports("(defvar *v* 1)\n(list (setq *v* 2)\n  (let ((:k 1)) 2))\n*v* (defun f () 1) (defun f () (quote)) (f) (progn (setq *v* 3) (if)) *v*", Memory {})
         assert out == "*V*\nERROR PROGRAM-ERROR\n1\nF\nERROR PROGRAM-ERROR\n1\nERROR PROGRAM-ERROR\n3\n"
-        assert reports.contains("3:3: error[program-error]: a keyword cannot be a variable") && reports.contains("the older definition of F still stands")
+        assert reports.contains("3:9: error[program-error]: a keyword cannot be a variable") && reports.contains("the older definition of F still stands")
         let (_, expanded) = results_and_reports("(defmacro m () '(if))\n (m)", Memory {})
-        assert expanded.contains("2:2: error[program-error]: IF needs 2 or 3 arguments") && expanded.contains("found in the expansion of M")
+        assert expanded.contains("2:2: error[program-error]: IF needs a test and one or two forms") && expanded.contains("found in the expansion of M")
     } }
 }
 
@@ -166,5 +166,44 @@ test "patterns can be nested 1000 deep, also with a name of their own in each le
                 assert "$form ${result_with("$before $form", Memory {})}" == "$form DEEP\nKEYS\nrefused: patterns are nested more than 1000 deep"
             }
         }
+    } }
+}
+
+test "the report of a malformed form marks the wrong part, and says what may help" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (text, want) in [
+            ("(car (1 2 3))", "-:1:6: error[program-error/not-a-function]: 1 cannot be called\n  1 | (car (1 2 3))\n    |      ^^^^^^^ read as a call of 1\n  help: to write a list as data, quote it: `'(1 2 3)`"),
+            ("((car x) 1)", "-:1:1: error[program-error/not-a-function]: a call must begin with the name of a function or a LAMBDA expression\n  1 | ((car x) 1)\n    | ^^^^^^^^^^^\n  help: to call a function that a form gives, use FUNCALL"),
+            ("(let (x 1)\n  (list x))", "-:1:9: error[program-error]: LET: a binding must be NAME or (NAME VALUE)\n  1 | (let (x 1)\n    |         ^\n  help: each variable and its value need parentheses of their own: `(let ((x 1))`"),
+            ("(let* ((a 1) (b 2 3)) b)", "-:1:14: error[program-error]: LET*: a binding must be NAME or (NAME VALUE)\n  1 | (let* ((a 1) (b 2 3)) b)\n    |              ^^^^^^^"),
+            ("(let x 1)", "-:1:6: error[program-error]: LET needs a list of variables\n  1 | (let x 1)\n    |      ^"),
+            ("(cond (t 1) x)", "-:1:13: error[program-error]: a COND clause must be a list that begins with a test\n  1 | (cond (t 1) x)\n    |             ^"),
+            ("(if 1 2 3 '4)", "-:1:11: error[program-error]: IF needs a test and one or two forms\n  1 | (if 1 2 3 '4)\n    |           ^^ one too many\n  help: to do several things in one branch, wrap them in `(progn ...)`\n  note: syntax: (if TEST-FORM THEN-FORM [ELSE-FORM])"),
+            ("(defun f (x)\n  (if x (return x) 0))", "-:2:9: error[program-error/no-block]: RETURN: no block named NIL is around this form\n  2 |   (if x (return x) 0))\n    |         ^^^^^^^^^^\n  help: to leave the function: `(return-from f x)`\n  note: so F is not defined"),
+            ("(return-from a 1)", "-:1:14: error[program-error/no-block]: RETURN-FROM: no block named A is around this form\n  1 | (return-from a 1)\n    |              ^"),
+            ("(go on)", "-:1:5: error[program-error]: GO: no TAGBODY around this form has this tag\n  1 | (go on)\n    |     ^^"),
+            ("(defun fill (x) x)", "-:1:8: error[program-error/standard-name]: FILL is a name of Lisp itself and cannot be redefined\n  1 | (defun fill (x) x)\n    |        ^^^^\n  help: choose another name"),
+            ("(flet ((f () 1) (list (x) x)) (f))", "-:1:17: error[program-error/standard-name]: LIST is a function or macro of Lisp itself and cannot name a local function\n  1 | (flet ((f () 1) (list (x) x)) (f))\n    |                 ^^^^^^^^^^^^\n  help: choose another name"),
+        ] { assert last_report(text) == want }
+        assert last_report("(if 1 2 3 4 5)").contains("^ 2 too many\n") && last_report("(quote a b)").contains("-:1:10: ")
+        // Where the parts are not in the text, the form as a whole is marked, and nothing is advised.
+        for text in ["(eval '(let (x 1) x))", "(defmacro m (x) `(let (,x 1) ,x)) (m y)", "(defmacro m () '(1 2)) (m)"] {
+            let report = last_report(text)
+            assert "$text ${report.contains("error[program-error")} ${report.contains("help:")}" == "$text true false"
+        }
+    } }
+}
+
+test "a name of Lisp itself cannot be defined, and the program goes on" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for form in ["(defun car (x) x)", "(defmacro when (x) x)", "(defun nil () 1)", "(defstruct fill a)", "(defstruct (list) a)", "(define-condition error () ())", "(define-condition t () ())", "(labels ((car () 1)) 2)", "(flet ((when () 1)) 2)", "(flet ((if () 1)) 2)"] {
+            assert "$form ${result_of("$form (car '(1 2))")}" == "$form ERROR PROGRAM-ERROR\n1\n"
+        }
+        // As a local function a name is allowed that Lisp gives no function (CLHS 11.1.2.1.2.1). One that arterial lacks may be either.
+        for name in ["nil", "t", "fixnum", "*print-base*", "nsublis"] { assert "$name ${result_of("(flet (($name () 1)) 2)")}".starts_with("$name refused: ") }
+        // Handlers from before the macro that defines it are there again.
+        assert result_of("(handler-case (progn (ignore-errors (eval '(defstruct car a))) (car 1)) (type-error () 'handled))") == "HANDLED\n"
+        // In a package that shadows the name, it is the program's own.
+        assert result_of("(defpackage p (:use :cl) (:shadow #:fill)) (in-package :p) (defun fill (x) x) (fill 1)").ends_with("FILL\n1\n")
     } }
 }

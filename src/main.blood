@@ -19,8 +19,9 @@ fn describe(rt: Rt, outcome: Outcome) -> str needs { std.Unsafe } fails { Refuse
     }
 }
 
-/// A program being evaluated one form at a time. `failed`: one of its forms has ended in an error.
-struct Session { rt: Rt, reader: Reader, failed: bool }
+/// A program being evaluated one form at a time. `failed`: one of its forms has ended in an error. `mistake`: the type of
+/// the error that kept the rest from being read, and `is_mistake_shown` whether its line has been given.
+struct Session { rt: Rt, reader: Reader, failed: bool, mistake: str = "", is_mistake_shown: bool = false }
 
 fn Session.new(text: str) -> Session needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } { Session.with(text, Memory {})? }
 
@@ -32,20 +33,36 @@ fn Session.with(text: str, memory: Memory) -> Session needs { Sys, execmem.Sys, 
 
 /// Evaluates the next top-level form and describes its result.
 fn Session.next(mut s: Session) -> Option<str> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let .Some(form) = s.next_form()? else { return .None }
-    .Some(s.evaluate(form)?)
+    let form = s.next_form()?
+    s.result(form)?
 }
 
-/// Reads the next top-level form.
+/// The line for what `next_form` gave: the result of a form, or the mistake that ended the reading. `.None` at the end.
+fn Session.result(mut s: Session, form: Option<u64>) -> Option<str> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if form is .Some(f) { return .Some(s.evaluate(f)?) }
+    if s.mistake == "" || s.is_mistake_shown { return .None }
+    s.is_mistake_shown = true
+    .Some("ERROR ${s.mistake}")
+}
+
+/// Reads the next top-level form. After a mistake in the text there is none.
 fn Session.next_form(mut s: Session) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let package = s.rt.package
     s.rt.notes.clear()
     s.rt.reports.clear()
     s.rt.unhandled = ""
     s.rt.handling = 0
+    if s.mistake != "" { return .None }
     collect_between_forms(mut s.rt)
     let x = try { read(mut s.rt, mut s.reader)? } catch {
         Refused { what, .. } => {
+            if s.reader.mistake != Mistake.None {
+                s.failed = true
+                s.mistake = if s.reader.mistake == Mistake.End { "END-OF-FILE" } else { "READER-ERROR" }
+                let d = mistake_report(s, what)
+                s.rt.reports.push(d)
+                return .None
+            }
             s.rt.reports.push(Diagnostic { code: "reader", condition: "", message: what.clone(), start: s.reader.at + 1 })
             fail Refused { what: move what }
         }
@@ -55,6 +72,22 @@ fn Session.next_form(mut s: Session) -> Option<u64> needs { Sys, execmem.Sys, st
     s.rt.top_packages.push(package)
     if x is .Some(_) { s.rt.accepted = s.reader.at }
     x
+}
+
+/// The report of text that no Lisp can read.
+fn mistake_report(s: Session, what: str) -> Diagnostic {
+    let r = s.reader
+    let from = r.fault.from
+    let notes: Vec<str> = []
+    if from == r.form_at {
+        let before = s.rt.top_levels.len()
+        if r.fault.code == "reader-error/unmatched" && before > 0 { notes.push("the form before it began at ${short_place(s.rt, s.rt.top_levels[before - 1] + 1)} and was complete") }
+        notes.push(if r.mistake == Mistake.End { "nothing of it was run" } else { "nothing after this place was read" })
+    } else {
+        let began = short_place(s.rt, r.form_at + 1)
+        notes.push(if r.mistake == Mistake.End { "the form that began at $began is not finished, so nothing in it was run" } else { "the form that began at $began was not run, and nothing after this place was read" })
+    }
+    Diagnostic { code: r.fault.code.clone(), condition: s.mistake.clone(), message: what.clone(), start: from + 1, form: r.form_at + 1, end: r.fault.to, help: r.fault.help.clone(), notes: move notes }
 }
 
 /// Evaluates the form just read and describes its result.
@@ -190,7 +223,7 @@ fn run(file: str, text: str, out: str, memory: Memory) -> u8 needs { Sys, execme
         let result: Option<str> = try {
             let form = s.next_form()?
             if form is .Some(_) && out != "" && !is_definition(s.rt.source, s.reader.form_at) { update_warnings(mut s.rt, mut said, out) }
-            if form is .Some(f) { Option<str>.Some(s.evaluate(f)?) } else { Option<str>.None }
+            s.result(form)?
         } catch {
             Refused { what, .. } => {
                 add_refusal(mut s.rt, what)
@@ -216,7 +249,8 @@ fn run(file: str, text: str, out: str, memory: Memory) -> u8 needs { Sys, execme
     }
     if out != "" { update_warnings(mut s.rt, mut said, out) }
     report_followers(s.rt, said)
-    for w in name_warnings(mut s.rt, 0) { std.sys.Stdio.eprintln(as_text(s.rt, w.report)) }
+    // What was not read may define the names.
+    if s.mistake == "" { for w in name_warnings(mut s.rt, 0) { std.sys.Stdio.eprintln(as_text(s.rt, w.report)) } }
     if s.failed { 1 } else { 0 }
 }
 
