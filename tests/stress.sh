@@ -13,8 +13,8 @@ echo '(defun f (l) (tagbody again (setq l (cons 1 l)) (go again))) (f nil) (list
 [ "$("$tmp/arterial" "$tmp/full.lisp")" = $'F\nERROR HEAP-EXHAUSTED\n(1 2)' ] || { echo "FAIL: a full heap"; exit 1; }
 status=0
 run() { "$tmp/tests/$1" "${@:2}" >"$tmp/$1.log" 2>&1; echo $? >"$tmp/$1.status"; }
-run symbols.sh & run standard.sh & run values.sh & run compare.sh 16 200 & run grammar.sh 300 & wait
-for check in symbols.sh standard.sh values.sh compare.sh grammar.sh; do
+run symbols.sh & run standard.sh & run values.sh & run compare.sh 16 200 & run grammar.sh 300 & run function-values.sh 300 & wait
+for check in symbols.sh standard.sh values.sh compare.sh grammar.sh function-values.sh; do
   case $(cat "$tmp/$check.status") in
     0) echo "ok   $check: $(tail -1 "$tmp/$check.log")" ;;
     77) echo "SKIP $check: $(tail -1 "$tmp/$check.log")"; [ $status != 0 ] || status=77 ;;
