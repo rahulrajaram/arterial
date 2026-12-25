@@ -8,13 +8,15 @@ struct Package {
     uses: Vec<u64> = []
     /// The symbols present in the package. An entry is a symbol's address with the bits below for its tag.
     names: Map<str, u64> = Map.new()
+    /// What Lisp sees.
+    object: u64 = 0
 }
 const EXPORTED: u64 = 1
 /// DEFPACKAGE named it in :SHADOW, so it may differ from what a used package exports.
 const SHADOWING: u64 = 2
 const ENTRY_BITS: u64 = 15
 
-/// The packages there are from the start. Number 0 stands for no package.
+/// The packages there are from the start: see `first_packages`. Number 0 stands for no package.
 const COMMON_LISP: u64 = 1
 const COMMON_LISP_USER: u64 = 2
 const KEYWORD_PACKAGE: u64 = 3
@@ -23,9 +25,8 @@ const INTERNAL_PACKAGE: u64 = 4
 /// The number has 12 bits in a symbol's flags.
 const MAX_PACKAGES: u64 = 4096
 
-fn first_packages() -> Vec<Package> {
+fn first_packages() -> [Package; 4] {
     [
-        Package { name: "" }
         Package { name: "COMMON-LISP", nicknames: ["CL"] }
         Package { name: "COMMON-LISP-USER", nicknames: ["CL-USER"], uses: [COMMON_LISP] }
         Package { name: "KEYWORD" }
@@ -51,6 +52,14 @@ fn find_entry(rt: Rt, p: u64, name: str) -> Option<u64> {
         if rt.packages[u].names.lookup_str(name) is .Some(e) && e & EXPORTED != 0 { return .Some(e) }
     }
     .None
+}
+
+fn entries(names: Map<str, u64>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let keys = names.keys_view()
+    let values = names.values_view()
+    for i in 0..keys.len() { out.push((keys[i].clone(), values[i])) }
+    out
 }
 
 fn entry_symbol(e: u64) -> u64 { e & ~ENTRY_BITS | TAG_SYMBOL }
@@ -102,4 +111,229 @@ fn push_name(name: str, mut out: std.bytes.Bytes) {
         out.push_byte(c)
     }
     out.push_str("|")
+}
+
+// What a program can do with packages, as requests: see requests.blood.
+
+fn is_package(v: u64) -> bool needs { std.Unsafe } { v & 15 == TAG_OBJECT && header_kind(load(v - TAG_OBJECT)) == KIND_PACKAGE }
+fn package_number(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_OBJECT + 8) / 2 }
+
+/// Adds a package, and its object beside the symbols, where nothing moves.
+fn add_package(mut rt: Rt, move p: Package) -> u64 needs { std.Unsafe } fails { Refused } {
+    let n = rt.packages.len()
+    if n >= MAX_PACKAGES { fail refuse("a program can have at most ${MAX_PACKAGES - 1} packages") }
+    let h = header(KIND_PACKAGE, 1, 0)
+    if rt.symbol_bytes_used + object_size(h) > SYMBOL_BYTES { fail refuse("the names of the symbols take too much memory") }
+    let at = rt.symbol_space + rt.symbol_bytes_used
+    rt.symbol_bytes_used += object_size(h)
+    store(at, h)
+    store(at + 8, n * 2)
+    p.object = at + TAG_OBJECT
+    rt.packages.push(move p)
+    n
+}
+
+/// The characters of a string designator (CLHS 1.4.1.5), or nothing if it is none.
+fn designated_name(v: u64) -> Option<str> needs { std.Unsafe } {
+    if is_symbol(v) { return .Some(symbol_name(v)) }
+    let out = std.bytes.Bytes.new()
+    if is_character(v) { let _ = out.push_scalar(character_code(v)) }
+    else if is_string(v) { for i in 0..string_length(v) { let _ = out.push_scalar(string_code(v, i)) } }
+    else { return .None }
+    .Some(out.to_str() ?? "?")
+}
+
+/// The same as the name of a new symbol or package, which has only the characters that a token can.
+fn new_name(v: u64) -> str needs { std.Unsafe } fails { Refused, NoPackage } {
+    let name = designated_name(v) ?? fail NoPackage { code: ERR_TYPE, datum: v, what: "" }
+    for c in std.bytes.of_str(name) {
+        if c > 126 || (c < 32 && !is_whitespace(c)) { fail refuse("only printable ASCII text is supported in the names of symbols and packages") }
+    }
+    name
+}
+
+/// An error of a package operation. `what` is for the report.
+struct NoPackage { code: u64, datum: u64, what: str }
+
+fn twice(datum: u64, name: str) -> NoPackage { NoPackage { code: ERR_ARGUMENTS, datum: datum, what: "$name is in two options of DEFPACKAGE that exclude each other" } }
+fn conflict(datum: u64, what: str) -> NoPackage { NoPackage { code: ERR_PACKAGE, datum: datum, what: what.clone() } }
+
+/// The number of the package that `v` designates, or is.
+fn designated_package(rt: Rt, v: u64) -> u64 needs { std.Unsafe } fails { NoPackage } {
+    if is_package(v) { return package_number(v) }
+    let name = designated_name(v) ?? fail NoPackage { code: ERR_TYPE, datum: v, what: "" }
+    find_package(rt, name) ?? fail conflict(v, "there is no package $name")
+}
+
+/// Runs a package operation as the answer to a request.
+fn package_answer(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    try { .Value(package_request(mut rt, r)?) } catch {
+        NoPackage { code, datum, what } => { rt.detail = move what; .Error { code: code, datum: datum } }
+        Refused { what } => { fail Refused { what: move what } }
+    }
+}
+
+fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fails { Refused, NoPackage } {
+    if r is .DefinePackage {
+        let p = define_package(mut rt, argument(rt, 2, 0), argument(rt, 2, 1))?
+        return rt.packages[p].object
+    }
+    let x = argument(rt, 1, 0)
+    if r is .SymbolPackage {
+        if !is_symbol(x) { fail NoPackage { code: ERR_TYPE, datum: x, what: "" } }
+        let home = home_of(x)
+        return if home == 0 || home == INTERNAL_PACKAGE { rt.nil } else { rt.packages[home].object }
+    }
+    if r is .FindPackage {
+        if is_package(x) { return x }
+        let name = designated_name(x) ?? fail NoPackage { code: ERR_TYPE, datum: x, what: "" }
+        return if find_package(rt, name) is .Some(p) { rt.packages[p].object } else { rt.nil }
+    }
+    let p = designated_package(rt, x)?
+    if r is .InPackage {
+        rt.package = p
+        return rt.packages[p].object
+    }
+    assert r is .PackageName
+    let codes: Vec<u32> = []
+    for c in rt.packages[p].name.chars() { codes.push(c.to_u64().to_u32()) }
+    if !has_room_for_string(mut rt, codes.len()) { fail NoPackage { code: ERR_HEAP, datum: rt.nil, what: "" } }
+    new_string(mut rt, codes)?
+}
+
+/// A table being planned for a package: entries as in `Package.names`, but 0 stands for a symbol still to be made.
+struct Plan {
+    entries: Map<str, u64> = Map.new()
+    uses: Vec<u64> = []
+}
+
+/// The symbol that a used package exports as `name`.
+fn inherited(rt: Rt, uses: [u64], name: str) -> Option<u64> {
+    for u in uses {
+        if rt.packages[u].names.lookup_str(name) is .Some(e) && e & EXPORTED != 0 { return .Some(e & ~ENTRY_BITS) }
+    }
+    .None
+}
+
+/// The names in the options `kind` of a DEFPACKAGE form.
+fn names_in(options: [(str, Vec<u64>)], kind: str) -> Vec<str> needs { std.Unsafe } fails { Refused, NoPackage } {
+    let out: Vec<str> = []
+    for (k, values) in options { if k == kind { for v in values { out.push(new_name(v)?) } } }
+    out
+}
+
+/// DEFPACKAGE (CLHS 11.2). Everything is checked before anything changes. Defining a package again may add to it;
+/// what the standard leaves undefined, leaving something out, is refused.
+fn define_package(mut rt: Rt, name_given: u64, options_given: u64) -> u64 needs { std.Unsafe } fails { Refused, NoPackage } {
+    let name = new_name(name_given)?
+    let options: Vec<(str, Vec<u64>)> = []
+    for o in elements(rt, options_given)? {
+        if !is_cons(o) || !is_symbol(car(o)) || flags(car(o)) & KEYWORD == 0 { fail refuse("malformed option in DEFPACKAGE $name") }
+        let kind = symbol_name(car(o))
+        let known: Vec<str> = ["USE", "EXPORT", "INTERN", "SHADOW", "NICKNAMES", "IMPORT-FROM", "SHADOWING-IMPORT-FROM", "DOCUMENTATION"]
+        if !known.contains(kind) { fail refuse("DEFPACKAGE option :$kind is not supported") }
+        let values = elements(rt, cdr(o))?
+        if kind == "DOCUMENTATION" && (values.len() != 1 || !is_string(values[0]) || options.any(|p| p.0 == "DOCUMENTATION")) { fail refuse("malformed documentation in DEFPACKAGE $name") }
+        if kind.ends_with("IMPORT-FROM") && values.len() == 0 { fail refuse("malformed option in DEFPACKAGE $name") }
+        options.push((kind, values))
+    }
+    let old = find_package(rt, name)
+    if old is .Some(p) && (p <= INTERNAL_PACKAGE || rt.packages[p].name != name) { fail refuse("DEFPACKAGE of $name, which is a standard package or the nickname of one that exists") }
+
+    let plan = Plan {}
+    if old is .Some(p) { plan.entries = rt.packages[p].names.clone() }
+    for (kind, values) in options {
+        if kind != "USE" { continue }
+        for v in values {
+            let u = designated_package(rt, v)?
+            if u == KEYWORD_PACKAGE || old == .Some(u) { fail refuse("a package that uses KEYWORD or itself is not supported") }
+            if !plan.uses.contains(u) { plan.uses.push(u) }
+        }
+    }
+    let nicknames: Vec<str> = []
+    for n in names_in(options, "NICKNAMES")? {
+        if n == name || nicknames.contains(n) { continue }
+        if find_package(rt, n) is .Some(other) && old != .Some(other) { fail conflict(name_given, "another package is already called $n") }
+        nicknames.push(n.clone())
+    }
+
+    // CLHS DEFPACKAGE: no name may be in two of these options.
+    let shadowed = names_in(options, "SHADOW")?
+    let interned = names_in(options, "INTERN")?
+    let exported = names_in(options, "EXPORT")?
+    let imported: Vec<(str, u64, bool)> = []
+    for (kind, values) in options {
+        if !kind.ends_with("IMPORT-FROM") { continue }
+        let from = designated_package(rt, values[0])?
+        for i in 1..values.len() {
+            let n = new_name(values[i])?
+            let e = find_entry(rt, from, n) ?? fail conflict(values[0], "there is no symbol $n in ${rt.packages[from].name}")
+            imported.push((n, e & ~ENTRY_BITS, kind != "IMPORT-FROM"))
+        }
+    }
+    for n in interned { if shadowed.contains(n) || exported.contains(n) || imported.any(|i| i.0 == n) { fail twice(name_given, n) } }
+    for (n, _, shadowing) in imported { if shadowed.contains(n) || imported.any(|i| i.0 == n && i.2 != shadowing) { fail twice(name_given, n) } }
+
+    for n in shadowed { let e = plan.entries.get(n) ?? 0; plan.entries.insert(n.clone(), e | SHADOWING) }
+    for (n, symbol, shadowing) in imported {
+        let e = plan.entries.get(n) ?? symbol
+        if e & ~ENTRY_BITS != symbol { fail conflict(name_given, "two symbols called $n would be in $name") }
+        plan.entries.insert(n.clone(), if shadowing { e | SHADOWING } else { e })
+    }
+    for n in interned { if !plan.entries.contains(n) && inherited(rt, plan.uses, n) is .None { plan.entries.insert(n.clone(), 0) } }
+    for n in exported {
+        let e = plan.entries.get(n) ?? inherited(rt, plan.uses, n) ?? 0
+        plan.entries.insert(n.clone(), e | EXPORTED)
+    }
+
+    if old is .Some(p) {
+        for (n, _, shadowing) in imported { if shadowing { shadowed.push(n.clone()) } }
+        let before = rt.packages[p]
+        let less = before.uses.any(|u| !plan.uses.contains(u)) || before.nicknames.any(|n| !nicknames.contains(n))
+        for (n, e) in entries(before.names) { if e & EXPORTED != 0 && !exported.contains(n) || e & SHADOWING != 0 && !shadowed.contains(n) { less = true } }
+        if less { fail refuse("DEFPACKAGE of $name again, with less than before") }
+    }
+    check_conflicts(rt, name_given, name, plan)?
+    if old is .Some(p) {
+        for q in 1..rt.packages.len() { if rt.packages[q].uses.contains(p) { check_user(rt, name_given, q, p, plan)? } }
+    }
+
+    let p = old ?? add_package(mut rt, Package { name: name.clone() })?
+    rt.packages[p].uses = plan.uses.clone()
+    rt.packages[p].nicknames = move nicknames
+    for (n, e) in entries(plan.entries) {
+        if e & ~ENTRY_BITS != 0 { rt.packages[p].names.insert(n.clone(), e) } else { let _ = add_symbol(mut rt, p, n, 0, e)? }
+    }
+    p
+}
+
+/// No two symbols may be accessible by one name, unless the package shadows it (CLHS 11.1.1.2.5).
+fn check_conflicts(rt: Rt, datum: u64, name: str, plan: Plan) fails { NoPackage } {
+    for (n, e) in entries(plan.entries) {
+        if e & SHADOWING != 0 { continue }
+        for u in plan.uses {
+            if inherited(rt, [u], n) is .Some(s) && s != e & ~ENTRY_BITS { fail conflict(datum, "two symbols called $n would be accessible in $name") }
+        }
+    }
+    for u in plan.uses {
+        // Whatever clashes with one of its many names is found from the other side.
+        if u == COMMON_LISP { continue }
+        for (n, e) in entries(rt.packages[u].names) {
+            if e & EXPORTED == 0 || plan.entries.contains(n) { continue }
+            for v in plan.uses {
+                if inherited(rt, [v], n) is .Some(s) && s != e & ~ENTRY_BITS { fail conflict(datum, "two symbols called $n would be accessible in $name") }
+            }
+        }
+    }
+}
+
+/// The same for package `q`, which uses `p`, about what `p` is going to export.
+fn check_user(rt: Rt, datum: u64, q: u64, p: u64, plan: Plan) fails { NoPackage } {
+    for (n, e) in entries(plan.entries) {
+        if e & EXPORTED == 0 { continue }
+        let symbol = e & ~ENTRY_BITS
+        let clash = if rt.packages[q].names.lookup_str(n) is .Some(own) { own & SHADOWING == 0 && own & ~ENTRY_BITS != symbol }
+            else { rt.packages[q].uses.any(|u| u != p && inherited(rt, [u], n) is .Some(s) && s != symbol) }
+        if clash { fail conflict(datum, "two symbols called $n would be accessible in ${rt.packages[q].name}") }
+    }
 }
