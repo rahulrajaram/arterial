@@ -26,6 +26,7 @@ struct Entry {
     using_base: u64
     place: u64
     nesting: u64
+    handling: u64
     /// The form that is being compiled, or running if `is_running`.
     part: Option<Begun> = .None
     is_running: bool = false
@@ -57,7 +58,7 @@ fn open(mut rt: Rt, waits: bool, evaluates: bool) -> bool needs { std.Unsafe } {
     rt.entries.push(Entry {
         waits: waits, rsp: ctx_get(rt, CTX_SAVED_RSP), rbp: ctx_get(rt, CTX_SAVED_RBP), resume: ctx_get(rt, CTX_RESUME)
         top: top, record: record, begun: begun, held: rt.held.len(), work: rt.work.len()
-        using: rt.using.len(), using_base: rt.using_base, place: rt.place, nesting: rt.nesting
+        using: rt.using.len(), using_base: rt.using_base, place: rt.place, nesting: rt.nesting, handling: rt.handling
     })
     if evaluates { rt.using_base = rt.using.len() }
     store(record, ctx_get(rt, CTX_CHAIN))
@@ -81,6 +82,7 @@ fn close(mut rt: Rt) -> bool needs { std.Unsafe } {
     rt.using_base = e.using_base
     rt.place = e.place
     rt.nesting = e.nesting
+    rt.handling = e.handling
     ctx_set(rt, CTX_CHAIN, load(e.record))
     ctx_set(rt, CTX_STACK_TOP, e.top)
     ctx_set(rt, CTX_SAVED_RSP, e.rsp)
@@ -127,7 +129,10 @@ fn drive(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe
     let below = rt.entries.len() - 1
     try { go(mut rt, first)? } catch {
         Refused { what } => {
+            let handling = rt.handling
             while rt.entries.len() > below { let _ = close(mut rt) }
+            // For the note that goes with the refusal.
+            rt.handling = handling
             if below == 0 && rt.failing is .Some(f) {
                 // The refusal came from a cleanup, or from what it called.
                 let last = if rt.report == "" { "${rt.file}:${line_of(rt.place)}: refused: $what" } else { rt.report.clone() }
@@ -175,7 +180,7 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
             end_part(mut rt)
             is_working = true
         } else if stopped == WANTS_ROOM {
-            v = if make_room(mut rt) { enter(rt, rt.resume_at, 0) } else { raise(mut rt, ERR_HEAP, rt.nil, ctx_get(rt, CTX_RESUME))? }
+            v = if make_room(mut rt) { enter(rt, rt.resume_at, 0) } else { raise(mut rt, ERR_HEAP, rt.nil, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))? }
         } else if stopped == WANTS_ANSWER {
             if ctx_get(rt, CTX_REQUEST) == EVAL_REQUEST {
                 let x = argument(rt, 1, 0)
@@ -187,18 +192,18 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
                     let place = place_of_waiting(rt)
                     add_work(mut rt, x, .One, place, 0)
                     is_working = true
-                } else { v = raise(mut rt, ERR_STACK, rt.nil, ctx_get(rt, CTX_RESUME))? }
+                } else { v = raise(mut rt, ERR_STACK, rt.nil, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))? }
             } else if answer(mut rt)? is .Error { code, datum } {
-                v = raise(mut rt, code, datum, ctx_get(rt, CTX_RESUME))?
+                v = raise(mut rt, code, datum, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))?
             } else { v = enter(rt, rt.resume_at, 0) }
         } else if stopped == WANTS_CROSSING {
             if !close(mut rt) { return .Exit }
             v = enter(rt, rt.go_on_at, 0)
         } else if stopped == ERR_UNDEFINED && is_library_function(ctx_get(rt, CTX_DATUM)) {
             let error = first_call(mut rt, ctx_get(rt, CTX_DATUM))?
-            v = if error == 0 { enter(rt, rt.begin_at, 0) } else { raise(mut rt, error, rt.nil, load(ctx_get(rt, CTX_SAVED_RSP)))? }
+            v = if error == 0 { enter(rt, rt.begin_at, 0) } else { raise_called(mut rt, error, rt.nil)? }
         } else {
-            v = raise(mut rt, stopped, ctx_get(rt, CTX_DATUM), load(ctx_get(rt, CTX_SAVED_RSP)))?
+            v = raise_called(mut rt, stopped, ctx_get(rt, CTX_DATUM))?
         }
     }
     .Exit
@@ -211,10 +216,18 @@ fn enter(rt: Rt, stub: u64, code: u64) -> u64 needs { Sys, execmem.Sys, std.Unsa
     execmem.call(stub, code, rt.ctx, 0)
 }
 
-/// The program made an error that nothing handles. Starts to undo everything, up to the first entry. An error in a
-/// cleanup is reported too, and the rest is still undone.
-fn raise(mut rt: Rt, code: u64, datum: u64, address: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let o = stop(mut rt, code, datum, address)?
+/// Lisp code stopped with an error by a call, so that the address of that is on top of the stack.
+fn raise_called(mut rt: Rt, code: u64, datum: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let rsp = ctx_get(rt, CTX_SAVED_RSP)
+    raise(mut rt, code, datum, load(rsp), rsp + 8)?
+}
+
+/// Lisp code stopped at `address` with an error, and its values end at `rsp`. Goes on with the handlers of the
+/// program. If none is there, or none takes it, starts to undo everything up to the first entry. An error in a cleanup
+/// is reported too, and the rest is still undone.
+fn raise(mut rt: Rt, code: u64, datum: u64, address: u64, rsp: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let .Some(found) = error_found(mut rt, code, datum, address, rsp)? else { return enter(rt, rt.begin_at, 0) }
+    let o = stop(mut rt, found.code, found.datum, address)?
     if o is .Error { code, datum } {
         if rt.failing is .Some(f) { rt.failing = .Some(Failing { code: f.code, report: "${f.report}\n${rt.report}", unhandled: f.unhandled.clone() }) } else {
             store(constant_at(rt, FAILING_DATUM), datum)
@@ -267,7 +280,8 @@ fn advance(mut rt: Rt) -> Step needs { Sys, execmem.Sys, std.Unsafe } fails { Re
         rt.place = rt.work[i].place
         let _ = enter_form(mut rt, x)
         let nesting = rt.work[i].nesting
-        if nesting > MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
+        // What waits for this counts too: a macro function may evaluate a call of itself.
+        if rt.nesting + nesting > MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
         if evaluate(mut rt, x, nesting)? is .Some(code) { return .Enter(code) }
     }
     .Done
@@ -293,6 +307,8 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
         rt.result_count = 1
         return .None
     }
+    // See read_top_level: here is where the form is right.
+    if name == "%top-level" { rt.result = rt.nil; rt.result_count = 1; return .None }
     if name != "DEFUN" && name != "DEFMACRO" { return .Some(compile_part(mut rt, x)?) }
     let defined = define(mut rt, name, x)?
     rt.result = defined
@@ -339,12 +355,20 @@ fn expand(mut rt: Rt, form: u64, nesting: u64) -> u64 needs { Sys, execmem.Sys, 
     store(constant_at(rt, 0), macro_of(macro))
     store(constant_at(rt, 1), form)
     rt.nesting += nesting + EXPANDER_NESTING
+    // An error in a standard macro says that arterial cannot read the call, which is a refusal and not for handlers.
+    let handlers = value_cell_of(rt.handlers)
+    let is_standard = flags(macro) & STANDARD != 0
+    rt.held.push(load(handlers))
+    if is_standard { set_cell(handlers, rt.nil) }
     let outcome = call(mut rt, rt.expand_at)?
+    let last = rt.held.len() - 1
+    if is_standard { set_cell(handlers, rt.held[last]) }
+    rt.held.truncate(last)
     rt.nesting -= nesting + EXPANDER_NESTING
     store(constant_at(rt, 0), rt.nil)
     store(constant_at(rt, 1), rt.nil)
     let .Value(expansion) = outcome else {
-        if flags(macro) & STANDARD != 0 && rt.failing is .Some(f) && f.code != ERR_HEAP {
+        if is_standard && rt.failing is .Some(f) && f.code != ERR_HEAP {
             let what = if f.code == ERR_CONDITION { f.unhandled.clone() } else { error_name(f.code) }
             rt.failing = .None
             fail refuse("expanding ${symbol_name(macro)} signalled $what")

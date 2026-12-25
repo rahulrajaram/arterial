@@ -1,0 +1,88 @@
+namespace arterial
+
+test "handlers take what the program and arterial signal, also with a collection at every allocation" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let cases: Vec<(str, str)> = [
+            // Values on the stack and in registers when the error comes, and a handler that allocates.
+            ("(list 1 (list 2 (handler-case (list 5 6 (list 7 (car 'x))) (type-error (c) (type-error-datum c))) 8) 9)", " (1 (2 X 8) 9)"),
+            ("(let ((l nil)) (handler-case (handler-bind ((error (lambda (c) (setq l (list (string \"ab\") (type-error-datum c)))))) (list (string \"x\") (car (string \"cd\")))) (error (c) (list l (type-error-datum c)))))", " ((\"ab\" \"cd\") \"cd\")"),
+            ("(handler-case (string (list 1 2)) (type-error (c) (type-error-datum c)))", " (1 2)"),
+            ("(handler-case (nowhere 1 2) (undefined-function (c) (cell-error-name c)))", " NOWHERE"),
+            ("(handler-case nowhere (unbound-variable (c) (cell-error-name c)))", " NOWHERE"),
+            ("(defun f (x) x) (list (handler-case (f) (program-error () 1)) (handler-case (f 1 2 3) (program-error () 2)))", " F (1 2)"),
+            ("(list (handler-case (mod 1 0) (arithmetic-error () 1)) (handler-case (throw 'x 1) (control-error () 2)))", " (1 2)"),
+            ("(handler-case (in-package nowhere) (package-error () 1))", " 1"),
+            ("(defconstant k 1) (handler-case (defconstant k 2) (type-error () 1) (error () 2))", " K 2"),
+            ("(define-condition e (error) ((x :reader ex))) (handler-case (ex (make-condition 'e)) (unbound-slot (c) (cell-error-name c)))", " E X"),
+            // Each handler runs with only those outside its cluster.
+            ("(let ((l nil)) (handler-case (handler-bind ((error (lambda (c) (push 'a l))) (error (lambda (c) (push 'b l)))) (handler-bind ((type-error (lambda (c) (push 'c l) (error \"new\"))) (error (lambda (c) (push 'd l)))) (car 1))) (simple-error () (push 'e l))) l)", " (E B A C)"),
+            ("(let ((l nil)) (handler-bind ((error (lambda (c) (push 1 l) (handler-case (car 2) (error () (push 2 l)))))) (handler-case (car 1) (error () (push 3 l)))) l)", " (3)"),
+            // One that declines changes nothing about the error.
+            ("(handler-bind ((error (lambda (c) (string \"a\")))) (car 1))", " ERROR TYPE-ERROR"),
+            ("(handler-bind ((error (lambda (c) c))) (error \"x\"))", " ERROR SIMPLE-ERROR"),
+            ("(define-condition e (error) ()) (handler-bind ((error (lambda (c) c))) (error 'e))", " E ERROR E"),
+            ("(handler-bind ((error (lambda (c) (string \"a\")))) (throw 'x 1))", " ERROR CONTROL-ERROR"),
+            // The report of a condition may fail, be caught, or be left.
+            ("(define-condition e (error) () (:report (lambda (c s) (car 1)))) (list (handler-case (error 'e) (error () 5)) (ignore-errors (princ-to-string (make-condition 'e))))", " E (5 NIL)"),
+            ("(define-condition e (error) () (:report (lambda (c s) (throw 'out 5)))) (catch 'out (error 'e)) (car 1)", " E 5 ERROR TYPE-ERROR"),
+            ("(define-condition e (error) () (:report (lambda (c s) (car 1)))) (error 'e) (car 2)", " E ERROR E ERROR TYPE-ERROR"),
+            // Macros of HANDLER-CASE.
+            ("(list (handler-case 1 (:no-error (x) (list x))) (multiple-value-list (handler-case (car 1) (error () (values 1 2)) (:no-error (x) x))) (handler-case (values) (error () 0) (:no-error (&rest r) r)))", " ((1) (1 2) NIL)"),
+            ("(defmacro m (x) (handler-case (car x) (error () ''caught))) (m 5)", " M CAUGHT"),
+            ("(princ-to-string (make-condition 'simple-error :format-control \"x\"))", " \"x\""),
+            ("(let ((n 0)) (dotimes (i 200) (ignore-errors (string i) (setq n -1000)) (setq n (+ n 1))) n)", " 200"),
+            // Never an answer where arterial lacks something or cannot know.
+            ("(ignore-errors (sleep 1))", " refused"),
+            ("(handler-case (funcall 'sleep 1) (t () 1))", " refused"),
+            ("(ignore-errors (* 4611686018427387903 4))", " refused"),
+            ("(handler-case (car 1) (type-error (c) (type-error-expected-type c)))", " refused"),
+            ("(handler-case 1 (no-such-type () 1))", " refused"),
+            ("(handler-case 1 (:no-error () 1) (error () 2))", " refused"),
+            ("(handler-case 1 (error (a b) 1))", " refused"),
+            ("(handler-bind ((error)) 1)", " refused"),
+            ("(error #'car)", " refused")
+        ]
+        for (program, want) in cases {
+            assert "$program${all_lines(program, Memory {})}" == "$program$want"
+            assert "$program${all_lines(program, STRESS)}" == "$program$want"
+        }
+    } }
+}
+
+test "a handler that would take an exhausted stack or heap is refused, and others do not see it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (type_, takes) in [("error", false), ("type-error", false), ("(or error warning)", false), ("(and error condition)", false), ("nil", false),
+            ("t", true), ("condition", true), ("serious-condition", true), ("storage-condition", true), ("(or error storage-condition)", true), ("(not error)", true), ("atom", true)] {
+            let want = if takes { "refused" } else { "ERROR STACK-EXHAUSTED" }
+            assert "$type_${all_lines("(defun f (n) (+ 1 (f n))) (handler-case (f 1) ($type_ () 'caught))", Memory {})}" == "$type_ F $want"
+        }
+    } }
+}
+
+test "near the end of the stack an error is caught, or the stack is exhausted" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let caught: u64 = 0
+        let exhausted: u64 = 0
+        for i in 0..60u64 {
+            let out = result_with_stack("(defun f (n) (if (= n 0) (car 2) (+ 1 (f (- n 1))))) (list (ignore-errors (f ${100 + i * 100})))", 3 * LIBRARY_STACK)
+            if out == "F\n(NIL)\n" { caught += 1 } else {
+                assert out == "F\nERROR STACK-EXHAUSTED\n"
+                exhausted += 1
+            }
+        }
+        assert caught > 0 && exhausted > 0
+    } }
+}
+
+test "a refusal says that handlers are not for it, but only where there are any" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, noted) in [("(ignore-errors (sleep 1))", true), ("(progn (ignore-errors 1) (sleep 1))", false), ("(sleep 1)", false),
+            ("(handler-case (funcall 'sleep 1) (error () 1))", true), ("(progn (handler-case 1 (error () 2)) (funcall 'sleep 1))", false), ("(handler-case 1 (error () (sleep 1)))", false)] {
+            let s = Session.with(program, Memory {}) catch { _ => { assert false; return } }
+            let refused = false
+            let _ = s.next() catch { Refused { .. } => { refused = true; .None } }
+            assert refused
+            assert "$program${refusal_note(s.rt) != ""}" == "$program$noted"
+        }
+    } }
+}

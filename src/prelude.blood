@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 141] = [
+const LIBRARY: [Definition; 204] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -206,14 +206,103 @@ const LIBRARY: [Definition; 141] = [
     (dolist (x l initial-value)
       (if key (setq x (funcall key x)))
       (setq initial-value (if from-end (funcall f x initial-value) (funcall f initial-value x))))))"# },
-    // The report is written by a function of the program, so it runs before the host ends the form.
+    // The host knows how to report an error with a string, and no handler means no condition.
     Definition { name: "ERROR", text: r#"(defun error (datum &rest arguments)
-  (cond ((stringp datum) (%error datum arguments))
-        ((symbolp datum) (setq datum (%make-condition datum arguments)))
+  (if (and (stringp datum) (null %handlers)) (%error datum arguments))
+  (let ((condition (%to-condition datum 'simple-error arguments)))
+    (%signal condition)
+    (if (stringp datum) (%error datum arguments))
+    (%uncaught condition)))"# },
+    // The report is written by a function of the program, so it runs before the host ends the form. It can also
+    // leave to a place in the program that is still active.
+    Definition { name: "%uncaught", text: r#"(defun %uncaught (condition)
+  (let ((%handlers nil) (%reporting condition)) (%end-report (%report-text condition))))"# },
+    // CLHS 9.1.2.1.
+    Definition { name: "%to-condition", text: r#"(defun %to-condition (datum default arguments)
+  (cond ((stringp datum) (%make-condition default (list :format-control datum :format-arguments arguments)))
+        ((symbolp datum) (%make-condition datum arguments))
+        ((%functionp datum) (%refuse "a function as a format control is not supported:" datum))
         ((not (%is-condition datum (%condition-number 'condition))) (%condition-slot datum 'condition nil))
-        (arguments (%condition-slot arguments 'condition nil)))
-  (%begin-report datum)
-  (%end-report (%report-text datum)))"# },
+        (arguments (%condition-slot arguments 'condition nil))
+        (t datum)))"# },
+    // Handlers: see handlers.blood. Each runs with only those active that are outside its cluster (CLHS 9.1.4).
+    Definition { name: "%signal", text: r#"(defun %signal (condition)
+  (let ((clusters %handlers))
+    (tagbody next
+      (when clusters
+        (let ((cluster (car clusters)))
+          (setq clusters (cdr clusters))
+          (let ((%handlers clusters))
+            (dolist (entry cluster)
+              (if (funcall (car (cdr entry)) condition) (funcall (cdr (cdr entry)) condition)))))
+        (go next)))
+    nil))"# },
+    Definition { name: "SIGNAL", text: r#"(defun signal (datum &rest arguments) (%signal (%to-condition datum 'simple-condition arguments)))"# },
+    // The host calls this for an error that it has found, at the place where the error is.
+    Definition { name: "%error-found", text: r#"(defun %error-found (type code datum address frame)
+  (let ((detail (%error-detail)))
+    (%signal (%make-condition type
+                              (cond ((eq type 'type-error) (list :datum datum :expected-type '%unknown))
+                                    ((or (eq type 'unbound-variable) (eq type 'undefined-function)) (list :name datum))
+                                    ((eq type 'unbound-slot) (list :name datum :instance '%unknown))
+                                    ((eq type 'division-by-zero) (list :operation '%unknown :operands '%unknown))
+                                    ((eq type 'package-error) (list :package '%unknown))
+                                    ((eq type 'simple-error) (list :format-control "~A" :format-arguments (list detail))))))
+    (%unhandled code datum detail address frame)))"# },
+    Definition { name: "HANDLER-BIND", text: r#"(defmacro handler-bind (bindings &rest forms)
+  (let ((entries nil))
+    (dolist (b bindings)
+      (unless (and (consp b) (consp (cdr b)) (null (cdr (cdr b)))) (%refuse "malformed binding in HANDLER-BIND:" b))
+      (setq entries (cons (%handler-entry (car b) (car (cdr b))) entries)))
+    `(let ((%handlers (cons (list ,@(%reverse entries)) %handlers))) (%handling (progn ,@forms)))))"# },
+    Definition { name: "%handler-entry", text: r#"(defun %handler-entry (type handler)
+  (list '%list* (%takes-storage type) (list 'function (list 'lambda '(%key) '(declare (ignorable %key)) (%type-test type))) handler))"# },
+    // Whether an exhausted stack or heap, which is a STORAGE-CONDITION, may be of this type.
+    Definition { name: "%takes-storage", text: r#"(defun %takes-storage (type)
+  (cond ((null type) nil)
+        ((symbolp type)
+         (or (%memq type '(condition serious-condition storage-condition simple-condition)) (not (%condition-number type))))
+        ((and (consp type) (eq (car type) 'or)) (dolist (x (cdr type) nil) (if (%takes-storage x) (return t))))
+        ((and (consp type) (eq (car type) 'and)) (dolist (x (cdr type) t) (unless (%takes-storage x) (return nil))))
+        (t t)))"# },
+    // The exit comes before the clause, so that the clause runs outside the handlers and after all cleanups.
+    Definition { name: "HANDLER-CASE", text: r#"(defmacro handler-case (form &rest clauses)
+  (let ((entries nil) (places nil) (i 0))
+    (dolist (c clauses)
+      (unless (and (consp c) (consp (cdr c)) (listp (car (cdr c)))) (%refuse "malformed clause in HANDLER-CASE:" c))
+      (when (eq (car c) :no-error)
+        (unless (eq c (car (%reverse clauses))) (%refuse "in HANDLER-CASE, :NO-ERROR must be the last clause:" c))
+        (return-from handler-case
+          `(block %error-return
+             (multiple-value-call (function (lambda ,@(cdr c)))
+               (block %normal-return
+                 (return-from %error-return
+                   (handler-case (return-from %normal-return ,form) ,@(%reverse (cdr (%reverse clauses))))))))))
+      (if (cdr (car (cdr c))) (%refuse "a clause of HANDLER-CASE takes at most one variable:" c))
+      (let ((place (%symbol-from 0 (list "clause " (%digits i 10)))))
+        (setq i (1+ i))
+        (setq entries (cons (%handler-entry (car c) `(function (lambda (%c) (setq %condition %c) (go ,place)))) entries))
+        (setq places (cons `(return-from %case (let ,(if (car (cdr c)) (list (list (car (car (cdr c))) '%condition)) nil) ,@(cdr (cdr c))))
+                           (cons place places)))))
+    `(block %case
+       (let ((%condition nil))
+         (declare (ignorable %condition))
+         (tagbody
+           (return-from %case (let ((%handlers (cons (list ,@(%reverse entries)) %handlers))) (%handling ,form)))
+           ,@(%reverse places))))))"# },
+    Definition { name: "IGNORE-ERRORS", text: r#"(defmacro ignore-errors (&rest forms)
+  `(handler-case (progn ,@forms) (error (%c) (values nil %c))))"# },
+    Definition { name: "TYPE-ERROR-DATUM", text: r#"(defun type-error-datum (condition) (%condition-slot condition 'type-error :datum))"# },
+    Definition { name: "TYPE-ERROR-EXPECTED-TYPE", text: r#"(defun type-error-expected-type (condition) (%condition-slot condition 'type-error :expected-type))"# },
+    Definition { name: "CELL-ERROR-NAME", text: r#"(defun cell-error-name (condition) (%condition-slot condition 'cell-error :name))"# },
+    Definition { name: "UNBOUND-SLOT-INSTANCE", text: r#"(defun unbound-slot-instance (condition) (%condition-slot condition 'unbound-slot :instance))"# },
+    Definition { name: "PACKAGE-ERROR-PACKAGE", text: r#"(defun package-error-package (condition) (%condition-slot condition 'package-error :package))"# },
+    Definition { name: "ARITHMETIC-ERROR-OPERATION", text: r#"(defun arithmetic-error-operation (condition) (%condition-slot condition 'arithmetic-error :operation))"# },
+    Definition { name: "ARITHMETIC-ERROR-OPERANDS", text: r#"(defun arithmetic-error-operands (condition) (%condition-slot condition 'arithmetic-error :operands))"# },
+    Definition { name: "SIMPLE-CONDITION-FORMAT-CONTROL", text: r#"(defun simple-condition-format-control (condition)
+  (%condition-slot condition 'simple-condition :format-control))"# },
+    Definition { name: "SIMPLE-CONDITION-FORMAT-ARGUMENTS", text: r#"(defun simple-condition-format-arguments (condition)
+  (%condition-slot condition 'simple-condition :format-arguments))"# },
     // Conditions: see conditions.blood. The program's forms stand in functions whose own variables no program can
     // name.
     Definition { name: "DEFINE-CONDITION", text: r#"(defmacro define-condition (name supertypes slots &rest options)
@@ -250,6 +339,7 @@ const LIBRARY: [Definition; 141] = [
             (t (%refuse "this option of DEFINE-CONDITION is not supported:" o))))
     (setq type (%define-condition name (list supertypes (%reverse own) (if defaults t nil) (if report t nil))))
     `(progn
+       (%top-level define-condition)
        ,@(mapcar (lambda (f) `(defun ,(car f) (condition) (%condition-slot condition ,type ',(cdr f)))) functions)
        ,@(let ((out nil))
            (dolist (init (%reverse inits) out)
@@ -331,7 +421,57 @@ const LIBRARY: [Definition; 141] = [
     // A stream that collects a string is a structure with a list of the parts, the last one first.
     Definition { name: "%string-stream", text: r#"(defun %string-stream () (%make-structure 1 (list nil)))"# },
     Definition { name: "%write", text: r#"(defun %write (stream string)
-  (let ((parts (%slot stream 1 0))) (%set-car parts (cons string (car parts))) string))"# },
+  (unless (%structure-p stream 1) (%refuse "output is supported only to a string stream, not to" stream))
+  (let ((parts (%slot stream 1 0)))
+    (if (cdr parts) (%refuse "this stream is used after the WITH-OUTPUT-TO-STRING that made it:" stream))
+    (%set-car parts (cons string (car parts)))
+    string))"# },
+    // The stream has a variable of its own, as the program may assign to the one it named.
+    Definition { name: "WITH-OUTPUT-TO-STRING", text: r#"(defmacro with-output-to-string ((variable &rest options) &rest body)
+  (if options (%refuse "WITH-OUTPUT-TO-STRING is supported only with a variable, not with" options))
+  `(let* ((%stream (%string-stream)) (,variable %stream)) ,@body (%finish %stream)))"# },
+    Definition { name: "%finish", text: r#"(defun %finish (stream)
+  (let ((text (%stream-text stream))) (%set-cdr (%slot stream 1 0) t) text))"# },
+    Definition { name: "MAKE-STRING-OUTPUT-STREAM", text: r#"(defun make-string-output-stream (&key (element-type 'character))
+  (unless (eq element-type 'character) (%refuse "this element type of a string stream is not supported:" element-type))
+  (%string-stream))"# },
+    Definition { name: "GET-OUTPUT-STREAM-STRING", text: r#"(defun get-output-stream-string (stream)
+  (let ((text (%stream-text stream))) (%set-car (%slot stream 1 0) nil) text))"# },
+    // The part of a string that :START and :END give. Bounds that do not fit are a TYPE-ERROR.
+    Definition { name: "%bounded", text: r#"(defun %bounded (string start end)
+  (unless (stringp string) (%slot string 0 0))
+  (let ((length (%string-length string)))
+    (if (null end) (setq end length))
+    (unless (and (integerp end) (<= 0 end length)) (%slot end 0 0))
+    (unless (and (integerp start) (<= 0 start end)) (%slot start 0 0))
+    (if (and (= start 0) (= end length)) string (%part string start end))))"# },
+    Definition { name: "WRITE-STRING", text: r#"(defun write-string (string &optional stream &key (start 0) end)
+  (%write stream (%bounded string start end))
+  string)"# },
+    Definition { name: "WRITE-LINE", text: r#"(defun write-line (string &optional stream &key (start 0) end)
+  (%write stream (%bounded string start end))
+  (terpri stream)
+  string)"# },
+    Definition { name: "WRITE-CHAR", text: r#"(defun write-char (character &optional stream)
+  (unless (%characterp character) (%slot character 0 0))
+  (%write stream (string character))
+  character)"# },
+    Definition { name: "TERPRI", text: r#"(defun terpri (&optional stream) (%write stream (string #\Newline)) nil)"# },
+    Definition { name: "FRESH-LINE", text: r#"(defun fresh-line (&optional stream)
+  (%write stream "")
+  (if (%begins-line (car (%slot stream 1 0))) nil (progn (terpri stream) t)))"# },
+    // Whether what comes after these parts, the last one first, begins a line.
+    Definition { name: "%begins-line", text: r#"(defun %begins-line (parts)
+  (tagbody next
+    (when (and parts (= (%string-length (car parts)) 0)) (setq parts (cdr parts)) (go next)))
+  (if parts (eq (char (car parts) (- (%string-length (car parts)) 1)) #\Newline) t))"# },
+    Definition { name: "PRINC", text: r#"(defun princ (object &optional stream) (%write stream (%shown object nil)) object)"# },
+    Definition { name: "PRIN1", text: r#"(defun prin1 (object &optional stream) (%write stream (%shown object t)) object)"# },
+    Definition { name: "PRINT", text: r#"(defun print (object &optional stream)
+  (terpri stream)
+  (prin1 object stream)
+  (%write stream " ")
+  object)"# },
     Definition { name: "%stream-text", text: r#"(defun %stream-text (stream) (%join (car (%slot stream 1 0))))"# },
     Definition { name: "PRINC-TO-STRING", text: r#"(defun princ-to-string (object) (%shown object nil))"# },
     Definition { name: "PRIN1-TO-STRING", text: r#"(defun prin1-to-string (object) (%shown object t))"# },
@@ -343,70 +483,294 @@ const LIBRARY: [Definition; 141] = [
          (let ((text (%report-text object)))
            (if text text (%refuse "PRINC of a condition without a report of its own is not supported:" object))))
         (t (%print object nil))))"# },
+    // A state is (STREAM ARGUMENTS-LEFT . ALL-ARGUMENTS), where STREAM is the cons with the parts written so far.
     Definition { name: "FORMAT", text: r#"(defun format (destination control &rest arguments)
-  (if (or (null destination) (%structure-p destination 1)) nil (%refuse "FORMAT can only make a string or write to a string stream, not to" destination))
   (if destination
-      (progn (%write destination (%format-to-string control arguments)) nil)
+      (progn (%write destination "")
+             (%format-run control (%list* (%slot destination 1 0) arguments arguments))
+             nil)
       (%format-to-string control arguments)))"# },
-    // What is left to do is in one cons: the parts written so far, the last one first, and the arguments left.
     Definition { name: "%format-to-string", text: r#"(defun %format-to-string (control arguments)
-  (if (%functionp control) (%refuse "a function as a format control is not supported:" control))
-  (let ((state (cons nil arguments)))
-    (%format-part control 0 (%string-length control) state)
-    (%join (car state))))"# },
-    Definition { name: "%format-write", text: r#"(defun %format-write (state string) (%set-car state (cons string (car state))))"# },
+  (let ((parts (list nil))) (%format-run control (%list* parts arguments arguments)) (%join (car parts))))"# },
+    Definition { name: "%format-run", text: r#"(defun %format-run (control state)
+  (unless (stringp control) (%refuse "a format control is supported only if it is a string, not" control))
+  (%format-part control 0 (%string-length control) state))"# },
+    Definition { name: "%format-write", text: r#"(defun %format-write (state string)
+  (let ((parts (car state))) (%set-car parts (cons string (car parts)))))"# },
     Definition { name: "%format-argument", text: r#"(defun %format-argument (state)
-  (unless (consp (cdr state)) (%refuse "FORMAT has too few arguments; those left are" (cdr state)))
-  (let ((x (car (cdr state)))) (%set-cdr state (cdr (cdr state))) x))"# },
-    // Carries out the control string from I to END (CLHS 22.3).
+  (let ((left (car (cdr state))))
+    (unless (consp left) (%refuse "FORMAT has too few arguments for" (cdr (cdr state))))
+    (%set-car (cdr state) (cdr left))
+    (car left)))"# },
+    // Carries out the control string from I to END (CLHS 22.3). The value tells whether ~^ ended it.
     Definition { name: "%format-part", text: r#"(defun %format-part (control i end state)
-  (let ((from i) (c nil))
+  (let ((from i))
     (tagbody next
       (when (< i end)
         (unless (eq (char control i) #\~) (setq i (1+ i)) (go next))
         (if (< from i) (%format-write state (%part control from i)))
-        (setq i (1+ i))
-        (if (= i end) (%refuse "a format control ends in the middle of a directive:" control))
-        (setq c (char control i))
-        (setq i (1+ i))
-        (cond ((or (eq c #\A) (eq c #\a) (eq c #\D) (eq c #\d)) (%format-write state (%shown (%format-argument state) nil)))
-              ((or (eq c #\S) (eq c #\s)) (%format-write state (%shown (%format-argument state) t)))
-              ((eq c #\~) (%format-write state "~"))
-              ((eq c #\%) (%format-write state (string #\Newline)))
-              ((eq c #\Newline)
-               (tagbody blank
-                 (when (and (< i end) (%memq (char control i) '(#\Space #\Tab #\Newline))) (setq i (1+ i)) (go blank))))
-              ((eq c #\^) (if (null (cdr state)) (setq i end)))
-              ((eq c #\{)
-               (let ((close (%format-close control i end)))
-                 (%format-list control i (- close 2) (%format-argument state) state)
-                 (setq i close)))
-              (t (%refuse "FORMAT does not support the directive that starts after ~ with" c)))
+        (multiple-value-bind (at colon atsign) (%format-prefix control (1+ i) end)
+          (let ((parameters (%format-parameters control (1+ i) at state)) (c (char control at)))
+            (setq i (1+ at))
+            (case c
+              (#\^ (if (or parameters colon atsign) (%refuse "FORMAT supports ~^ only without parameters and modifiers:" control))
+                   (if (null (car (cdr state))) (return-from %format-part t)))
+              ((#\{ #\[ #\()
+               (multiple-value-bind (clauses after once) (%format-clauses control i end c)
+                 (if (case c
+                       (#\{ (%format-iterate control (car clauses) parameters colon atsign once state))
+                       (#\[ (%format-choose control clauses parameters colon atsign state))
+                       (t (%format-recase control (car clauses) parameters colon atsign state)))
+                     (return-from %format-part t))
+                 (setq i after)))
+              (#\Newline
+               (%format-check parameters 0 control)
+               (if (and colon atsign) (%refuse "~ at the end of a line cannot have both : and @ in FORMAT:" control))
+               (if atsign (%format-write state (string #\Newline)))
+               (unless colon
+                 (tagbody blank
+                   (when (and (< i end) (%memq (char control i) '(#\Space #\Tab #\Page #\Return))) (setq i (1+ i)) (go blank)))))
+              (t (%format-simple control c parameters colon atsign state)))))
         (setq from i)
         (go next)))
-    (if (< from end) (%format-write state (%part control from end)))))"# },
-    // Where the text goes on behind the ~} that belongs to a ~{ before I.
-    Definition { name: "%format-close", text: r#"(defun %format-close (control i end)
-  (let ((depth 1))
+    (if (< from end) (%format-write state (%part control from end)))
+    nil))"# },
+    // Where the character of the directive is whose parameters begin at I, and whether it has : and @.
+    Definition { name: "%format-prefix", text: r#"(defun %format-prefix (control i end)
+  (let ((colon nil) (at nil))
     (tagbody next
-      (if (not (< (1+ i) end)) (%refuse "a format control has ~{ without ~}:" control))
-      (cond ((not (eq (char control i) #\~)) (setq i (1+ i)) (go next))
-            ((eq (char control (1+ i)) #\{) (setq depth (1+ depth)))
-            ((eq (char control (1+ i)) #\}) (setq depth (- depth 1))))
-      (setq i (+ i 2))
-      (if (< 0 depth) (go next)))
-    i))"# },
-    Definition { name: "%format-list", text: r#"(defun %format-list (control from end list state)
-  (if (= from end) (%refuse "FORMAT does not support ~{~} with nothing in between:" control))
-  (let ((inner (cons nil list)))
+      (if (not (< i end)) (%refuse "a format control ends in the middle of a directive:" control))
+      (case (char control i)
+        (#\' (setq i (+ i 2)) (go next))
+        ((#\0 #\1 #\2 #\3 #\4 #\5 #\6 #\7 #\8 #\9 #\- #\+ #\, #\V #\v #\#)
+         (if (or colon at) (%refuse "a directive of FORMAT has a parameter after : or @ in" control))
+         (setq i (1+ i))
+         (go next))
+        (#\: (if colon (%refuse "a directive of FORMAT has : twice in" control)) (setq colon t) (setq i (1+ i)) (go next))
+        (#\@ (if at (%refuse "a directive of FORMAT has @ twice in" control)) (setq at t) (setq i (1+ i)) (go next))))
+    (values i colon at)))"# },
+    // The values of the parameters from I to END; one left out is NIL.
+    Definition { name: "%format-parameters", text: r#"(defun %format-parameters (control i end state)
+  (let ((out nil) (x nil) (some nil) (full nil))
     (tagbody next
-      (when (cdr inner)
-        (let ((before (cdr inner)))
-          (%set-car inner (car state))
-          (%format-part control from end inner)
-          (%set-car state (car inner))
-          (if (and (cdr inner) (eq before (cdr inner))) (%refuse "a ~{ of FORMAT takes no argument, so it would never end:" control)))
-        (go next)))))"# },
+      (when (< i end)
+        (let ((c (char control i)))
+          (unless (or (eq c #\:) (eq c #\@))
+            (setq some t)
+            (if (eq c #\,)
+                (progn (setq out (cons x out)) (setq x nil) (setq full nil) (setq i (1+ i)))
+                (progn
+                  (if full (%refuse "two parameters without a comma in the format control" control))
+                  (setq full t)
+                  (case c
+                    (#\' (setq x (char control (1+ i))) (setq i (+ i 2)))
+                    ((#\V #\v) (setq x (%format-argument state)) (setq i (1+ i)))
+                    (#\# (setq x (length (car (cdr state)))) (setq i (1+ i)))
+                    (t (multiple-value-setq (x i) (%format-number control i end))))))
+            (go next)))))
+    (if some (%reverse (cons x out)) nil)))"# },
+    Definition { name: "%format-number", text: r#"(defun %format-number (control i end)
+  (let ((sign 1) (n 0) (digits 0) (d nil))
+    (case (char control i) (#\- (setq sign -1) (setq i (1+ i))) (#\+ (setq i (1+ i))))
+    (tagbody next
+      (when (< i end)
+        (setq d (%position (char control i) '(#\0 #\1 #\2 #\3 #\4 #\5 #\6 #\7 #\8 #\9)))
+        (when d (setq n (+ (* n 10) d)) (setq digits (1+ digits)) (setq i (1+ i)) (go next))))
+    (if (= digits 0) (%refuse "a sign without a number in the format control" control))
+    (values (* sign n) i)))"# },
+    Definition { name: "%position", text: r#"(defun %position (x list)
+  (let ((i 0)) (dolist (y list nil) (if (eq x y) (return i)) (setq i (1+ i)))))"# },
+    Definition { name: "%format-check", text: r#"(defun %format-check (parameters most control)
+  (if (< most (length parameters)) (%refuse "a directive of FORMAT has too many parameters in" control)))"# },
+    // A parameter that must be a number, or what holds without one.
+    Definition { name: "%format-count", text: r#"(defun %format-count (x otherwise control)
+  (cond ((null x) otherwise)
+        ((and (integerp x) (<= 0 x 100000)) x)
+        (t (%refuse "FORMAT supports numbers from 0 to 100000 as parameters here, not" (list x control)))))"# },
+    Definition { name: "%format-fill", text: r#"(defun %format-fill (x control)
+  (cond ((null x) #\Space) ((%characterp x) x) (t (%refuse "FORMAT needs a character as a parameter here, not" (list x control)))))"# },
+    Definition { name: "%repeated", text: r#"(defun %repeated (character count)
+  (let ((out nil) (one (string character))) (dotimes (i count (%join out)) (setq out (cons one out)))))"# },
+    // The directives without a text of their own between two parts.
+    Definition { name: "%format-simple", text: r#"(defun %format-simple (control c parameters colon at state)
+  (case c
+    ((#\A #\a) (%format-object control (%format-argument state) nil parameters colon at state))
+    ((#\S #\s) (%format-object control (%format-argument state) t parameters colon at state))
+    ((#\D #\d) (%format-integer control (%format-argument state) 10 parameters colon at state))
+    ((#\B #\b) (%format-integer control (%format-argument state) 2 parameters colon at state))
+    ((#\O #\o) (%format-integer control (%format-argument state) 8 parameters colon at state))
+    ((#\X #\x) (%format-integer control (%format-argument state) 16 parameters colon at state))
+    ((#\R #\r)
+     (unless (and (integerp (car parameters)) (<= 2 (car parameters) 36)) (%refuse "FORMAT supports ~R only with a base from 2 to 36:" control))
+     (%format-integer control (%format-argument state) (car parameters) (cdr parameters) colon at state))
+    ((#\C #\c) (%format-check parameters 0 control) (%format-character control (%format-argument state) colon at state))
+    ((#\P #\p)
+     (%format-check parameters 0 control)
+     (if colon (%format-back state 1 control))
+     (let ((one (eql (%format-argument state) 1)))
+       (%format-write state (if at (if one "y" "ies") (if one "" "s")))))
+    ((#\% #\~ #\&)
+     (%format-check parameters 1 control)
+     (if (or colon at) (%refuse "this directive of FORMAT takes no : or @:" (list c control)))
+     (let ((n (%format-count (car parameters) 1 control)))
+       (if (and (eq c #\&) (< 0 n) (%begins-line (car (car state)))) (setq n (1- n)))
+       (%format-write state (%repeated (if (eq c #\~) c #\Newline) n))))
+    (#\*
+     (%format-check parameters 1 control)
+     (cond ((and colon at) (%refuse "FORMAT does not support ~:@*:" control))
+           (at (%set-car (cdr state) (cdr (cdr state))) (%format-skip state (%format-count (car parameters) 0 control)))
+           (colon (%format-back state (%format-count (car parameters) 1 control) control))
+           (t (%format-skip state (%format-count (car parameters) 1 control)))))
+    (#\?
+     (%format-check parameters 0 control)
+     (if colon (%refuse "FORMAT does not support ~:?:" control))
+     (let ((inner (%format-argument state)))
+       (if at
+           (%format-run inner state)
+           (let ((arguments (%format-items (%format-argument state) control)))
+             (%format-run inner (%list* (car state) arguments arguments))))))
+    (t (%refuse "FORMAT does not support this directive:" (list c control)))))"# },
+    Definition { name: "%format-skip", text: r#"(defun %format-skip (state n) (dotimes (i n) (%format-argument state)))"# },
+    Definition { name: "%format-back", text: r#"(defun %format-back (state n control)
+  (let ((all (cdr (cdr state))))
+    (let ((index (- (- (length all) (length (car (cdr state)))) n)))
+      (if (< index 0) (%refuse "FORMAT goes back to before the first argument in" control))
+      (%set-car (cdr state) all)
+      (%format-skip state index))))"# },
+    // The arguments that a directive takes from a list.
+    Definition { name: "%format-items", text: r#"(defun %format-items (list control)
+  (let ((rest list))
+    (tagbody next (when (consp rest) (setq rest (cdr rest)) (go next)))
+    (if rest (%refuse "a directive of FORMAT needs a list, not" (list list control)))
+    list))"# },
+    Definition { name: "%format-object", text: r#"(defun %format-object (control object escape parameters colon at state)
+  (%format-check parameters 4 control)
+  (let ((text (if (and colon (null object)) "()" (%shown object escape))))
+    (if parameters
+        (let ((least (%format-count (car parameters) 0 control))
+              (step (%format-count (car (cdr parameters)) 1 control))
+              (pad (%format-count (car (cdr (cdr parameters))) 0 control))
+              (fill (%format-fill (car (cdr (cdr (cdr parameters)))) control)))
+          (if (= step 0) (%refuse "FORMAT cannot pad in steps of 0:" control))
+          (tagbody next
+            (when (< (+ (%string-length text) pad) least) (setq pad (+ pad step)) (go next)))
+          (if at (%format-write state (%repeated fill pad)))
+          (%format-write state text)
+          (unless at (%format-write state (%repeated fill pad))))
+        (%format-write state text))))"# },
+    Definition { name: "%format-integer", text: r#"(defun %format-integer (control x base parameters colon at state)
+  (%format-check parameters 4 control)
+  (if (not (integerp x))
+      (progn
+        (if (or parameters (not (= base 10))) (%refuse "FORMAT supports an object that is no integer only for a plain ~D, not" (list x control)))
+        (%format-write state (%shown x nil)))
+      (let ((text (%digits x base)) (sign (cond ((< x 0) "-") (at "+") (t ""))))
+        (let ((least (%format-count (car parameters) 0 control))
+              (fill (%format-fill (car (cdr parameters)) control))
+              (comma (car (cdr (cdr parameters))))
+              (group (%format-count (car (cdr (cdr (cdr parameters)))) 3 control)))
+          (if (= group 0) (%refuse "FORMAT cannot make groups of 0 digits:" control))
+          (if colon (setq text (%grouped text group (string (if comma (%format-fill comma control) #\,)))))
+          (setq text (%join (list text sign)))
+          (if (< (%string-length text) least) (%format-write state (%repeated fill (- least (%string-length text)))))
+          (%format-write state text)))))"# },
+    Definition { name: "%grouped", text: r#"(defun %grouped (text group comma)
+  (let ((end (%string-length text)) (out nil))
+    (tagbody next
+      (when (< group end)
+        (setq out (cons comma (cons (%part text (- end group) end) out)))
+        (setq end (- end group))
+        (go next)))
+    (%join (%reverse (cons (%part text 0 end) out)))))"# },
+    Definition { name: "%format-character", text: r#"(defun %format-character (control x colon at state)
+  (unless (%characterp x) (%slot x 0 0))
+  (if (and colon at) (%refuse "FORMAT does not support ~:@C:" control))
+  (let ((name (%print x t)))
+    (%format-write state
+                   (cond (at name)
+                         ((not colon) (string x))
+                         ((eq x #\Space) "Space")
+                         (t (%part name 2 (%string-length name)))))))"# },
+    // The clauses behind a ~{, ~[ or ~( that ends before I, each as (FROM TO . IS-DEFAULT), then where the text goes
+    // on, and whether the end has a colon.
+    Definition { name: "%format-clauses", text: r#"(defun %format-clauses (control i end open)
+  (let ((depth 0) (from i) (clauses nil) (is-default nil) (close (case open (#\{ #\}) (#\[ #\]) (t #\)))))
+    (tagbody next
+      (if (not (< i end)) (%refuse "a directive of FORMAT is not closed in" control))
+      (unless (eq (char control i) #\~) (setq i (1+ i)) (go next))
+      (multiple-value-bind (at colon atsign) (%format-prefix control (1+ i) end)
+        (let ((c (char control at)))
+          (if (eq c #\<) (%refuse "FORMAT does not support this directive:" (list c control)))
+          (case c
+            ((#\{ #\[ #\() (setq depth (1+ depth)))
+            ((#\} #\] #\) #\;)
+             (when (= depth 0)
+               (if (or atsign (< (1+ i) (if colon (1- at) at))) (%refuse "FORMAT does not support parameters or @ at the end of a clause:" control))
+               (cond ((eq c #\;)
+                      (if (or (not (eq open #\[)) is-default) (%refuse "a ~; stands where FORMAT does not allow it in" control))
+                      (setq clauses (cons (%list* from i is-default) clauses))
+                      (setq is-default colon)
+                      (setq from (1+ at)))
+                     ((not (eq c close)) (%refuse "directives of FORMAT are not nested properly in" control))
+                     ((and colon (not (eq open #\{))) (%refuse "FORMAT does not support a colon at this end of a clause:" control))
+                     (t (setq clauses (cons (%list* from i is-default) clauses))
+                        (return-from %format-clauses (values (%reverse clauses) (1+ at) colon)))))
+             (unless (eq c #\;) (setq depth (1- depth)))))
+          (setq i (1+ at))))
+      (go next))))"# },
+    Definition { name: "%format-clause", text: r#"(defun %format-clause (control clause state)
+  (if clause (%format-part control (car clause) (car (cdr clause)) state) nil))"# },
+    Definition { name: "%format-choose", text: r#"(defun %format-choose (control clauses parameters colon at state)
+  (%format-check parameters 1 control)
+  (cond ((and colon at) (%refuse "FORMAT does not support ~:@[:" control))
+        ((and (or colon at) parameters) (%refuse "FORMAT does not support a parameter for ~:[ or ~@[:" control))
+        (colon
+         (unless (and (= (length clauses) 2) (null (cdr (cdr (car (cdr clauses)))))) (%refuse "~:[ needs two clauses in FORMAT:" control))
+         (%format-clause control (if (%format-argument state) (car (cdr clauses)) (car clauses)) state))
+        (at
+         (unless (null (cdr clauses)) (%refuse "~@[ needs one clause in FORMAT:" control))
+         (when (%format-argument state)
+           (%format-back state 1 control)
+           (%format-clause control (car clauses) state)))
+        (t
+         (let ((n (if (car parameters) (car parameters) (%format-argument state))) (chosen nil))
+           (unless (integerp n) (%refuse "FORMAT needs an integer for ~[, not" (list n control)))
+           (dolist (clause clauses)
+             (if (or (= n 0) (cdr (cdr clause))) (if (null chosen) (setq chosen clause)))
+             (setq n (1- n)))
+           (%format-clause control chosen state)))))"# },
+    // What the clause writes is taken back from the stream and written again in the other case.
+    Definition { name: "%format-recase", text: r#"(defun %format-recase (control clause parameters colon at state)
+  (%format-check parameters 0 control)
+  (let ((before (car (car state))) (rest nil) (parts nil) (ended (%format-clause control clause state)))
+    (setq rest (car (car state)))
+    (tagbody next
+      (unless (eq rest before) (setq parts (cons (car rest) parts)) (setq rest (cdr rest)) (go next)))
+    (%set-car (car state) before)
+    (%format-write state (%recase (%join (%reverse parts)) (if colon (if at 3 1) (if at 2 0))))
+    ended))"# },
+    Definition { name: "%format-iterate", text: r#"(defun %format-iterate (control clause parameters colon at once state)
+  (%format-check parameters 1 control)
+  (let ((n (%format-count (car parameters) nil control)) (inner state) (before nil))
+    (when (= (car clause) (car (cdr clause)))
+      (setq control (%format-argument state))
+      (unless (stringp control) (%refuse "~{~} of FORMAT needs a string for what it repeats, not" control))
+      (setq clause (list 0 (%string-length control))))
+    (unless at
+      (let ((items (%format-items (%format-argument state) control))) (setq inner (%list* (car state) items items))))
+    (tagbody next
+      (when (and (or (car (cdr inner)) once) (not (and n (= n 0))))
+        (setq once nil)
+        (setq before (car (cdr inner)))
+        (if colon
+            (let ((items (%format-items (%format-argument inner) control)))
+              (%format-clause control clause (%list* (car state) items items)))
+            (if (%format-clause control clause inner) (return-from %format-iterate nil)))
+        (if n
+            (setq n (1- n))
+            (if (and before (eq before (car (cdr inner)))) (%refuse "a ~{ of FORMAT takes no argument, so it would never end:" control)))
+        (go next)))
+    nil))"# },
     // Structures: see structures.blood. The variables of the constructor are named so that no program can read
     // them, because CLHS keeps the names of the slots out of the scope of the forms.
     Definition { name: "DEFSTRUCT", text: r#"(defmacro defstruct (name &rest slots)
@@ -465,7 +829,7 @@ const LIBRARY: [Definition; 141] = [
         (if (%memq (car functions) (cdr functions)) (%refuse "this DEFSTRUCT makes two functions with the name" (car functions)))
         (setq functions (cdr functions))
         (go next)))
-    `(progn ,@definitions ',name)))"# },
+    `(progn (%top-level defstruct) ,@definitions ',name)))"# },
     // The options as lists, each of which is supported and has as many arguments as it may.
     Definition { name: "%structure-options", text: r#"(defun %structure-options (options)
   (let ((out nil) (seen nil))
@@ -582,18 +946,19 @@ const LIBRARY: [Definition; 141] = [
                ((eq type 'keyword) '(%keywordp %key))
                ((eq type 'function) '(%functionp %key))
                ((eq type 'package) '(packagep %key))
+               ((eq type 'hash-table) '(hash-table-p %key))
                ((%condition-number type) (list '%is-condition '%key (%condition-number type)))
                ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
-               (t (%refuse "TYPECASE does not support this type, or it is not defined yet:" type))))
-        ((not (consp type)) (%refuse "malformed type in TYPECASE:" type))
+               (t (%refuse "this type is not supported here, or not defined yet:" type))))
+        ((not (consp type)) (%refuse "malformed type:" type))
         ((or (eq (car type) 'or) (eq (car type) 'and))
          (let ((tests nil)) (dolist (x (cdr type) (cons (car type) (%reverse tests))) (setq tests (cons (%type-test x) tests)))))
         ((eq (car type) 'member)
          (let ((tests nil)) (dolist (x (cdr type) (cons 'or tests)) (setq tests (cons (list 'eq '%key (list 'quote x)) tests)))))
-        ((or (not (consp (cdr type))) (cdr (cdr type))) (%refuse "TYPECASE does not support this type:" type))
+        ((or (not (consp (cdr type))) (cdr (cdr type))) (%refuse "this type is not supported here:" type))
         ((eq (car type) 'not) (list 'not (%type-test (car (cdr type)))))
         ((eq (car type) 'eql) (list 'eq '%key (list 'quote (car (cdr type)))))
-        (t (%refuse "TYPECASE does not support this type:" type))))"# },
+        (t (%refuse "this type is not supported here:" type))))"# },
     // Keys are not evaluated (CLHS CASE). NIL alone stands for no keys; T and OTHERWISE alone may only be last.
     Definition { name: "CASE", text: r#"(defmacro case (key &rest clauses)
   `(let ((%key ,key)) (cond ,@(%case-clauses clauses t))))"# },
@@ -707,6 +1072,7 @@ const LIBRARY: [Definition; 141] = [
             ((and (stringp a) (stringp b))
              (when (= (%string-length a) (%string-length b)) (%equal-strings (%string-upcase a 0 nil) (%string-upcase b 0 nil))))
             ((and (%characterp a) (%characterp b)) (setq a (%string a)) (setq b (%string b)) (go next))
+            ((hash-table-p a) (%same-tables a b nil))
             (t (let ((n (%same-structures a b)))
                  (when n
                    (if (= n 0) (return-from %equalp t))
@@ -814,8 +1180,9 @@ const LIBRARY: [Definition; 141] = [
         (setq step (list 'funcall by at)))
       (setq more (cddr more)))
     (dolist (binding bindings)
-      (if (%names-any (second binding) names)
-          (%refuse "this form of FOR in a LOOP names a variable of an earlier clause, whose value is not defined yet:" (second binding))))
+      (dolist (other names)
+        (if (%names-any (second binding) (list other))
+            (%refuse "a form of FOR in a LOOP names the variable of an earlier clause, whose value is not defined yet:" other))))
     (setq bindings (append bindings (list (list name nil))))
     ;; IN steps before the body, ON after it. IN gives a TYPE-ERROR for the atom after a dot.
     (setq step (list 'setq at step))
@@ -824,6 +1191,36 @@ const LIBRARY: [Definition; 141] = [
           (list more (list name) bindings round round nil nil))
         (let ((round `((if (atom ,at) (go %end)) (setq ,name ,at))))
           (list more (list name) bindings round (cons step round) nil nil)))))"# },
+    // Hash tables: see tables.blood. A table's entries have numbers, which only adding an entry can change.
+    Definition { name: "HASH-TABLE-P", text: r#"(defun hash-table-p (x) (hash-table-p x))"# },
+    Definition { name: "HASH-TABLE-COUNT", text: r#"(defun hash-table-count (table) (hash-table-count table))"# },
+    Definition { name: "HASH-TABLE-TEST", text: r#"(defun hash-table-test (table) (%nth (%table-test table) '(eq eql equal equalp)))"# },
+    Definition { name: "%nth", text: r#"(defun %nth (n list) (dolist (x list) (if (= n 0) (return x)) (setq n (1- n))))"# },
+    // The last two are hints, which are checked and not used. No float can be written yet.
+    Definition { name: "MAKE-HASH-TABLE", text: r#"(defun make-hash-table (&key (test 'eql) (size 0) (rehash-size 1) (rehash-threshold 1))
+  (if (< size 0) (car size))
+  (if (< rehash-size 1) (car rehash-size))
+  (if (or (< rehash-threshold 0) (> rehash-threshold 1)) (car rehash-threshold))
+  (%new-table
+    (cond ((eq test 'eql) 1) ((eq test 'equal) 2) ((eq test 'eq) 0) ((eq test 'equalp) 3)
+          ((eq test #'eql) 1) ((eq test #'equal) 2) ((eq test #'eq) 0) ((eq test #'equalp) 3)
+          (t (%refuse "MAKE-HASH-TABLE does not support this test:" test)))
+    size nil))"# },
+    Definition { name: "GETHASH", text: r#"(defun gethash (key table &optional default)
+  (let ((i (%find-entry key table nil))) (if i (values (%entry-value table i) t) (values default nil))))"# },
+    Definition { name: "%set-gethash", text: r#"(defun %set-gethash (key table default value) (%put-entry key table value))"# },
+    Definition { name: "REMHASH", text: r#"(defun remhash (key table) (%remove-entry key table nil))"# },
+    Definition { name: "CLRHASH", text: r#"(defun clrhash (table) (%clear-table nil table nil))"# },
+    // FUNCTION may change or remove the entry at hand. It may do more than the standard allows, so everything is read anew.
+    Definition { name: "MAPHASH", text: r#"(defun maphash (function table)
+  (%check-function function)
+  (let ((i 0))
+    (tagbody next
+      (when (< i (%table-used table))
+        (let ((key (%entry-key table i)))
+          (setq i (1+ i))
+          (unless (eq key '%removed) (funcall function key (%entry-value table (1- i)))))
+        (go next)))))"# }
 ]
 
 fn library_symbol(mut rt: Rt, d: Definition) -> u64 needs { std.Unsafe } fails { Refused } {
@@ -850,6 +1247,9 @@ fn compile_library(mut rt: Rt, s: u64) needs { Sys, execmem.Sys, std.Unsafe } fa
     let loading = rt.loading
     let place = rt.place
     let package = rt.package
+    // Nothing moves meanwhile. The handlers of the program are not for this.
+    let handlers = load(value_cell_of(rt.handlers))
+    set_cell(value_cell_of(rt.handlers), rt.nil)
     rt.place = 0
     rt.package = INTERNAL_PACKAGE
     // Its depth is small, and must not depend on who needs it.
@@ -857,6 +1257,7 @@ fn compile_library(mut rt: Rt, s: u64) needs { Sys, execmem.Sys, std.Unsafe } fa
     rt.holding += 1
     rt.loading = true
     defer {
+        set_cell(value_cell_of(rt.handlers), handlers)
         rt.holding -= 1
         rt.loading = loading
         rt.place = place
