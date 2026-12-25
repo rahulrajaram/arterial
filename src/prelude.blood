@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 89] = [
+const LIBRARY: [Definition; 94] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -444,6 +444,82 @@ const LIBRARY: [Definition; 89] = [
     Definition { name: ">", text: r#"(defun > (x &rest more) (let ((so (> x))) (dolist (y more so) (unless (> x y) (setq so nil)) (setq x y))))"# },
     Definition { name: "<=", text: r#"(defun <= (x &rest more) (let ((so (<= x))) (dolist (y more so) (unless (<= x y) (setq so nil)) (setq x y))))"# },
     Definition { name: ">=", text: r#"(defun >= (x &rest more) (let ((so (>= x))) (dolist (y more so) (unless (>= x y) (setq so nil)) (setq x y))))"# }
+    // LOOP (CLHS 6.1). Each clause is read by a function of its own. That gets the forms after the clause's first word
+    // and returns (REST NAMES BINDINGS STARTS STEPS BODY RESULT): the forms after the clause, the variables it binds, their
+    // bindings for LET*, what to do before the first round and between two rounds, what to do in each round, and what
+    // kind of result it makes. %LOOP puts the parts together, and refuses the clauses that have no function yet.
+    Definition { name: "LOOP", text: r#"(defmacro loop (&rest forms) (%loop forms))"# },
+    Definition { name: "%loop", text: r#"(defun %loop (forms)
+  (let ((names nil) (bindings nil) (starts nil) (steps nil) (body nil) (result nil))
+    (unless (and forms (symbolp (car forms))) (%refuse "LOOP without clauses is not supported:" forms))
+    (tagbody next
+      (when forms
+        (let ((clause (%loop-clause (car forms) (cdr forms) body names)))
+          (setq forms (car clause))
+          (setq clause (cdr clause))
+          (dolist (name (car clause))
+            (if (%memq name names) (%refuse "LOOP binds this variable twice:" name))
+            (setq names (cons name names)))
+          (setq clause (cdr clause))
+          (setq bindings (append bindings (car clause)))
+          (setq clause (cdr clause))
+          (setq starts (append starts (car clause)))
+          (setq clause (cdr clause))
+          (setq steps (append steps (car clause)))
+          (setq clause (cdr clause))
+          (setq body (append body (car clause)))
+          (setq clause (car (cdr clause)))
+          (when clause
+            (if (and result (not (eq result clause))) (%refuse "a LOOP cannot have ALWAYS together with" 'collect))
+            (setq result clause)))
+        (go next)))
+    (if (eq result 'list) (setq bindings (append '((%head (cons nil nil)) (%last %head)) bindings)))
+    `(block nil
+       (let* ,bindings
+         (tagbody ,@starts %next ,@body ,@steps (go %next) %end)
+         ,(cond ((eq result 'list) '(cdr %head)) ((eq result 'truth) t))))))"# },
+    Definition { name: "%loop-is", text: r#"(defun %loop-is (x words)
+  (when (symbolp x) (dolist (word words) (if (%equal-strings (%string x) word) (return t)))))"# },
+    Definition { name: "%loop-clause", text: r#"(defun %loop-clause (word more body names)
+  (cond ((%loop-is word '("FOR" "AS"))
+         (if body (%refuse "LOOP does not support this clause after those of the body:" word))
+         (%loop-for more names))
+        ((%loop-is word '("COLLECT" "COLLECTING"))
+         (unless more (%refuse "LOOP needs a form after" word))
+         (list (cdr more) nil nil nil nil `((setq %last (%set-cdr %last (cons ,(car more) nil)))) 'list))
+        ((%loop-is word '("ALWAYS"))
+         (unless more (%refuse "LOOP needs a form after" word))
+         (list (cdr more) nil nil nil nil `((unless ,(car more) (return nil))) 'truth))
+        (t (%refuse "this clause of LOOP is not supported:" word))))"# },
+    // FOR variable IN or ON list, and BY function. The standard leaves open what these forms see in the variables of
+    // clauses before them, so they may not name one. Their own variable they see as it is outside the LOOP.
+    Definition { name: "%loop-for", text: r#"(defun %loop-for (more names)
+  (let* ((name (car more)) (word (second more)) (at (%symbol-from 0 (list "tail for " (if (symbolp name) name nil))))
+         (step nil) (bindings nil))
+    (unless (and name (symbolp name)) (%refuse "LOOP does not support this variable in FOR:" name))
+    (unless (%loop-is word '("IN" "ON")) (%refuse "LOOP does not support FOR with" word))
+    (setq more (cddr more))
+    (unless more (%refuse "LOOP needs a form after" word))
+    (setq bindings (list (list at (car more))))
+    (setq more (cdr more))
+    (setq step (list 'cdr at))
+    (when (%loop-is (car more) '("BY"))
+      (unless (cdr more) (%refuse "LOOP needs a form after" (car more)))
+      (let ((by (%symbol-from 0 (list "step for " name))))
+        (setq bindings (append bindings (list (list by (second more)))))
+        (setq step (list 'funcall by at)))
+      (setq more (cddr more)))
+    (dolist (binding bindings)
+      (if (%names-any (second binding) names)
+          (%refuse "this form of FOR in a LOOP names a variable of an earlier clause, whose value is not defined yet:" (second binding))))
+    (setq bindings (append bindings (list (list name nil))))
+    ;; IN steps before the body, ON after it. IN gives a TYPE-ERROR for the atom after a dot.
+    (setq step (list 'setq at step))
+    (if (%loop-is word '("IN"))
+        (let ((round `((if (null ,at) (go %end)) (setq ,name (car ,at)) ,step)))
+          (list more (list name) bindings round round nil nil))
+        (let ((round `((if (atom ,at) (go %end)) (setq ,name ,at))))
+          (list more (list name) bindings round (cons step round) nil nil)))))"# },
 ]
 
 fn library_symbol(mut rt: Rt, d: Definition) -> u64 needs { std.Unsafe } fails { Refused } {
