@@ -57,8 +57,8 @@ FILE:LINE:COLUMN: error[CODE]: message
   and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, variables that it gives to BOUNDP, SET, PROGV or a SPECIAL declaration, and
   everything if the program was refused, as the rest of it may define the names.
 - **A definition that ended in an error** has a note: `so NAME is not defined`, or `the older definition of NAME still stands`;
-  for a variable, `so NAME has no value`, or `the older value of NAME still stands`. After a PROGN, nothing is said of names that mean something, as it may have defined them. If later forms fail because exactly that name is not
-  defined, they get no report of their own, but one line for all: `FILE: N later forms failed only because NAME is not defined (see LINE:COLUMN): lines ...`.
+  for a variable, `so NAME has no value`, or `the older value of NAME still stands`. After a PROGN, nothing is said of names that mean something, as it may have defined them. If the only error of a later form is that exactly that name is not
+  defined, it gets no report of its own, but all such forms get one line: `FILE: N later forms failed only because NAME is not defined (see LINE:COLUMN): lines ...`.
   The output still has the value line of each, and the file of diagnostics a record of each, with `caused_by`.
 - **The reader** stops the program with `refused[reader]` at the character where it stopped. At the end of the file the message ends with
   `the form that began on line N is not finished`, N being the outermost one.
@@ -81,7 +81,7 @@ The others have `"event":"diagnostic"` and:
 | `expansion` | the macros that made the form |
 | `frames`, `more` | up to 50 of `{"call":TEXT,"at":[LINE,COLUMN],"times":M}`, with `times` if it is more than 1, and how many are left out |
 | `notes` | the other notes |
-| `caused_by` | the place of the error that left the name undefined |
+| `caused_by` | the place of the error that left the name undefined; only if this error has no report of its own in the text |
 
 Warnings are written before each form that can do more than define something, so they are there even if it never ends. A later form may settle one:
 then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, or `happened` if an error has named it, also as a definition that failed. Those left at the end are the ones in the text.
