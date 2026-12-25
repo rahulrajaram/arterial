@@ -43,9 +43,10 @@ written, and 3 if the program needs something it does not support.
   `return-from` and `go` out of closures, `catch`, `throw` and `unwind-protect`. Cleanups also run after an error that ends a top-level form
 - Special variables: `defvar`, `defparameter`, `defconstant`, `progv`, `symbol-value`, `set`, `boundp`, `makunbound`; `declaim`, `proclaim`,
   `locally` and `declare`. Of the declarations only `special` has an effect (see KNOWN-DIFFERENCES.md).
+- Conditions, handlers and restarts, and output to the terminal and to strings, with a part of `format`.
 
-Not yet: bignums, floats, `intern` and the rest of packages beyond `defpackage` and `in-package`,
-conditions, CLOS, `format`, `loop`, threads and compiled files.
+Not yet: bignums, floats, CLOS, `loop`, input, files, threads and compiled files. spec/symbols.tsv has a line for each
+name of the standard.
 
 ## Test
 
