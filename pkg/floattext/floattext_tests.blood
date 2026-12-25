@@ -1,0 +1,215 @@
+/// Expected bits are from IEEE 754's definition: value = fraction * 2^exponent, nearest, ties to the even fraction.
+namespace floattext
+
+fn double(text: str, exponent: i64) -> Nearest<f64> { read_f64(false, text, exponent) ?? .TooLarge }
+fn single(text: str, exponent: i64) -> Nearest<f32> { read_f32(false, text, exponent) ?? .TooLarge }
+
+/// The bits, or a value no finite float has.
+const LARGE: u64 = 0xffff_ffff_ffff_ffff
+const SMALL: u64 = 0xffff_ffff_ffff_fffe
+fn bits(x: Nearest<f64>) -> u64 { match x { .Float(f) => f.to_bits(), .TooLarge => LARGE, .TooSmall => SMALL } }
+fn bits32(x: Nearest<f32>) -> u64 { match x { .Float(f) => f.to_bits().to_u64(), .TooLarge => LARGE, .TooSmall => SMALL } }
+
+fn zeros(n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push("0") }
+    s
+}
+
+test "ordinary doubles" {
+    assert bits(double("1", 0)) == 0x3ff0_0000_0000_0000
+    assert bits(double("0.1", 0)) == 0x3fb9_9999_9999_999a
+    assert bits(double("1", -1)) == 0x3fb9_9999_9999_999a
+    assert bits(double("0.3", 0)) == 0x3fd3_3333_3333_3333
+    assert bits(double("123456789012345678", 5)) == bits(double("12345678901234567800000", 0))
+    assert bits(double("1", 23)) == 0x44b5_2d02_c7e1_4af6       // just below 10^23
+    assert bits(double(".5", 0)) == 0x3fe0_0000_0000_0000 && bits(double("5.", 0)) == 0x4014_0000_0000_0000
+}
+
+test "zero, and its sign" {
+    assert bits(double("0", 0)) == 0 && bits(double("0.000", 99999)) == 0 && bits(double("0", -99999)) == 0
+    let minus_zero = read_f64(true, "0.0", 5)?
+    let minus_two = read_f64(true, "2", 0)?
+    assert bits(minus_zero) == 1u64 << 63 && bits(minus_two) == 0xc000_0000_0000_0000
+}
+
+test "exact halves go to the even neighbour, and anything past a half goes up" {
+    assert bits(double("9007199254740993", 0)) == bits(double("9007199254740992", 0))      // 2^53 + 1
+    assert bits(double("9007199254740995", 0)) == bits(double("9007199254740996", 0))
+    let above = "9007199254740993.${zeros(3000)}1"
+    assert bits(double(above, 0)) == bits(double("9007199254740994", 0))
+    let below = "9007199254740992."
+    for _ in 0..3000 { below.push("9") }
+    assert bits(double(below, 0)) == bits(double("9007199254740992", 0))
+    assert bits32(single("16777217", 0)) == bits32(single("16777216", 0)) && bits32(single("16777219", 0)) == bits32(single("16777220", 0))
+}
+
+test "the ends of the range" {
+    assert bits(double("1.7976931348623157", 308)) == 0x7fef_ffff_ffff_ffff
+    // Halfway from the largest double to 2^1024 is 1.797693134862315807937...e308. From there on it is too large.
+    assert bits(double("1.797693134862315807", 308)) == 0x7fef_ffff_ffff_ffff
+    assert bits(double("1.797693134862315808", 308)) == LARGE && bits(double("1", 309)) == LARGE && bits(double("1", 999999999999)) == LARGE
+    assert bits(double("2.2250738585072014", -308)) == 0x0010_0000_0000_0000       // the smallest normal
+    assert bits(double("2.2250738585072011", -308)) == 0x000f_ffff_ffff_ffff       // the largest subnormal
+    assert bits(double("4.9", -324)) == 1 && bits(double("2.4703282292062328", -324)) == 1
+    // Half of the smallest double is 2.47032822920623272...e-324, and rounds to even: zero.
+    assert bits(double("2.4703282292062327", -324)) == SMALL && bits(double("1", -400)) == SMALL && bits(double("1", -999999999999)) == SMALL
+    assert bits32(single("3.4028235", 38)) == 0x7f7f_ffff && bits32(single("3.4028236", 38)) == LARGE
+    assert bits32(single("1.4", -45)) == 1 && bits32(single("0.7", -45)) == SMALL && bits32(single("1.17549435", -38)) == 0x0080_0000
+}
+
+test "leading and trailing zeros do not use up the digits that count" {
+    assert bits(double("0.${zeros(900)}1", 901)) == bits(double("1", 0))
+    assert bits(double("1${zeros(900)}", -900)) == bits(double("1", 0))
+    assert bits(double("${zeros(900)}25", -1)) == bits(double("2.5", 0))
+}
+
+test "text that is not digits" {
+    let bad: Vec<str> = ["", ".", "1.2.3", "-1", "+1", "1e5", " 1", "1 ", "x"]
+    for text in bad {
+        let refused = try { let _ = read_f64(false, text, 0)?; false } catch { std.Malformed { .. } => true }
+        assert refused
+    }
+}
+
+// ---- ratios
+
+fn ratio(n: [u64], d: [u64]) -> Nearest<f64> {
+    let x = Vec.filled<u64>(ratio_room(n.len(), d.len()), 0xdead)
+    let y = Vec.filled<u64>(ratio_room(n.len(), d.len()), 0xdead)
+    ratio_f64(n, d, mut x, mut y)
+}
+
+fn ratio32(n: [u64], d: [u64]) -> Nearest<f32> {
+    let x = Vec.filled<u64>(ratio_room(n.len(), d.len()), 0xdead)
+    let y = Vec.filled<u64>(ratio_room(n.len(), d.len()), 0xdead)
+    ratio_f32(n, d, mut x, mut y)
+}
+
+/// `m * 2^bits + c`
+fn integer(m: u64, bits: u64, c: i64) -> Vec<u64> {
+    let shifted = Vec.filled<u64>(bignum.shift_left_room(1, bits), 0)
+    shifted.truncate(bignum.shift_left([m], bits, mut shifted))
+    let out = Vec.filled<u64>(bignum.add_room(shifted.len(), 1), 0)
+    out.truncate(bignum.add(shifted, [c.to_u64()], mut out))
+    out
+}
+
+test "ratios" {
+    assert bits(ratio([1u64], [3u64])) == 0x3fd5_5555_5555_5555 && bits(ratio([0xffff_ffff_ffff_ffff], [3u64])) == 0xbfd5_5555_5555_5555
+    assert bits(ratio([1u64], [0xffff_ffff_ffff_fffd])) == 0xbfd5_5555_5555_5555 && bits(ratio([0u64], [7u64])) == 0
+    assert bits(ratio([5u64], [1u64])) == 0x4014_0000_0000_0000 && bits(ratio(integer(1, 1024, 0), [1u64])) == LARGE
+    assert bits(ratio([0x8000_0000_0000_0000], [1u64])) == 0xc3e0_0000_0000_0000 // -2^63
+}
+
+test "ratios next to a half, however close" {
+    // The outside review's counterexamples: 2^52 + 1/2 + 2^-10001, and 2^-1075 + 2^-11075.
+    let half = 9007199254740993u64
+    assert bits(ratio(integer(half, 10000, 1), integer(1, 10001, 0))) == 0x4330_0000_0000_0001
+    assert bits(ratio(integer(half, 10000, 0), integer(1, 10001, 0))) == 0x4330_0000_0000_0000
+    assert bits(ratio(integer(half, 10000, -1), integer(1, 10001, 0))) == 0x4330_0000_0000_0000
+    assert bits(ratio(integer(1, 10000, 1), integer(1, 11075, 0))) == 1
+    assert bits(ratio(integer(1, 10000, 0), integer(1, 11075, 0))) == SMALL
+    // Just below 3 * 2^-1075: rounding to 53 bits first would give 2, not 1. The same for singles.
+    assert bits(ratio(integer(3, 53, -1), integer(1, 1128, 0))) == 1
+    assert bits(ratio(integer(3, 53, 0), integer(1, 1128, 0))) == 2
+    assert bits32(ratio32(integer(3, 24, -1), integer(1, 174, 0))) == 1 && bits32(ratio32(integer(3, 24, 0), integer(1, 174, 0))) == 2
+}
+
+// ---- printing
+
+fn shown(x: f64) -> str {
+    let out: [u8; 17] = [0; 17]
+    let (n, point) = shortest_f64(x, mut out)
+    "${std.text.from_utf8_slice(out[0..n]) ?? "?"} $point"
+}
+
+fn shown32(x: f32) -> str {
+    let out: [u8; 9] = [0; 9]
+    let (n, point) = shortest_f32(x, mut out)
+    "${std.text.from_utf8_slice(out[0..n]) ?? "?"} $point"
+}
+
+test "the fewest digits" {
+    // The second number says how many digits come before the point.
+    assert shown(1.0) == "1 1" && shown(0.1) == "1 0" && shown(-0.001) == "1 -2" && shown(123.456) == "123456 3" && shown(0.0) == "0 1"
+    assert shown(1.0 / 3.0) == "3333333333333333 0" && shown(1e23) == "1 24" && shown(5e-324) == "5 -323"
+    assert shown(1.7976931348623157e308) == "17976931348623157 309" && shown(2.2250738585072014e-308) == "22250738585072014 -307"
+    assert shown(9007199254740992.0) == "9007199254740992 16" && shown(0.1 + 0.2) == "30000000000000004 0"
+    // Below a power of two the floats are twice as close together, and 9007199254740991 needs all its digits.
+    assert shown(9007199254740991.0) == "9007199254740991 16"
+    assert shown32(0.1) == "1 0" && shown32(16777216.0) == "16777216 8" && shown32(3.4028235e38) == "34028235 39"
+    assert shown32(std.f32.from_bits(1)) == "1 -44" && shown32(std.f32.from_bits(0x0080_0000)) == "11754944 -37"
+}
+
+@overflow(wrap) fn step(mut state: u64) -> u64 {
+    state += 0x9e37_79b9_7f4a_7c15
+    let z = (state ^ state >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+/// Positive and finite, with extra weight on powers of two and their neighbours, and on subnormals.
+fn random_bits(mut state: u64, infinity: u64, fraction: u64) -> u64 {
+    let w = step(mut state) % infinity
+    match step(mut state) % 4 {
+        0 => std.num.max(w >> fraction << fraction, 1),
+        1 => std.num.max(w >> fraction << fraction, 2) - 1,
+        2 => w % (1u64 << fraction) >> step(mut state) % fraction | 1,
+        _ => std.num.max(w, 1)
+    }
+}
+
+test "what is printed reads back, one digit less does not, and halves between neighbours are exact" (seed: u64) {
+    let state = seed
+    for _ in 0..150 {
+        let b = random_bits(mut state, 0x7ff0_0000_0000_0000, 52)
+        let digits: [u8; 17] = [0; 17]
+        let (n, point) = shortest_f64(std.f64.from_bits(b), mut digits)
+        assert bits(read_f64(false, digits[0..n], point - n.to_i64())?) == b
+        if n > 1 {
+            // Every shorter number is at least as far away as one of these two.
+            let short = std.num.parse_u64(std.text.from_utf8_slice(digits[0..n - 1])?)?
+            assert bits(double("$short", point - n.to_i64() + 1)) != b && bits(double("${short + 1}", point - n.to_i64() + 1)) != b
+        }
+        check_half(b)
+    }
+}
+
+/// Halfway from `b` to the next double, written out in decimal: it goes to the even one, and a digit far to the right moves it up.
+fn check_half(b: u64) {
+    let field = b >> 52
+    let f = b % (1u64 << 52) + (if field > 0 { 1u64 << 52 } else { 0 })
+    let power = std.num.max(field, 1).to_i64() - 1075 - 1 // the half is (2 f + 1) * 2^power
+    let number = Vec.filled<u64>(60, 0)
+    number[0] = 2 * f + 1
+    let n: u64 = 1
+    // m * 2^-k is m * 5^k * 10^-k
+    let factor: u64 = if power < 0 { 5 } else { 2 }
+    let k = if power < 0 { (0 - power).to_u64() } else { power.to_u64() }
+    for _ in 0..k { n = bignum.scale_and_add(mut number, n, factor, 0) }
+    number[n] = 0
+    let whole = if number[n - 1] >> 63 == 1 { n + 1 } else { n }
+    let text = Vec.filled<u8>(bignum.print_room(whole, 10), 0)
+    let work = Vec.filled<u64>(whole, 0)
+    let length = bignum.print(number.view_of()[0..whole], 10, mut text, mut work)
+    let exponent: i64 = if power < 0 { power } else { 0 }
+    let digits = std.text.from_utf8_slice(text.view_of()[0..length]) ?? "?"
+    let next = if b + 1 == 0x7ff0_0000_0000_0000 { LARGE } else { b + 1 }
+    assert bits(double(digits, exponent)) == (if b & 1 == 0 { b } else { next })
+    assert bits(double("$digits${zeros(40)}1", exponent - 41)) == next
+}
+
+test "singles: printed and read back" (seed: u64) {
+    let state = seed + 50
+    for _ in 0..300 {
+        let b = random_bits(mut state, 0x7f80_0000, 23)
+        let digits: [u8; 9] = [0; 9]
+        let (n, point) = shortest_f32(std.f32.from_bits(b.to_u32()), mut digits)
+        assert bits32(read_f32(false, digits[0..n], point - n.to_i64())?) == b
+        if n > 1 {
+            let short = std.num.parse_u64(std.text.from_utf8_slice(digits[0..n - 1])?)?
+            assert bits32(single("$short", point - n.to_i64() + 1)) != b && bits32(single("${short + 1}", point - n.to_i64() + 1)) != b
+        }
+    }
+}
