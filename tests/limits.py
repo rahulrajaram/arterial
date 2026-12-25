@@ -52,8 +52,10 @@ REFUSED=[
 ('or a file','(open "x")','OPEN is not supported'),
 ('output to the terminal','(print 1)','only to a string stream'),
 ('`compile-file`','(compile-file "x")','COMPILE-FILE is not supported'),
-("Strings and conses can't be changed",'(rplaca (list 1) 2)','RPLACA is not supported'),
-("Strings and conses can't be changed",'(let ((s "a")) (setf (char s 0) #\\b))','not supported'),
+("`rplaca`, `rplacd` and `setf` of `car` and `cdr` are missing",'(rplaca (list 1) 2)','RPLACA is not supported'),
+("`rplaca`, `rplacd` and `setf` of `car` and `cdr` are missing",'(rplacd (list 1) 2)','RPLACD is not supported'),
+("`rplaca`, `rplacd` and `setf` of `car` and `cdr` are missing",'(let ((x (list 1))) (setf (cdr x) 2))','SETF of a (CDR ...) place'),
+("Strings can't be changed",'(let ((s "a")) (setf (char s 0) #\\b))','not supported'),
 ("A structure can't be redefined with other slots",'(defstruct s a) (defstruct s a b)','structure'),
 ]
 
@@ -81,6 +83,7 @@ EVERYDAY=[
 ]
 # What the third column says works, one program for each row that has it.
 WORKS=[
+('only by `nreverse` and by `setf` of `getf`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (list m k))",'((:A 2) (1))'),
 ('`defvar` and `defparameter` anywhere','(progn (defun f () 1) (defmacro m () 2)) (let ((x 3)) (defvar *a* x) (defparameter *b* x)) (list (f) (m) *a* *b*)','(1 2 3 3)'),
 ('`push` on a variable',"(let ((l nil) (p nil) (h (make-hash-table))) (push 1 l) (setf (getf p :a) 2 (gethash 1 h) 3) (list l p (gethash 1 h)))",'((1) (:A 2) 3)'),
 ('`collect` and `always`',"(list (loop for x in '(1 2) for y on '(3 4) collect (cons x y)) (loop for x in '(1 2) always x))",'(((1 3 4) (2 4)) T)'),
