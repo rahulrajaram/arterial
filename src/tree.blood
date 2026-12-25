@@ -49,6 +49,12 @@ namespace arterial
     Values(List)
     /// The elements of a list as values.
     ValuesList(u64)
+    /// A new list of the values of a form.
+    ListOfValues(u64)
+    /// The value with this index, from 1 to `MAX_VALUES - 1`, or NIL.
+    NthValue { index: u64, form: u64 }
+    /// A call with all the values of a form as arguments.
+    CallWithValues { function: u64, form: u64 }
     /// Gives the variables, of which there are at least two, the values of `form`, and NIL to those left over.
     BindValues { variables: List, form: u64, body: u64 }
 }
@@ -477,17 +483,20 @@ fn read_operator(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64>
         .Scope => read_scope(mut rt, mut t, name, args)?
         .Control => read_control(mut rt, mut t, name, args)?
         .Composed => read_composed(mut rt, mut t, name, args)?
+        .Values => read_receiver(mut rt, mut t, name, args)?
         .Other => read_function(mut rt, mut t, name, args)?
     }
 }
 
-enum OperatorKind { Condition, Scope, Control, Composed, Other }
+enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
 
 @inline(never) fn operator_kind(name: str) -> OperatorKind {
     for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
-    for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "MULTIPLE-VALUE-BIND"] { if name == x { return .Scope } }
+    for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS"] { if name == x { return .Scope } }
     for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO"] { if name == x { return .Control } }
-    for x in ["PUSH", "SECOND", "CAAR", "CDDR", "VALUES", "%values-list"] { if name == x { return .Composed } }
+    for x in ["PUSH", "SECOND", "CAAR", "CDDR"] { if name == x { return .Composed } }
+    if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" { return .Values }
+    for x in ["LIST", "BIND", "SETQ", "CALL", "PROG1"] { if name == "MULTIPLE-VALUE-$x" { return .Values } }
     .Other
 }
 
@@ -508,7 +517,6 @@ enum OperatorKind { Condition, Scope, Control, Composed, Other }
     .Some(if name == "PROGN" { read_body(mut rt, mut t, args)? }
         else if name == "SETQ" || name == "SETF" { read_setq(mut rt, mut t, name, args)? }
         else if name == "LET" || name == "LET*" { read_let(mut rt, mut t, args, name == "LET*")? }
-        else if name == "MULTIPLE-VALUE-BIND" { read_bind_values(mut rt, mut t, args)? }
         else { read_local_functions(mut rt, mut t, args, name == "LABELS")? })
 }
 
@@ -528,13 +536,9 @@ enum OperatorKind { Condition, Scope, Control, Composed, Other }
     read_literal(mut rt, mut t, v)?
 }
 
-/// Reads a form that stands for several operations or values. A function of its own, so that the frames above stay small.
+/// Reads a form that stands for several operations. A function of its own, so that the frames above stay small.
 @inline(never) fn read_composed(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    // The function itself reports too many.
-    if name == "VALUES" && args.len > MAX_VALUES { return .None }
     .Some(if name == "PUSH" { read_push(mut rt, mut t, args)? }
-        else if name == "VALUES" { read_values(mut rt, mut t, args)? }
-        else if name == "%values-list" { read_values_list(mut rt, mut t, args)? }
         else { read_two_steps(mut rt, mut t, name, args)? })
 }
 
@@ -568,7 +572,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Other }
 }
 
 /// SECOND, CAAR and CDDR.
-fn read_two_steps(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_two_steps(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     arity(name, args, 1)?
     let argument = read_all(mut rt, mut t, args)?
     let first = t.add(.Operation { operation: if name == "CAAR" { .Car } else { .Cdr }, args: argument })
@@ -687,7 +691,7 @@ fn operator_of(name: str) -> Option<Operator> {
 }
 
 /// `(push item place)`: the item comes first, and only then the old value.
-fn read_push(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_push(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     arity("PUSH", args, 2)?
     let place = part(rt, args, 1)
     let variable = read_place(mut rt, mut t, "PUSH", place)?
@@ -749,6 +753,125 @@ fn read_push(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.S
     let body = read_body(mut rt, mut t, rest_of(args, 1))?
     t.variable_names.truncate(scope)
     t.add(.Let { bindings: all, body: body })
+}
+
+/// VALUES, and forms that take the values of another.
+@inline(never) fn read_receiver(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    // The function itself reports too many.
+    if name == "VALUES" && args.len > MAX_VALUES { return .None }
+    .Some(if name == "VALUES" { read_values(mut rt, mut t, args)? }
+        else if name == "MULTIPLE-VALUE-BIND" { read_bind_values(mut rt, mut t, args)? }
+        else if name == "MULTIPLE-VALUE-SETQ" { read_set_values(mut rt, mut t, args)? }
+        else if name == "MULTIPLE-VALUE-CALL" { read_call_with_values(mut rt, mut t, args)? }
+        else if name == "MULTIPLE-VALUE-PROG1" { read_keep_values(mut rt, mut t, args)? }
+        else if name == "MULTIPLE-VALUE-LIST" { read_list_of_values(mut rt, mut t, args)? }
+        else if name == "NTH-VALUE" { read_nth_value(mut rt, mut t, args)? }
+        else { read_values_list(mut rt, mut t, args)? })
+}
+
+@inline(never) fn read_list_of_values(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    arity("MULTIPLE-VALUE-LIST", args, 1)?
+    let form = read_body(mut rt, mut t, args)?
+    t.add(.ListOfValues(form))
+}
+
+fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
+    let start = t.waiting.len()
+    t.waiting.push(a)
+    t.waiting.push(b)
+    t.take(start)
+}
+
+@inline(never) fn read_nth_value(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    arity("NTH-VALUE", args, 2)?
+    let n = part(rt, args, 0)
+    if !is_fixnum(n) || n.to_i64() < 0 {
+        let index = read_form(mut rt, mut t, n)?
+        let form = read_body(mut rt, mut t, rest_of(args, 1))?
+        let list = t.add(.ListOfValues(form))
+        let both = t.pair(index, list)
+        return t.add(.Call { function: internal(mut rt, "%nth-value")?, args: both })
+    }
+    let form = read_body(mut rt, mut t, rest_of(args, 1))?
+    let index = n / 2
+    if index > 0 && index < MAX_VALUES { return t.add(.NthValue { index: index, form: form }) }
+    // The first value, or none.
+    let nothing = t.add(.Nil)
+    let all = if index == 0 { let start = t.waiting.len(); t.waiting.push(form); t.take(start) } else { t.pair(form, nothing) }
+    t.add(if index == 0 { .Values(all) } else { .Sequence(all) })
+}
+
+@inline(never) fn read_keep_values(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if args.len == 0 { fail refuse("MULTIPLE-VALUE-PROG1 needs a form") }
+    let first = part(rt, args, 0)
+    let form = read_form(mut rt, mut t, first)?
+    if args.len == 1 { return form }
+    // The values wait in a list, in a variable that has no name.
+    let list = t.add(.ListOfValues(form))
+    let kept = t.new_variable()
+    let rest = read_body(mut rt, mut t, rest_of(args, 1))?
+    let value = t.add(.Variable(kept))
+    let values = t.add(.ValuesList(value))
+    let all = t.pair(rest, values)
+    let body = t.add(.Sequence(all))
+    let bindings = t.pair(kept, list)
+    t.add(.Let { bindings: bindings, body: body })
+}
+
+@inline(never) fn read_call_with_values(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if args.len == 0 { fail refuse("MULTIPLE-VALUE-CALL needs a function") }
+    let x = part(rt, args, 0)
+    note_called_value(mut rt, x)
+    let function = read_form(mut rt, mut t, x)?
+    if args.len == 1 { return t.add(.CallValue { function: function, args: List { at: 0, len: 0 } }) }
+    if args.len == 2 {
+        let form = read_body(mut rt, mut t, rest_of(args, 1))?
+        return t.add(.CallWithValues { function: function, form: form })
+    }
+    // Each form's values wait in a list, and the lists are joined from the last.
+    let start = t.waiting.len()
+    for i in 1..args.len {
+        let y = part(rt, args, i)
+        let form = read_form(mut rt, mut t, y)?
+        let list = t.add(.ListOfValues(form))
+        t.waiting.push(list)
+    }
+    let joined = t.waiting[t.waiting.len() - 1]
+    let append = internal(mut rt, "%append2")?
+    for i in 2..args.len {
+        let both = t.pair(t.waiting[start + args.len - 1 - i], joined)
+        joined = t.add(.Call { function: append, args: both })
+    }
+    t.waiting.truncate(start)
+    t.waiting.push(joined)
+    let last = t.take(start)
+    t.add(.Apply { function: function, args: last })
+}
+
+@inline(never) fn read_set_values(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    arity("MULTIPLE-VALUE-SETQ", args, 2)?
+    let names = hold(mut rt, part(rt, args, 0))?
+    let form = read_body(mut rt, mut t, rest_of(args, 1))?
+    let start = t.waiting.len()
+    if names.len < 2 {
+        // The value of the whole is the first one, also when it is not stored.
+        if names.len == 1 { return t.add(.Assign { variable: read_place(mut rt, mut t, "MULTIPLE-VALUE-SETQ", part(rt, names, 0))?, value: form }) }
+        t.waiting.push(form)
+        let only = t.take(start)
+        return t.add(.Values(only))
+    }
+    let first = t.variables.len()
+    for _ in 0..names.len { t.waiting.push(t.new_variable()) }
+    let fresh = t.take(start)
+    for i in 0..names.len {
+        let variable = read_place(mut rt, mut t, "MULTIPLE-VALUE-SETQ", part(rt, names, i))?
+        let value = t.add(.Variable(first + i))
+        t.waiting.push(t.add(.Assign { variable: variable, value: value }))
+    }
+    t.waiting.push(t.add(.Variable(first)))
+    let all = t.take(start)
+    let body = t.add(.Sequence(all))
+    t.add(.BindValues { variables: fresh, form: form, body: body })
 }
 
 @inline(never) fn read_values(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
