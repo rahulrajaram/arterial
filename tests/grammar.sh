@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks arterial against the grammars in spec/: tokens and lambda lists, valid and mutated, and macro characters.
 # Usage: tests/grammar.sh [COUNT] [SEED]. Needs SBCL to run the generator, but not for any answer. Exits 77 without it.
+# FAILED=FILE saves the first failing program there.
 set -u
 cd "$(dirname "$0")/.."
 sbcl=${SBCL:-sbcl} count=${1:-1000}
@@ -14,7 +15,8 @@ check() {
     got=$(timeout 10 ./arterial "$p" 2>/dev/null); status=$?
     case $status in 0) ;; 3) got=refused ;; *) got="crash or timeout, status $status" ;; esac
     if [ "$got" = "$(cat "$want")" ]; then echo ok
-    else printf 'FAIL %s\n  want %s\n  got  %s\n' "$(cat "$p")" "$(cat "$want")" "$got"; fi
+    else printf 'FAIL %s\n  want %s\n  got  %s\n' "$(cat "$p")" "$(cat "$want")" "$got"
+      [ -z "${FAILED:-}" ] || [ -e "$FAILED" ] || cp "$p" "$FAILED"; fi
   done
 }
 export -f check

@@ -4,7 +4,7 @@
 #   refused: calling it, or reading or binding it as a variable, is refused. Types, declarations and
 #     restarts are not checked yet: nothing that would use one is supported.
 #   every name: a program may not redefine the name (CLHS 11.1.2.1.2).
-# Usage: tests/symbols.sh [-v]; -v lists every failure.
+# Usage: tests/symbols.sh [-v]; -v lists every failure. FAILED=FILE saves the first failing program there.
 set -u
 cd "$(dirname "$0")/.."
 [ -x ./arterial ] || { echo "build first: blood build arterial.main -o arterial"; exit 2; }
@@ -56,7 +56,9 @@ for role in works lacks operator variable redefine; do
   printf '%-9s %4d checks, %4d wrong%s\n' "$role" "$asked" "$wrong" "${finding:+ (open finding $finding)}"
   if [ "$asked" = 0 ]; then echo "FAIL: nothing checked for $role"; bad=$((bad + 1)); fi
   if [ -n "$finding" ] && [ "$wrong" = 0 ]; then echo "FIXED $finding: delete its entry in this script"; bad=$((bad + 1)); fi
-  if [ -z "$finding" ] && [ "$wrong" -gt 0 ]; then grep "^$role"$'\t' "$tmp/fail" | head -5; bad=$((bad + wrong)); fi
+  if [ -z "$finding" ] && [ "$wrong" -gt 0 ]; then grep "^$role"$'\t' "$tmp/fail" | head -5
+    [ -z "${FAILED:-}" ] || [ -e "$FAILED" ] || grep -m1 "^$role"$'\t' "$tmp/fail" | cut -f3 >"$FAILED"
+    bad=$((bad + wrong)); fi
 done
 [ "${1:-}" = -v ] && sort "$tmp/fail"
 awk -F '\t' '{ if (!($1 in s)) s[$1] = $4; else if (s[$1] != $4) s[$1] = "partial"; r[$4]++ }

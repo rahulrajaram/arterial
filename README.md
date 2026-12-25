@@ -32,6 +32,7 @@ special variables, conditions, `setf`, CLOS, `format`, `loop`, threads and compi
 
 ## Test
 
+    tests/quick.sh            # after every edit: builds, and runs all but ansi.sh at a reduced size, in about 10 s
     blood test src pkg/x64 pkg/execmem
     tests/compare.sh          # needs SBCL; set SBCL=/path/to/sbcl if it is not on PATH
     tests/standard.sh         # answers taken from the language definition; no SBCL needed
