@@ -1,0 +1,101 @@
+/// Special variables and declarations (CLHS 3.3, SPECIAL, LET, PROGV, DEFVAR). Expectations follow from the definition.
+namespace arterial
+
+/// Programs start with a special variable, a function that reads it and one that returns two values.
+fn with_special(program: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    result_of("(defvar *v* 1) (defun v () *v*) (defun two () (values 'a 'b)) $program")
+}
+
+test "every way out of a binding puts the old value back" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, value) in [
+            ("(let ((*v* 2)) (v))", "2"), ("(let* ((*v* 2) (x (v)) (*v* 3)) (list x (v)))", "(2 3)"), ("(let ((x 0) (*v* 2) (y (v))) (list x y (v)))", "(0 1 2)"),
+            ("(block a (let ((*v* 2)) (let ((*v* 3)) (return-from a (v)))))", "3"), ("(block a (list 1 (let ((*v* 2)) (list 2 (return-from a (v))))))", "2"),
+            ("(let ((l nil)) (tagbody (let ((*v* 2)) (go out)) out (setq l (v))) l)", "1"),
+            ("(let ((l nil) (n 0)) (tagbody again (let ((*v* (+ n 5))) (setq l (cons (v) l)) (setq n (+ n 1)) (when (< n 3) (go again)))) l)", "(7 6 5)"),
+            ("(let ((*v* 2)) (block a (let ((*v* 3)) (return-from a nil))) (v))", "2"),
+            ("(multiple-value-bind (*v* x) (two) (list (v) x))", "(A B)"), ("(multiple-value-bind (*v*) (two) (v))", "A"), ("(multiple-value-bind (x *v*) (two) (list x (v)))", "(A B)"),
+            ("(progv '(*v* w) '(2) (list (v) (boundp 'w)))", "(2 NIL)"), ("(block a (progv '(*v*) '(2) (return-from a (v))))", "2"), ("(progv '(*v* *v*) '(2 3) (v))", "3"),
+            ("(let ((*v* 2)) (progv '(*v*) '(3) (let ((*v* 4)) (v))))", "4"), ("(progv (let ((a '(*v*))) a) (let ((b 2)) (list (let ((c b)) c))) (v))", "2"), ("(progv nil nil (v))", "1"), ("(progv '(*v*) nil (boundp '*v*))", "NIL"),
+            ("(dolist (*v* '(1 2)) (v))", "NIL"), ("(let ((l nil)) (dotimes (*v* 3 l) (setq l (cons (v) l))))", "(2 1 0)"),
+            ("(let ((*v* 2)) (setq *v* 3) (set '*v* (+ (v) 1)) (push 0 *v*) (v))", "(0 . 4)"), ("(let ((*v* 2)) (multiple-value-setq (*v* x) (two)) (v))", "refused"),
+            ("(let ((*v* 0) (x 0)) (multiple-value-setq (*v* x) (two)) (list (v) x))", "(A B)"),
+            ("(let ((*v* 2)) (car 5))", "ERROR TYPE-ERROR"), ("(let ((*v* 2)) (progv '(*v* w) '(3 4) (let ((*v* 5)) (list 1 (car 5)))))", "ERROR TYPE-ERROR"), ("(progv '(*v* 5) '(2 3) 1)", "ERROR TYPE-ERROR"),
+            ("(progv '(*v* w) '(2 . 3) 1)", "ERROR TYPE-ERROR"), ("(progv '(*v* nil) '(2 3) 1)", "ERROR SIMPLE-ERROR"),
+        ] {
+            let got = with_special("$form (list (v) (boundp 'w))")
+            if value == "refused" { assert got.starts_with("*V*\nV\nTWO\nrefused") } else { assert got == "*V*\nV\nTWO\n$value\n(1 NIL)\n" }
+        }
+    } }
+}
+
+test "values pass out of a binding, however many" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (open, close) in [("(let ((*v* 2)) ", ")"), ("(progv '(*v*) '(2) ", ")"), ("(block a (let ((*v* 2)) (return-from a ", ")))"), ("(block a (progv '(*v*) '(2) (return-from a ", ")))"), ("(funcall (lambda (*v*) ", ") 2)"), ("(funcall (lambda (&rest *v*) ", ") 2)")] {
+            for (form, value) in [("(values)", "NIL"), ("(values 1)", "(1)"), ("(car '(1))", "(1)"), ("(two)", "(A B)"), ("(values 1 2 3)", "(1 2 3)"), ("(if (eq (v) 1) 7 (v))", if open.contains("&rest") { "((2))" } else { "(2)" })] {
+                assert with_special("(multiple-value-list $open$form$close) (v)") == "*V*\nV\nTWO\n$value\n1\n"
+            }
+        }
+    } }
+}
+
+test "parameters can be special, and default values see them" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (definition, call, value) in [
+            ("(defun f (*v*) (v))", "(f 2)", "2"), ("(defun f (a *v* b) (list a (v) b))", "(f 1 2 3)", "(1 2 3)"), ("(defun f (&rest *v*) (v))", "(f 2 3)", "(2 3)"),
+            ("(defun f (a &optional (*v* 5) (c (v))) (list a (v) c))", "(f 0)", "(0 5 5)"), ("(defun f (*v* &optional (c (v))) (list (v) c))", "(f 6)", "(6 6)"),
+            ("(defun f (&key (*v* 5) (c (v))) (list (v) c))", "(f :*v* 7)", "(7 7)"), ("(defun f (&aux (*v* 5) (c (v))) (list (v) c))", "(f)", "(5 5)"),
+            // A free declaration covers the body, not the default values (CLHS 3.3.4).
+            ("(defun x () (declare (special x)) x)", "(let ((x 1)) (declare (special x)) (funcall (let ((x 2)) (lambda (&optional (y x)) (declare (special x)) (list x y)))))", "(1 2)"),
+            ("(defun x () (declare (special x)) x)", "(funcall (lambda (x &optional (y (x))) (declare (special x)) (list x y (x))) 3)", "(3 3 3)"),
+            ("(defun x () (declare (special x)) x)", "(flet ((f (x) \"doc\" (declare (special x)) (x))) (f 4))", "4"),
+            ("(defmacro m (*v*) (list 'quote (v)))", "(m (1 2))", "(1 2)"),
+        ] { assert with_special("$definition $call (v)") == "*V*\nV\nTWO\n${if definition.contains("defun f") { "F" } else if definition.contains("defun x") { "X" } else { "M" }}\n$value\n1\n" }
+        // The arguments are still what a backtrace shows.
+        assert results_and_reports("(defvar *v* 1) (defun f (a *v*) (setq *v* 9) (car a)) (f 5 6)", Memory {}).1.contains("(F 5 6)")
+    } }
+}
+
+test "values in special variables survive collections" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert with_special("(let ((*v* (list 2))) (cons 0 0) (progv '(*v*) (list (list 3)) (cons 0 0) (setq *v* (cons (v) (list 4))) (cons 0 0) (list (v) (list 5)))) (setq *v* (list 6)) (list 7) (v)")
+            == "*V*\nV\nTWO\n(((3) 4) (5))\n(6)\n(7)\n(6)\n"
+    } }
+}
+
+test "an error in a macro function leaves the bindings of the program that is running alone" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // The first use of LENGTH, REVERSE and so on runs macro functions of the library while the program waits.
+        assert with_special("(let ((*v* 2)) (list (length '(1)) (v) (reverse '(1 2)) (v) (string-upcase \"a\") (v))) (v)") == "*V*\nV\nTWO\n(1 2 (2 1) 2 \"A\" 2)\n1\n"
+        assert with_special("(defmacro m () (let ((*v* 5)) (car *v*))) (m) (v) (defmacro n () (setq *v* 6) (v)) (n) (v)") == "*V*\nV\nTWO\nM\nERROR TYPE-ERROR\n1\nN\n6\n6\n"
+    } }
+}
+
+test "constants and names without a value" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(defconstant +c+ 5) (defconstant +c+ 5) (defconstant +c+ 6) +c+ (set '+c+ 4) (makunbound '+c+) (set nil 1) (set :a 1) (symbol-value '+c+)")
+            == "+C+\n+C+\nERROR SIMPLE-ERROR\n5\nERROR SIMPLE-ERROR\nERROR SIMPLE-ERROR\nERROR SIMPLE-ERROR\nERROR SIMPLE-ERROR\n5\n"
+        for p in ["(let ((+c+ 1)) 1)", "(setq +c+ 1)", "(lambda (+c+) 1)", "(multiple-value-bind (+c+) 1 1)", "(push 1 +c+)"] {
+            assert result_of("(defconstant +c+ 5) $p").starts_with("+C+\nrefused: ")
+        }
+        assert result_of("(set 'x 1) x (boundp 'x) (makunbound 'x) (boundp 'x) x (list (symbol-value nil) (symbol-value t) (symbol-value :a)) (symbol-value 'x) (boundp 5) (symbol-value 5) (set 5 1)")
+            == "1\n1\nT\nX\nNIL\nERROR UNBOUND-VARIABLE X\n(NIL T :A)\nERROR UNBOUND-VARIABLE X\nERROR TYPE-ERROR\nERROR TYPE-ERROR\nERROR TYPE-ERROR\n"
+        assert result_of("(list (funcall #'boundp 'x) (funcall 'set 'x 2) (funcall #'symbol-value 'x) (funcall #'makunbound 'x))") == "(NIL 2 2 X)\n"
+        assert result_of("(defvar *v*) (boundp '*v*) (defvar *v* 1 \"doc\") (defvar *v* (car 5)) *v* (defparameter *v* 2 \"doc\") *v*") == "*V*\nNIL\n*V*\n*V*\n1\n*V*\n2\n"
+    } }
+}
+
+test "declarations are allowed at the head of a body, and only there" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let all = "(declare (ignore) (ignorable) (type integer x) (fixnum x) ((integer 0 5) x) (type (or null cons) x) (optimize speed (safety 0)) (inline f) (notinline f) (ftype (function (t) t) f) (dynamic-extent x))"
+        for form in ["(let ((x 1)) $all x)", "(let* ((x 1)) $all x)", "(funcall (lambda (x) $all x) 1)", "(funcall (lambda (x) \"doc\" $all $all x) 1)", "(flet ((f (x) $all x)) $all (f 1))", "(labels ((f (x) $all x)) $all (f 1))",
+            "(let ((x 1)) (locally $all x))", "(multiple-value-bind (x y) 1 $all x)", "(multiple-value-bind (x) 1 $all x)", "(let ((y 0)) (dolist (x '(1) y) $all (setq y x)))", "(let ((y 0)) (dotimes (x 2 y) $all (setq y x)))"] {
+            assert result_of(form) == "1\n"
+        }
+        assert result_of("(defun g (x) $all x) (g 1) (defmacro m (x) $all x) (m 1) (defstruct thing a) (let ((x 1)) (declare (thing x) (type thing x)) x)") == "G\n1\nM\n1\nTHING\n1\n"
+        assert result_of("(declaim (declaration hint) (inline f)) (let () (declare (hint 1 2)) 1)").ends_with("\n1\n")
+        for form in ["(declare (ignore x))", "(progn (declare) 1)", "(if t (declare) 1)", "(let (x) (declare (hint x)) x)", "(let (x) x (declare (ignore x)))", "(let (x) (declare ignore) x)", "(let (x) (declare (special 5)) x)", "(let (x) (declare (type)) x)", "(locally . 5)"] {
+            assert result_of(form).starts_with("refused: ")
+        }
+    } }
+}
