@@ -18,3 +18,6 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   error is that it has no applicable method.
 - **An exhausted stack or heap is a `storage-condition` and no `error`,** as in CLHS. A handler that would take one is refused.
   In SBCL an exhausted heap is also an `error`.
+- **`~:(` and `~@(` take as part of a word what Unicode calls alphabetic or a number.** So `²`, a Roman numeral and a
+  combining vowel sign do not end a word. In SBCL they do.
+- **`prin1` of a character outside ASCII writes the character itself,** as in `#\é`. SBCL writes its Unicode name.
