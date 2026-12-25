@@ -2,6 +2,7 @@
 ///
 /// A region is one block of memory mapped twice: a view that can be written and a view that can be
 /// executed. Code is installed through the first and called through the second.
+/// Writable data can lie directly before the code, where code reaches it relative to itself.
 /// Linux on x86-64 only: other processors would also need an instruction cache flush.
 namespace execmem
 
@@ -26,6 +27,7 @@ pub struct Region {
     priv write: u64
     priv execute: u64
     priv size: u64
+    priv data_size: u64
     priv used: u64 = 0
     /// Everything below this offset may already have been executed.
     priv touched: u64 = 0
@@ -42,12 +44,20 @@ const PAGE: u64 = 4096
 const PROT_READ_WRITE: i32 = 3
 const PROT_READ_EXECUTE: i32 = 5
 const MAP_SHARED: i32 = 1
+const MAP_FIXED: i32 = 16
+/// Private, anonymous, and not counted against memory until used.
+const MAP_RESERVE: i32 = 0x4022
+const MAX_SIZE: u64 = 0x3fff_0000_0000
 const MFD_CLOEXEC: u32 = 1
 
 /// Reserves room for at least `capacity` bytes of code. Pages take real memory only once used.
-pub fn Region.new(capacity: u64) -> Region needs { Sys, std.Unsafe } fails { Error } {
-    if capacity == 0 || capacity > 0x7fff_0000_0000 { fail Error.Unavailable }
+pub fn Region.new(capacity: u64) -> Region needs { Sys, std.Unsafe } fails { Error } { Region.with_data(capacity, 0)? }
+
+/// Also reserves at least `data` bytes that can be written but never executed, ending where the code starts.
+pub fn Region.with_data(capacity: u64, data: u64) -> Region needs { Sys, std.Unsafe } fails { Error } {
+    if capacity == 0 || capacity > MAX_SIZE || data > MAX_SIZE { fail Error.Unavailable }
     let size = (capacity + PAGE - 1) / PAGE * PAGE
+    let data_size = (data + PAGE - 1) / PAGE * PAGE
     let fd = Sys.memfd(c"execmem", MFD_CLOEXEC)
     if fd < 0 { fail Error.Unavailable }
     // The mappings keep the memory alive after the descriptor is closed.
@@ -55,12 +65,18 @@ pub fn Region.new(capacity: u64) -> Region needs { Sys, std.Unsafe } fails { Err
     if Sys.truncate(fd, size.to_i64()) != 0 { fail Error.Unavailable }
     let write = Sys.map(0, size, PROT_READ_WRITE, MAP_SHARED, fd, 0)
     if write == std.u64.MAX { fail Error.Unavailable }
-    let execute = Sys.map(0, size, PROT_READ_EXECUTE, MAP_SHARED, fd, 0)
-    if execute == std.u64.MAX {
+    let both = Sys.map(0, data_size + size, PROT_READ_WRITE, MAP_RESERVE, -1, 0)
+    if both == std.u64.MAX {
         let _ = Sys.unmap(write, size)
         fail Error.Unavailable
     }
-    let r = Region { write: write, execute: execute, size: size }
+    let execute = both + data_size
+    if Sys.map(execute, size, PROT_READ_EXECUTE, MAP_SHARED | MAP_FIXED, fd, 0) != execute {
+        let _ = Sys.unmap(write, size)
+        let _ = Sys.unmap(both, data_size + size)
+        fail Error.Unavailable
+    }
+    let r = Region { write: write, execute: execute, size: size, data_size: data_size }
     // push rbx; xor eax, eax; cpuid; pop rbx; ret
     r.serialize_at = r.install([0x53u8, 0x31, 0xc0, 0x0f, 0xa2, 0x5b, 0xc3])?
     r
@@ -80,6 +96,12 @@ pub fn Region.install(mut r: Region, code: [u8]) -> u64 needs { Sys, std.Unsafe 
     r.touched = std.num.max(r.touched, r.used)
     r.execute + from
 }
+
+/// Where the data starts. It holds zeros at first.
+pub fn Region.data(r: Region) -> u64 { r.execute - r.data_size }
+
+/// The address that the next `install` will return.
+pub fn Region.next(r: Region) -> u64 { r.execute + r.used }
 
 /// Bytes still free.
 pub fn Region.available(r: Region) -> u64 { r.size - r.used }
@@ -111,7 +133,7 @@ fn Region.is_open(r: Region, m: Mark) -> bool { r.marks.contains(m.id) }
 /// Returns the memory to the system. Every address from `install` becomes invalid.
 pub fn Region.close(move r: Region) needs { Sys, std.Unsafe } {
     let _ = Sys.unmap(r.write, r.size)
-    let _ = Sys.unmap(r.execute, r.size)
+    let _ = Sys.unmap(r.execute - r.data_size, r.data_size + r.size)
 }
 
 /// Calls code that follows the C calling convention with up to three integer or pointer arguments

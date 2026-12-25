@@ -34,8 +34,10 @@ pub fn at_index(base: Reg, index: Reg, scale: Scale, disp: i64) -> Mem {
 /// A place in one `Asm`'s code, bound at most once.
 @derive(Copy) pub struct Label { priv id: u64 }
 @derive(Copy) struct Fixup { at: u64, label: u64 }
+/// A field that holds the distance to a fixed address.
+@derive(Copy) struct Outside { at: u64, address: u64 }
 
-pub struct Asm { priv code: Vec<u8> = [], priv labels: Vec<u64> = [], priv fixups: Vec<Fixup> = [] }
+pub struct Asm { priv code: Vec<u8> = [], priv labels: Vec<u64> = [], priv fixups: Vec<Fixup> = [], priv outside: Vec<Outside> = [] }
 
 const UNBOUND: u64 = 0xffff_ffff_ffff_ffff
 
@@ -55,18 +57,31 @@ pub fn Asm.bind(mut a: Asm, l: Label) {
     a.labels[l.id] = a.code.len()
 }
 
-/// Resolves every label and returns the code, which runs at any address. A used but unbound label traps.
+/// Resolves every label and returns the code, which runs at any address. A used but unbound label traps,
+/// and so does a `load_absolute`: that needs `finish_at`.
 pub fn Asm.finish(move a: Asm) -> Vec<u8> {
-    let Asm { code, labels, fixups } = move a
+    assert a.outside.len() == 0
+    a.finish_at(0)
+}
+
+/// Like `finish`, for code that will run at `origin`. Every `load_absolute` must be within 2 GiB of it.
+pub fn Asm.finish_at(move a: Asm, origin: u64) -> Vec<u8> {
+    let Asm { code, labels, fixups, outside } = move a
     for f in fixups {
         let target = labels[f.label]
         assert target != UNBOUND
-        let d = target.to_i64() - f.at.to_i64() - 4
-        assert fits32(d)
-        let bits = d.to_u64()
-        for i in 0..4u64 { code[f.at + i] = ((bits >> (i * 8)) & 255).to_u8() }
+        patch(mut code, f.at, target.to_i64())
     }
+    for o in outside { patch(mut code, o.at, o.address.to_i64() - origin.to_i64()) }
     code
+}
+
+/// Fills the field at `at` with the distance from its end to `target`; both count from the start of the code.
+fn patch(mut code: Vec<u8>, at: u64, target: i64) {
+    let d = target - at.to_i64() - 4
+    assert fits32(d)
+    let bits = d.to_u64()
+    for i in 0..4u64 { code[at + i] = ((bits >> (i * 8)) & 255).to_u8() }
 }
 
 /// Appends bytes as they are, for data or an instruction this package lacks.
@@ -154,6 +169,13 @@ fn emit_mem(mut a: Asm, wide: bool, force: bool, opcode: u64, reg: u8, m: Mem) {
     if mode == 2 { emit32(mut a, m.disp) }
 }
 
+/// An instruction on the memory at a distance from its own end; the 4-byte distance must follow.
+fn emit_relative(mut a: Asm, opcode: u64, reg: Reg) {
+    let r = reg.number()
+    emit_prefix(mut a, true, false, opcode, r, 0, 0)
+    a.code.push(r % 8 * 8 + 5)
+}
+
 fn emit_target(mut a: Asm, l: Label) {
     a.fixups.push(Fixup { at: a.code.len(), label: l.id })
     emit_le(mut a, 0, 4)
@@ -206,10 +228,14 @@ pub fn Asm.store_imm(mut a: Asm, dst: Mem, v: i64) {
 pub fn Asm.lea(mut a: Asm, dst: Reg, src: Mem) { emit_mem(mut a, true, false, 0x8d, dst.number(), src) }
 /// The run-time address of `l`.
 pub fn Asm.lea_label(mut a: Asm, dst: Reg, l: Label) {
-    let r = dst.number()
-    emit_prefix(mut a, true, false, 0x8d, r, 0, 0)
-    a.code.push(r % 8 * 8 + 5)
+    emit_relative(mut a, 0x8d, dst)
     emit_target(mut a, l)
+}
+/// Loads the 8 bytes at `address`, which the instruction reaches relative to itself. See `finish_at`.
+pub fn Asm.load_absolute(mut a: Asm, dst: Reg, address: u64) {
+    emit_relative(mut a, 0x8b, dst)
+    a.outside.push(Outside { at: a.code.len(), address: address })
+    emit_le(mut a, 0, 4)
 }
 pub fn Asm.move_if(mut a: Asm, c: Cond, dst: Reg, src: Reg) {
     emit_reg(mut a, true, false, 0x0f40 + c.number().to_u64(), dst.number(), src)

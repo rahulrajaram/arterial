@@ -17,6 +17,8 @@ provide { std.Unsafe } { provide { execmem.Sys } {
 - **Reuse.** `mark` then `rewind` drops everything installed in between; `keep` ends a mark and drops
   nothing. Marks nest, and using one that has ended traps. Installing into reused space makes the
   processor discard the old instructions first.
+- **Data beside the code.** `Region.with_data` also reserves writable memory that ends where the code starts, and
+  `next` tells where the next code will go. So code can reach its data relative to itself.
 - `install` fails with `Error.Full` when there is no room, and leaves the region as it was.
 
 Running generated code is unsafe: `call` trusts the address and the code. Installing and calling are

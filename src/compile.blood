@@ -118,7 +118,7 @@ fn compare_tag(mut f: Fn, tag: u64) {
 /// Loads a value. One that the collector may move comes from the constant table.
 fn emit_constant(mut rt: Rt, mut f: Fn, v: u64) needs { std.Unsafe } fails { Refused } {
     if !is_symbol(v) && !is_fixnum(v) {
-        f.a.load(.Rax, field(add_constant(mut rt, v)?))
+        f.a.load_absolute(.Rax, add_constant(mut rt, v)?)
         return
     }
     let at = f.a.mov_imm64(.Rax, v)
@@ -609,8 +609,9 @@ fn gen_chain(mut rt: Rt, mut f: Fn, name: str, args: Vec<u64>, c: x64.Cond) need
     reset_depth(mut f, depth)
 }
 
-/// Compiles and installs a function.
-fn compile_function(mut rt: Rt, l: Lowered) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+/// Compiles and installs a function as a unit. `name` is the symbol it defines, or 0.
+fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let constants = rt.constants
     let f = Fn {}
     let required = l.required.clone()
     let has_rest = l.rest != 0
@@ -666,8 +667,12 @@ fn compile_function(mut rt: Rt, l: Lowered) -> u64 needs { Sys, execmem.Sys, std
         f.a.jump_mem(field(CTX_ROOM))
     }
     let Fn { a, addresses, .. } = move f
-    let entry = install(mut rt, a.finish())?
+    // Macro calls inside have run and dropped code of their own, so only now is it known where this will go.
+    let origin = rt.code.next()
+    let entry = install(mut rt, a.finish_at(origin))?
+    assert entry == origin
     for offset in addresses { rt.addresses.push(entry + offset) }
+    rt.units.push(Unit { name: name, code: entry, code_end: rt.code.next(), constants: constants, constants_end: rt.constants })
     entry
 }
 
@@ -690,6 +695,23 @@ fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe 
     Outcome.Value(v)
 }
 
+/// How much was compiled when a form began.
+struct Begun { code: execmem.Mark, units: u64, constants: u64, addresses: u64 }
+
+fn begin_form(mut rt: Rt) -> Begun {
+    Begun { code: rt.code.mark(), units: rt.units.len(), constants: rt.constants, addresses: rt.addresses.len() }
+}
+
+/// Drops the unit of a form that has ended. If anything compiled after the form began is still there,
+/// it lies above that unit, so the unit has to stay too.
+fn end_form(mut rt: Rt, b: Begun) {
+    if rt.units.len() > b.units + 1 { rt.code.keep(b.code); return }
+    rt.code.rewind(b.code)
+    rt.units.truncate(b.units)
+    rt.constants = b.constants
+    rt.addresses.truncate(b.addresses)
+}
+
 /// Compiles `x` as a throwaway function, runs it, and reclaims its code and what belongs to it.
 ///
 /// `holds` says whether anything above this call still needs a value it holds, other than in `rt.pending`.
@@ -697,14 +719,10 @@ fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe 
 fn run_form(mut rt: Rt, x: u64, holds: bool) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if holds { rt.holding += 1 }
     defer { if holds { rt.holding -= 1 } }
-    let mark = rt.code.mark()
-    let constants = rt.constants
-    let addresses = rt.addresses.len()
-    let entry = compile_function(mut rt, Lowered { required: [], rest: 0, body: [x] })?
+    let begun = begin_form(mut rt)
+    let entry = compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] })?
     let out = call(mut rt, entry)
-    rt.code.rewind(mark)
-    rt.constants = constants
-    rt.addresses.truncate(addresses)
+    end_form(mut rt, begun)
     out
 }
 
@@ -754,12 +772,12 @@ fn eval_nested(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem
     let body = parts[2..parts.len()]
     if head == "DEFUN" {
         let lowered = lower_function(mut rt, parts[1], body, s)?
-        let entry = compile_function(mut rt, lowered)?
+        let entry = compile_function(mut rt, s, lowered)?
         set_function(s, entry)
         set_macro(s, 0)
     } else {
         let lowered = lower_macro(mut rt, parts[1], body, s)?
-        let entry = compile_function(mut rt, lowered)?
+        let entry = compile_function(mut rt, s, lowered)?
         set_macro(s, entry)
         set_function(s, rt.undefined_at)
     }

@@ -24,10 +24,10 @@ test "generated tag checks look at all four bits" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let s = Session.new("(defun f () (let ((x '(1))) (list (consp x) (atom x) (symbolp x)))) (f) (f) (f)") catch { _ => { assert false; return } }
         assert (s.next() catch { _ => .None }) == .Some("F")
-        let slot = CTX_CONSTANTS + (s.rt.constants - 1) * 8
+        let slot = constant_at(s.rt, s.rt.constants - 1)
         // Patterns that share their low three bits with a cons and a symbol.
         for case in [(0u64, "(T NIL NIL)"), (9, "(NIL T NIL)"), (11, "(NIL T NIL)")] {
-            if case.0 != 0 { ctx_set(s.rt, slot, 4096 + case.0) }
+            if case.0 != 0 { store(slot, 4096 + case.0) }
             assert (s.next() catch { _ => .None }) == .Some(case.1.clone())
         }
     } }
@@ -101,7 +101,7 @@ test "code reads movable constants from the table and records every symbol addre
         assert results == ["F", "M", "G", "T", "((1 (A) :K) (2) X B)"]
         // One for F and two for G; M's template holds only symbols. What ran only once left nothing.
         assert s.rt.constants == before + 3
-        for i in 0..s.rt.constants { assert is_cons(ctx_get(s.rt, CTX_CONSTANTS + i * 8)) }
+        for i in 0..s.rt.constants { assert is_cons(load(constant_at(s.rt, i))) }
 
         let heap_end = s.rt.heap_end
         let from = ctx_get(s.rt, CTX_RAISE)
@@ -132,5 +132,78 @@ test "dropped code gives its constants and addresses back, also after an error" 
             assert (s.next() catch { _ => .None }) == .Some(want.clone())
             assert s.rt.constants == constants && s.rt.addresses.len() == addresses
         }
+    } }
+}
+
+/// Reads the first form of `text`.
+fn read_one(mut rt: Rt, text: str) -> u64 needs { std.Unsafe } fails { Refused } {
+    let r = Reader.new(text)
+    read(mut rt, mut r)? ?? rt.nil
+}
+
+test "each definition is a unit that says where its code and constants are; a form that has ended is none" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(defun f () '(1)) (f) (defmacro m () ''(2)) (defun g () (list (m) (f) '(3)))") catch { _ => { assert false; return } }
+        let first = s.rt.units.len()
+        for _ in 0..4 { assert (s.next() catch { _ => .None }) is .Some(_) }
+        let rt = s.rt
+        assert rt.units.len() == first + 3
+        for i in 0..3u64 {
+            let u = rt.units[first + i]
+            assert symbol_name(u.name) == ["F", "M", "G"][i]
+            assert u.constants_end - u.constants == [1u64, 1, 2][i]
+            if i > 0 { assert u.code == rt.units[first + i - 1].code_end && u.constants == rt.units[first + i - 1].constants_end }
+        }
+        assert function_entry(rt.units[first].name) == rt.units[first].code
+        assert macro_entry(rt.units[first + 1].name) == rt.units[first + 1].code
+        assert rt.units[first + 2].code_end == rt.code.next()
+        // Code finds its constants relative to itself.
+        assert rt.code.next() - rt.code.data() < 0x7fff_ffff
+    } }
+}
+
+test "a form's code is dropped, unless something compiled after the form began is still there" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for inner in [false, true] {
+            let Session { rt, .. } = Session.with("", STRESS) catch { _ => { assert false; return } }
+            let units = rt.units.len()
+            let constants = rt.constants
+            let code = rt.code.next()
+            let begun = begin_form(mut rt)
+            // What EVAL inside a form will do: the outer code runs, and a definition is compiled above it.
+            let x = read_one(mut rt, "'(9 9)") catch { _ => 0 }
+            assert (compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] }) catch { _ => 0 }) == code
+            if inner {
+                let d = read_one(mut rt, "(defun f () '(1 2))") catch { _ => 0 }
+                assert (eval(mut rt, d) catch { _ => .Error { code: 0, datum: 0 } }) is .Value(_)
+            }
+            end_form(mut rt, begun)
+            assert rt.units.len() == units + (if inner { 2 } else { 0 })
+            assert rt.constants == constants + (if inner { 2 } else { 0 })
+            assert (rt.code.next() == code) == !inner
+            // Later forms use the space that was given back.
+            for text in ["'(5 6)", "(cons 1 '(2))"] {
+                let y = read_one(mut rt, text) catch { _ => 0 }
+                assert (eval(mut rt, y) catch { _ => .Error { code: 0, datum: 0 } }) is .Value(_)
+            }
+            if inner {
+                let call = read_one(mut rt, "(f)") catch { _ => 0 }
+                assert describe(rt, eval(mut rt, call) catch { _ => .Error { code: 0, datum: 0 } }) == "(1 2)"
+            }
+        }
+    } }
+}
+
+test "100,000 redefinitions leave only their own code, constants and records" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("${repeat("(defun f (x) '(1))", 100000)} (f 1)") catch { _ => { assert false; return } }
+        let units = s.rt.units.len()
+        let constants = s.rt.constants
+        let addresses = s.rt.addresses.len()
+        let code = s.rt.code.next()
+        for _ in 0..100000 { assert (s.next() catch { _ => .None }) == .Some("F") }
+        assert s.rt.code.next() - code == 100000 * 64
+        assert s.rt.constants == constants + 100000 && s.rt.units.len() == units + 100000 && s.rt.addresses.len() == addresses
+        assert (s.next() catch { _ => .None }) == .Some("(1)")
     } }
 }
