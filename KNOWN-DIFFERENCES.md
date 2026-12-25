@@ -30,10 +30,9 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   after `(defun f () (if))` there is no `f`. In `eval` a handler sees the error. The standard lets a compiler signal it
   (CLHS 3.2.5). SBCL warns, and the error comes when the malformed part runs.
   The forms of a `progn` or `locally` at top level are top-level forms themselves: in `(progn (setq *n* 1) (if))` the first one runs.
-  Four kinds of definition do leave something behind if a form of the program inside them is malformed. After
-  `(define-condition c (error) ((x :initform (if) :reader c-x)))` the type `c` is there and `c-x` is its reader. `make-condition` of `c` ends in an `undefined-function` for the part that is missing. After `(defstruct p (x (if)))` there are no
-  functions for `p`, but `p` can't be defined again with other slots. After `(defvar v (if))` or `(defparameter v (if))` the variable `v` is
-  special, without a value. We mean to change that: correct the definition and run the program again.
+  A definition with such a form in it leaves nothing behind: no type, function, reader or special variable, and what had the name before stays.
+  What a macro called in it defines for itself stays. A condition type that it defines below the failed one keeps that failed type as its parent:
+  once the failed one is defined correctly, a handler for it doesn't get conditions of the other, and defining the other again is refused.
 - **`go` without its tag and `return-from` without its block are malformed too.** The standard leaves both undefined.
 - **Macro calls are expanded also in code that can never run.** The standard leaves open when, and how often, a macro
   function is called. SBCL can leave such a call out, and expands in another order.
