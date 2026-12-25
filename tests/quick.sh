@@ -9,12 +9,14 @@ db=${BLOOD_DB:-.blood-quick}
 rm -rf "$out"; mkdir -p "$out/stress" "$db"/{build,stress,unit}
 # The checks run ./arterial from the directory above their own, so this one gives them the stress build.
 ln -s "$PWD/tests" "$PWD/spec" "$out/stress/"
-since() { echo $(((${EPOCHREALTIME/./} - start) / 100000)) | sed 's/.$/.&/; s/^\./0./'; }
+seconds() { printf '%d.%d' $(($1 / 1000000)) $(($1 / 100000 % 10)); }
+since() { seconds $((${EPOCHREALTIME/./} - start)); }
 
-declare -A name=()
+declare -A name=() began=()
+slowest= longest=0
 run() { # name, command...: starts a check
   FAILED=$PWD/$out/$1.lisp "${@:2}" >"$out/$1.log" 2>&1 &
-  name[$!]=$1
+  name[$!]=$1 began[$1]=${EPOCHREALTIME/./}
 }
 # One database each, because two builds in one cancel each other. --foreground keeps Blood in the group.
 compile() { timeout --foreground 100 blood --db "$db/$1" "${@:2}"; }
@@ -28,6 +30,8 @@ status=0
 while [ ${#name[@]} -gt 0 ]; do
   wait -n -p pid "${!name[@]}"; code=$?
   check=${name[$pid]}; unset "name[$pid]"
+  took=$((${EPOCHREALTIME/./} - began[$check]))
+  if [ $took -gt $longest ]; then longest=$took slowest=$check; fi
   case $code in
     0) printf '%5s s  ok    %-15s %s\n' "$(since)" "$check" "$(tail -1 "$out/$check.log")" ;;
     77) printf '%5s s  SKIP  %-15s %s\n' "$(since)" "$check" "$(tail -1 "$out/$check.log")"; status=77; continue ;;
@@ -50,5 +54,6 @@ while [ ${#name[@]} -gt 0 ]; do
       run values-stress "$out/stress/tests/values.sh" ;;
   esac
 done
-echo "quick: $(since) s. Left out: grammar.sh past 200 cases a grammar, compare.sh past 4 seeds, the rest of stress.sh, ansi.sh, benchmarks."
+echo "quick: $(since) s; slowest part: $slowest, $(seconds $longest) s."
+echo "Left out: grammar.sh past 200 cases a grammar, compare.sh past 4 seeds, the rest of stress.sh, ansi.sh, benchmarks."
 exit $status
