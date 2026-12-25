@@ -11,13 +11,15 @@ subset of the language. Anything outside that subset is refused with a message.
 You need Blood 0.0.22 on Linux x86-64.
 
     blood build arterial.main -o arterial --lto full
-    ./arterial tests/programs/basics.lisp
+    ./arterial --print-values tests/programs/basics.lisp
 
 Without `--lto full` it builds in about a third of the time and gives the same answers, but runs up to a third
 more instructions: Blood 0.0.22 then leaves calls of very small functions in place. `tests/quick.sh` builds that way.
 
-arterial evaluates each form in the file and prints its value or its error. It exits with status 2
-for bad usage or an unreadable file, and 3 if the program needs something it does not support.
+arterial evaluates each form in the file and prints what the program writes. With `--print-values` before the
+file it also prints the value or the error of each form on a line of its own; all tests use that. Reports of errors
+go to standard error in both cases. It exits with status 2 for bad usage, an unreadable file or output that cannot be
+written, and 3 if the program needs something it does not support.
 
 ## What works
 
@@ -75,6 +77,7 @@ SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 
 | `src/lambda_list.blood` | Lambda lists, and the core forms they turn into |
 | `src/standard.blood` | The names Common Lisp defines |
 | `src/tree.blood` | Lisp data to a tree, with macros expanded and names resolved |
+| `src/output.blood` | What a program writes to standard output and to the error output |
 | `src/setf.blood` | Places: what SETF, PUSH, POP and the like store into |
 | `src/compile.blood` | The tree to machine code |
 | `src/entries.blood` | Running and leaving code: top-level forms, `eval` and macro functions |

@@ -11,7 +11,7 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 check() {
   for want; do
     p=${want%.want}.lisp
-    got=$(timeout 10 ./arterial "$p" 2>/dev/null); status=$?
+    got=$(timeout 10 ./arterial --print-values "$p" 2>/dev/null); status=$?
     case $status in 0) ;; 3) got=refused ;; *) got="crash or timeout, status $status" ;; esac
     if [ "$got" = "$(cat "$want")" ]; then echo ok
     else printf 'FAIL %s\n  want %s\n  got  %s\n' "$(cat "$p")" "$(cat "$want")" "$got"; fi

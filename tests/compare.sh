@@ -12,7 +12,7 @@ export sbcl tmp
 
 save() { [ -z "${FAILED:-}" ] || [ -e "$FAILED" ] || cp "$1" "$FAILED"; }
 one() { # name, program
-  timeout 20 ./arterial "$2" >"$tmp/$1.got" 2>"$tmp/$1.err" || { echo "FAIL $1: status $? $(cat "$tmp/$1.err")"; save "$2"; return 1; }
+  timeout 20 ./arterial --print-values "$2" >"$tmp/$1.got" 2>"$tmp/$1.err" || { echo "FAIL $1: status $? $(cat "$tmp/$1.err")"; save "$2"; return 1; }
   timeout 60 "$sbcl" --noinform --no-sysinit --no-userinit --disable-debugger --load tests/reference.lisp --quit \
     --end-toplevel-options "$2" >"$tmp/$1.want" 2>/dev/null
   if diff "$tmp/$1.got" "$tmp/$1.want" >"$tmp/$1.diff"; then echo "ok   $1 ($(wc -l <"$tmp/$1.got") forms)"

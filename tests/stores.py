@@ -28,6 +28,8 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('heap','Rt.new','symbol_space.*','an object being made'),
  ('object','write_bytes','.*','characters'),
  ('requests','.*',r'out .*|w\.at','characters of a string being made'),
+ ('output','write_text','buffer .*','bytes for the system, outside the heap'),
+ ('output','output_stream','at.*','an object being made'),
  ('tables','.*',r'entries\.slot_at\(.*','the index of a table, which holds no values'),
 ]
 def target(s):

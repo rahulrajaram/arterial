@@ -9,7 +9,7 @@ check() { # program, line with the mark and the expected answer; the first word 
   local program=$1 line=$2 p=$tmp/$BASHPID.lisp mark want got status
   mark=${line%%=> *} want=${line#*=> }
   printf '%s\n' "$program" >"$p"
-  got=$(timeout 10 ./arterial "$p" 2>/dev/null); status=$?
+  got=$(timeout 10 ./arterial --print-values "$p" 2>/dev/null); status=$?
   case $status in 0) got=${got//$'\n'/ | } ;; 3) got=refused ;; *) got="crash or timeout, status $status" ;; esac
   if [ "$got" = "$want" ]; then
     if [ -z "$mark" ]; then echo pass; return; fi

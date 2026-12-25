@@ -32,7 +32,7 @@ def report(source):
     """The report in the notation of the cases, or None when there is none; and what was wrong with its form."""
     with tempfile.TemporaryDirectory() as d:
         open(d+'/p.lisp','w').write('\n'.join(source)+'\n')
-        try: r=sp.run([program,'p.lisp'],cwd=d,capture_output=True,text=True,timeout=20)
+        try: r=sp.run([program,'--print-values','p.lisp'],cwd=d,capture_output=True,text=True,timeout=20)
         except sp.TimeoutExpired: return None,'no end after 20 s'
     if r.returncode not in (0,3): return None,f'exit status {r.returncode}'
     lines=r.stderr.splitlines()
