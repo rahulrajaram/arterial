@@ -5,6 +5,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **Type declarations are not checked.** SBCL treats `(declare (type fixnum x))` as an assertion and signals an
   error when a value of another type is bound to `x`. arterial accepts the declaration and ignores it. Operations
   still check their arguments, so a wrong type is reported where it matters, not where it was declared.
+- **A declaration that can mean nothing is refused.** That is one with a list that is no type, an `optimize` quality
+  other than the five standard ones, or a standard name as a special variable. The standard leaves these undefined.
 - **`defconstant` with another value is an error without a way to continue.** The report names both values. SBCL
   signals an error that offers to keep the old value or take the new one.
 - **An exit to something that is already being left is a `control-error`.** In
@@ -23,5 +25,11 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **`prin1` of a character outside ASCII writes the character itself,** as in `#\é`. SBCL writes its Unicode name.
 - **`eval` compiles each part of a form just before it runs it.** What the compiler can't do ends the program where the
   form is evaluated, and no handler sees it. SBCL evaluates simple calls without its compiler.
+- **A malformed form ends the whole top-level form that contains it,** before any of that runs, with a `program-error`:
+  after `(defun f () (if))` there is no `f`. In `eval` a handler sees the error. The standard lets a compiler signal it
+  (CLHS 3.2.5). SBCL warns, and the error comes when the malformed part runs.
+  The forms of a `progn` at top level are top-level forms themselves: in `(progn (setq *n* 1) (if))` the first one runs.
+  `locally` is compiled as a whole, though the standard has the same rule for it (CLHS 3.2.3.1), so there nothing runs.
+- **`go` without its tag and `return-from` without its block are malformed too.** The standard leaves both undefined.
 - **Macro calls are expanded also in code that can never run.** The standard leaves open when, and how often, a macro
   function is called. SBCL can leave such a call out, and expands in another order.

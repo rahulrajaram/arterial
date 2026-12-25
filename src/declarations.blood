@@ -33,6 +33,14 @@ STREAM-ERROR STRING STRING-STREAM STRUCTURE-CLASS STRUCTURE-OBJECT STYLE-WARNING
 TWO-WAY-STREAM TYPE-ERROR UNBOUND-SLOT UNBOUND-VARIABLE UNDEFINED-FUNCTION UNSIGNED-BYTE VECTOR WARNING
 "#
 
+/// The types of these that can be written as a list, by what may follow the name.
+const LISTS_OF_TYPES: str = "AND OR"
+const PAIRS_OF_TYPES: str = "CONS"
+const NUMBER_TYPES: str = "INTEGER RATIONAL REAL FLOAT SHORT-FLOAT SINGLE-FLOAT DOUBLE-FLOAT LONG-FLOAT"
+const SIZED_TYPES: str = "STRING SIMPLE-STRING BASE-STRING SIMPLE-BASE-STRING BIT-VECTOR SIMPLE-BIT-VECTOR SIMPLE-VECTOR"
+
+const QUALITIES: str = "COMPILATION-SPEED DEBUG SAFETY SPACE SPEED"
+
 fn is_declaration(rt: Rt, x: u64) -> bool needs { std.Unsafe } { is_cons(x) && car(x) == rt.declare }
 
 /// Takes the declarations from the head of `body`.
@@ -48,7 +56,7 @@ fn take_declarations(mut rt: Rt, body: Parts) -> Declared needs { std.Unsafe } f
 /// Reads one form `(declare ...)`.
 @inline(never) fn read_declaration(mut rt: Rt, mut out: Declared, form: u64) needs { std.Unsafe } fails { Refused } {
     for d in elements(rt, cdr(form))? {
-        let words = if is_cons(d) { elements(rt, d)? } else { fail refuse("a declaration must be a list") }
+        let words = if is_cons(d) { elements(rt, d)? } else { fail malformed("a declaration must be a list") }
         let args = words[1..words.len()]
         let name = declaration_name(rt, words[0])?
         if name == "SPECIAL" {
@@ -69,20 +77,35 @@ fn take_declarations(mut rt: Rt, body: Parts) -> Declared needs { std.Unsafe } f
 /// Refuses what cannot follow `name` in a declaration or proclamation. SPECIAL is checked where it takes effect.
 @inline(never) fn check_arguments(rt: Rt, name: str, args: [u64]) needs { std.Unsafe } fails { Refused } {
     if name == "IGNORE" || name == "IGNORABLE" || name == "DYNAMIC-EXTENT" {
-        for x in args { if !is_symbol(x) && !is_function_name(rt, x) { fail refuse("$name is about variables and (FUNCTION name)") } }
+        for x in args {
+            if is_symbol(x) { check_variable(rt, x)? } else if !is_function_name(rt, x) { fail malformed("$name is about variables and (FUNCTION name)") }
+        }
     }
     if name == "OPTIMIZE" {
-        for x in args { if !is_quality(rt, x) { fail refuse("OPTIMIZE needs qualities, alone or with a number from 0 to 3") } }
+        for x in args {
+            let quality = if is_symbol(x) { x } else if is_pair(rt, x) && is_symbol(car(x)) && is_fixnum(car(cdr(x))) && car(cdr(x)) <= 6 { car(x) }
+                else { fail malformed("OPTIMIZE needs qualities, alone or with a number from 0 to 3") }
+            // Which names there are is left to the implementation (CLHS OPTIMIZE).
+            if !is_word(QUALITIES, operator_name(rt, quality)) { fail refuse("${symbol_name(quality)} is no quality that OPTIMIZE knows") }
+        }
     }
     let has_type = name == "TYPE" || name == "FTYPE"
-    if has_type && args.len() == 0 { fail refuse("$name needs a type") }
+    if has_type && args.len() == 0 { fail malformed("$name needs a type") }
+    if has_type && !is_type(rt, args[0], 0) { fail refuse("what follows $name is no type") }
+    if name == "FTYPE" && !is_function_type(rt, args[0]) { fail refuse("what follows FTYPE is no type of functions") }
     let names = args[(if has_type { 1 } else { 0 })..args.len()]
     if name == "INLINE" || name == "NOTINLINE" || name == "FTYPE" {
-        for x in names { if !names_function(rt, x) { fail refuse("$name is about names of functions") } }
+        for x in names { if !names_function(rt, x) { fail malformed("$name is about names of functions") } }
     }
     if name == "TYPE" || name == "a type" {
-        for x in names { if !is_symbol(x) { fail refuse("a TYPE declaration is about variables") } }
+        for x in names { if is_symbol(x) { check_variable(rt, x)? } else { fail malformed("a TYPE declaration is about variables") } }
     }
+}
+
+/// Refuses a symbol that is no variable anywhere.
+fn check_variable(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
+    if s == rt.nil || s == rt.t { fail refuse("${symbol_name(s)} is a constant and cannot be a variable") }
+    if flags(s) & KEYWORD != 0 { fail malformed("a keyword cannot be a variable") }
 }
 
 /// Whether `x` can name a function: a symbol or (SETF symbol).
@@ -98,17 +121,99 @@ fn is_function_name(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
 /// Whether `x` is a list of two.
 fn is_pair(rt: Rt, x: u64) -> bool needs { std.Unsafe } { is_cons(x) && is_cons(cdr(x)) && cdr(cdr(x)) == rt.nil }
 
-/// Whether `x` is a quality for OPTIMIZE. Which names there are is left to the implementation (CLHS OPTIMIZE).
-fn is_quality(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
-    if is_symbol(x) { return true }
-    is_pair(rt, x) && is_symbol(car(x)) && is_fixnum(car(cdr(x))) && car(cdr(x)) <= 6
+fn is_word(words: str, name: str) -> bool {
+    for w in std.text.split_whitespace(words) { if name == w { return true } }
+    false
+}
+
+/// Whether `x` is a type specifier (CLHS 4.2.3). A symbol that means nothing yet may name a type later. Lists are nested in each other at most
+/// `MAX_TYPES` deep.
+fn is_type(rt: Rt, x: u64, depth: u64) -> bool needs { std.Unsafe } {
+    if is_symbol(x) { return flags(x) & STANDARD == 0 || is_type_name(rt, x) }
+    if !is_cons(x) || !is_symbol(car(x)) || depth == MAX_TYPES { return false }
+    let name = operator_name(rt, car(x))
+    let args = elements(rt, cdr(x)) catch { _ => return false }
+    let n = args.len()
+    if is_word(LISTS_OF_TYPES, name) {
+        for a in args { if !is_type(rt, a, depth + 1) { return false } }
+        return true
+    }
+    if name == "MEMBER" { return true }
+    if name == "EQL" { return n == 1 }
+    if name == "NOT" { return n == 1 && is_type(rt, args[0], depth + 1) }
+    if name == "SATISFIES" { return n == 1 && is_symbol(args[0]) }
+    if name == "MOD" { return n == 1 && is_size(args[0]) && args[0] != 0 }
+    if n > 2 { return false }
+    if name == "FUNCTION" { return (n < 1 || is_any(rt, args[0]) || is_list_of_types(rt, args[0], true, depth + 1)) && (n < 2 || is_result_type(rt, args[1], depth + 1)) }
+    if name == "ARRAY" || name == "SIMPLE-ARRAY" { return (n < 1 || is_any(rt, args[0]) || is_type(rt, args[0], depth + 1)) && (n < 2 || is_dimensions(rt, args[1])) }
+    if name == "VECTOR" { return (n < 1 || is_any(rt, args[0]) || is_type(rt, args[0], depth + 1)) && (n < 2 || is_any(rt, args[1]) || is_size(args[1])) }
+    if is_word(NUMBER_TYPES, name) {
+        for a in args { if !is_any(rt, a) && !is_fixnum(a) && !(is_cons(a) && is_fixnum(car(a)) && cdr(a) == rt.nil) { return false } }
+        return true
+    }
+    if is_word(PAIRS_OF_TYPES, name) || name == "COMPLEX" && n < 2 {
+        for a in args { if !is_any(rt, a) && !is_type(rt, a, depth + 1) { return false } }
+        return true
+    }
+    if is_word(SIZED_TYPES, name) { return n == 0 || n == 1 && (is_any(rt, args[0]) || is_size(args[0])) }
+    if name == "SIGNED-BYTE" || name == "UNSIGNED-BYTE" { return n == 0 || n == 1 && (is_any(rt, args[0]) || is_size(args[0]) && args[0] != 0) }
+    false
+}
+const MAX_TYPES: u64 = 100
+
+/// Whether a type is one of functions. No program can define one of its own yet.
+fn is_function_type(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
+    let name = operator_name(rt, if is_cons(x) { car(x) } else { x })
+    name == "FUNCTION" || !is_cons(x) && (name == "COMPILED-FUNCTION" || name == "GENERIC-FUNCTION" || name == "STANDARD-GENERIC-FUNCTION")
+}
+
+/// `*`, which leaves a part of a type open.
+fn is_any(rt: Rt, x: u64) -> bool needs { std.Unsafe } { is_symbol(x) && operator_name(rt, x) == "*" }
+fn is_size(x: u64) -> bool { is_fixnum(x) && x.to_i64() >= 0 }
+
+/// How many dimensions an array has, or how long each is.
+fn is_dimensions(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
+    if is_any(rt, x) || is_size(x) { return true }
+    if !is_cons(x) && x != rt.nil { return false }
+    for a in (elements(rt, x) catch { _ => return false }) { if !is_any(rt, a) && !is_size(a) { return false } }
+    true
+}
+
+/// What a function returns: a type, `*` or (VALUES type...).
+fn is_result_type(rt: Rt, x: u64, depth: u64) -> bool needs { std.Unsafe } {
+    if is_cons(x) && is_symbol(car(x)) && operator_name(rt, car(x)) == "VALUES" { return is_list_of_types(rt, cdr(x), false, depth) }
+    is_any(rt, x) || is_type(rt, x, depth)
+}
+
+/// The types of arguments or of values, with the words of lambda lists between them (CLHS, System Classes FUNCTION and VALUES).
+fn is_list_of_types(rt: Rt, x: u64, has_keys: bool, depth: u64) -> bool needs { std.Unsafe } {
+    if !is_cons(x) && x != rt.nil { return false }
+    let word = ""
+    let after: u64 = 0
+    for a in (elements(rt, x) catch { _ => return false }) {
+        let name = if is_symbol(a) { operator_name(rt, a) } else { "" }
+        if name.starts_with("&") {
+            let is_next = if name == "&OPTIONAL" { word == "" } else if name == "&REST" { word == "" || word == "&OPTIONAL" }
+                else if name == "&KEY" { has_keys && word != "&KEY" && word != "&ALLOW-OTHER-KEYS" } else { name == "&ALLOW-OTHER-KEYS" && word != name }
+            if !is_next || word == "&REST" && after != 1 { return false }
+            word = move name
+            after = 0
+            continue
+        }
+        after += 1
+        if word == "&ALLOW-OTHER-KEYS" || word == "&REST" && after > 1 { return false }
+        if word == "&KEY" { if !is_pair(rt, a) || !is_symbol(car(a)) || !is_type(rt, car(cdr(a)), depth) { return false } }
+        else if !is_type(rt, a, depth) { return false }
+    }
+    word != "&REST" || after == 1
 }
 
 /// The standard name of a declaration, "a type" for the name of one, or "" for what the program has announced
 /// with (DECLAIM (DECLARATION ...)).
 fn declaration_name(rt: Rt, x: u64) -> str needs { std.Unsafe } fails { Refused } {
-    if is_type_name(rt, x) || is_cons(x) && is_type_name(rt, car(x)) { return "a type" }
-    if !is_symbol(x) { fail refuse("a declaration must begin with a symbol") }
+    if is_type_name(rt, x) || is_type(rt, x, 0) && is_cons(x) { return "a type" }
+    if is_cons(x) { fail refuse("a declaration must begin with its name or with a type") }
+    if !is_symbol(x) { fail malformed("a declaration must begin with a symbol") }
     let name = operator_name(rt, x)
     if name == "SPECIAL" || name == "TYPE" || name == "FTYPE" { return name }
     for hint in std.text.split_whitespace(HINTS) { if name == hint { return name } }
@@ -130,11 +235,17 @@ fn check_type_name(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
 }
 
 fn check_special(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
-    if !is_symbol(s) { fail refuse("a SPECIAL declaration is about variables") }
-    if flags(s) & CONSTANT != 0 { return }
+    if !is_symbol(s) { fail malformed("a SPECIAL declaration is about variables") }
+    if s == rt.nil || s == rt.t { fail refuse("${symbol_name(s)} is a constant and cannot be a variable") }
+    if flags(s) & CONSTANT != 0 && flags(s) & KEYWORD == 0 { return }
     check_binding_name(rt, s)?
     // CLHS 11.1.2.1.2. A local variable may have such a name, if the standard defines no variable by it.
     if flags(s) & STANDARD != 0 { fail refuse("the standard name ${symbol_name(s)} cannot be a special variable or a constant") }
+}
+
+/// CLHS 11.1.2.1.2: the type of a standard name can be declared only for a lexical variable of that name.
+fn check_typed(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
+    if flags(s) & STANDARD != 0 || s == rt.nil || s == rt.t { fail refuse("the standard name ${symbol_name(s)} is no variable here, so its type cannot be declared") }
 }
 
 fn is_special(d: Declared, s: u64) -> bool needs { std.Unsafe } { flags(s) & SPECIAL != 0 || d.specials.contains(s) }
@@ -143,7 +254,10 @@ fn is_special(d: Declared, s: u64) -> bool needs { std.Unsafe } { flags(s) & SPE
 fn Tree.apply(mut t: Tree, mut rt: Rt, d: Declared) needs { std.Unsafe } fails { Refused } {
     for s in d.specials { t.variable_names.push(Name { symbol: s, number: SPECIAL_HERE, function: t.current }) }
     for x in d.types {
-        let .Some(n) = find_name(t.variable_names, x.variable) else { continue }
+        let .Some(n) = find_name(t.variable_names, x.variable) else {
+            check_typed(rt, x.variable)?
+            continue
+        }
         if n.number == SPECIAL_HERE { continue }
         let type_ = rt.held[x.type_]
         t.types.push(TypeOf { variable: n.number, type_: read_literal(mut rt, mut t, type_)? })
@@ -179,7 +293,7 @@ fn split_body(rt: Rt, body: [u64]) -> Body needs { std.Unsafe } {
 
 /// PROGV. The bindings are made while it runs, so the old values wait in a list.
 @inline(never) fn read_progv(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    if args.len < 2 { fail refuse("PROGV needs a list of symbols and a list of values") }
+    if args.len < 2 { fail malformed("PROGV needs a list of symbols and a list of values") }
     note_unknown(mut rt)
     let start = t.waiting.len()
     for i in 0..2 {
@@ -204,12 +318,12 @@ fn split_body(rt: Rt, body: [u64]) -> Body needs { std.Unsafe } {
 /// CLHS PROCLAIM. Returns an error if the program is wrong.
 fn proclaim(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refused } {
     let x = argument(rt, 1, 0)
-    if !is_cons(x) { return type_error(x) }
+    if !is_cons(x) { return type_error(mut rt, x, A_LIST) }
     let words = elements(rt, x)?
     let args = words[1..words.len()]
     if is_symbol(words[0]) && operator_name(rt, words[0]) == "DECLARATION" {
         for s in args {
-            if !is_symbol(s) { return type_error(s) }
+            if !is_symbol(s) { return type_error(mut rt, s, A_SYMBOL) }
             if is_type_name(rt, s) { fail refuse("${symbol_name(s)} is a type and cannot be a declaration too") }
             if !rt.declarations.contains(s) { rt.declarations.push(s) }
         }
@@ -217,11 +331,34 @@ fn proclaim(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refused } {
     }
     let name = declaration_name(rt, words[0])?
     check_arguments(rt, name, args)?
+    if name == "TYPE" || name == "a type" {
+        let from: u64 = if name == "TYPE" { 1 } else { 0 }
+        for s in args[from..args.len()] { check_typed(rt, s)? }
+    }
     if name == "SPECIAL" {
         for s in args { check_special(rt, s)? }
         for s in args { set_flags(s, flags(s) | SPECIAL) }
     }
     .Value(rt.nil)
+}
+
+/// Refuses `(quote (special name...))` or `(quote name)` if what evaluates it could only refuse a name. A form that
+/// never runs, as in a function that nobody calls, would hide that. The other proclamations can depend on earlier ones.
+@inline(never) fn check_defined(rt: Rt, x: u64) needs { std.Unsafe } fails { Refused } {
+    if rt.loading || !is_cons(x) || car(x) != rt.quote || !is_cons(cdr(x)) { return }
+    let quoted = car(cdr(x))
+    if is_symbol(quoted) { check_quoted(rt, quoted)?; return }
+    if !is_cons(quoted) || !is_symbol(car(quoted)) || operator_name(rt, car(quoted)) != "SPECIAL" { return }
+    let at = cdr(quoted)
+    while is_cons(at) {
+        if is_symbol(car(at)) { check_quoted(rt, car(at))? }
+        at = cdr(at)
+    }
+}
+
+/// A name in a proclamation is data, so whatever is wrong with it is no malformed form.
+fn check_quoted(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
+    try { check_special(rt, s)? } catch { Refused { what, .. } => { fail refuse(what) } }
 }
 
 /// What DEFCONSTANT does with a name and a value. Another value than before is an error: CLHS allows anything.

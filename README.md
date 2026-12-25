@@ -16,8 +16,9 @@ You need Blood 0.0.22 on Linux x86-64.
 Without `--lto full` it builds in about a third of the time and gives the same answers, but runs up to a third
 more instructions: Blood 0.0.22 then leaves calls of very small functions in place. `tests/quick.sh` builds that way.
 
-arterial evaluates each form in the file and prints its value or its error. It exits with status 2
-for bad usage or an unreadable file, and 3 if the program needs something it does not support.
+arterial evaluates each form in the file and prints its value or its error. An error ends only its own form.
+The exit status is 0 if all is well, 1 if any form ended in an error, 2 for bad usage or an unreadable file, and 3 if
+the program needs something arterial does not support. That stops the program, and counts even after errors.
 
 ## What works
 
@@ -29,7 +30,8 @@ for bad usage or an unreadable file, and 3 if the program needs something it doe
 - `defun` and `defmacro` with full lambda lists (`&optional`, `&rest`, `&key`, `&aux`, and nested patterns
   in macros; not `&environment`), and live redefinition.
 - Type, arity, undefined-name and division errors, plus heap and stack exhaustion.
-- An error or a refusal is reported on standard error with its file and line, the calls that led to it and their arguments.
+- An error or a refusal is reported on standard error with its file, line and column, the source line, the calls that led to it and their arguments.
+  `--diagnostics OUT` also writes it to a file as JSON, and `arterial --explain CODE` says what a code means. See `spec/reports.md`.
 - A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
 - Packages: `defpackage`, `in-package`, `find-package` and names with `:` and `::`. `*package*` is not a variable yet.
@@ -58,12 +60,27 @@ conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
                               # PROGRAM comes from: blood build arterial_stress.main -o PROGRAM --lto full
     tests/values.sh           # which forms pass on multiple values, from spec/values.tsv; no SBCL needed
     tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
+    tests/messages.py         # that error messages are true and their advice works, over many calls; needs Python
+    tests/numbers.py          # that no two constants of a family have the same number; needs Python
     tests/ansi.sh             # the ANSI suite; needs SBCL, and ANSI_TEST=/path/to/ansi-test
 
 A script that lacks a tool it needs prints SKIP and exits 77. That is not a pass.
 
 `compare.sh` runs `tests/programs` and freshly generated random programs through both arterial and
 SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 300 forms.
+
+## Forms to avoid in Blood code
+
+Blood 0.0.22 accepts these, in every kind of build, but the result is not what the code says. `blood check` is silent.
+
+| Don't write | What happens | Write | Upstream |
+| --- | --- | --- | --- |
+| `f(v, g(mut v))`, `v` being a `Vec`, a `str` or a struct that owns memory | `f` sees `v` after `g` changed it | `let n = g(mut v)` first, or pass `v.clone()` | [#917](https://github.com/anomalyco/blood/issues/917) |
+| `x += f(mut x)`, also for a field or an element | what `f` wrote to `x` is lost | `let n = f(mut x)`, then `x += n` | [#1215](https://github.com/anomalyco/blood/issues/1215) |
+| `f({ => v.len() }, g(mut v))`, `f` being `@inline` | the closure sees the changed `v` | `let n = g(mut v)` first | [#1765](https://github.com/anomalyco/blood/issues/1765) |
+
+`v.push(g(mut v))` is fine: a method takes its receiver after its arguments. `let p = v[i]` is a copy as soon as `p` is
+changed; write `v[i].x = 1` to change the element.
 
 ## Layout
 

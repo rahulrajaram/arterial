@@ -1,10 +1,12 @@
-/// What goes to standard error when a form ends in an error. The format is in spec/reports.md.
+/// What is reported when a form ends in an error. The format is in spec/reports.md.
 ///
 /// A report is made while the frames of the stopped program are still there, and allocates nothing among
 /// Lisp's objects. It trusts neither the frames nor the values in them.
 namespace arterial
 
 const MAX_FRAMES: u64 = 50
+/// How many are looked at for repetitions.
+const MAX_FRAMES_READ: u64 = 1000
 /// The most characters written of one value.
 const MAX_SHOWN: u64 = 200
 
@@ -54,11 +56,17 @@ fn is_outermost(f: Frame) -> bool needs { std.Unsafe } { load(f.rbp) == 0 }
 
 /// Where the nearest code stopped that waits for the entry with the frame `f`, or for one further out.
 fn waiting_for(rt: Rt, f: Frame) -> Option<Stopped> needs { std.Unsafe } {
-    let i = rt.entries.len()
+    // The stack grows down, so the entries are in descending order of their records.
+    let i: u64 = 0
+    let end = rt.entries.len()
+    while i < end {
+        let middle = (i + end) / 2
+        if rt.entries[middle].record > f.rbp { i = middle + 1 } else { end = middle }
+    }
     while i > 0 {
         i -= 1
         let e = rt.entries[i]
-        if e.record > f.rbp && e.waits { return .Some(Stopped { resume: e.resume, rbp: e.rbp, rsp: e.rsp }) }
+        if e.waits { return .Some(Stopped { resume: e.resume, rbp: e.rbp, rsp: e.rsp }) }
     }
     .None
 }
@@ -80,56 +88,96 @@ fn skip_library(rt: Rt, f: Frame) -> Option<Frame> needs { std.Unsafe } {
 
 /// The report of the error `code`, which stopped Lisp code at `address`. `refusal` is empty, or says why
 /// arterial cannot go on where Lisp could.
-fn report(rt: Rt, code: u64, datum: u64, address: u64, refusal: str) -> str needs { std.Unsafe } {
+fn report(rt: Rt, code: u64, datum: u64, address: u64, refusal: str) -> Diagnostic needs { std.Unsafe } {
     let innermost = frame_at(rt, address, ctx_get(rt, CTX_SAVED_RBP))
-    let callee = std.bytes.Bytes.new()
+    let mistake: Option<WrongCall> = .None
     if code == ERR_ARGUMENTS && rt.detail == "" && innermost is .Some(f) {
         // The caller is at fault. The function called is the innermost, or the one a helper checks a list for.
         let at = f
         while at.unit.name != 0 && flags(at.unit.name) & INTERNAL != 0 && !is_outermost(at) { at = caller_of(rt, at) ?? break }
-        if at.unit.name == 0 { callee.push_str("a LAMBDA expression") } else { print_atom(rt, at.unit.name, mut callee) }
+        mistake = .Some(mistake_of(rt, f, at, datum))
         innermost = caller_of(rt, at)
     }
+    let accessor: Option<Unit> = .None
+    if code == ERR_TYPE && rt.wanted is .Some(w) && (w.row == A_STRUCTURE || w.row == A_CONDITION) && innermost is .Some(f) && !is_outermost(f) && f.unit.name != 0 && !f.unit.is_library {
+        let maker = place_of(rt, f) >> 32
+        let made = if maker == 0 { "" } else { symbol_name(numbered_symbol(rt, maker)) }
+        if made == "DEFSTRUCT" || made == "DEFINE-CONDITION" {
+            accessor = .Some(f.unit)
+            innermost = caller_of(rt, f)
+        }
+    }
+    let checked = innermost
     if innermost is .Some(f) { innermost = skip_library(rt, f) }
     let place = rt.place
     if innermost is .Some(f) { place = place_of(rt, f) }
-    let out = std.bytes.Bytes.new()
-    out.push_str("${rt.file}:${line_of(place)}: ")
-    if refusal != "" { out.push_str("refused: $refusal") } else {
-        out.push_str(if code == ERR_CONDITION { "${rt.unhandled}: " } else { "${error_name(code)}: " })
-        push_message(rt, code, datum, callee.to_str() ?? "?", mut out)
+    let start = start_of(place)
+    let d = Diagnostic { code: "", condition: "", message: refusal.clone(), start: start, form: start, end: end_of_datum(rt, start) }
+    if refusal == "" {
+        d.code = code_of(rt, code)
+        d.condition = if code == ERR_CONDITION { rt.unhandled.clone() } else { error_name(code) }
+        d.message = message_of(rt, code, datum)
+        if mistake is .Some(m) { explain_arguments(rt, m, place, mut d) }
+        if code == ERR_TYPE && rt.detail == "" && rt.wanted is .Some(w) { explain_type(rt, w, accessor, datum, checked, place, mut d) }
+        if (code == ERR_UNDEFINED || code == ERR_UNBOUND) && rt.detail == "" {
+            explain_name(rt, datum, code == ERR_UNDEFINED, place, top_level_start(rt, start), mut d)
+            d.help = d.help.replace("\n", "\\n")
+            d.caused_by = cause_of(rt, datum, code == ERR_UNDEFINED)
+            if d.caused_by != 0 { d.missing = symbol_name(datum) }
+        }
     }
-    if place >> 32 != 0 {
-        out.push_str(" in the expansion of ")
-        print_atom(rt, numbered_symbol(rt, place >> 32), mut out)
-    }
-    let text = one_line(out)
-    push_frames(rt, innermost, mut text)
-    text
+    if place >> 32 != 0 { push_expansion(rt, place, mut d) }
+    add_frames(rt, innermost, mut d)
+    d
 }
 
-fn push_message(rt: Rt, code: u64, datum: u64, callee: str, mut out: std.bytes.Bytes) needs { std.Unsafe } {
-    if rt.detail != "" { out.push_str(rt.detail) } else if code == ERR_TYPE {
-        push_value_shown(rt, datum, mut out)
-        out.push_str(" has the wrong type")
-    } else if code == ERR_UNDEFINED {
-        out.push_str("the function ")
-        push_value_shown(rt, datum, mut out)
-        out.push_str(" is not defined")
-    } else if code == ERR_UNBOUND {
-        out.push_str("the variable ")
-        push_value_shown(rt, datum, mut out)
-        out.push_str(" has no value")
-    } else if code == ERR_ARGUMENTS { out.push_str("wrong number of arguments to $callee") }
-    else if code == ERR_DIVISION { out.push_str("division by zero") }
-    else if code == ERR_CONTROL && datum == rt.undefined { out.push_str("an exit to a block, tag or CATCH that has ended already") }
-    else if code == ERR_CONTROL {
-        out.push_str("no CATCH is waiting for ")
-        push_value_shown(rt, datum, mut out)
-    }
-    else if code == ERR_VALUES { out.push_str("a form can return at most $MAX_VALUES values") }
-    else if code == ERR_STACK { out.push_str("calls are nested too deeply") }
-    else { out.push_str("no memory is left") }
+/// The report of a form at the top level that no Lisp allows, or that contains one.
+fn malformed_report(rt: Rt, place: u64, what: str) -> Diagnostic needs { std.Unsafe } {
+    let start = start_of(place)
+    let d = Diagnostic { code: "program-error", condition: "PROGRAM-ERROR", message: what.replace("\n", "\\n"), start: start, form: start, end: end_of_datum(rt, start) }
+    if place >> 32 != 0 { push_expansion(rt, place, mut d) }
+    d
+}
+
+fn push_expansion(rt: Rt, place: u64, mut d: Diagnostic) needs { std.Unsafe } {
+    // The code that EVAL runs has the place of its call, which is among the frames.
+    if numbered_symbol(rt, place >> 32) == rt.eval { return }
+    let b = std.bytes.Bytes.new()
+    print_atom(rt, numbered_symbol(rt, place >> 32), mut b)
+    d.expansion.push(one_line(b))
+}
+
+/// Where the datum at the place `start` ends.
+fn end_of_datum(rt: Rt, start: u64) -> u64 {
+    if start == 0 { return 0 }
+    let s = datum_in(rt.source, start - 1) ?? return start
+    s.to
+}
+
+fn code_of(rt: Rt, code: u64) -> str {
+    if code == ERR_TYPE && rt.detail == "" { "type-error/argument" }
+    else if code == ERR_ARGUMENTS && rt.detail == "" { "program-error/argument-count" }
+    else if code == ERR_STACK { "storage-condition/stack" }
+    else if code == ERR_HEAP { "storage-condition/heap" }
+    else if code == ERR_CONDITION && (rt.unhandled == "CONTROL-ERROR" || rt.unhandled == "PROGRAM-ERROR") { std.text.ascii_lower_str(rt.unhandled) }
+    else { std.text.ascii_lower_str(error_name(code)) }
+}
+
+fn message_of(rt: Rt, code: u64, datum: u64) -> str needs { std.Unsafe } {
+    let kind = if code == ERR_CONDITION { "${rt.unhandled}: " } else { "" }
+    if rt.detail != "" { return "$kind${rt.detail}".replace("\n", "\\n") }
+    let b = std.bytes.Bytes.new()
+    push_value_shown(rt, datum, mut b)
+    let value = one_line(b)
+    if code == ERR_TYPE { "$value has the wrong type" }
+    else if code == ERR_UNDEFINED || code == ERR_UNBOUND { message_for_name(rt, datum, code == ERR_UNDEFINED) }
+    else if code == ERR_ARGUMENTS { "wrong number of arguments" }
+    else if code == ERR_DIVISION { "division by zero" }
+    else if code == ERR_CONTROL && datum == rt.undefined { "an exit to a block, tag or CATCH that has ended already" }
+    else if code == ERR_CONTROL { "no CATCH is waiting for $value" }
+    else if code == ERR_VALUES { "a form can return at most $MAX_VALUES values" }
+    else if code == ERR_STACK { "calls are nested too deeply" }
+    else { "no memory is left" }
 }
 
 fn place_of(rt: Rt, f: Frame) -> u64 {
@@ -139,36 +187,53 @@ fn place_of(rt: Rt, f: Frame) -> u64 {
     r.place
 }
 
-fn push_frames(rt: Rt, innermost: Option<Frame>, mut text: str) needs { std.Unsafe } {
-    let shown: u64 = 0
-    let more: u64 = 0
+/// Adds the calls that had not returned, innermost first, each with the place it was made from. The form itself is
+/// no call, so its place is that of the last one. One that EVAL evaluates shows the call of EVAL. The same call many times in a row is shown once.
+fn add_frames(rt: Rt, innermost: Option<Frame>, mut d: Diagnostic) needs { std.Unsafe } {
     let at = innermost
+    let waiting = false // for the place of the last call
+    let last: u64 = 0 // the address in the last call shown
+    let last_unit: u64 = 0
+    let read: u64 = 0
     while true {
         let .Some(f) = at else {
-            text.push("\n  the rest of the stack cannot be read")
-            break
+            d.notes.push("the rest of the stack cannot be read")
+            return
         }
-        let outermost = is_outermost(f)
-        let outer: Option<Stopped> = if outermost { waiting_for(rt, f) } else { Option.None }
+        let evaluating: Option<Stopped> = if is_outermost(f) { waiting_for(rt, f) } else { Option.None }
+        let is_end = is_outermost(f) && evaluating is .None
         if !f.unit.is_library {
-            if shown == MAX_FRAMES { more += 1 } else {
-                shown += 1
-                let line = std.bytes.Bytes.new()
-                line.push_str("  ${rt.file}:${line_of(place_of(rt, f))}: ")
-                if !outermost { push_call(rt, f, mut line) } else if outer is .Some(e) && f.unit.code != rt.expand_at {
-                    // The argument of the request is on top of the stack.
-                    line.push_str("(EVAL ")
-                    push_value_shown(rt, load(e.rsp), mut line)
-                    line.push_str(")")
-                } else { line.push_str(if outer is .Some(_) { "the compiler" } else { "top level" }) }
-                text.push("\n")
-                text.push(one_line(line))
+            if waiting { d.frames[d.frames.len() - 1].at = start_of(place_of(rt, f)) }
+            waiting = false
+            if !is_end {
+                read += 1
+                if d.more > 0 || read > MAX_FRAMES_READ { d.more += 1 } else {
+                    let line = std.bytes.Bytes.new()
+                    if evaluating is .Some(e) {
+                        // The argument of the request is on top of the stack.
+                        line.push_str("(EVAL ")
+                        push_value_shown(rt, load(e.rsp), mut line)
+                        line.push_str(")")
+                    } else { push_call(rt, f, mut line) }
+                    let call = one_line(line)
+                    let n = d.frames.len()
+                    if n > 0 && (f.address == last || n == 1 && d.frames[0].times == 1 && f.unit.code == last_unit) && d.frames[n - 1].call == call {
+                        d.frames[n - 1].times += 1
+                        last = f.address
+                    }
+                    else if n == MAX_FRAMES { d.more += 1 }
+                    else {
+                        d.frames.push(Called { call: move call, at: 0 })
+                        waiting = true
+                        last = f.address
+                        last_unit = f.unit.code
+                    }
+                }
             }
         }
-        if outermost && outer is .None { break }
+        if is_end { return }
         at = caller_of(rt, f)
     }
-    if more > 0 { text.push("\n  $more more") }
 }
 
 /// The call that made this frame, with what its parameters hold now.

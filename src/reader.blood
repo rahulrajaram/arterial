@@ -3,11 +3,11 @@ namespace arterial
 
 /// `internal` lets the prelude write arterial's own names, which start with `%` and keep their case.
 ///
-/// `line` is that of the character at `at`. `form_line` is where the top-level form began.
+/// `form_at` is where the top-level form began.
 struct Reader {
     text: Vec<u8>, at: u64 = 0, quasi: bool = false, in_vector: bool = false, internal: bool = false, nesting: u64 = 0
-    line: u64 = 1, form_line: u64 = 1
-    /// The text is a string of the program, so its lists have no lines in the file.
+    form_at: u64 = 0
+    /// The text is a string of the program, so its lists have no places in the file.
     is_data: bool = false
     /// What kind of mistake the text has, if the refusal is for one.
     mistake: Mistake = .None
@@ -23,7 +23,7 @@ const EXPANDER_NESTING: u64 = 8
 
 fn Reader.new(text: str) -> Reader { Reader { text: std.bytes.of_str(text) } }
 
-/// A refusal of the text here, which `located` completes.
+/// A refusal of the text here.
 fn refuse_at(r: Reader, what: str) -> Refused { Refused { what: what.clone() } }
 
 /// The same where the standard asks for a READER-ERROR.
@@ -35,17 +35,7 @@ fn wrong_at(mut r: Reader, what: str) -> Refused {
 /// The same at the end of the text, for an END-OF-FILE.
 fn ended(mut r: Reader, inside: str) -> Refused {
     r.mistake = .End
-    refuse_at(r, if r.is_data { "end of file $inside" } else { "end of file $inside: the form that began on line ${r.form_line} is not finished" })
-}
-
-/// Puts the line and column that the reader stopped at in front of `what`.
-fn located(r: Reader, what: str) -> str {
-    let line: u64 = 1
-    let column: u64 = 1
-    for i in 0..std.num.min(r.at, r.text.len()) {
-        if r.text[i] == 10 { line += 1; column = 1 } else if r.text[i] & 192 != 128 { column += 1 }
-    }
-    "$line:$column: reader: $what"
+    refuse_at(r, if r.is_data { "end of file $inside" } else { "end of file $inside: the form that began on line ${position(r.text, [], r.form_at).line} is not finished" })
 }
 
 fn skip_blank(mut r: Reader) {
@@ -54,7 +44,6 @@ fn skip_blank(mut r: Reader) {
         if c == 59 {
             while r.at < r.text.len() && r.text[r.at] != 10 { r.at += 1 }
         } else if is_whitespace(c) {
-            if c == 10 { r.line += 1 }
             r.at += 1
         } else { return }
     }
@@ -64,7 +53,7 @@ fn skip_blank(mut r: Reader) {
 fn read(mut rt: Rt, mut r: Reader) -> Option<u64> needs { std.Unsafe } fails { Refused } {
     skip_blank(mut r)
     if r.at >= r.text.len() { return .None }
-    r.form_line = r.line
+    r.form_at = r.at
     .Some(read_datum(mut rt, mut r)?)
 }
 
@@ -81,14 +70,14 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
     if r.at >= r.text.len() { fail ended(mut r, "inside a form") }
     let c = r.text[r.at]
     if c == 40 {
-        let line = r.line
+        let start = r.at + 1
         let noted = rt.notes.len()
         r.at += 1
         let x = read_list(mut rt, mut r)?
-        // Nothing in quoted data has a line: as code it can only be what a macro returned.
+        // Nothing in quoted data has a place: as code it can only be what a macro returned.
         if is_cons(x) && car(x) == rt.quote && !r.quasi { rt.notes.truncate(noted) }
         // The lists of a template are not those of the form it makes.
-        if !r.internal && !r.is_data && !r.quasi { note(mut rt, x, line) }
+        if !r.internal && !r.is_data && !r.quasi { note(mut rt, x, start) }
         return x
     }
     if c == 41 { fail wrong_at(mut r, "unmatched close parenthesis") }
@@ -110,13 +99,13 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
     }
     if c == 96 {
         if r.quasi { fail refuse_at(r, "nested backquote is not supported") }
-        let line = r.line
+        let start = r.at + 1
         r.at += 1
         r.quasi = true
         let x = read_datum(mut rt, mut r)?
         r.quasi = false
         let form = expand_quasi(mut rt, x)?
-        if !r.internal && !r.is_data { note(mut rt, form, line) }
+        if !r.internal && !r.is_data { note(mut rt, form, start) }
         return form
     }
     if c == 44 {
@@ -246,7 +235,6 @@ fn read_token(mut r: Reader) -> Token fails { Refused } {
 
 fn plain_character(mut r: Reader) -> u8 fails { Refused } {
     let c = r.text[r.at]
-    if c == 10 { r.line += 1 }
     // Backspace and Rubout are invalid constituents (CLHS 2.1.4.2).
     if c > 126 || (c < 32 && !is_whitespace(c)) { fail refuse_at(r, "only printable ASCII text is supported") }
     c
@@ -257,7 +245,6 @@ fn next_code(mut r: Reader, inside: str) -> u32 fails { Refused } {
     if r.at >= r.text.len() { fail ended(mut r, inside) }
     let first = r.text[r.at].to_u32()
     r.at += 1
-    if first == 10 { r.line += 1 }
     if first < 128 { return first }
     let more: u64 = if first >= 240 { 3 } else if first >= 224 { 2 } else { 1 }
     let code = first & (63u32 >> more.to_u32())
@@ -352,7 +339,7 @@ fn read_prefixed(mut rt: Rt, mut r: Reader, t: Token, text: str) -> u64 needs { 
     if t.leading_colon { return intern_keyword(mut rt, text)? }
     if !t.escaped && (numeric_syntax(t.text) != Numeric.None || is_only_dots(text)) { fail refuse_at(r, "$text cannot follow a package prefix") }
     let p = find_package(rt, t.prefix) ?? fail wrong_at(mut r, "there is no package ${t.prefix}")
-    if t.colons == 2 { return intern_in(mut rt, p, text) catch { Refused { what } => { fail refuse_at(r, what) } } }
+    if t.colons == 2 { return intern_in(mut rt, p, text) catch { Refused { what, .. } => { fail refuse_at(r, what) } } }
     let e = own_entry(rt, p, text) ?? 0
     if e & EXPORTED == 0 { fail wrong_at(mut r, "$text is not an exported symbol of ${t.prefix}") }
     if e == UNMADE { make_standard(mut rt, text)? } else { entry_symbol(e) }

@@ -52,7 +52,9 @@
   (case x
     (any (not (eql item #\:)))
     (var (variable-p item))
+    (own-var (and (variable-p item) (not (gethash (symbol-name item) *names*))))
     ((name symbol block-name) (symbolp item))
+    (own-symbol (and (symbolp item) (not (gethash (symbol-name item) *names*))))
     ((tag go-tag) (or (symbolp item) (integerp item)))
     (lexical (variable-p item))
     (object t)
@@ -66,6 +68,7 @@
   (cond ((atom x) t)
         ((not (symbolp (car x)))
          (and (match 'lambda-expression (list (car x)) #'null) (every-form-p (cdr x))))
+        ((eq (car x) 'lambda) (match 'lambda-expression (list x) #'null)) ; the macro of 3.8
         ((gethash (car x) *operators*)
          (destructuring-bind (section arterial grammar) (gethash (car x) *operators*)
            (declare (ignore section))
@@ -108,7 +111,7 @@
     ((gethash x *chars*) (list (pick (gethash x *chars*))))
     (t (list (case x
                (any (if (chance 3) (list :escaped (pick "a1:.|\\ ;(A")) (pick "+-*/<>=.!?_^$%&~@#AEZ019[]{}")))
-               (var (fresh))
+               ((var own-var) (fresh))
                (name (pick '(:k quote other)))
                (form (if *call-defaults*
                          ;; The head is the variable being initialized (3.4.1).
@@ -116,6 +119,7 @@
                          (if (or (> depth 2) (chance 2)) (pick (list* nil 7 ''q 'w *variables*)) (make-form depth))))
                (compound (make-form depth))
                (symbol (pick '(nil b0 b1 :k)))
+               (own-symbol (pick '(b0 b1 :k)))
                (block-name (pick '(nil b0 b0 b1)))
                (tag (if (chance 2) (random 9) (fresh)))
                (go-tag (pick '(a0 5 5 3)))
@@ -259,8 +263,16 @@
                 (> (count 'quote (leaves items)) 1) ; could be a pattern that binds QUOTE twice
                 (and accepted (not (distinct-p (unflat items)))) (malformed-dot-p items))
       (values (let ((*print-pretty* nil)) (format nil "(~(~a~) f ~:[()~;~:*~s~] 1)" operator (unflat items)))
-              (if accepted "F" "refused")
+              (cond (accepted "F") (standard "refused")
+                    ;; In a macro's list, or beside a repeated or unknown name, arterial may find something it lacks first.
+                    ;; DEFVAR of a standard name is undefined (11.1.2.1.2), so that a refusal is right too. A misplaced DECLARE and
+                    ;; a malformed argument are errors, but can stand behind a name that is refused, such as (&REST ...).
+                    ((or (eq kind 'macro) (intersection '(defvar defparameter declare) (leaves items)) (calls-marker-p items) (member '&other (leaves items)) (not (distinct-p (unflat items)))) "rejected")
+                    (t "ERROR PROGRAM-ERROR"))
               (cond (accepted 'accepted) (standard 'standard-but-refused) (t 'invalid))))))
+(defun calls-marker-p (x)
+  "True if a list inside of X begins with a lambda-list keyword, as if it were a function."
+  (and (consp x) (or (and (consp (car x)) (symbolp (caar x)) (marker-p (caar x))) (calls-marker-p (car x)) (calls-marker-p (cdr x)))))
 (defun malformed-dot-p (items)
   "True if a mutation left a DOT that no text can express."
   (let ((at (member 'dot items)))
@@ -366,7 +378,8 @@
           (setf items (append (subseq items 0 i) (list (pick '(&rest &optional &key &body 7))) (nthcdr i items)))
           (when (fits 'ordinary items) (throw 'retry nil))))
       (values (call-text shape items args (when (listp bindings) (mapcar #'car bindings)))
-              (cond ((or invalid (not (supported-p rule))) "refused")
+              (cond (invalid (format nil "ERROR PROGRAM-ERROR~:[~;~%ERROR UNDEFINED-FUNCTION F~]" (member 'named shape)))
+                    ((not (supported-p rule)) "refused")
                     (t (let ((*print-pretty* nil))
                          (format nil "~:[~;F~%~]~a" (member 'named shape)
                                  (if (listp bindings) (prin1-to-string (mapcar #'cdr bindings))
@@ -451,6 +464,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
         (destructuring-bind (name . args) x
           (case name
             ((quote declare) t)
+            (lambda (or *as-supported* (function-scoped-p args blocks tags variables)))
             (locally (every (lambda (y) (scoped-p y blocks tags (append (declared-special args) variables))) args))
             (function (or (atom (car args)) *as-supported* (function-scoped-p (cdar args) blocks tags variables)))
             ((flet labels)
@@ -459,7 +473,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
                     (notany (lambda (n) (gethash (symbol-name n) *names*)) names) ; undefined (11.1.2.1.2), refused
                     (or *as-supported*
                         (every (lambda (d) (function-scoped-p (cdr d) blocks tags variables (cons (car d) blocks))) (car args)))
-                    (all (cdr args)))))
+                    (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) variables))) (cdr args)))))
             (block (every (lambda (y) (scoped-p y (cons (car args) blocks) tags variables)) (cdr args)))
             (return-from (and (member (car args) blocks) (all (cdr args))))
             (return (and (member nil blocks) (all args)))
@@ -508,7 +522,10 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
     (unless (malformed-dot-p items)
       (values (let ((*print-pretty* nil))
                 (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))" whole))
-              (if accepted "F" "refused")
+              ;; An exit without its target is an error by arterial's choice, so what has exits may be either.
+              (cond (accepted "F")
+                    ((and standard (not (intersection '(go return return-from) (leaves whole)))) "refused")
+                    (t "rejected"))
               (cond (accepted 'accepted) ((not standard) 'invalid) (t 'refused-or-undefined))))))
 (defun each-operator (names)
   "A function that makes a case for each of NAMES in turn, first without arguments."

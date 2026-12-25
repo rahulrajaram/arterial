@@ -12,7 +12,9 @@ pub extern service Sys {
 }
 
 /// Something arterial does not implement, or a malformed program. Never a wrong answer.
-@derive(Show) pub struct Refused { pub what: str }
+///
+/// `is_error` says that no Lisp allows the form. While a form is compiled, that is an error of the program: see `go`.
+@derive(Show) pub struct Refused { pub what: str, pub is_error: bool = false }
 
 /// How the heap is managed. `bytes` is the size of each space, so the most that can be live.
 ///
@@ -38,54 +40,122 @@ const MADV_NOHUGEPAGE: i32 = 15
 /// Room below the checked stack limit for one frame's pushes.
 const STACK_MARGIN: u64 = 65536
 
-// Context block offsets; generated code reaches them through r13.
-const CTX_RSP: u64 = 0
-const CTX_ERROR: u64 = 8
-const CTX_DATUM: u64 = 16
-const CTX_STACK_LIMIT: u64 = 24
-const CTX_HEAP_LIMIT: u64 = 32
-const CTX_ALLOC: u64 = 40
-const CTX_NIL: u64 = 48
-const CTX_T: u64 = 56
-/// Where generated code goes for the error `n`, up to 8, is at `CTX_EXITS + n * 8`; `exit_cell` knows the others. These cells and those above are the ones
-/// that such code uses most: a distance below 128 makes its instructions shorter.
-const CTX_EXITS: u64 = 56
+/// The cells of the context block, which generated code reaches through r13. Their offsets follow from their places in
+/// `CELLS`, so that no two can share one: a new cell is a line here, one there and a constant. A constant without a place doesn't compile.
+@derive(Copy, Eq) enum Cell {
+    Rsp, Error, Datum, StackLimit, HeapLimit, Alloc, Nil, T, Exits, SavedRsp, SavedRbp, Needed, Undefined, Count, Raise, StackTop, Resume, SavedRax,
+    SavedRdx, SavedRsi, SavedRdi, Ask, Request, RoomSized, Chain, MoreExits, Undo, Length, Throw, Unwind, Collections, Values
+}
+/// How many words a cell has.
+struct Place { cell: Cell, words: u64 = 1 }
+const CELLS: [Place; 32] = [
+    // Generated code uses these the most, down to `Exits`: a distance below 128 makes its instructions shorter.
+    Place { cell: .Rsp }
+    Place { cell: .Error }
+    Place { cell: .Datum }
+    Place { cell: .StackLimit }
+    Place { cell: .HeapLimit }
+    Place { cell: .Alloc }
+    Place { cell: .Nil }
+    Place { cell: .T }
+    Place { cell: .Exits, words: NEAR_EXITS }
+    Place { cell: .SavedRsp }
+    Place { cell: .SavedRbp }
+    Place { cell: .Needed }
+    Place { cell: .Undefined }
+    Place { cell: .Count }
+    Place { cell: .Raise }
+    Place { cell: .StackTop }
+    Place { cell: .Resume }
+    Place { cell: .SavedRax }
+    Place { cell: .SavedRdx }
+    Place { cell: .SavedRsi }
+    Place { cell: .SavedRdi }
+    Place { cell: .Ask }
+    Place { cell: .Request }
+    Place { cell: .RoomSized }
+    Place { cell: .Chain }
+    Place { cell: .MoreExits, words: FAR_EXITS }
+    Place { cell: .Undo }
+    Place { cell: .Length }
+    Place { cell: .Throw }
+    Place { cell: .Unwind }
+    Place { cell: .Collections }
+    Place { cell: .Values, words: MAX_VALUES }
+]
+fn cell(c: Cell) -> u64 {
+    let at: u64 = 0
+    let found = PAGE
+    for p in CELLS {
+        if p.cell == c {
+            assert found == PAGE // no cell has two places
+            found = at
+        }
+        at += p.words * 8
+        assert p.cell != .Exits || at <= 128
+    }
+    assert found < PAGE && at <= PAGE
+    found
+}
+
+const CTX_RSP: u64 = cell(.Rsp)
+const CTX_ERROR: u64 = cell(.Error)
+const CTX_DATUM: u64 = cell(.Datum)
+const CTX_STACK_LIMIT: u64 = cell(.StackLimit)
+const CTX_HEAP_LIMIT: u64 = cell(.HeapLimit)
+const CTX_ALLOC: u64 = cell(.Alloc)
+const CTX_NIL: u64 = cell(.Nil)
+const CTX_T: u64 = cell(.T)
+/// Where generated code goes for each error: see `exit_cell`. The first errors have the near cells.
+const CTX_EXITS: u64 = cell(.Exits)
+const NEAR_EXITS: u64 = 8
 /// Where generated code goes when it has no room to allocate, with the place to retry in rcx. This is the cell
 /// for ERR_HEAP, which only the host raises.
-const CTX_ROOM: u64 = 80
+const CTX_ROOM: u64 = exit_cell(ERR_HEAP)
 // What such code had in its registers, and how many bytes it needs.
-const CTX_SAVED_RSP: u64 = 128
-const CTX_SAVED_RBP: u64 = 136
-const CTX_NEEDED: u64 = 144
-const CTX_UNDEFINED: u64 = 152
+const CTX_SAVED_RSP: u64 = cell(.SavedRsp)
+const CTX_SAVED_RBP: u64 = cell(.SavedRbp)
+const CTX_NEEDED: u64 = cell(.Needed)
+const CTX_UNDEFINED: u64 = cell(.Undefined)
 /// The number of arguments of a call that found no function.
-const CTX_COUNT: u64 = 160
-const CTX_RAISE: u64 = 168
-const CTX_STACK_TOP: u64 = 176
-const CTX_RESUME: u64 = 184
-const CTX_SAVED_RAX: u64 = 192
-const CTX_SAVED_RDX: u64 = 200
-const CTX_SAVED_RSI: u64 = 208
-const CTX_SAVED_RDI: u64 = 216
+const CTX_COUNT: u64 = cell(.Count)
+const CTX_RAISE: u64 = cell(.Raise)
+const CTX_STACK_TOP: u64 = cell(.StackTop)
+const CTX_RESUME: u64 = cell(.Resume)
+const CTX_SAVED_RAX: u64 = cell(.SavedRax)
+const CTX_SAVED_RDX: u64 = cell(.SavedRdx)
+const CTX_SAVED_RSI: u64 = cell(.SavedRsi)
+const CTX_SAVED_RDI: u64 = cell(.SavedRdi)
 /// Where generated code goes to have a `Request` answered, with its number in rax and the place to go on in rcx.
-const CTX_ASK: u64 = 224
-const CTX_REQUEST: u64 = 232
+const CTX_ASK: u64 = cell(.Ask)
+const CTX_REQUEST: u64 = cell(.Request)
 /// Like CTX_ROOM, for code that has set CTX_NEEDED itself.
-const CTX_ROOM_SIZED: u64 = 240
+const CTX_ROOM_SIZED: u64 = cell(.RoomSized)
 /// The newest binding of a special variable that a running form has to undo, or 0. See `emit_bind`.
-const CTX_CHAIN: u64 = 248
-/// The exits for the errors after the eighth: room for 16.
-const CTX_MORE_EXITS: u64 = 256
+const CTX_CHAIN: u64 = cell(.Chain)
+/// The exits for the other errors.
+const CTX_MORE_EXITS: u64 = cell(.MoreExits)
+const FAR_EXITS: u64 = 28
+/// Where a landing of UNWIND-PROTECT goes on undoing.
+const CTX_UNDO: u64 = cell(.Undo)
+/// The length, as a fixnum, that an index did not fit.
+const CTX_LENGTH: u64 = cell(.Length)
+/// Where the code of `unwind_stub` is.
+const CTX_THROW: u64 = cell(.Throw)
+const CTX_UNWIND: u64 = cell(.Unwind)
 /// `Rt.collections` as a fixnum, for `emit_probe`.
-const CTX_COLLECTIONS: u64 = 384
+const CTX_COLLECTIONS: u64 = cell(.Collections)
 /// The values of a form that returns other than one: see `gen_as`. Whoever receives them takes them out before
 /// anything else runs, so the collector never meets one that is still needed.
-const CTX_VALUES: u64 = 512
-/// Where the code of `unwind_stub` is.
-const CTX_UNWIND: u64 = 504
-const CTX_THROW: u64 = 496
+const CTX_VALUES: u64 = cell(.Values)
 /// How many there is room for. MULTIPLE-VALUES-LIMIT, which is exclusive, will be one more.
 const MAX_VALUES: u64 = 64
+
+// The constants that belong to no definition: the macro function being called and its form, and the object that `Rt.failing` is about.
+const CALLED_MACRO: u64 = 0
+const CALLED_FORM: u64 = 1
+const FAILING_DATUM: u64 = 2
+const FIXED_CONSTANTS: u64 = 3
 
 /// A definition, or a form that is running: its code, and what of the constant table was added for it.
 /// Ends are exclusive. A LAMBDA's constants are also among those of the unit it is written in.
@@ -102,6 +172,8 @@ const MAX_VALUES: u64 = 64
     /// What it uses: a run of `Rt.uses`. Empty for the library, and for a LAMBDA.
     uses: u64
     uses_end: u64
+    /// Where its definition begins, as a place.
+    place: u64
     is_library: bool
 }
 
@@ -116,6 +188,8 @@ struct Rt {
     unwind_at: u64 = 0
     /// Goes on with an exit that has stopped at an entry.
     go_on_at: u64 = 0
+    /// Where an exit to the record of an entry lands.
+    stop_at: u64 = 0
     begin_at: u64 = 0
     /// Calls a macro function. Its first two constants are that function and the form.
     expand_at: u64 = 0
@@ -171,15 +245,30 @@ struct Rt {
     /// What the definitions being compiled use so far, and where that begins for the current top-level form.
     using: Vec<u64> = []
     using_base: u64 = 0
-    /// The place of the form being read or compiled, and the lines of the lists in the current top-level form.
+    /// The place of the form being read or compiled, and where the lists in the current top-level form begin.
     place: u64 = 0
     notes: Vec<Note> = []
-    /// The name of the program's file, the end of the Lisp stack, and the report of the last error.
+    /// The name of the program's file and its text, the end of the Lisp stack, and the reports of the last form: several if
+    /// a cleanup failed after an error.
     file: str = "-"
+    source: Vec<u8> = []
+    /// Positions in the text, from the first report on.
+    positions: Vec<Position> = []
+    /// What the last check for a type needed.
+    wanted: Option<Want> = .None
     stack_end: u64
-    report: str = ""
+    reports: Vec<Diagnostic> = []
     /// What a request says about its own error.
     detail: str = ""
+    /// Uses of names that meant nothing when they were compiled, the symbols that an error has named since, and the
+    /// definitions that failed.
+    open_names: Vec<OpenName> = []
+    reported: Set<u64> = Set.new()
+    /// Where the top-level forms read so far begin, as offsets.
+    top_levels: Vec<u64> = []
+    /// What the text gives to FBOUNDP and the like, once that was needed.
+    looked_up: Option<Set<str>> = .None
+    failed: Vec<Failed> = []
     /// The types of structures and conditions, by number. There is no number 0, and 1 is a string stream.
     structures: Vec<Structure> = [Structure { name: 0, slots: [], read_only: [] }, Structure { name: 0, slots: [0], read_only: [] }, Structure { name: 0, slots: [0, 0, 0, 0], read_only: [] }]
     /// The condition that ended the form, as the value line names it, or nothing.
@@ -196,6 +285,9 @@ struct Rt {
     declined: bool = false
     /// How many forms with handlers of their own are around the form being read.
     handling: u64 = 0
+    /// Whether the current form is from a standard macro whose calls have no grammar in spec/. If it is malformed, the
+    /// macro may be at fault, so that is a refusal.
+    is_doubtful: bool = false
     /// The number of the type CONDITION, once a program has asked about conditions.
     conditions: u64 = 0
     /// Whether to print as PRINC does, without what the reader would need.
@@ -211,6 +303,8 @@ struct Rt {
     quote: u64 = 0
     /// What stands in a hash table for a key that was removed. No program can get this symbol.
     removed: u64 = 0
+    /// EVAL. The places of code that it runs have this for their macro.
+    eval: u64 = 0
     declare: u64 = 0
     /// The names that (DECLAIM (DECLARATION ...)) announced.
     declarations: Vec<u64> = []
@@ -261,6 +355,8 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     ctx_set(rt, CTX_UNWIND, rt.unwind_at + entries.offsets[0])
     ctx_set(rt, CTX_THROW, rt.unwind_at + entries.offsets[1])
     rt.go_on_at = rt.unwind_at + entries.offsets[2]
+    ctx_set(rt, CTX_UNDO, rt.unwind_at + entries.offsets[3])
+    rt.stop_at = rt.unwind_at + entries.offsets[4]
     ctx_set(rt, CTX_ROOM_SIZED, room_at + room_sized_offset())
     rt.enter_at = install(mut rt, enter_stub())?
     rt.resume_at = install(mut rt, resume_stub())?
@@ -282,12 +378,10 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     }
     ctx_set(rt, CTX_NIL, rt.nil)
     ctx_set(rt, CTX_T, rt.t)
-    let function = add_constant(mut rt, rt.nil)?
-    let argument = add_constant(mut rt, rt.nil)?
-    assert add_constant(mut rt, rt.nil)? == constant_at(rt, FAILING_DATUM)
+    for _ in 0..FIXED_CONSTANTS { let _ = add_constant(mut rt, rt.nil)? }
     let origin = rt.code.next()
-    rt.expand_at = install(mut rt, expand_code(function, argument, origin))?
-    rt.units.push(Unit { name: 0, code: origin, code_end: rt.code.next(), constants: 0, constants_end: 3, table: 0, table_end: 0, uses: 0, uses_end: 0, is_library: false })
+    rt.expand_at = install(mut rt, expand_code(constant_at(rt, CALLED_MACRO), constant_at(rt, CALLED_FORM), origin))?
+    rt.units.push(Unit { name: 0, code: origin, code_end: rt.code.next(), constants: 0, constants_end: FIXED_CONSTANTS, table: 0, table_end: 0, uses: 0, uses_end: 0, place: 0, is_library: false })
     rt.quote = standard_symbol(mut rt, "QUOTE")?
     rt.handlers = internal(mut rt, "%handlers")?
     rt.reporting = internal(mut rt, "%reporting")?
@@ -299,6 +393,7 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
         set_cell(value_cell_of(s), rt.nil)
     }
     rt.removed = internal(mut rt, "%removed")?
+    rt.eval = standard_symbol(mut rt, "EVAL")?
     rt.declare = standard_symbol(mut rt, "DECLARE")?
     rt
 }
@@ -441,7 +536,7 @@ fn elements(rt: Rt, list: u64) -> Vec<u64> needs { std.Unsafe } fails { Refused 
         out.push(car(at))
         at = cdr(at)
     }
-    if at != rt.nil { fail Refused { what: "dotted list in a form" } }
+    if at != rt.nil { fail malformed("dotted list in a form") }
     out
 }
 
