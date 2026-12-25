@@ -21,5 +21,11 @@ check 3 "1" "1 (open 1) 2"
 check 3 "ERROR TYPE-ERROR" "(car 1) (open 1) 2"
 check 3 "ERROR TYPE-ERROR" "(car 1) (list 1"
 timeout 10 ./arterial "$tmp/none.lisp" 2>/dev/null; [ $? = 2 ] || { echo "FAIL a missing file: want status 2"; bad=1; }
-[ $bad = 0 ] && echo "ok: exit status of 10 runs"
+# The file of diagnostics must not take the place of the program, by whatever name.
+printf '(car 1)' >"$tmp/p.lisp"; ln -s p.lisp "$tmp/link"; ln "$tmp/p.lisp" "$tmp/other"
+for out in p.lisp ./p.lisp link other; do
+  timeout 10 ./arterial --diagnostics "$tmp/$out" "$tmp/p.lisp" >/dev/null 2>&1
+  [ $? = 2 ] && [ "$(<"$tmp/p.lisp")" = "(car 1)" ] || { echo "FAIL the diagnostics overwrite the program as $out"; bad=1; }
+done
+[ $bad = 0 ] && echo "ok: exit status of 14 runs"
 exit $bad
