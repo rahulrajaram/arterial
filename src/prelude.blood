@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 62] = [
+const LIBRARY: [Definition; 69] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -150,46 +150,143 @@ const LIBRARY: [Definition; 62] = [
     // Structures: see structures.blood. The variables of the constructor are named so that no program can read
     // them, because CLHS keeps the names of the slots out of the scope of the forms.
     Definition { name: "DEFSTRUCT", text: r#"(defmacro defstruct (name &rest slots)
-  (when (consp name)
-    (if (cdr name) (%refuse "this option of DEFSTRUCT is not supported:" (car (cdr name))))
-    (setq name (car name)))
-  (if (stringp (car slots)) (setq slots (cdr slots)))
-  (let ((names nil) (read-only nil) (parameters nil) (variables nil) (readers nil) (copied nil)
-        (functions nil) (type nil) (i 0))
+  (let ((options nil) (names nil) (read-only nil) (specs nil) (functions nil) (definitions nil) (values nil)
+        (type nil) (prefix nil) (copier nil) (predicate nil) (i 0))
+    (when (consp name) (setq options (%structure-options (cdr name))) (setq name (car name)))
+    (if (stringp (car slots)) (setq slots (cdr slots)))
     (dolist (slot slots)
-      (let ((options nil) (form nil))
+      (let ((rest nil) (form nil))
         (when (consp slot)
-          (when (cdr slot) (setq form (car (cdr slot))) (setq options (cdr (cdr slot))))
+          (when (cdr slot) (setq form (car (cdr slot))) (setq rest (cdr (cdr slot))))
           (setq slot (car slot)))
         (tagbody next
-          (when options
-            (unless (consp (cdr options)) (%refuse "malformed slot in DEFSTRUCT:" slot))
-            (cond ((eq (car options) :read-only) (if (car (cdr options)) (setq read-only (cons slot read-only))))
-                  ((eq (car options) :type))
-                  (t (%refuse "this slot option of DEFSTRUCT is not supported:" (car options))))
-            (setq options (cdr (cdr options)))
+          (when rest
+            (unless (consp (cdr rest)) (%refuse "malformed slot in DEFSTRUCT:" slot))
+            (cond ((eq (car rest) :read-only) (if (car (cdr rest)) (setq read-only (cons slot read-only))))
+                  ((eq (car rest) :type))
+                  (t (%refuse "this slot option of DEFSTRUCT is not supported:" (car rest))))
+            (setq rest (cdr (cdr rest)))
             (go next)))
-        (let ((variable (%symbol-from 0 (list "slot " slot))))
-          (setq names (cons slot names))
-          (setq variables (cons variable variables))
-          (setq parameters (cons (list (list (%symbol-from t (list slot)) variable) form) parameters)))))
+        (setq names (cons slot names))
+        (setq specs (cons (list slot (%symbol-from 0 (list "slot " slot)) form) specs))))
     (setq names (%reverse names))
+    (setq specs (%reverse specs))
     (setq type (%define-structure name (cons names (%reverse read-only))))
-    (setq functions (list (%symbol-from nil (list "MAKE-" name)) (%symbol-from nil (list "COPY-" name)) (%symbol-from nil (list name "-P"))))
+    (setq prefix (%structure-option options :conc-name (list name "-") nil))
+    (setq copier (%structure-option options :copier (%symbol-from nil (list "COPY-" name)) (%symbol-from nil (list "COPY-" name))))
+    (setq predicate (%structure-option options :predicate (%symbol-from nil (list name "-P")) (%symbol-from nil (list name "-P"))))
     (dolist (slot names)
-      (let ((reader (%symbol-from nil (list name "-" slot))))
-        (if (%memq reader functions) (%refuse "this DEFSTRUCT makes two functions with the name" reader))
+      (let ((reader (cond ((null prefix) slot)
+                          ((consp prefix) (%symbol-from nil (list name "-" slot)))
+                          (t (%symbol-from nil (list prefix slot))))))
         (setq functions (cons reader functions))
-        (setq readers (cons `(defun ,reader (structure) (%slot structure ,type ,i)) readers))
-        (setq copied (cons `(%slot structure ,type ,i) copied))
+        (setq definitions (cons `(defun ,reader (structure) (%slot structure ,type ,i)) definitions))
+        (setq values (cons `(%slot structure ,type ,i) values))
         (setq i (1+ i))))
-    `(progn
-       (defun ,(%symbol-from nil (list "MAKE-" name)) (&key ,@(%reverse parameters)) (%make-structure ,type ,@(%reverse variables)))
-       ,@(%reverse readers)
-       (defun ,(%symbol-from nil (list "COPY-" name)) (structure)
-         (if (%structure-p structure ,type) (%make-structure ,type ,@(%reverse copied)) (%slot structure 0 0)))
-       (defun ,(%symbol-from nil (list name "-P")) (object) (%structure-p object ,type))
-       ',name)))"# },
+    (when copier
+      (setq functions (cons copier functions))
+      (setq definitions (cons `(defun ,copier (structure)
+                                 (if (%structure-p structure ,type) (%make-structure ,type ,@(%reverse values)) (%slot structure 0 0)))
+                              definitions)))
+    (when predicate
+      (setq functions (cons predicate functions))
+      (setq definitions (cons `(defun ,predicate (object) (%structure-p object ,type)) definitions)))
+    (dolist (o (%constructor-options options))
+      (let ((constructor (if (cdr o) (car (cdr o)) (%symbol-from nil (list "MAKE-" name)))))
+        (when constructor
+          (setq functions (cons constructor functions))
+          (setq definitions
+                (cons (if (cdr (cdr o))
+                          (%positional-constructor constructor (car (cdr (cdr o))) type specs)
+                          (%keyword-constructor constructor type specs))
+                      definitions)))))
+    (tagbody next
+      (when functions
+        (if (%memq (car functions) (cdr functions)) (%refuse "this DEFSTRUCT makes two functions with the name" (car functions)))
+        (setq functions (cdr functions))
+        (go next)))
+    `(progn ,@definitions ',name)))"# },
+    // The options as lists, each of which is supported and has as many arguments as it may.
+    Definition { name: "%structure-options", text: r#"(defun %structure-options (options)
+  (let ((out nil) (seen nil))
+    (dolist (o options (%reverse out))
+      (let ((option (if (consp o) o (list o))))
+        (unless (%memq (car option) '(:conc-name :constructor :copier :predicate))
+          (%refuse "this option of DEFSTRUCT is not supported:" o))
+        (if (cdr (if (eq (car option) :constructor) (cdr (cdr option)) (cdr option)))
+            (%refuse "malformed option in DEFSTRUCT:" o))
+        (unless (eq (car option) :constructor)
+          (if (%memq (car option) seen) (%refuse "this DEFSTRUCT has two options" (car option)))
+          (setq seen (cons (car option) seen)))
+        (setq out (cons option out))))))"# },
+    // The argument of an option, or what holds if the option is missing or has no argument.
+    Definition { name: "%structure-option", text: r#"(defun %structure-option (options key missing empty)
+  (let ((out missing))
+    (dolist (o options out)
+      (if (eq (car o) key) (setq out (if (cdr o) (car (cdr o)) empty))))))"# },
+    Definition { name: "%constructor-options", text: r#"(defun %constructor-options (options)
+  (let ((out nil))
+    (dolist (o options) (if (eq (car o) :constructor) (setq out (cons o out))))
+    (if out out '((:constructor)))))"# },
+    Definition { name: "%keyword-constructor", text: r#"(defun %keyword-constructor (name type specs)
+  (let ((parameters nil) (variables nil))
+    (dolist (s specs)
+      (setq parameters (cons (list (list (%symbol-from t (list (car s))) (car (cdr s))) (car (cdr (cdr s)))) parameters))
+      (setq variables (cons (car (cdr s)) variables)))
+    `(defun ,name (&key ,@(%reverse parameters)) (%make-structure ,type ,@(%reverse variables)))))"# },
+    // A constructor with a lambda list of its own (CLHS 3.4.6). Its variables are the slots themselves. A slot's
+    // own form is outside their scope, so one that names such a variable is refused.
+    Definition { name: "%positional-constructor", text: r#"(defun %positional-constructor (name lambda-list type specs)
+  (let ((parameters nil) (bound nil) (used nil) (section nil) (rest lambda-list) (values nil))
+    (tagbody next
+      (when (consp rest)
+        (let ((x (car rest)))
+          (if (%memq x '(&optional &rest &key &allow-other-keys &aux))
+              (setq section x)
+              (let* ((variable (if (consp x) (if (consp (car x)) (car (cdr (car x))) (car x)) x))
+                     (spec (%slot-spec variable specs)))
+                (setq bound (cons variable bound))
+                (if (and (consp x) (cdr x) (cdr (cdr x)))
+                    (let ((supplied (car (cdr (cdr x)))))
+                      (if (%slot-spec supplied specs) (%refuse "a constructor of DEFSTRUCT uses a slot for whether an argument was given:" supplied))
+                      (setq bound (cons supplied bound))))
+                (when (and spec (or (eq section '&optional) (eq section '&key)) (not (and (consp x) (cdr x))))
+                  (setq used (cons (car (cdr (cdr spec))) used))
+                  (setq x (list (if (consp x) (car x) x) (car (cdr (cdr spec))))))))
+          (setq parameters (cons x parameters)))
+        (setq rest (cdr rest))
+        (go next)))
+    (if rest (%refuse "malformed lambda list in DEFSTRUCT:" lambda-list))
+    (dolist (s specs)
+      (if (%memq (car s) bound)
+          (setq values (cons (car s) values))
+          (progn (setq used (cons (car (cdr (cdr s))) used)) (setq values (cons (car (cdr (cdr s))) values)))))
+    (dolist (form used)
+      (if (%names-any form bound)
+          (%refuse "the initial value of a slot names a variable of a constructor, which it cannot see:" form)))
+    `(defun ,name ,(%reverse parameters) (%make-structure ,type ,@(%reverse values)))))"# },
+    // The slot that this variable of a constructor is for, or NIL.
+    Definition { name: "%slot-spec", text: r#"(defun %slot-spec (variable specs)
+  (let ((out nil))
+    (dolist (s specs out)
+      (cond ((eq (car s) variable) (setq out s))
+            ((not (symbolp variable)))
+            ((eq (car (cdr s)) (%symbol-from 0 (list "slot " variable)))
+             (%refuse "a constructor of DEFSTRUCT has a variable with the name of a slot, but from another package:" variable))))))"# },
+    // Whether one of these symbols stands in the form, except where the form quotes it.
+    Definition { name: "%names-any", text: r#"(defun %names-any (form symbols)
+  (let ((open (list form)) (x nil) (found nil))
+    (tagbody next
+      (when (and open (not found))
+        (setq x (car open))
+        (setq open (cdr open))
+        (cond ((not (consp x)) (setq found (%memq x symbols)))
+              ((eq (car x) 'quote))
+              (t (tagbody more
+                   (when (consp x) (setq open (cons (car x) open)) (setq x (cdr x)) (go more)))
+                 (if x (setq open (cons x open)))))
+        (go next)))
+    found))"# },
     Definition { name: "TYPECASE", text: r#"(defmacro typecase (key &rest clauses)
   `(let ((%key ,key)) (cond ,@(%type-clauses clauses t))))"# },
     // No type has the number 0, so what %SLOT gets here is always of the wrong type.
