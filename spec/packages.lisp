@@ -39,7 +39,7 @@
 (define report-lookup
   (list multiple-value-bind (list s status) lookup
         (list list (list symbol-name s) status (list eq s a-token) (list eq s hidden-token)
-              (list eq (list symbol-package s) *package*)
+              (list eq (list symbol-package s) (list find-package :qa-c))
               (list eq (list symbol-package s) (list symbol-package a-token)))))
 
 ;; The same without the functions that look symbols up.
@@ -55,6 +55,6 @@
   (or client client client
       (list print-names (list :use :cl (? provider)))
       (list not-external (list :use :cl))))
-(program symbol-lookups "11.2" required refused
+(program symbol-lookups "11.2" required supported
   (or client client client
       (list gensym (list :use :cl))))

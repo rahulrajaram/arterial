@@ -1,0 +1,387 @@
+/// Running Lisp code: top-level forms, macro functions, and EVAL.
+///
+/// Whatever is run has an entry. Lisp code never calls the host. For EVAL it stops, as it does for the collector, and
+/// the loop in `go` opens an entry above the stopped code, evaluates the form there, and resumes the code with its
+/// values. The host calls itself only where the compiler needs a macro function to run.
+///
+/// An exit goes through any number of entries. The record of an entry on the chain at CTX_CHAIN stops the unwinder,
+/// so that the host can close the entry before the exit goes on.
+namespace arterial
+
+struct Entry {
+    /// Whether Lisp code waits for this, and then where it stopped. If not, a caller in the host waits.
+    waits: bool
+    rsp: u64
+    rbp: u64
+    resume: u64
+    /// The end of the stack for what ran before.
+    top: u64
+    /// Where the record is. The stack of this entry ends there.
+    record: u64
+    /// What to put back at the end: how much there was, and the state of the compiler.
+    begun: Option<Begun>
+    held: u64
+    work: u64
+    using: u64
+    using_base: u64
+    place: u64
+    nesting: u64
+    handling: u64
+    /// The form that is being compiled, or running if `is_running`.
+    part: Option<Begun> = .None
+    is_running: bool = false
+}
+
+@derive(Copy) enum Left { One, List, Nothing }
+
+/// Forms still to be evaluated, in `rt.held[at]`: one, or a list of them.
+struct Work { at: u64, left: Left, place: u64, nesting: u64, using: u64 }
+
+/// The error that ends the current top-level form, while cleanups run. The object it is about is in a constant.
+struct Failing { code: u64, report: str, unhandled: str }
+const FAILING_DATUM: u64 = 2
+
+enum Step { Enter(u64), Done, Crossed }
+
+/// A stretch of the stack with the frames of code that has stopped.
+@derive(Copy) struct Segment { rsp: u64, rbp: u64, top: u64 }
+
+/// Opens an entry. `evaluates` says that forms will follow, not only a call. Without room on the stack it does nothing
+/// and returns false. That can happen only if Lisp code waits: each entry of the host's own is above one that had room,
+/// or is the first.
+fn open(mut rt: Rt, waits: bool, evaluates: bool) -> bool needs { std.Unsafe } {
+    let top = ctx_get(rt, CTX_STACK_TOP)
+    let record = ((if waits { ctx_get(rt, CTX_SAVED_RSP) } else { top }) - RECORD_WORDS * 8) / 16 * 16
+    if waits && record < ctx_get(rt, CTX_STACK_LIMIT) { return false }
+    let begun: Option<Begun> = .None
+    if evaluates { begun = .Some(begin_form(mut rt)) }
+    rt.entries.push(Entry {
+        waits: waits, rsp: ctx_get(rt, CTX_SAVED_RSP), rbp: ctx_get(rt, CTX_SAVED_RBP), resume: ctx_get(rt, CTX_RESUME)
+        top: top, record: record, begun: begun, held: rt.held.len(), work: rt.work.len()
+        using: rt.using.len(), using_base: rt.using_base, place: rt.place, nesting: rt.nesting, handling: rt.handling
+    })
+    if evaluates { rt.using_base = rt.using.len() }
+    store(record, ctx_get(rt, CTX_CHAIN))
+    store(record + RECORD_KIND, RECORD_ENTRY)
+    store(record + RECORD_FIRST, 0)
+    store(record + RECORD_SECOND, 0)
+    ctx_set(rt, CTX_CHAIN, record)
+    ctx_set(rt, CTX_STACK_TOP, record)
+    true
+}
+
+/// Closes the newest entry, whichever way it ended, and returns whether Lisp code waits for it. This runs no Lisp and
+/// allocates nothing, so values on their way out stay as they are.
+fn close(mut rt: Rt) -> bool needs { std.Unsafe } {
+    end_part(mut rt)
+    let e = rt.entries.pop() catch { _ => { assert false; return false } }
+    if e.begun is .Some(b) { drop_units(mut rt, b, 0) }
+    rt.held.truncate(e.held)
+    rt.work.truncate(e.work)
+    rt.using.truncate(e.using)
+    rt.using_base = e.using_base
+    rt.place = e.place
+    rt.nesting = e.nesting
+    rt.handling = e.handling
+    ctx_set(rt, CTX_CHAIN, load(e.record))
+    ctx_set(rt, CTX_STACK_TOP, e.top)
+    ctx_set(rt, CTX_SAVED_RSP, e.rsp)
+    ctx_set(rt, CTX_SAVED_RBP, e.rbp)
+    ctx_set(rt, CTX_RESUME, e.resume)
+    e.waits
+}
+
+/// Drops the code of the form that the newest entry ran, or was compiling.
+fn end_part(mut rt: Rt) {
+    let i = rt.entries.len() - 1
+    if rt.entries[i].part is .Some(b) { if rt.entries[i].is_running { end_form(mut rt, b) } else { drop_units(mut rt, b, 0) } }
+    rt.entries[i].part = .None
+    rt.entries[i].is_running = false
+}
+
+/// The frames of all code that has stopped, `is_stopped` being whether the newest entry's has.
+fn segments(rt: Rt, is_stopped: bool) -> Vec<Segment> needs { std.Unsafe } {
+    let out: Vec<Segment> = []
+    if is_stopped { out.push(Segment { rsp: ctx_get(rt, CTX_SAVED_RSP), rbp: ctx_get(rt, CTX_SAVED_RBP), top: ctx_get(rt, CTX_STACK_TOP) }) }
+    for e in rt.entries { if e.waits { out.push(Segment { rsp: e.rsp, rbp: e.rbp, top: e.top }) } }
+    out
+}
+
+/// Evaluates one top-level form. PROGN and macro calls pass their top-level status on (CLHS 3.2.3.1).
+///
+/// `Exit` says that something further out is being left, which goes on when the caller has cleared up.
+pub fn eval(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let _ = open(mut rt, false, true)
+    let place = rt.place
+    add_work(mut rt, x, .One, place, 0)
+    let out = drive(mut rt, 0)?
+    if out is .Exit && rt.entries.len() == 0 { end_failing(mut rt) } else { out }
+}
+
+/// Runs the Lisp function at `entry` without arguments.
+fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let _ = open(mut rt, false, false)
+    drive(mut rt, entry)?
+}
+
+/// Runs the entry just opened to its end: the code at `first`, or if that is 0, the work it was given.
+fn drive(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let below = rt.entries.len() - 1
+    try { go(mut rt, first)? } catch {
+        Refused { what } => {
+            let place = rt.place
+            let handling = rt.handling
+            while rt.entries.len() > below { let _ = close(mut rt) }
+            // Where the refusal was, and for the note that goes with it.
+            rt.place = place
+            rt.handling = handling
+            if below == 0 && rt.failing is .Some(f) {
+                // The refusal came from a cleanup, or from what it called.
+                let last = if rt.report == "" { "${rt.file}:${line_of(rt.place)}: refused: $what" } else { rt.report.clone() }
+                rt.report = "${f.report}\n$last"
+                rt.failing = .None
+            }
+            fail Refused { what: move what }
+        }
+    }
+}
+
+fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let v: u64 = if first == 0 { 0 } else { enter(rt, rt.enter_at, first) }
+    let is_working = first == 0
+    while true {
+        if is_working {
+            let step = try { advance(mut rt)? } catch {
+                Refused { what } => {
+                    if !rt.crossing { fail Refused { what: move what } }
+                    rt.crossing = false
+                    Step.Crossed
+                }
+            }
+            is_working = false
+            match step {
+                .Enter(code) => { v = enter(rt, rt.enter_at, code) }
+                .Done => {
+                    if !close(mut rt) { return .Value(rt.result) }
+                    ctx_set(rt, CTX_SAVED_RAX, rt.result)
+                    ctx_set(rt, CTX_COUNT, rt.result_count)
+                    v = enter(rt, rt.resume_at, 0)
+                }
+                .Crossed => {
+                    if !close(mut rt) { return .Exit }
+                    v = enter(rt, rt.go_on_at, 0)
+                }
+            }
+            continue
+        }
+        let stopped = ctx_get(rt, CTX_ERROR)
+        if stopped == 0 {
+            assert ctx_get(rt, CTX_CHAIN) == ctx_get(rt, CTX_STACK_TOP)
+            rt.result = v
+            rt.result_count = ctx_get(rt, CTX_COUNT)
+            end_part(mut rt)
+            is_working = true
+        } else if stopped == WANTS_ROOM {
+            v = if make_room(mut rt) { enter(rt, rt.resume_at, 0) } else { raise(mut rt, ERR_HEAP, rt.nil, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))? }
+        } else if stopped == WANTS_ANSWER {
+            if ctx_get(rt, CTX_REQUEST) == EVAL_REQUEST {
+                let x = argument(rt, 1, 0)
+                if !is_cons(x) && !is_symbol(x) {
+                    ctx_set(rt, CTX_SAVED_RAX, x)
+                    ctx_set(rt, CTX_COUNT, 1)
+                    v = enter(rt, rt.resume_at, 0)
+                } else if open(mut rt, true, true) {
+                    let place = place_of_waiting(rt)
+                    add_work(mut rt, x, .One, place, 0)
+                    is_working = true
+                } else { v = raise(mut rt, ERR_STACK, rt.nil, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))? }
+            } else if answer(mut rt)? is .Error { code, datum } {
+                v = raise(mut rt, code, datum, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))?
+            } else { v = enter(rt, rt.resume_at, 0) }
+        } else if stopped == WANTS_CROSSING {
+            if !close(mut rt) { return .Exit }
+            v = enter(rt, rt.go_on_at, 0)
+        } else if stopped == ERR_UNDEFINED && is_library_function(ctx_get(rt, CTX_DATUM)) {
+            let error = first_call(mut rt, ctx_get(rt, CTX_DATUM))?
+            v = if error == 0 { enter(rt, rt.begin_at, 0) } else { raise_called(mut rt, error, rt.nil)? }
+        } else {
+            v = raise_called(mut rt, stopped, ctx_get(rt, CTX_DATUM))?
+        }
+    }
+    .Exit
+}
+
+/// Enters or resumes Lisp code by the stub at `stub`. The only place that sets the limit which that code checks.
+fn enter(rt: Rt, stub: u64, code: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
+    ctx_set(rt, CTX_ERROR, 0)
+    ctx_set(rt, CTX_HEAP_LIMIT, if rt.holding == 0 { rt.collect_at } else { rt.heap_end })
+    execmem.call(stub, code, rt.ctx, 0)
+}
+
+/// Lisp code stopped with an error by a call, so that the address of that is on top of the stack.
+fn raise_called(mut rt: Rt, code: u64, datum: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let rsp = ctx_get(rt, CTX_SAVED_RSP)
+    raise(mut rt, code, datum, load(rsp), rsp + 8)?
+}
+
+/// Lisp code stopped at `address` with an error, and its values end at `rsp`. Goes on with the handlers of the
+/// program. If none is there, or none takes it, starts to undo everything up to the first entry. An error in a cleanup
+/// is reported too, and the rest is still undone.
+fn raise(mut rt: Rt, code: u64, datum: u64, address: u64, rsp: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let .Some(found) = error_found(mut rt, code, datum, address, rsp)? else { return enter(rt, rt.begin_at, 0) }
+    let o = stop(mut rt, found.code, found.datum, address)?
+    if o is .Error { code, datum } {
+        if rt.failing is .Some(f) { rt.failing = .Some(Failing { code: f.code, report: "${f.report}\n${rt.report}", unhandled: f.unhandled.clone() }) } else {
+            store(constant_at(rt, FAILING_DATUM), datum)
+            rt.failing = .Some(Failing { code: code, report: rt.report.clone(), unhandled: rt.unhandled.clone() })
+        }
+    }
+    rt.report = ""
+    rt.unhandled = ""
+    enter(rt, rt.unwind_at, 0)
+}
+
+/// Everything is undone: what the form ends with.
+fn end_failing(mut rt: Rt) -> Outcome needs { std.Unsafe } {
+    let .Some(f) = rt.failing.take() else { assert false; return .Exit }
+    rt.report = f.report.clone()
+    rt.unhandled = f.unhandled.clone()
+    let datum = load(constant_at(rt, FAILING_DATUM))
+    store(constant_at(rt, FAILING_DATUM), rt.nil)
+    .Error { code: f.code, datum: datum }
+}
+
+fn add_work(mut rt: Rt, x: u64, left: Left, place: u64, nesting: u64) {
+    let using = rt.using.len()
+    rt.held.push(x)
+    rt.work.push(Work { at: rt.held.len() - 1, left: left, place: place, nesting: nesting, using: using })
+}
+
+/// Goes on with the work of the newest entry until there is code to run, or nothing left.
+fn advance(mut rt: Rt) -> Step needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let first = rt.entries[rt.entries.len() - 1].work
+    while rt.work.len() > first {
+        let i = rt.work.len() - 1
+        let at = rt.work[i].at
+        let x = rt.held[at]
+        match rt.work[i].left {
+            .One => { rt.work[i].left = .Nothing }
+            .List => {
+                if is_cons(x) {
+                    rt.held[at] = cdr(x)
+                    x = car(x)
+                } else { rt.work[i].left = .Nothing; continue }
+            }
+            .Nothing => {
+                rt.using.truncate(rt.work[i].using)
+                rt.held.truncate(at)
+                rt.work.truncate(i)
+                continue
+            }
+        }
+        rt.place = rt.work[i].place
+        let _ = enter_form(mut rt, x)
+        let nesting = rt.work[i].nesting
+        // What waits for this counts too: a macro function may evaluate a call of itself.
+        if rt.nesting + nesting > MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
+        if evaluate(mut rt, x, nesting)? is .Some(code) { return .Enter(code) }
+    }
+    .Done
+}
+
+/// Evaluates `x`, adds what it stands for to the work, or returns the code to run for it.
+fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let head = if is_cons(x) && is_symbol(car(x)) { car(x) } else { return .Some(compile_part(mut rt, x)?) }
+    if macro_function(mut rt, head)? != 0 {
+        let expansion = expand(mut rt, x, 0)?
+        let place = made_by(rt, rt.place, head)
+        add_work(mut rt, expansion, .One, place, nesting + 1)
+        // Every definition in the expansion uses the macro, and nothing after it does.
+        note_use(mut rt, head, USE_MACRO)
+        return .None
+    }
+    let name = operator_name(rt, head)
+    if name == "PROGN" {
+        let _ = elements(rt, cdr(x))? // refuses a dotted list before anything runs
+        let place = rt.place
+        add_work(mut rt, cdr(x), .List, place, nesting + 1)
+        rt.result = rt.nil
+        rt.result_count = 1
+        return .None
+    }
+    // See read_top_level: here is where the form is right.
+    if name == "%top-level" { rt.result = rt.nil; rt.result_count = 1; return .None }
+    if name != "DEFUN" && name != "DEFMACRO" { return .Some(compile_part(mut rt, x)?) }
+    let defined = define(mut rt, name, x)?
+    rt.result = defined
+    rt.result_count = 1
+    .None
+}
+
+/// Compiles `x` as a throwaway function.
+fn compile_part(mut rt: Rt, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let i = rt.entries.len() - 1
+    let begun = begin_form(mut rt)
+    rt.entries[i].part = .Some(begun)
+    let code = compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] })?
+    rt.entries[i].is_running = true
+    code
+}
+
+/// Evaluates (DEFUN ...) or (DEFMACRO ...) at top level, and returns the name.
+fn define(mut rt: Rt, head: str, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let parts = elements(rt, cdr(x))?
+    if parts.len() < 2 { fail refuse("$head needs a name and a lambda list") }
+    let s = parts[0]
+    if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("$head needs a symbol to define") }
+    if flags(s) & STANDARD != 0 && !rt.loading { fail refuse("${symbol_name(s)} is standard and cannot be redefined") }
+    let body = parts[2..parts.len()]
+    if head == "DEFUN" {
+        let lowered = lower_function(mut rt, parts[1], body, s)?
+        let entry = compile_function(mut rt, s, lowered)?
+        set_function(s, new_function(mut rt, entry)?)
+        set_macro(s, 0)
+    } else {
+        let lowered = lower_macro(mut rt, parts[1], body, s)?
+        let entry = compile_function(mut rt, s, lowered)?
+        set_macro(s, new_function(mut rt, entry)?)
+        set_function(s, rt.undefined)
+    }
+    s
+}
+
+/// Expands the macro call `form` once, for a compiler that is `nesting` forms deep. The caller may hold no value that
+/// can move, except in `rt.held`: the macro function runs like any other code, so the collector does too.
+fn expand(mut rt: Rt, form: u64, nesting: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let macro = car(form)
+    store(constant_at(rt, 0), macro_of(macro))
+    store(constant_at(rt, 1), form)
+    rt.nesting += nesting + EXPANDER_NESTING
+    // An error in a standard macro says that arterial cannot read the call, which is a refusal and not for handlers.
+    let handlers = value_cell_of(rt.handlers)
+    let is_standard = flags(macro) & STANDARD != 0
+    rt.held.push(load(handlers))
+    if is_standard { set_cell(handlers, rt.nil) }
+    let outcome = call(mut rt, rt.expand_at)?
+    let last = rt.held.len() - 1
+    if is_standard { set_cell(handlers, rt.held[last]) }
+    rt.held.truncate(last)
+    rt.nesting -= nesting + EXPANDER_NESTING
+    store(constant_at(rt, 0), rt.nil)
+    store(constant_at(rt, 1), rt.nil)
+    let .Value(expansion) = outcome else {
+        if is_standard && rt.failing is .Some(f) && f.code != ERR_HEAP {
+            let what = if f.code == ERR_CONDITION { f.unhandled.clone() } else { error_name(f.code) }
+            rt.failing = .None
+            fail refuse("expanding ${symbol_name(macro)} signalled $what")
+        }
+        // The compiler gives up, and `go` goes on with the exit.
+        rt.crossing = true
+        fail refuse("a macro function was left")
+    }
+    if !rt.stress || rt.holding > 0 { return expansion }
+    // One that allocates nothing is no reason for the compiler not to be ready.
+    rt.held.push(expansion)
+    let _ = collect(mut rt, false, 0)
+    rt.held.pop() ?? expansion
+}

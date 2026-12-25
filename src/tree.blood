@@ -28,7 +28,15 @@ namespace arterial
     Block { block: u64, body: u64 }
     Leave { block: u64, value: u64 }
     /// Forms, and a `Tag` wherever one stands between them.
-    Tagbody(List)
+    /// `home` is the number of the tagbody.
+    Tagbody { all: List, home: u64 }
+    /// The same out of a function: `exit` is the variable with the exit object.
+    LeaveOut { exit: u64, value: u64 }
+    GoOut { exit: u64, tag: u64 }
+    Catch { tag: u64, body: u64 }
+    Throw { tag: u64, value: u64 }
+    /// UNWIND-PROTECT.
+    Protect { form: u64, cleanup: u64 }
     Tag(u64)
     Go(u64)
     Test { predicate: Predicate, args: List }
@@ -51,6 +59,8 @@ namespace arterial
     Values(List)
     /// The elements of a list as values.
     ValuesList(u64)
+    /// EVAL of a value.
+    Eval(u64)
     /// A new list of the values of a form.
     ListOfValues(u64)
     /// The value with this index, from 1 to `MAX_VALUES - 1`, or NIL.
@@ -66,7 +76,7 @@ namespace arterial
 const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
 /// What leaves its answer in the processor's flags.
-@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Symbolp, Stringp, Packagep, Listp, Characterp, Keywordp, HashTablep, Functionp, Structure(u32), Boundp, Constantp }
+@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Oddp, SameCharacters, SameStrings, Symbolp, Stringp, Packagep, Listp, Characterp, Keywordp, HashTablep, Functionp, Structure(u32), Boundp, Constantp }
 
 @derive(Copy) enum Operator {
     Arithmetic(Arithmetic)
@@ -84,7 +94,7 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
     TableCell(u32)
     Entry(u32)
     /// Of two fixnums.
-    Maximum
+    Maximum, Minimum, CharCode, CodeChar
     /// Store the second value into the car or cdr of the first, which is known to be a cons. The result is the second.
     SetCar, SetCdr
     /// Of a symbol: its value, storing one, and taking it away.
@@ -132,6 +142,10 @@ struct Function {
     constant: u64 = 0
 }
 
+/// `protects` is how many UNWIND-PROTECTs are around it.
+@derive(Copy) struct Block { is_left: bool = false, exit: u64 = NO_EXIT, protects: u64 }
+@derive(Copy) struct Tagbody { tags: Range, exit: u64 = NO_EXIT, protects: u64 }
+
 struct Tree {
     /// Each function comes after the one it is written in.
     functions: Vec<Function> = []
@@ -146,8 +160,11 @@ struct Tree {
     variables: Vec<Variable> = []
     /// The declared types of variables, with a `Literal` or `Constant` for each.
     types: Vec<TypeOf> = []
-    /// For each block, whether anything leaves it early.
-    blocks: Vec<bool> = []
+    /// For each block, whether anything in its own function leaves it early, and the variable of its exit object.
+    blocks: Vec<Block> = []
+    tagbodies: Vec<Tagbody> = []
+    /// How many UNWIND-PROTECTs are around the form being read, in all functions.
+    protects: u64 = 0
     tags: u64 = 0
     /// What can be seen from here, the innermost last.
     variable_names: Vec<Name> = []
@@ -226,14 +243,6 @@ fn find_name(names: Vec<Name>, symbol: u64) -> Option<Name> {
     .None
 }
 
-/// Leaving a function for a block or tag around it takes more than a jump.
-fn check_same_function(rt: Rt, t: Tree, n: Name, what: str) needs { std.Unsafe } fails { Refused } {
-    if n.function == t.current { return }
-    let name = std.bytes.Bytes.new()
-    print_atom(rt, n.symbol, mut name)
-    fail refuse("using the $what ${name.to_str() ?? "?"} from inside a function written in it is not supported yet")
-}
-
 /// The parts of a form, which the collector can find: a run of `rt.held`.
 @derive(Copy) struct Parts { at: u64, len: u64 }
 
@@ -283,7 +292,7 @@ fn check_binding_name(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
 /// Adds the tree of `x` and returns its number.
 fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     // Macros can nest without end even though the reader cannot.
-    if t.nesting >= MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
+    if rt.nesting + t.nesting >= MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
     t.nesting += 1
     let before = enter_form(mut rt, x)
     t.place = rt.place
@@ -318,7 +327,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     // Before anything holds the arguments, which are of no more use after the expansion.
     if is_symbol(head) && macro_function(mut rt, head)? != 0 {
         note_use(mut rt, head, USE_MACRO)
-        let expansion = expand(mut rt, x)?
+        let expansion = expand(mut rt, x, t.nesting)?
         rt.place = made_by(rt, rt.place, head)
         return read_form(mut rt, mut t, expansion)?
     }
@@ -533,9 +542,9 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
 @inline(never) fn operator_kind(name: str) -> OperatorKind {
     for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
     for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "LOCALLY", "PROGV"] { if name == x { return .Scope } }
-    for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO"] { if name == x { return .Control } }
-    if name == "PUSH" { return .Composed }
-    if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" { return .Values }
+    for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO", "CATCH", "THROW", "UNWIND-PROTECT"] { if name == x { return .Control } }
+    if name == "PUSH" || name == "DESTRUCTURING-BIND" || name == "%handling" || name == "%top-level" { return .Composed }
+    if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" || name == "%eval" { return .Values }
     for x in ["LIST", "BIND", "SETQ", "CALL", "PROG1"] { if name == "MULTIPLE-VALUE-$x" { return .Values } }
     .Other
 }
@@ -569,6 +578,9 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         else if name == "FUNCTION" { read_named_function(mut rt, mut t, args)? }
         else if name == "TAGBODY" { read_tagbody(mut rt, mut t, args)? }
         else if name == "GO" { read_go(rt, mut t, args)? }
+        else if name == "CATCH" { read_catch(mut rt, mut t, args)? }
+        else if name == "THROW" { read_throw(mut rt, mut t, args)? }
+        else if name == "UNWIND-PROTECT" { read_protect(mut rt, mut t, args)? }
         else { read_call_of_value(mut rt, mut t, name, args)? })
 }
 
@@ -580,7 +592,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
 
 /// Reads a form that stands for several operations.
 @inline(never) fn read_composed(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    .Some(read_push(mut rt, mut t, args)?)
+    .Some(if name == "PUSH" { read_push(mut rt, mut t, args)? } else if name == "DESTRUCTURING-BIND" { read_destructuring(mut rt, mut t, args)? } else if name == "%handling" { read_handling(mut rt, mut t, args)? } else { read_top_level(rt, args)? })
 }
 
 /// Reads a call of a function that the compiler generates code for itself.
@@ -591,12 +603,14 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         let all = read_all(mut rt, mut t, args)?
         return .Some(t.add(if n == 2 { .Test { predicate: .Compare(c), args: all } } else { .Operation { operation: .Chain(c), args: all } }))
     }
+    // With other than two arguments, these are functions of the library.
+    if (name == "MAX" || name == "MIN" || name == "CHAR=") && n != 2 { return .None }
+    if sign(name) is .Some(c) { return .Some(read_sign(mut rt, mut t, name, args, c)?) }
     if predicate(name) is .Some(p) {
-        arity(name, args, if p is .Eq { 2 } else { 1 })?
+        arity(name, args, if p is .Eq || p is .SameCharacters || p is .SameStrings { 2 } else { 1 })?
         let all = read_all(mut rt, mut t, args)?
         return .Some(t.add(.Test { predicate: p, args: all }))
     }
-    if name == "MAX" && n != 2 { return .None } // the library's function
     let .Some(operator) = operator_of(name) else { return read_structure_operator(mut rt, mut t, name, args)? }
     match operator {
         .Arithmetic(a) => {
@@ -606,11 +620,30 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
             }
         }
         .Remainder | .Modulo | .Cons | .Char => arity(name, args, 2)?
-        .Increment | .Decrement | .Car | .Cdr | .Second | .Third | .Caar | .Cddr | .ValueOf => arity(name, args, 1)?
+        .Increment | .Decrement | .Car | .Cdr | .Second | .Third | .Caar | .Cddr | .ValueOf | .CharCode | .CodeChar => arity(name, args, 1)?
         _ => {}
     }
     let all = read_all(mut rt, mut t, args)?
     .Some(t.add(.Operation { operation: operator, args: all }))
+}
+
+/// How the number is compared with 0.
+fn sign(name: str) -> Option<x64.Cond> {
+    if name == "ZEROP" { return .Some(.Equal) }
+    if name == "PLUSP" { return .Some(.Greater) }
+    if name == "MINUSP" { return .Some(.Less) }
+    .None
+}
+
+@inline(never) fn read_sign(mut rt: Rt, mut t: Tree, name: str, args: Parts, c: x64.Cond) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    arity(name, args, 1)?
+    let form = part(rt, args, 0)
+    let number = read_form(mut rt, mut t, form)?
+    t.waiting.push(number)
+    let zero = t.add(.Literal(0))
+    t.waiting.push(zero)
+    let both = t.take(t.waiting.len() - 2)
+    t.add(.Test { predicate: .Compare(c), args: both })
 }
 
 fn comparison(name: str) -> Option<x64.Cond> {
@@ -630,10 +663,13 @@ fn predicate(name: str) -> Option<Predicate> {
     if name == "ATOM" { return .Some(.Atom) }
     if name == "INTEGERP" { return .Some(.Integerp) }
     if name == "EVENP" { return .Some(.Evenp) }
+    if name == "ODDP" { return .Some(.Oddp) }
+    if name == "CHAR=" { return .Some(.SameCharacters) }
+    if name == "%equal-strings" { return .Some(.SameStrings) }
     if name == "SYMBOLP" { return .Some(.Symbolp) }
     if name == "STRINGP" { return .Some(.Stringp) }
     if name == "PACKAGEP" { return .Some(.Packagep) }
-    if name == "%characterp" { return .Some(.Characterp) }
+    if name == "%characterp" || name == "CHARACTERP" { return .Some(.Characterp) }
     if name == "%keywordp" { return .Some(.Keywordp) }
     if name == "HASH-TABLE-P" { return .Some(.HashTablep) }
     if name == "%functionp" { return .Some(.Functionp) }
@@ -663,6 +699,9 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "CHAR" { return .Some(.Char) }
     if name == "%string-length" { return .Some(.StringLength) }
     if name == "MAX" { return .Some(.Maximum) }
+    if name == "MIN" { return .Some(.Minimum) }
+    if name == "CHAR-CODE" { return .Some(.CharCode) }
+    if name == "%code-char" { return .Some(.CodeChar) }
     if name == "%set-car" { return .Some(.SetCar) }
     if name == "%set-cdr" { return .Some(.SetCdr) }
     if name == "SYMBOL-VALUE" { return .Some(.ValueOf) }
@@ -690,6 +729,9 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%same-structures" { return .Some(.Ask(.SameStructures)) }
     if name == "%slot-of" { return .Some(.Ask(.SlotOf)) }
     if name == "%structure-number" { return .Some(.Ask(.StructureNumber)) }
+    if name == "%structure-type" { return .Some(.Ask(.StructureType)) }
+    if name == "%note-reader" { return .Some(.Ask(.NoteReader)) }
+    if name == "%structure-name" { return .Some(.Ask(.StructureName)) }
     if name == "%has-own-macro" { return .Some(.Ask(.HasOwnMacro)) }
     if name == "%define-structure" { return .Some(.Ask(.DefineStructure)) }
     if name == "%new-symbol" { return .Some(.Ask(.NewSymbol)) }
@@ -699,11 +741,17 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%is-condition" { return .Some(.Ask(.IsCondition)) }
     if name == "%new-condition" { return .Some(.Ask(.NewCondition)) }
     if name == "%condition-slot" { return .Some(.Ask(.ConditionSlot)) }
-    if name == "%begin-report" { return .Some(.Ask(.BeginReport)) }
+    if name == "%warning" { return .Some(.Ask(.Warning)) }
     if name == "%end-report" { return .Some(.Ask(.EndReport)) }
     if name == "%condition-type" { return .Some(.Ask(.ConditionType)) }
     if name == "%join" { return .Some(.Ask(.Join)) }
     if name == "%print" { return .Some(.Ask(.Print)) }
+    if name == "%error-detail" { return .Some(.Ask(.ErrorDetail)) }
+    if name == "%unhandled" { return .Some(.Ask(.Unhandled)) }
+    if name == "%digits" { return .Some(.Ask(.Digits)) }
+    if name == "%equal-folded" { return .Some(.Ask(.EqualFolded)) }
+    if name == "%read-from" { return .Some(.Ask(.ReadFrom)) }
+    if name == "%recase" { return .Some(.Ask(.Recase)) }
     if name == "%part" { return .Some(.Ask(.Part)) }
     if name == "%current-package" { return .Some(.Ask(.CurrentPackage)) }
     if name == "%intern" { return .Some(.Ask(.Intern)) }
@@ -770,6 +818,12 @@ fn operator_of(name: str) -> Option<Operator> {
     SPECIAL_HERE
 }
 
+@inline(never) fn read_destructuring(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if args.len < 2 { fail refuse("DESTRUCTURING-BIND needs a lambda list and an expression") }
+    let form = destructuring_form(mut rt, rt.held[args.at..args.at + args.len])?
+    read_form(mut rt, mut t, form)?
+}
+
 /// `(push item place)`: the item comes first, and only then the old value.
 @inline(never) fn read_push(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     arity("PUSH", args, 2)?
@@ -787,6 +841,23 @@ fn operator_of(name: str) -> Option<Operator> {
     let both = t.take(t.waiting.len() - 2)
     let value = t.add(.Operation { operation: .Cons, args: both })
     t.assign(place, variable, value)
+}
+
+/// Whether `f` is the reader of a slot with :READ-ONLY, and no local function.
+fn is_read_only(rt: Rt, t: Tree, f: u64) -> bool {
+    if find_name(t.function_names, f) is .Some(_) { return false }
+    let (type_, i) = rt.readers.get(f) ?? return false
+    let Structure { slots, read_only, .. } = rt.structures[type_]
+    read_only.contains(slots[i])
+}
+
+/// `(setf (f x...) form)` without a function (SETF F): what calls it is an error when it runs (CLHS 5.1.2.9).
+fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let name = wrap(mut rt, "QUOTE", car(place))?
+    let all: Vec<u64> = [name]
+    for x in elements(rt, cdr(place))? { all.push(x) }
+    all.push(form)
+    helper(mut rt, "%missing-setter", all)?
 }
 
 /// `(setf (getf plist indicator default) form)`. The three forms are evaluated in this order, and the old list is read
@@ -852,6 +923,9 @@ fn operator_of(name: str) -> Option<Operator> {
             read_put_property(mut rt, mut t, s, form)?
         } else if name == "SETF" && is_cons(s) && is_symbol(car(s)) && operator_name(rt, car(s)) == "GETHASH" {
             read_put_entry(mut rt, mut t, s, form)?
+        } else if name == "SETF" && is_cons(s) && is_read_only(rt, t, car(s)) {
+            let missing = missing_setter_form(mut rt, s, form)?
+            read_form(mut rt, mut t, missing)?
         } else {
             let variable = read_place(mut rt, mut t, name, s)?
             let value = read_form(mut rt, mut t, form)?
@@ -937,6 +1011,7 @@ fn Tree.bind_late(mut t: Tree, late: Vec<Name>) {
         else if name == "MULTIPLE-VALUE-PROG1" { read_keep_values(mut rt, mut t, args)? }
         else if name == "MULTIPLE-VALUE-LIST" { read_list_of_values(mut rt, mut t, args)? }
         else if name == "NTH-VALUE" { read_nth_value(mut rt, mut t, args)? }
+        else if name == "%eval" { let form = read_form(mut rt, mut t, part(rt, args, 0))?; t.add(.Eval(form)) }
         else { read_values_list(mut rt, mut t, args)? })
 }
 
@@ -1104,11 +1179,11 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
 @inline(never) fn read_block(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len == 0 || !is_symbol(part(rt, args, 0)) { fail refuse("BLOCK needs a name") }
     let block = t.blocks.len()
-    t.blocks.push(false)
+    t.blocks.push(Block { protects: t.protects })
     t.block_names.push(Name { symbol: part(rt, args, 0), number: block, function: t.current })
     let body = read_body(mut rt, mut t, rest_of(args, 1))?
     t.block_names.truncate(t.block_names.len() - 1)
-    if t.blocks[block] { t.add(.Block { block: block, body: body }) } else { body }
+    if t.blocks[block].is_left || t.blocks[block].exit != NO_EXIT { t.add(.Block { block: block, body: body }) } else { body }
 }
 
 @inline(never) fn read_return(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
@@ -1117,23 +1192,38 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
     if args.len < at || args.len > at + 1 { fail refuse("wrong number of arguments to $name") }
     let target = if from { part(rt, args, 0) } else { rt.nil }
     let found = find_name(t.block_names, target) ?? fail refuse("$name: no such block")
-    check_same_function(rt, t, found, "block")?
     let block = found.number
-    t.blocks[block] = true
+    // An exit that passes a cleanup takes the same way as one out of a function. So does one that begins in a
+    // cleanup: an exit in progress may have ended its target already.
+    let is_near = found.function == t.current && t.blocks[block].protects == t.protects
+    if is_near { t.blocks[block].is_left = true } else { t.blocks[block].exit = t.exit_variable(t.blocks[block].exit, found.function) }
+    let exit = t.blocks[block].exit
     let value = read_body(mut rt, mut t, rest_of(args, at))?
-    t.add(.Leave { block: block, value: value })
+    if is_near { return t.add(.Leave { block: block, value: value }) }
+    t.use_variable(exit)
+    t.add(.LeaveOut { exit: exit, value: value })
 }
 
 @inline(never) fn read_go(rt: Rt, mut t: Tree, args: Parts) -> u64 needs { std.Unsafe } fails { Refused } {
     arity("GO", args, 1)?
     let x = part(rt, args, 0)
     let tag = find_name(t.tag_names, x) ?? fail refuse("GO: no such tag")
-    check_same_function(rt, t, tag, "tag")?
-    t.add(.Go(tag.number))
+    let home = t.tagbodies.len()
+    while true {
+        home -= 1
+        let tags = t.tagbodies[home].tags
+        if tag.number >= tags.from && tag.number < tags.to { break }
+    }
+    if tag.function == t.current && t.tagbodies[home].protects == t.protects { return t.add(.Go(tag.number)) }
+    let exit = t.exit_variable(t.tagbodies[home].exit, tag.function)
+    t.tagbodies[home].exit = exit
+    t.use_variable(exit)
+    t.add(.GoOut { exit: exit, tag: tag.number })
 }
 
 @inline(never) fn read_tagbody(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let scope = t.tag_names.len()
+    let first = t.tags
     for i in 0..args.len {
         let x = part(rt, args, i)
         if is_cons(x) { continue }
@@ -1142,6 +1232,8 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
         t.tag_names.push(Name { symbol: x, number: t.tags, function: t.current })
         t.tags += 1
     }
+    let home = t.tagbodies.len()
+    t.tagbodies.push(Tagbody { tags: Range { from: first, to: t.tags }, protects: t.protects })
     let start = t.waiting.len()
     let next = scope
     for i in 0..args.len {
@@ -1151,5 +1243,5 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
     }
     t.tag_names.truncate(scope)
     let all = t.take(start)
-    t.add(.Tagbody(all))
+    t.add(.Tagbody { all: all, home: home })
 }

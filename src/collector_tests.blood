@@ -145,48 +145,30 @@ test "a top-level PROGN keeps the forms still to come" {
     } }
 }
 
-test "nothing is collected while a macro expander runs, however much it allocates" {
+test "a macro function can be collected like any other code, also while the compiler waits for it" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let program = "(defun churn (n) (let ((x nil)) (dotimes (i n x) (setq x (list i x)) (setq x (car x)))))
 (defmacro m (x) (churn 1000) (list 'list (list 'quote x) (churn 10)))
 (let ((a (list 1))) (list a (m (b c)) (m (d)) a))
 (churn 100)"
-        // `collect` traps if it is entered while an expander runs.
         assert result_of(program) == "CHURN\nM\n((1) ((B C) 9) ((D) 9) (1))\n99\n"
         let s = Session.with(program, STRESS) catch { _ => { assert false; return } }
         assert next_of(mut s) == "CHURN" && next_of(mut s) == "M"
         let before = s.rt.collections
         assert next_of(mut s) == "((1) ((B C) 9) ((D) 9) (1))"
-        assert s.rt.collections > before && s.rt.collections < before + 20
+        assert s.rt.collections > before + 1000
         before = s.rt.collections
         assert next_of(mut s) == "99" && s.rt.collections > before + 100
     } }
 }
 
-test "the count of callers that hold values nests, and comes back after an error or a refusal" {
+test "a macro function may allocate many times what the heap holds" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        let s = Session.with("(list 1 2) (cons (car 5) 1) (no-such-place) (go nowhere) (defmacro bad () (car 5)) (bad)", STRESS) catch { _ => { assert false; return } }
-        let forms: Vec<u64> = []
-        while (read(mut s.rt, mut s.reader) catch { _ => .None }) is .Some(x) { forms.push(x) }
-        assert forms.len() == 6
-        let _ = eval(mut s.rt, forms[4]) catch { _ => { assert false; return } }
-        let collections = s.rt.collections
-        s.rt.holding = 1
-        for i in [0u64, 1, 2, 3, 5] {
-            let refused = false
-            let _ = run_form(mut s.rt, forms[i]) catch { _ => { refused = true; Outcome.Value(0) } }
-            assert refused == (i == 3 || i == 5)
-            assert s.rt.holding == 1 && s.rt.collections == collections
-        }
-    } }
-}
-
-test "a form's expanders may allocate 256 MB between them, and more is refused with the macro's name" {
-    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        // Each cons is 16 bytes, so 1,000,000 are 16 MB.
-        let defs = "(defmacro use (n &rest forms) (let ((x nil)) (dotimes (i (* n 1000000)) (setq x (cons i nil)))) (cons 'list forms))\n"
-        let s = Session.new("$defs (use 15 1) (use 7 1 (use 8 2)) (progn (use 14 1) (use 14 2)) (use 8 1 (use 9 2))") catch { _ => { assert false; return } }
-        for want in ["USE", "(1)", "(1 (2))", "(2)", "refused: expanding USE signalled HEAP-EXHAUSTED"] { assert next_of(mut s) == want }
+        // Each cons is 16 bytes, so each expansion makes 16 MB of garbage.
+        let program = "(defmacro use (&rest forms) (dotimes (i 1000000) (cons i nil)) (cons 'list forms)) (use 1 (use 2 (use '(3))) (eval '(use 4)))"
+        assert result_with(program, Memory { bytes: 4194304 }) == "USE\n(1 (2 ((3))) (4))\n"
+        let endless = "(defmacro m () (let ((x nil)) (tagbody again (setq x (cons 1 x)) (go again)))) (list 1 (m)) (list 2)"
+        assert result_with(endless, Memory { bytes: 4194304 }) == "M\nERROR HEAP-EXHAUSTED\n(2)\n"
     } }
 }
 
