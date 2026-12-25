@@ -1,25 +1,35 @@
 #!/usr/bin/env bash
-# Checks arterial against the grammars in spec/: tokens and lambda lists, valid and mutated, and macro characters.
+# Checks arterial against the grammars in spec/: tokens, lambda lists, calls, strings and characters, valid and mutated, and macro characters.
 # Usage: tests/grammar.sh [COUNT] [SEED]. Needs SBCL to run the generator, but not for any answer. Exits 77 without it.
+# ARTERIAL is the program under test, ./arterial by default. GRAMMAR_AS_SUPPORTED=1 checks only calls, strings and
+# characters, and expects answers even where the grammar's entry still says `refused`.
 set -u
 cd "$(dirname "$0")/.."
 sbcl=${SBCL:-sbcl} count=${1:-1000}
 if ! command -v "$sbcl" >/dev/null; then echo "SKIP: no SBCL found (set SBCL=/path/to/sbcl)"; exit 77; fi
-[ -x ./arterial ] || { echo "build first: blood build arterial.main -o arterial"; exit 2; }
+export ARTERIAL=${ARTERIAL:-./arterial}
+[ -x "$ARTERIAL" ] || { echo "build first: blood build arterial.main -o arterial"; exit 2; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 "$sbcl" --script tests/grammar.lisp "$tmp" "${2:-1}" "$count" || { echo "FAIL: the generator stopped"; exit 1; }
 check() {
   for want; do
     p=${want%.want}.lisp
-    got=$(timeout 10 ./arterial "$p" 2>/dev/null); status=$?
-    case $status in 0) ;; 3) got=refused ;; *) got="crash or timeout, status $status" ;; esac
-    if [ "$got" = "$(cat "$want")" ]; then echo ok
-    else printf 'FAIL %s\n  want %s\n  got  %s\n' "$(cat "$p")" "$(cat "$want")" "$got"; fi
+    got=$(timeout 10 "$ARTERIAL" "$p" 2>/dev/null); status=$?
+    expected=$(<"$want")
+    if { [ "$status" = 3 ] && [ "$expected" = refused ]; } ||
+       { [ "$status" = 0 ] && [ "$expected" != refused ] && [ "$got" = "$expected" ]; }; then
+      echo ok
+    else
+      printf 'FAIL %s\n  want %s\n  got  %s (status %s)\n' "$(<"$p")" "$expected" "$got" "$status" >&2
+    fi
   done
 }
 export -f check
-find "$tmp" -name '*.want' -print0 | xargs -0 -P 8 -n 50 bash -c 'check "$@"' _ >"$tmp/results"
+find "$tmp" -name '*.want' -print0 |
+  xargs -0 -P 16 -n 25 bash -c 'check "$@"' _ >"$tmp/results" 2>"$tmp/errors"
 all=$(find "$tmp" -name '*.want' | wc -l) ok=$(grep -c '^ok$' "$tmp/results")
-grep -v '^ok$' "$tmp/results" | head -"${SHOW:-30}"
+head -"${SHOW:-30}" "$tmp/errors"
 echo "grammar: $ok of $all as the grammars say"
-[ "$ok" = "$all" ] && [ "$all" -gt $((count * 3)) ]
+minimum=$((count * 7 + 1))
+if [ "${GRAMMAR_AS_SUPPORTED:-0}" = 1 ]; then minimum=$((count * 3)); fi
+[ "$ok" = "$all" ] && [ "$all" -ge "$minimum" ]
