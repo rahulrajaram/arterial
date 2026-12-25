@@ -12,3 +12,9 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   The standard leaves this undefined; SBCL lets the second exit win.
 - **An error that nothing handles still ends its top-level form if a cleanup fails or tries to leave the form.** Every
   error is reported, and the form's result is the first. SBCL enters its debugger.
+- **`~` at the end of a line in a format control skips only the spaces and tabs that follow.** So says CLHS 22.3.9.3; SBCL
+  also skips empty lines.
+- **A reader of a condition slot signals a `type-error` for any other object.** In SBCL it is a generic function, and the
+  error is that it has no applicable method.
+- **An exhausted stack or heap is a `storage-condition` and no `error`,** as in CLHS. A handler that would take one is refused.
+  In SBCL an exhausted heap is also an `error`.
