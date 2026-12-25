@@ -7,18 +7,20 @@
 #   every name, by name: BOUNDP, SYMBOL-VALUE, SET, MAKUNBOUND and PROGV refuse a variable that arterial lacks,
 #     also with a handler around them; a name that is no variable has no value.
 # Usage: tests/symbols.sh [-v]; -v lists every failure. FAILED=FILE saves the first failing program there.
+# EVERY=N asks the questions about every name only for each Nth name.
 set -u
 cd "$(dirname "$0")/.."
 [ -x ./arterial ] || { echo "build first: blood build arterial.main -o arterial"; exit 2; }
 # Names an open finding covers. When a count reaches zero, delete the entry; the check then stays strict.
 declare -A open=()
+ulimit -t 10 # for each program; a `timeout` in front of every one of the 6000 would double the time
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 export tmp
 
 ask() { # role, name, program, expected: writes one line to $tmp/fail if arterial disagrees
   local f=$tmp/$BASHPID.lisp got status
   printf '%s\n' "$3" >"$f"
-  got=$(timeout 10 ./arterial "$f" 2>/dev/null); status=$?
+  got=$(./arterial "$f" 2>/dev/null); status=$?
   case $status in 0) got=${got//$'\n'/ | } ;; 3) got=refused ;; *) got="crash or timeout, status $status" ;; esac
   echo "$1" >>"$tmp/asked"
   [ "$got" = "$4" ] || printf '%s\t%s\t%s\twant %s\tgot %s\n' "$1" "$2" "$3" "$4" "$got" >>"$tmp/fail"
@@ -46,29 +48,28 @@ redefine() {
   ask redefine "$1" "(defvar $1)" refused
   ask redefine "$1" "(defconstant $1 1)" refused
 }
-by_name() { # name, whether the standard defines a variable by it, whether arterial lacks that one
+by_name() { # a variable that arterial lacks
   local form
-  case $1 in NIL|T) return ;; esac
-  if [ "$3" = lacks ]; then
-    for form in "(boundp '$1)" "(symbol-value '$1)" "(set '$1 1)" "(makunbound '$1)" "(progv '($1) '(1) 1)" "(progv '($1) nil 1)"; do
-      ask by-name "$1" "(ignore-errors $form)" refused
-    done
-    ask by-name "$1" "(funcall #'boundp '$1)" refused
-  elif [ "$2" = no ]; then
-    ask by-name "$1" "(list (boundp '$1) (handler-case (symbol-value '$1) (unbound-variable () 'none)))" "(NIL NONE)"
-  fi
+  for form in "(boundp '$1)" "(symbol-value '$1)" "(set '$1 1)" "(makunbound '$1)" "(progv '($1) '(1) 1)" "(progv '($1) nil 1)"; do
+    ask by-name "$1" "(ignore-errors $form)" refused
+  done
+  ask by-name "$1" "(funcall #'boundp '$1)" refused
 }
-export -f ask check redefine by_name
+no_values() { # names of no variable. None may be refused, so one program can ask about many; it answers with the names that are wrong
+  ask by-name "$1..." "(let ((wrong nil)) (dolist (s '($*) wrong) (if (or (boundp s) (not (eq (handler-case (symbol-value s) (unbound-variable () 'none)) 'none))) (push s wrong))))" NIL
+}
+export -f ask check redefine by_name no_values
 : >"$tmp/fail"; : >"$tmp/bad"
 grep -v '^#' spec/symbols.tsv | tail -n +2 >"$tmp/rows"
 split -n l/8 "$tmp/rows" "$tmp/part."
 for p in "$tmp"/part.*; do while IFS= read -r row; do check "$row"; done <"$p" & done; wait
-cut -f1 "$tmp/rows" | sort -u >"$tmp/names"; split -n l/8 "$tmp/names" "$tmp/name."
+cut -f1 "$tmp/rows" | sort -u >"$tmp/names"; awk -v n="${EVERY:-1}" 'NR % n == 0' "$tmp/names" >"$tmp/some"; split -n l/8 "$tmp/some" "$tmp/name."
 for p in "$tmp"/name.*; do while IFS= read -r name; do redefine "$name"; done <"$p" & done; wait
 awk -F '\t' '$2 == "variable" || $2 == "constant" { v[$1] = 1; if ($4 == "refused") r[$1] = 1 } { n[$1] = 1 }
-  END { for (s in n) print s, (s in v) ? "variable" : "no", (s in r) ? "lacks" : "-" }' "$tmp/rows" >"$tmp/variables"
-split -n l/8 "$tmp/variables" "$tmp/variable."
-for p in "$tmp"/variable.*; do while read -r name is lacks; do by_name "$name" "$is" "$lacks"; done <"$p" & done; wait
+  END { for (s in n) if (s != "NIL" && s != "T") print s, (s in r) ? "lacks" : (s in v) ? "has" : "no" }' "$tmp/rows" | sort >"$tmp/variables"
+sed -n 's/ lacks$//p' "$tmp/variables" | awk -v n="${EVERY:-1}" 'NR % n == 0' >"$tmp/lacks"; split -n l/8 "$tmp/lacks" "$tmp/variable."
+for p in "$tmp"/variable.*; do while read -r name; do by_name "$name"; done <"$p" & done; wait
+sed -n 's/ no$//p' "$tmp/variables" | xargs -n 100 bash -c 'no_values "$@"' -
 
 bad=$(wc -l <"$tmp/bad"); cat "$tmp/bad"
 names=$(wc -l <"$tmp/names")
