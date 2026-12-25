@@ -25,7 +25,7 @@
                                     (list list (list quote qa-pair) x))))
        (list qa-pair new) (list qa-wrap (list list arg)) (list eval (list quote (list qa-wrap new)))))
 
-(program evaluation "3.8" required refused (or evaluation (list definitions install)))
+(program evaluation "3.8" required supported (or evaluation (list definitions install)))
 
 ;; Definitions in these programs and in places.lisp (3.8, 5.3).
 (operator defun "5.3" partial (seq function-name (list ordinary) documented-body))
