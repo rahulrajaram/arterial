@@ -230,6 +230,7 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
 
 /// Enters or resumes Lisp code by the stub at `stub`. The only place that sets the limit which that code checks.
 fn enter(rt: Rt, stub: u64, code: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
+    if rt.stress { check_limit(rt) }
     ctx_set(rt, CTX_ERROR, 0)
     ctx_set(rt, CTX_HEAP_LIMIT, if rt.holding == 0 { rt.collect_at } else { rt.heap_end })
     execmem.call(stub, code, rt.ctx, 0)
@@ -341,6 +342,13 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
         rt.result_count = 1
         return .None
     }
+    if name == "LOCALLY" { return take_apart(mut rt, x, nesting)? }
+    if name == "EVAL-WHEN" {
+        let parts = elements(rt, cdr(x))?
+        let from = first_evaluated(rt, parts)?
+        add_forms(mut rt, [], parts[from..parts.len()], nesting + 1)?
+        return .None
+    }
     // See read_top_level: here is where the form is right.
     if name == "%top-level" { rt.result = rt.nil; rt.result_count = 1; return .None }
     if name != "DEFUN" && name != "DEFMACRO" { return .Some(compile_part(mut rt, x)?) }
@@ -348,6 +356,88 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
     rt.result = defined
     rt.result_count = 1
     .None
+}
+
+/// Evaluates (LOCALLY ...) at top level, as `evaluate` does. Its forms are top-level forms themselves, each inside its
+/// declarations (CLHS 3.2.3.1): (locally D A B) becomes (locally D A) and then (locally D B), and with one form left it is
+/// that form which is taken apart.
+@inline(never) fn take_apart(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let parts = elements(rt, cdr(x))?
+    let n: u64 = 0
+    while n < parts.len() && is_declaration(rt, parts[n]) { n += 1 }
+    // One LOCALLY is one level, whether it is split first or not.
+    if n == 0 || parts.len() > n + 1 { add_forms(mut rt, parts[0..n], parts[n..parts.len()], if n == 0 { nesting + 1 } else { nesting })?; return .None }
+    if parts.len() == n || !is_cons(parts[n]) || !is_symbol(car(parts[n])) { return .Some(compile_part(mut rt, x)?) }
+    let form = parts[n]
+    let head = car(form)
+    // What goes wrong in it is reported there, not at the LOCALLY.
+    let around = rt.place
+    let _ = enter_form(mut rt, form)
+    let place = rt.place
+    if macro_function(mut rt, head)? != 0 {
+        let at = rt.held.len()
+        rt.held.push(x)
+        let expansion = expand(mut rt, form, 0)?
+        // The collector may have moved them.
+        let again = elements(rt, cdr(rt.held[at]))?
+        rt.held.truncate(at)
+        rt.is_doubtful = rt.is_doubtful || !is_sure(head)
+        add_work(mut rt, within(mut rt, again[0..n], expansion)?, .One, made_by(rt, place, head), nesting + 1)
+        note_use(mut rt, head, USE_MACRO)
+        return .None
+    }
+    let name = operator_name(rt, head)
+    if name == "PROGN" || name == "EVAL-WHEN" {
+        let forms = elements(rt, cdr(form))?
+        let from = if name == "EVAL-WHEN" { first_evaluated(rt, forms)? } else { 0 }
+        // Without a form, the declarations are still to be checked.
+        if from == forms.len() { rt.place = around; return .Some(compile_part(mut rt, standard(mut rt, "LOCALLY", parts[0..n])?)?) }
+        add_forms(mut rt, parts[0..n], forms[from..forms.len()], nesting + 1)?
+        return .None
+    }
+    if name == "LOCALLY" {
+        let all = parts[0..n].to_vec()
+        for y in elements(rt, cdr(form))? { all.push(y) }
+        add_work(mut rt, standard(mut rt, "LOCALLY", all)?, .One, place, nesting + 1)
+        return .None
+    }
+    if name == "%top-level" { rt.result = rt.nil; rt.result_count = 1; return .None }
+    .Some(compile_part(mut rt, x)?)
+}
+
+/// Where in `parts`, which follow EVAL-WHEN, the forms begin that are evaluated. It is the end if none are. A
+/// file is not compiled first, but evaluated form by form, so only the situation :EXECUTE counts (CLHS 3.2.3.1, figure 3-7).
+@inline(never) fn first_evaluated(rt: Rt, parts: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
+    if parts.len() == 0 || !is_cons(parts[0]) && parts[0] != rt.nil { fail malformed("EVAL-WHEN needs a list of situations") }
+    let is_execute = false
+    for s in elements(rt, parts[0])? {
+        let name = if is_symbol(s) { symbol_name(s) } else { "" }
+        let is_known = if name == "" { false }
+            else if flags(s) & KEYWORD != 0 { name == "COMPILE-TOPLEVEL" || name == "LOAD-TOPLEVEL" || name == "EXECUTE" }
+            else { flags(s) & STANDARD != 0 && (name == "COMPILE" || name == "LOAD" || name == "EVAL") }
+        if !is_known { fail malformed("the situations of EVAL-WHEN are :COMPILE-TOPLEVEL, :LOAD-TOPLEVEL and :EXECUTE") }
+        if name == "EXECUTE" || name == "EVAL" { is_execute = true }
+    }
+    if is_execute { 1 } else { parts.len() }
+}
+
+/// Adds `forms` to the work, each inside `declarations` and `nesting` levels deep.
+fn add_forms(mut rt: Rt, declarations: [u64], forms: [u64], nesting: u64) needs { std.Unsafe } fails { Refused } {
+    let all: Vec<u64> = []
+    for x in forms { all.push(within(mut rt, declarations, x)?) }
+    let list = list_of(rt, all)?
+    let place = rt.place
+    add_work(mut rt, list, .List, place, nesting)
+    rt.result = rt.nil
+    rt.result_count = 1
+}
+
+/// `form` inside `declarations`. A declaration where a form belongs stays alone, as it would become one of those.
+fn within(mut rt: Rt, declarations: [u64], form: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if declarations.len() == 0 || is_declaration(rt, form) { return form }
+    let all = declarations.to_vec()
+    all.push(form)
+    standard(mut rt, "LOCALLY", all)?
 }
 
 /// Compiles `x` as a throwaway function.
@@ -363,24 +453,33 @@ fn compile_part(mut rt: Rt, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe 
 /// Evaluates (DEFUN ...) or (DEFMACRO ...) at top level, and returns the name.
 fn define(mut rt: Rt, head: str, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let parts = elements(rt, cdr(x))?
+    check_definition(rt, head, parts)?
+    let s = parts[0]
+    let lowered = lower_definition(mut rt, head, parts)?
+    let entry = compile_function(mut rt, s, lowered)?
+    let function = new_function(mut rt, entry)?
+    if head == "DEFUN" {
+        set_function(s, function)
+        set_macro(s, 0)
+    } else {
+        set_macro(s, function)
+        set_function(s, rt.undefined)
+    }
+    s
+}
+
+/// Refuses what cannot follow DEFUN or DEFMACRO, except in the lambda list and the body.
+fn check_definition(rt: Rt, head: str, parts: [u64]) needs { std.Unsafe } fails { Refused } {
     if parts.len() < 2 { fail malformed("$head needs a name and a lambda list") }
     let s = parts[0]
     if !is_symbol(s) && !(head == "DEFUN" && names_function(rt, s)) { fail malformed("$head needs a symbol to define") }
     if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("$head needs a symbol to define") }
     if flags(s) & STANDARD != 0 && !rt.loading { fail refuse("${symbol_name(s)} is standard and cannot be redefined") }
+}
+
+@inline(never) fn lower_definition(mut rt: Rt, head: str, parts: [u64]) -> Lowered needs { std.Unsafe } fails { Refused } {
     let body = parts[2..parts.len()]
-    if head == "DEFUN" {
-        let lowered = lower_function(mut rt, parts[1], body, s)?
-        let entry = compile_function(mut rt, s, lowered)?
-        set_function(s, new_function(mut rt, entry)?)
-        set_macro(s, 0)
-    } else {
-        let lowered = lower_macro(mut rt, parts[1], body, s)?
-        let entry = compile_function(mut rt, s, lowered)?
-        set_macro(s, new_function(mut rt, entry)?)
-        set_function(s, rt.undefined)
-    }
-    s
+    if head == "DEFUN" { lower_function(mut rt, parts[1], body, parts[0])? } else { lower_macro(mut rt, parts[1], body, parts[0])? }
 }
 
 /// Whether a malformed form that `macro` makes is the fault of the program: it is a macro of the program, or one that

@@ -58,7 +58,7 @@ FILE:LINE:COLUMN: error[CODE]: message
   and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, variables that it gives to BOUNDP, SET, PROGV or a SPECIAL declaration, and
   everything if the program was refused, as the rest of it may define the names.
 - **A definition that ended in an error** has a note: `so NAME is not defined`, or `the older definition of NAME still stands`;
-  for a variable, `so NAME has no value`, or `the older value of NAME still stands`. After a PROGN, nothing is said of names that mean something, as it may have defined them. If the only error of a later form is that exactly that name is not
+  for a variable, `so NAME has no value`, or `the older value of NAME still stands`. After a PROGN, LOCALLY or EVAL-WHEN at top level, nothing is said of names that mean something, as it may have defined them. Nothing is said either of a definition inside another form, such as LET or WHEN, which might not have run. If the only error of a later form is that exactly that name is not
   defined, it gets no report of its own, but all such forms get one line: `FILE: N later forms failed only because NAME is not defined (see LINE:COLUMN): lines ...`.
   The output still has the value line of each, and the file of diagnostics a record of each, with `caused_by`. Once the program has used MAKUNBOUND or PROGV, which can take a value away again, this is no longer said of variables, only of functions.
 - **The reader** stops the program with `refused[reader]` at the character where it stopped. At the end of the file the message ends with

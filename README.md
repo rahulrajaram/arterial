@@ -49,10 +49,10 @@ the program needs something arterial does not support. That stops the program, a
   `locally` and `declare`. Of the declarations only `special` has an effect (see KNOWN-DIFFERENCES.md).
 
 - Hash tables, conditions (`define-condition`, `handler-case`, `handler-bind`, `restart-case`), `setf`,
-  `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format` to a string, `intern`, and part of `loop`.
+  `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format` to a string, `intern`, `eval-when`, and part of `loop`.
 
 Not yet: integers beyond 63 bits, ratios, floats, arrays with other than one dimension, CLOS, output to the terminal, files, `load`,
-`eval-when`, `macrolet`, the package functions that change a package, threads and compiled files. `spec/symbols.tsv` lists every standard name.
+`macrolet`, the package functions that change a package, threads and compiled files. `spec/symbols.tsv` lists every standard name.
 
 ## Test
 

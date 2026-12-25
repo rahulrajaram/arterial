@@ -89,8 +89,8 @@ The message names what is missing ✓. If a new version can do more, this table 
 
 | Area | Refused | What works |
 | --- | --- | --- |
-| Definitions | `defun` and `defmacro` inside another form, such as `let`, `locally`, `when` or a function, so a function can't share a variable of a `let` around it; `defun` of a `(setf name)` | Both at top level and in a top-level `progn`; `flet`, `labels`; closures; `defvar` and `defparameter` anywhere |
-| Other definitions | `eval-when`, `deftype`, `defsetf`, `define-modify-macro`, `define-symbol-macro`, `macrolet`, `symbol-macrolet`; a `:reader` name that another condition type or a function has | `defstruct` without `:include`, `define-condition`, `defpackage` |
+| Definitions | `defstruct` and `define-condition` inside another form, such as `let`, `when` or a function; `defun` of a `(setf name)` | `defun` and `defmacro` anywhere, so functions can share a variable of a `let` around them; `flet`, `labels`; closures; `defvar` and `defparameter` anywhere |
+| Other definitions | `deftype`, `defsetf`, `define-modify-macro`, `define-symbol-macro`, `macrolet`, `symbol-macrolet`; a `:reader` name that another condition type or a function has | `defstruct` without `:include`, `define-condition`, `defpackage`; `eval-when` |
 | Changing places | `setf` of parts of strings; `rotatef`, `psetf`, `psetq` | `setf`, `push`, `pushnew`, `pop`, `incf` and `decf` of variables, parts of lists, slots of structures, `getf` and `gethash` |
 | Loops | `do`, `do*`, `prog`; `loop` without clauses, counting with `from` or `below`, and its clauses `do`, `while`, `when`, `sum`, `count`, `append`, `repeat` and `with` | `dotimes`, `dolist`, `tagbody`; `loop` with `for` over lists, `collect` and `always` |
 | Lists | `acons`, `pairlis`, `union`, `list-length`, `nthcdr`, `copy-tree`, `rassoc` | `append`, `reverse`, `nreverse`, `nconc`, `last`, `butlast`, `mapcar`, `mapc`, `mapcan`, `maplist`, `member`, `assoc`, `assoc-if`, `getf` |

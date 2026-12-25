@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # The check to run after every edit: builds, then runs every kind of check at a reduced size, all at the same time.
 # Stops at the first failure and says how to run that program again. It does not replace the full checks before a merge.
-# Usage: tests/quick.sh. BLOOD_DB=DIR is where Blood keeps its database (a fast disk helps). Exits 77 if a check lacked its tool.
+# Usage: tests/quick.sh. BLOOD_DB=DIR is where Blood keeps its databases (a fast disk helps); it can be deleted at any time. Exits 77 if a check lacked its tool.
 set -um # -m: each check is a process group of its own, so that it can be stopped with all it started
 cd "$(dirname "$0")/.."
 start=${EPOCHREALTIME/./} out=build/quick
 db=${BLOOD_DB:-.blood-quick}
-rm -rf "$out"; mkdir -p "$out/stress" "$db"/{build,stress,unit}
+rm -rf "$out"; mkdir -p "$out/stress" "$db"/{build,stress}
 # The checks run ./arterial from the directory above their own, so this one gives them the stress build.
 ln -s "$PWD/tests" "$PWD/spec" "$out/stress/"
 # The checks write thousands of small files, which on a busy disk takes most of their time. What Blood writes is large, and stays there.
@@ -18,7 +18,12 @@ since() { seconds $((${EPOCHREALTIME/./} - start)); }
 declare -A name=() began=()
 slowest= longest=0
 run() { # name, command...: starts a check
-  TMPDIR=${memory:-$disk} FAILED=$PWD/$out/$1.lisp "${@:2}" >"$out/$1.log" 2>&1 &
+  (
+    # 6 GiB for each process, so that a program that never stops allocating cannot fill the machine. Most of what counts is only
+    # reserved: 4 GiB are too few for arterial to refuse a circular object, and unit tests need more than 6 for several heaps.
+    case $1 in unit-*) ;; *) ulimit -d 6291456 2>/dev/null ;; esac
+    TMPDIR=${memory:-$disk} FAILED=$PWD/$out/$1.lisp "${@:2}"
+  ) >"$out/$1.log" 2>&1 &
   name[$!]=$1 began[$1]=${EPOCHREALTIME/./}
 }
 # One database each, because two builds in one cancel each other. --foreground keeps Blood in the group.
@@ -39,7 +44,15 @@ trap 'stop; exit 130' INT TERM
 run build compile build build arterial.main -o arterial
 run build-stress compile stress build arterial_stress.main -o "$out/stress/arterial"
 run stores tests/stores.py
-run unit compile unit test src pkg/x64 pkg/execmem pkg/bignum --skip-tag full
+# Optimized, the unit tests need a third of the time, with the same traps. Blood then runs one after the other, so there are several of it.
+mapfile -t files < <(grep -lrE '^test "' --include='*.blood' src pkg | sort)
+# When a source file is added, Blood 0.0.22 tests without its cache from then on, so each list of files has its own databases.
+list=$(find src pkg -name '*.blood' | LC_ALL=C sort | cksum | cut -d' ' -f1)
+parts=8
+for ((i = 0; i < parts; i++)); do
+  part=(); for ((j = i; j < ${#files[@]}; j += parts)); do part+=("${files[j]}"); done
+  run "unit-$((i + 1))" compile "unit-$list-$((i + 1))" test "${part[@]}" --skip-tag full --release
+done
 status=0
 while [ ${#name[@]} -gt 0 ]; do
   wait -n -p pid "${!name[@]}"; code=$?

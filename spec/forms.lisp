@@ -34,8 +34,10 @@
 ;; (operator NAME SECTION ARTERIAL GRAMMAR-OF-THE-ARGUMENTS)
 (operator block "5.3" supported (seq symbol (* form)))
 (operator catch "5.3" supported (seq form (* form)))
-(operator eval-when "3.8" refused
-  (seq (list (* (or :compile-toplevel :load-toplevel :execute compile load eval))) (* form)))
+;; Without :EXECUTE the forms are not evaluated, nor looked at (figure 3-7).
+(operator eval-when "3.8" supported
+  (or (seq (list (* (or :compile-toplevel :load-toplevel compile load))) (* object))
+      (seq (list (* (or :compile-toplevel :load-toplevel :execute compile load eval))) (* form))))
 (operator flet "5.3" supported (seq local-functions body))
 (operator function "5.3" supported (or symbol (refused (list setf symbol)) lambda-expression))
 (operator go "5.3" supported go-tag)

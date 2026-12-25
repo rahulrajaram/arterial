@@ -29,8 +29,7 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **A malformed form ends the whole top-level form that contains it,** before any of that runs, with a `program-error`:
   after `(defun f () (if))` there is no `f`. In `eval` a handler sees the error. The standard lets a compiler signal it
   (CLHS 3.2.5). SBCL warns, and the error comes when the malformed part runs.
-  The forms of a `progn` at top level are top-level forms themselves: in `(progn (setq *n* 1) (if))` the first one runs.
-  `locally` is compiled as a whole, though the standard has the same rule for it (CLHS 3.2.3.1), so there nothing runs.
+  The forms of a `progn` or `locally` at top level are top-level forms themselves: in `(progn (setq *n* 1) (if))` the first one runs.
   Four kinds of definition do leave something behind if a form of the program inside them is malformed. After
   `(define-condition c (error) ((x :initform (if) :reader c-x)))` the type `c` is there and `c-x` is its reader. `make-condition` of `c` ends in an `undefined-function` for the part that is missing. After `(defstruct p (x (if)))` there are no
   functions for `p`, but `p` can't be defined again with other slots. After `(defvar v (if))` or `(defparameter v (if))` the variable `v` is

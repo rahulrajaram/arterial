@@ -62,11 +62,10 @@ REFUSED=[
 READERS='(define-condition a (error) ((m :initarg :m :reader msg))) (define-condition b (error) ((n :initarg :n :reader msg))) '
 # From the section on everyday forms: what the second column says, and a program for it.
 EVERYDAY=[
-('inside another form','(let ((n 0)) (defun bump () (setq n (1+ n))))','DEFUN is not supported here'),
-('inside another form','(let ((n 0)) (defmacro m () n))','DEFMACRO is not supported here'),
-('`locally`','(locally (defun f () 1))','DEFUN is not supported here'),
-('`when` or a function','(when t (defun f () 1))','DEFUN is not supported here'),
-('`when` or a function','(defun f () (defun g () 1))','DEFUN is not supported here'),
+('inside another form','(let () (defstruct p x))','DEFSTRUCT is supported only at top level'),
+('inside another form','(let () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
+('`when` or a function','(when t (defstruct p x))','DEFSTRUCT is supported only at top level'),
+('`when` or a function','(defun f () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
 ('`defun` of a `(setf name)`','(defun (setf f) (v x) v)','DEFUN needs a symbol'),
 ('without `:include`','(defstruct a) (defstruct (b (:include a)))','this option of DEFSTRUCT is not supported'),
 ('`setf` of parts of strings','(let ((s (string-upcase "a"))) (setf (char s 0) #\\b))','SETF of a (CHAR ...) place'),
@@ -85,6 +84,7 @@ EVERYDAY=[
 ]
 # What the third column says works, one program for each row that has it.
 WORKS=[
+('`defun` and `defmacro` anywhere','(let ((n 0)) (defun bump () (setq n (1+ n))) (defun now () n)) (defun g () (defmacro m () 5)) (when t (defun h () 7)) (g) (bump) (list (now) (m) (h) (eval-when (:execute) 8))','(1 5 7 8)'),
 ('by `setf`, `push` and the like, and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
 ('`defvar` and `defparameter` anywhere','(progn (defun f () 1) (defmacro m () 2)) (let ((x 3)) (defvar *a* x) (defparameter *b* x)) (list (f) (m) *a* *b*)','(1 2 3 3)'),
 ('slots of structures, `getf` and `gethash`',"(defstruct s a) (let ((l (list 1 2)) (p nil) (h (make-hash-table)) (s (make-s :a 5))) (push 0 (cadr l)) (setf (getf p :a) 2 (gethash 1 h) 3) (incf (car l)) (decf (s-a s)) (pushnew 7 p) (list (pop p) l p (gethash 1 h) (s-a s)))",'(7 (2 (0 . 2)) (:A 2) 3 4)'),
@@ -134,7 +134,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defmacro','let','locally','when','setf','loop','from','below','while','sum','count','append','repeat','with','format','make-array'}
+above={'defun','defstruct','define-condition','let','when','setf','loop','from','below','while','sum','count','append','repeat','with','format','make-array'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)

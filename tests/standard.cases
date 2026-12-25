@@ -235,7 +235,7 @@ most-positive-fixnum
 => F | HOLD | HELD | F | (OLD NEW NEW NIL)
 # SBCL 2.2.9 answers NEW four times: it looks #'f up where OLD is used, not where OLD is bound.
 (defun f () 'old) (let ((old #'f)) (defun f () 'new) (list (funcall old) (f) (funcall 'f) (funcall #'f)))
-later => F | (OLD NEW NEW NEW)
+=> F | (OLD NEW NEW NEW)
 
 # FLET and LABELS (CLHS FLET). Names are visible in the body; for LABELS also in the functions. Required.
 (flet ((f (x) (+ x 1)) (g () 10)) (f (g)))
@@ -1415,6 +1415,56 @@ later => P | Q | ERROR TYPE-ERROR
 (let ((old nil)) (restart-bind ((r (lambda () 1))) (setq old (find-restart 'r)) (invoke-restart old)) (invoke-restart old))
 => ERROR CONTROL-ERROR
 
+# A form that signals by itself gives the restarts around it to that condition only; for another one they are not found
+# (CLHS RESTART-CASE, 9.1.4.2.4). So for SIGNAL, for CERROR, for each of several restarts, and for two such forms at once.
+(defvar *o* (make-condition 'simple-error :format-control "o")) (defvar *r* nil) (handler-bind ((condition (lambda (c) (setq *r* (list (if (find-restart 'r c) t) (find-restart 'r *o*)))))) (restart-case (signal "x") (r () 1))) *r*
+=> *O* | *R* | NIL | (T NIL)
+(defvar *o* (make-condition 'simple-error :format-control "o")) (defvar *r* nil) (handler-bind ((error (lambda (c) (setq *r* (list (if (find-restart 'r c) t) (find-restart 'r *o*))) (continue c)))) (restart-case (cerror "go on" "x") (r () 1))) *r*
+=> *O* | *R* | NIL | (T NIL)
+(defvar *o* (make-condition 'simple-error :format-control "o")) (defvar *r* nil) (handler-bind ((error (lambda (c) (setq *r* (list (find-restart 'r *o*) (find-restart 's *o*) (find-restart 'q *o*))) (invoke-restart (find-restart 'q c))))) (restart-case (error "x") (r () 1) (s () 2) (q () 3))) *r*
+=> *O* | *R* | 3 | (NIL NIL NIL)
+(defvar *r* nil) (handler-bind ((error (lambda (a) (declare (ignore a)) (handler-bind ((error (lambda (b) (setq *r* (list (find-restart 'outer b) (if (find-restart 'inner b) t))) (invoke-restart 'inner)))) (restart-case (error "second") (inner () nil))) (invoke-restart 'outer)))) (restart-case (error "first") (outer () 'out))) *r*
+=> *R* | OUT | (NIL T)
+# What SIGNAL and WARN make of a string stays what it is inside RESTART-CASE (CLHS SIGNAL, WARN).
+(handler-case (restart-case (signal "x") (r () 1)) (error () 'error) (condition (c) (type-of c)))
+=> SIMPLE-CONDITION
+(handler-case (restart-case (warn "x") (r () 1)) (error () 'error) (warning (c) (type-of c)))
+=> SIMPLE-WARNING
+# The text of :REPORT is written as it is (CLHS RESTART-CASE).
+(let ((s nil)) (handler-bind ((error (lambda (c) (setq s (princ-to-string (find-restart 'r c))) (invoke-restart 'r)))) (restart-case (error "x") (r () :report "Say it" 1))) s)
+=> "Say it"
+# Both texts of CERROR get the arguments (CLHS CERROR). SBCL 2.2.9 ends in an error inside RESTART-CASE: it loses them there.
+(let ((s nil)) (handler-bind ((error (lambda (c) (setq s (list (princ-to-string (find-restart 'continue c)) (princ-to-string c))) (continue c)))) (restart-case (cerror "Use ~A and ~A" "bad ~A ~A" 5 6) (r () 1))) s)
+=> ("Use 5 and 6" "bad 5 6")
+# WITH-CONDITION-RESTARTS inside another one, and COMPUTE-RESTARTS for one condition (CLHS FIND-RESTART, COMPUTE-RESTARTS).
+(defvar *a* (make-condition 'simple-error :format-control "a")) (defvar *b* (make-condition 'simple-error :format-control "b")) (restart-case (with-condition-restarts *a* (list (find-restart 'r)) (with-condition-restarts *b* (list (find-restart 's)) (list (if (find-restart 'r *a*) t) (find-restart 'r *b*) (find-restart 's *a*) (if (find-restart 's *b*) t)))) (r () 1) (s () 2))
+=> *A* | *B* | (T NIL NIL T)
+(defvar *a* (make-condition 'simple-error :format-control "a")) (defvar *b* (make-condition 'simple-error :format-control "b")) (restart-case (with-condition-restarts *a* (list (find-restart 'r)) (list (mapcar (function restart-name) (compute-restarts *a*)) (mapcar (function restart-name) (compute-restarts *b*)) (mapcar (function restart-name) (compute-restarts)))) (r () 1) (s () 2))
+=> *A* | *B* | ((R S) (S) (R S))
+# Not required: the argument must be a restart or a symbol.
+(find-restart 5)
+=> ERROR TYPE-ERROR
+# The text of the restart gets the arguments of CERROR.
+(let ((s nil)) (handler-bind ((error (lambda (c) (setq s (princ-to-string (find-restart 'continue c))) (continue c)))) (cerror "Use ~A and ~A" "bad ~A ~A" 5 6)) s)
+=> "Use 5 and 6"
+# CHECK-TYPE checks the new value too, and signals again until it is right (CLHS CHECK-TYPE).
+(let ((x 'a) (n 0)) (handler-bind ((type-error (lambda (c) (setq n (1+ n)) (store-value (if (< n 3) "still wrong" 7) c)))) (check-type x integer)) (list x n))
+=> (7 3)
+# The type of a restart (CLHS RESTART, TYPE-OF).
+(restart-case (type-of (find-restart 'r)) (r () 1))
+=> RESTART
+# An environment for TYPEP is not supported, and not ignored.
+(typep 1 'integer 5)
+=> refused
+# The datum of a TYPE-ERROR is the object of the wrong type, not another argument (CLHS TYPE-ERROR, GETHASH).
+(handler-case (gethash 'k '(no table)) (type-error (c) (type-error-datum c)))
+=> (NO TABLE)
+# A tilde at the end of a line skips the newline and all whitespace after it, tabs too (CLHS 22.3.9.3).
+(format nil (concatenate 'string "a~" (string (code-char 10)) " " (string (code-char 9)) " b"))
+=> "ab"
+# Any object but NIL says that the end of the text is an error (CLHS READ-FROM-STRING).
+(list (handler-case (read-from-string "" 1 'none) (end-of-file () 'signals)) (read-from-string "" nil 'none))
+=> (SIGNALS NONE)
 # A restart function that returns: CONTINUE, USE-VALUE and STORE-VALUE return NIL, ABORT and MUFFLE-WARNING never return
 # (CLHS ABORT). The standard does not say which error the last two give then: CONTROL-ERROR is our reading, and SBCL's.
 (restart-bind ((abort (lambda () 1))) (abort))
@@ -1528,3 +1578,21 @@ later => P | Q | ERROR TYPE-ERROR
 => (0 NIL T T 4 NIL)
 (defmacro m (&key ((:a (x &key (b 2 b-p))) '(1 :b 3) a-p)) `(list ,x ,b ,b-p ,a-p)) (list (m) (m :a (5)))
 => M | ((1 3 T NIL) (5 2 NIL T))
+
+# Two checks in one form that a macro has made: each reports its own value.
+(defmacro sum (x y) `(+ (car ,x) (car ,y))) (list (handler-case (sum '(1) '(a)) (type-error (c) (type-error-datum c))) (handler-case (sum '(b) '(1)) (type-error (c) (type-error-datum c))))
+=> SUM | (A B)
+(defmacro same (x y) `(char= (car ,x) (car ,y))) (list (handler-case (same '(#\a) '(a)) (type-error (c) (type-error-datum c))) (handler-case (same '(b) '(#\a)) (type-error (c) (type-error-datum c))))
+=> SAME | (A B)
+
+# A standard name that is no variable has no value. That is known, unlike the value of a variable that is missing.
+(list (boundp 'car) (handler-case (symbol-value 'car) (unbound-variable () 'none)))
+=> (NIL NONE)
+(boundp '*print-base*)
+=> refused
+
+# Declarations at top level are checked also when no form is left that they would hold for.
+(locally (declare (type)) (progn)) (locally (declare (type)) (eval-when () 1)) (locally (declare (optimize speed)) (progn)) (locally (declare (optimize speed)) (eval-when (:load-toplevel) (car 5)))
+=> ERROR PROGRAM-ERROR | ERROR PROGRAM-ERROR | NIL | NIL
+(locally (declare (special car)) (progn))
+=> refused
