@@ -28,8 +28,7 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **A malformed form ends the whole top-level form that contains it,** before any of that runs, with a `program-error`:
   after `(defun f () (if))` there is no `f`. In `eval` a handler sees the error. The standard lets a compiler signal it
   (CLHS 3.2.5). SBCL warns, and the error comes when the malformed part runs.
-  The forms of a `progn` at top level are top-level forms themselves: in `(progn (setq *n* 1) (if))` the first one runs.
-  `locally` is compiled as a whole, though the standard has the same rule for it (CLHS 3.2.3.1), so there nothing runs.
+  The forms of a `progn` or `locally` at top level are top-level forms themselves: in `(progn (setq *n* 1) (if))` the first one runs.
 - **`go` without its tag and `return-from` without its block are malformed too.** The standard leaves both undefined.
 - **Macro calls are expanded also in code that can never run.** The standard leaves open when, and how often, a macro
   function is called. SBCL can leave such a call out, and expands in another order.

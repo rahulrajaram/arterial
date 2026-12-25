@@ -340,6 +340,7 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
         rt.result_count = 1
         return .None
     }
+    if name == "LOCALLY" { return take_apart(mut rt, x, nesting)? }
     // See read_top_level: here is where the form is right.
     if name == "%top-level" { rt.result = rt.nil; rt.result_count = 1; return .None }
     if name != "DEFUN" && name != "DEFMACRO" { return .Some(compile_part(mut rt, x)?) }
@@ -347,6 +348,65 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
     rt.result = defined
     rt.result_count = 1
     .None
+}
+
+/// Evaluates (LOCALLY ...) at top level, as `evaluate` does. Its forms are top-level forms themselves, each inside its
+/// declarations (CLHS 3.2.3.1): (locally D A B) becomes (locally D A) and then (locally D B), and with one form left it is
+/// that form which is taken apart.
+@inline(never) fn take_apart(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let parts = elements(rt, cdr(x))?
+    let n: u64 = 0
+    while n < parts.len() && is_declaration(rt, parts[n]) { n += 1 }
+    let place = rt.place
+    if n == 0 || parts.len() > n + 1 { add_forms(mut rt, parts[0..n], parts[n..parts.len()], nesting)?; return .None }
+    if parts.len() == n || !is_cons(parts[n]) || !is_symbol(car(parts[n])) { return .Some(compile_part(mut rt, x)?) }
+    let form = parts[n]
+    let head = car(form)
+    if macro_function(mut rt, head)? != 0 {
+        let at = rt.held.len()
+        rt.held.push(x)
+        let expansion = expand(mut rt, form, 0)?
+        // The collector may have moved them.
+        let again = elements(rt, cdr(rt.held[at]))?
+        rt.held.truncate(at)
+        rt.is_doubtful = rt.is_doubtful || !is_sure(head)
+        add_work(mut rt, within(mut rt, again[0..n], expansion)?, .One, made_by(rt, place, head), nesting + 1)
+        note_use(mut rt, head, USE_MACRO)
+        return .None
+    }
+    let name = operator_name(rt, head)
+    if name == "PROGN" {
+        let forms = elements(rt, cdr(form))?
+        add_forms(mut rt, parts[0..n], forms, nesting)?
+        return .None
+    }
+    if name == "LOCALLY" {
+        let all = parts[0..n].to_vec()
+        for y in elements(rt, cdr(form))? { all.push(y) }
+        add_work(mut rt, standard(mut rt, "LOCALLY", all)?, .One, place, nesting + 1)
+        return .None
+    }
+    if name == "%top-level" { rt.result = rt.nil; rt.result_count = 1; return .None }
+    .Some(compile_part(mut rt, x)?)
+}
+
+/// Adds `forms` to the work, each inside `declarations`.
+fn add_forms(mut rt: Rt, declarations: [u64], forms: [u64], nesting: u64) needs { std.Unsafe } fails { Refused } {
+    let all: Vec<u64> = []
+    for x in forms { all.push(within(mut rt, declarations, x)?) }
+    let list = list_of(rt, all)?
+    let place = rt.place
+    add_work(mut rt, list, .List, place, nesting + 1)
+    rt.result = rt.nil
+    rt.result_count = 1
+}
+
+/// `form` inside `declarations`. A declaration where a form belongs stays alone, as it would become one of those.
+fn within(mut rt: Rt, declarations: [u64], form: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if declarations.len() == 0 || is_declaration(rt, form) { return form }
+    let all = declarations.to_vec()
+    all.push(form)
+    standard(mut rt, "LOCALLY", all)?
 }
 
 /// Compiles `x` as a throwaway function.
