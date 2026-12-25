@@ -110,11 +110,20 @@ fn subtract_from(mut out: [u64], at: u64, b: [u64]) {
 /// Dividing by it takes multiplications only: Möller and Granlund, "Improved division by invariant integers", 2011.
 @derive(Copy) struct Reciprocal { d: u64, inverse: u64 }
 
-fn Reciprocal.of(d: u64) -> Reciprocal {
+/// Their algorithm 3: a first guess of 11 bits, improved by multiplying to 21, 34, 65 bits and then the exact value.
+@overflow(wrap) fn Reciprocal.of(d: u64) -> Reciprocal {
     assert d >> 63 == 1
-    // The top word of (2^128 - 1) - 2^64 d is not d, so the quotient fits in a word.
-    let (inverse, _) = std.u64.div_rem_wide(std.u64.Wide { hi: ~d, lo: ONES }, d) ?? (0u64, 0u64)
-    Reciprocal { d: d, inverse: inverse }
+    let odd = d & 1
+    let high = (d >> 24) + 1
+    let half = (d >> 1) + odd
+    let v0 = 0x7fd00 / (d >> 55)
+    let v1 = (v0 << 11) - (v0 * v0 * high >> 40) - 1
+    let v2 = (v1 << 13) + (v1 * ((1u64 << 60) - v1 * high) >> 47)
+    let e = (v2 >> 1) * odd - v2 * half
+    let v3 = (v2 << 31) + (v2.mul_hi(e) >> 1)
+    let p = std.u64.mul_wide(v3, d)
+    let (_, c) = p.lo.carrying_add(d, false)
+    Reciprocal { d: d, inverse: v3 - p.hi - d - (if c { 1u64 } else { 0u64 }) }
 }
 
 /// The quotient and remainder of `hi * 2^64 + lo` by `d`, for `hi < d`. Their algorithm 4.
@@ -216,8 +225,8 @@ pub fn divide_sizes(mut x: [u64], xn: u64, mut y: [u64], yn: u64, mut q: [u64]) 
         x[at + j] = s
         borrow = c
     }
-    let (s, short) = top.borrowing_sub(carry, borrow)
-    x[at + n] = s
+    // The top word is now 0, or -1 if the guess was too large. Nothing reads it again, so it is not stored.
+    let (_, short) = top.borrowing_sub(carry, borrow)
     // D6. The guess was still one too large, about twice in 2^64 for random numbers. Add one `y` back.
     if short {
         q -= 1
@@ -227,7 +236,6 @@ pub fn divide_sizes(mut x: [u64], xn: u64, mut y: [u64], yn: u64, mut q: [u64]) 
             x[at + j] = t
             c = k
         }
-        x[at + n] += if c { 1u64 } else { 0u64 }
     }
     q
 }
@@ -323,81 +331,126 @@ fn compare_double(x: [u64], y: [u64], n: u64) -> Ordering {
 
 pub fn gcd_room(a: u64, b: u64) -> u64 { std.num.max(a, b) + 1 }
 
-/// The greatest common divisor, never negative; `gcd(a, 0)` is `|a|`. `x` and `y` are work space, as long as `a` and `b`.
+/// The greatest common divisor, never negative; `gcd(a, 0)` is `|a|`. `x` and `y` are work space, each one word longer than `a` and `b`.
+///
+/// Lehmer's method (Knuth, volume 2, 4.5.2, algorithm L): run Euclid's algorithm on the top bits of both sizes for as long as they
+/// certainly give the right quotients, then apply all those steps to the full sizes at once.
 pub fn gcd(a: [u64], b: [u64], mut out: [u64], mut x: [u64], mut y: [u64]) -> u64
     requires is_shortest(a) && is_shortest(b) && out.len() >= gcd_room(a.len(), b.len())
-    requires x.len() >= a.len() && y.len() >= b.len()
+    requires x.len() > a.len() && y.len() > b.len()
 {
     let xn = magnitude(a, mut x)
     let yn = magnitude(b, mut y)
-    if xn == 0 || yn == 0 {
-        for i in 0..xn { out[i] = x[i] }
-        for i in 0..yn { out[i] = y[i] }
-        return with_sign(mut out, xn + yn, false)
-    }
-    // Take out the factors of two. From here on both are odd, and so is the larger after each step.
-    let x_twos = remove_twos(mut x, mut xn)
-    let y_twos = remove_twos(mut y, mut yn)
-    loop {
-        match compare_sizes(x, xn, y, yn) {
-            .Equal => { break }
-            .Greater => {
-                reduce(mut x, mut xn, y, yn)
+    if compare_sizes(x, xn, y, yn) is .Less { euclid(mut y, yn, mut x, xn, mut out) } else { euclid(mut x, xn, mut y, yn, mut out) }
+}
+
+/// The greatest common divisor of sizes, for `x >= y`.
+fn euclid(mut x: [u64], x_length: u64, mut y: [u64], y_length: u64, mut out: [u64]) -> u64 {
+    let xn = x_length
+    let yn = y_length
+    while yn > 1 {
+        let s = steps(x, xn, y, yn)
+        if s.b == 0 {
+            // The top bits decide nothing: take one step in full, which leaves the smaller size in `x`.
+            let _ = divide_sizes(mut x, xn, mut y, yn, mut out)
+            let rest = trimmed(x, yn)
+            for i in 0..yn {
+                let w = x[i]
+                x[i] = y[i]
+                y[i] = w
             }
-            .Less => {
-                reduce(mut y, mut yn, x, xn)
-            }
+            xn = yn
+            yn = rest
+        } else {
+            apply(s, mut x, mut y, xn, yn)
+            xn = trimmed(x, xn)
+            yn = trimmed(y, yn)
         }
     }
-    // Put back the twos they had in common. The result divides both, so it fits.
-    let twos = std.num.min(x_twos, y_twos)
-    let whole = twos / 64
-    let part = twos % 64
-    for i in 0..whole { out[i] = 0 }
-    let below: u64 = 0
+    if yn == 0 {
+        for i in 0..xn { out[i] = x[i] }
+        return with_sign(mut out, xn, false)
+    }
+    out[0] = gcd_words(y[0], divide_by_word(mut x, xn, y[0]))
+    with_sign(mut out, 1, false)
+}
+
+fn gcd_words(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+/// Several steps of Euclid's algorithm in one: `x, y` become `a x - b y, d y - c x`, or both negated if `flipped`.
+@derive(Copy) struct Steps { a: u64, b: u64, c: u64, d: u64, flipped: bool }
+
+/// The steps that the top 62 bits of `x`, and the bits of `y` in the same places, are enough to decide.
+fn steps(x: [u64], xn: u64, y: [u64], yn: u64) -> Steps {
+    let shift = x[xn - 1].leading_zeros()
+    let p = (x[xn - 1] << shift | spill(x[xn - 2], shift)) >> 2
+    let above = if yn == xn { y[xn - 1] } else { 0 }
+    let below = if yn + 1 >= xn { y[xn - 2] } else { 0 }
+    let q = (above << shift | spill(below, shift)) >> 2
+    let s = Steps { a: 1, b: 0, c: 0, d: 1, flipped: false }
+    // The true x / y lies between (p - b) / (q + d) and (p + a) / (q - c), or the other way round when flipped. While both have the same
+    // whole part, that is the quotient.
+    loop {
+        let (low, high) = if s.flipped {
+            if q == s.d { break }
+            ((p - s.a) / (q + s.c), (p + s.b) / (q - s.d))
+        } else {
+            if q == s.c { break }
+            ((p - s.b) / (q + s.d), (p + s.a) / (q - s.c))
+        }
+        if low != high { break }
+        let rest = p - low * q
+        p = q
+        q = rest
+        s = Steps { a: s.c, b: s.d, c: s.a + low * s.c, d: s.b + low * s.d, flipped: !s.flipped }
+    }
+    s
+}
+
+fn apply(s: Steps, mut x: [u64], mut y: [u64], xn: u64, yn: u64) {
+    for i in yn..xn { y[i] = 0 }
+    let ax = Running {}
+    let by = Running {}
+    let cx = Running {}
+    let dy = Running {}
+    let x_borrow = false
+    let y_borrow = false
     for i in 0..xn {
-        out[whole + i] = x[i] << part | spill(below, part)
-        below = x[i]
+        let ax_word = ax.next(s.a, x[i])
+        let by_word = by.next(s.b, y[i])
+        let cx_word = cx.next(s.c, x[i])
+        let dy_word = dy.next(s.d, y[i])
+        let (u, j) = if s.flipped { by_word.borrowing_sub(ax_word, x_borrow) } else { ax_word.borrowing_sub(by_word, x_borrow) }
+        let (v, k) = if s.flipped { cx_word.borrowing_sub(dy_word, y_borrow) } else { dy_word.borrowing_sub(cx_word, y_borrow) }
+        x[i] = u
+        y[i] = v
+        x_borrow = j
+        y_borrow = k
     }
-    let n = whole + xn
-    if spill(below, part) != 0 {
-        out[n] = spill(below, part)
-        n += 1
+    // Neither result is negative or longer than `x`, so nothing is left over.
+    let x_left: u64 = if x_borrow { 1 } else { 0 }
+    let y_left: u64 = if y_borrow { 1 } else { 0 }
+    if s.flipped {
+        assert by.carry == ax.carry + x_left && cx.carry == dy.carry + y_left
+    } else {
+        assert ax.carry == by.carry + x_left && dy.carry == cx.carry + y_left
     }
-    with_sign(mut out, n, false)
 }
 
-/// Subtracts the smaller odd size `b` from the larger odd size `a`, and halves the difference until it is odd.
-fn reduce(mut a: [u64], mut an: u64, b: [u64], bn: u64) {
-    let borrow = false
-    for i in 0..bn {
-        let (s, c) = a[i].borrowing_sub(b[i], borrow)
-        a[i] = s
-        borrow = c
-    }
-    let i = bn
-    while borrow {
-        let (s, c) = a[i].borrowing_sub(0, true)
-        a[i] = s
-        borrow = c
-        i += 1
-    }
-    an = trimmed(a, an)
-    let _ = remove_twos(mut a, mut an)
-}
+/// A product of a size and a word, made one word at a time.
+struct Running { carry: u64 = 0 }
 
-/// Halves a size that is not zero until it is odd, and returns how often.
-fn remove_twos(mut a: [u64], mut n: u64) -> u64 {
-    let whole: u64 = 0
-    while a[whole] == 0 { whole += 1 }
-    let part = a[whole].trailing_zeros()
-    if whole > 0 {
-        for i in whole..n { a[i - whole] = a[i] }
-        n -= whole
-    }
-    if part > 0 {
-        scale_down(mut a, n, part)
-        n = trimmed(a, n)
-    }
-    whole * 64 + part
+@inline(always) fn Running.next(mut r: Running, m: u64, w: u64) -> u64 {
+    let (lo, hi) = multiply_add(m, w, r.carry, 0)
+    r.carry = hi
+    lo
 }
