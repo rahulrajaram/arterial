@@ -3,14 +3,18 @@
 #   supported, partial: the `works` program gives its result; a `lacks` program is refused.
 #   refused: calling it, or reading or binding it as a variable, is refused. Types, declarations and
 #     restarts are not checked yet: nothing that would use one is supported.
-#   every name: a program may not redefine the name (CLHS 11.1.2.1.2).
+#   every name: a program may not redefine the name, or make it a special variable or a constant (CLHS 11.1.2.1.2).
+#   every name, by name: BOUNDP, SYMBOL-VALUE, SET, MAKUNBOUND and PROGV refuse a variable that arterial lacks,
+#     also with a handler around them; a name that is no variable has no value.
 # Usage: tests/symbols.sh [-v]; -v lists every failure. FAILED=FILE saves the first failing program there.
+# EVERY=N asks the questions about every name only for each Nth name.
 set -u
 cd "$(dirname "$0")/.."
 . tests/answer.sh
 [ -x ./arterial ] || { echo "build first: blood build arterial.main -o arterial"; exit 2; }
 # Names an open finding covers. When a count reaches zero, delete the entry; the check then stays strict.
 declare -A open=()
+ulimit -t 10 # for each program; a `timeout` in front of every one of the 6000 would double the time
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 export tmp
 
@@ -39,19 +43,39 @@ check() { # one table row
     *) echo "unknown status '$status' for $name" >>"$tmp/bad" ;;
   esac
 }
-redefine() { ask redefine "$1" "(defun $1 () 1)" refused; }
-export -f ask check redefine
+redefine() {
+  ask redefine "$1" "(defun $1 () 1)" refused
+  case $1 in NIL|T) return ;; esac # constants that arterial has: DEFVAR and DEFCONSTANT do not change them
+  ask redefine "$1" "(defvar $1)" refused
+  ask redefine "$1" "(defconstant $1 1)" refused
+}
+by_name() { # a variable that arterial lacks
+  local form
+  for form in "(boundp '$1)" "(symbol-value '$1)" "(set '$1 1)" "(makunbound '$1)" "(progv '($1) '(1) 1)" "(progv '($1) nil 1)"; do
+    ask by-name "$1" "(ignore-errors $form)" refused
+  done
+  ask by-name "$1" "(funcall #'boundp '$1)" refused
+}
+no_values() { # names of no variable. None may be refused, so one program can ask about many; it answers with the names that are wrong
+  ask by-name "$1..." "(let ((wrong nil)) (dolist (s '($*) wrong) (if (or (boundp s) (not (eq (handler-case (symbol-value s) (unbound-variable () 'none)) 'none))) (push s wrong))))" NIL
+}
+export -f ask check redefine by_name no_values
 : >"$tmp/fail"; : >"$tmp/bad"
 grep -v '^#' spec/symbols.tsv | tail -n +2 >"$tmp/rows"
 split -n l/8 "$tmp/rows" "$tmp/part."
 for p in "$tmp"/part.*; do while IFS= read -r row; do check "$row"; done <"$p" & done; wait
-cut -f1 "$tmp/rows" | sort -u >"$tmp/names"; split -n l/8 "$tmp/names" "$tmp/name."
+cut -f1 "$tmp/rows" | sort -u >"$tmp/names"; awk -v n="${EVERY:-1}" 'NR % n == 0' "$tmp/names" >"$tmp/some"; split -n l/8 "$tmp/some" "$tmp/name."
 for p in "$tmp"/name.*; do while IFS= read -r name; do redefine "$name"; done <"$p" & done; wait
+awk -F '\t' '$2 == "variable" || $2 == "constant" { v[$1] = 1; if ($4 == "refused") r[$1] = 1 } { n[$1] = 1 }
+  END { for (s in n) if (s != "NIL" && s != "T") print s, (s in r) ? "lacks" : (s in v) ? "has" : "no" }' "$tmp/rows" | sort >"$tmp/variables"
+sed -n 's/ lacks$//p' "$tmp/variables" | awk -v n="${EVERY:-1}" 'NR % n == 0' >"$tmp/lacks"; split -n l/8 "$tmp/lacks" "$tmp/variable."
+for p in "$tmp"/variable.*; do while read -r name; do by_name "$name"; done <"$p" & done; wait
+sed -n 's/ no$//p' "$tmp/variables" | xargs -n 100 bash -c 'no_values "$@"' -
 
 bad=$(wc -l <"$tmp/bad"); cat "$tmp/bad"
 names=$(wc -l <"$tmp/names")
 [ "$names" = 978 ] || { echo "FAIL: $names distinct names, expected 978"; bad=$((bad + 1)); }
-for role in works lacks operator variable redefine; do
+for role in works lacks operator variable redefine by-name; do
   asked=$(grep -cx "$role" "$tmp/asked"); wrong=$(cut -f1 "$tmp/fail" | grep -cx "$role")
   finding=${open[$role]:-}
   printf '%-9s %4d checks, %4d wrong%s\n' "$role" "$asked" "$wrong" "${finding:+ (open finding $finding)}"
