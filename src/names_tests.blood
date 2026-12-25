@@ -168,3 +168,66 @@ test "the marks stand under letters that take two columns, and standard errors t
         }
     } }
 }
+
+test "the mark stands at the use that has no value, not at a keyword, a binding or a place that is set" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, column) in [
+            ("(list :count count)", "14"), ("(list '#:q #:q q)", "1"), ("(let ((n n)) n)", "10"), ("(let* ((n n)) n)", "11"), ("(let ((a 1)) (list a (let ((b b)) b)))", "31"), ("(dolist (x x) x)", "12"),
+            ("(progn (defvar *y*) (setq *y* *y*))", "31"), ("(progn (defvar *y*) (setf *y* *y*))", "31"), ("(multiple-value-bind (k) (values k) k)", "34"), ("(defvar *y* *y*)", "13"), ("(block bb bb)", "11"),
+            ("(flet ((ff (z) z)) (ff z))", "24"), ("((lambda (a &optional (b b)) a) 1)", "26"),
+            // The first of these is bound already, the second could be either.
+            ("(let ((a nope) (b nope)) a)", "1"),
+        ] {
+            let report = last_report(program)
+            assert "$program ${report.starts_with("-:1:$column: error[unbound-variable]")} $report" == "$program true $report"
+        }
+    } }
+}
+
+test "names of two packages are two names" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let two = "(defpackage a (:use cl)) (defpackage b (:use cl)) (in-package a)\n"
+        assert last_report("$two(let ((b::w 1)) (list b::w w))").contains("-:2:28: error[unbound-variable]: the variable W has no value")
+        assert !last_report("$two(let ((b::w 1)) (w))").contains("help: W is a variable")
+        // The failed definition of one says nothing of the other.
+        for (program, want) in [
+            ("$two(defun foo () (if)) (in-package b) (foo)", "0"), ("$two(defun foo () (if)) (in-package b) (a::foo)", "1"), ("$two(defun b::foo () (if)) (in-package b) (foo)", "1"),
+            ("$two(defun b::foo () (if)) (foo)", "0"), ("(defpackage my (:use)) (defun my::union (x) (if)) (my::union 1)", "1"),
+        ] {
+            let s = Session.new(program) catch { _ => { assert false; return } }
+            let follows = ""
+            while true {
+                let _ = (s.next() catch { _ => .None }) ?? break
+                if newest_report(s.rt) is .Some(d) { follows = if d.caused_by != 0 { "1" } else { "0" } }
+            }
+            assert "$program $follows" == "$program $want"
+        }
+        assert warnings_of("$two(defun f () (foo)) (defun b::foo () (if))").len() == 1
+        assert warnings_of("$two(defun f () (b::foo)) (defun b::foo () (if))") == []
+        // No package has this name, and nobody can ask for it.
+        assert last_report("(defvar #:union (car 5))").contains("must be a list, got 5") && !last_report("(defvar #:union (car 5))").contains("note")
+    } }
+}
+
+test "advice on a function comes from the package of the code, whichever is current when the report is made" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let lib = "(defpackage lib (:use cl)) (defun helpt (x) x) (in-package lib)\n"
+        let found = warnings_of("$lib(defun helper (x) x) (defun run (x) (helpr x)) (in-package cl-user)")
+        assert found.len() == 1 && found[0].contains("no function LIB::HELPR") && found[0].ends_with("help: did you mean HELPER?")
+        assert last_report("(defpackage other (:use cl)) (in-package other) (defun helps (x) x) $lib(defun run (x) (helps x)) (in-package other) (lib::run 1)").contains("help: package OTHER has a function of this name: OTHER::HELPS")
+        // A function that the package and one it uses share is one function.
+        assert last_report("(list 1) (list 2) (lits 3)").contains("did you mean LIST?")
+    } }
+}
+
+test "advice stops when a run has compared too many names" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(lits 3)") catch { _ => { assert false; return } }
+        s.rt.compared = MAX_COMPARED + 1
+        let _ = s.next() catch { _ => .None }
+        assert s.rt.reports.len() == 1 && s.rt.reports[0].help == ""
+        let t = Session.new("(lits 3)") catch { _ => { assert false; return } }
+        let _ = t.next() catch { _ => .None }
+        assert t.rt.compared > 0 && t.rt.compared < MAX_COMPARED && t.rt.reports[0].help == "did you mean LIST?"
+    } }
+}

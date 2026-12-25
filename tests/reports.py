@@ -75,6 +75,8 @@ def report(source,printed):
     for e in events[1:]:
         if e['event']=='withdrawn':
             if e['id'] not in open_: return None,f'withdraws {e["id"]}, which is not open'
+            name=open_[e['id']]['message'].removeprefix('there is no function ')
+            if e['reason']=='defined' and any(f'so {name} is not defined' in n['notes'] for n in events[1:events.index(e)] if n['event']=='diagnostic'): return None,f'says that {name} is defined, though its definition failed'
             del open_[e['id']]
         elif e['severity']=='warning': open_[e['id']]=e
     given=[e for e in events[1:] if e['event']=='diagnostic' and e['severity']!='warning']

@@ -38,6 +38,7 @@ fn Session.next(mut s: Session) -> Option<str> needs { Sys, execmem.Sys, std.Uns
 
 /// Reads the next top-level form.
 fn Session.next_form(mut s: Session) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let package = s.rt.package
     s.rt.notes.clear()
     s.rt.reports.clear()
     s.rt.unhandled = ""
@@ -51,6 +52,7 @@ fn Session.next_form(mut s: Session) -> Option<u64> needs { Sys, execmem.Sys, st
     }
     s.rt.place = s.reader.form_at + 1
     s.rt.top_levels.push(s.reader.form_at)
+    s.rt.top_packages.push(package)
     x
 }
 
@@ -85,10 +87,13 @@ fn publish(rt: Rt, d: Diagnostic, out: str) needs { std.sys.Stdio, std.sys.Fs } 
 }
 
 /// What has been said about names so far. `next` is the first use of a name that hasn't been looked at.
-struct Said { next: u64 = 0, warnings: Vec<Warned> = [], followers: Vec<Follower> = [] }
+///
+/// `open` has the warnings that have not been withdrawn, and `names` what they are about, by `name_key`. `written` is how many there have been,
+/// and `errors` how many names errors had settled at the last look.
+struct Said { next: u64 = 0, open: Vec<Warned> = [], names: Set<u64> = Set.new(), written: u64 = 0, errors: u64 = 0, followers: Vec<Follower> = [] }
 
 /// A warning in the file of diagnostics that may still be withdrawn.
-@derive(Copy) struct Warned { symbol: u64, is_function: bool, number: u64, is_open: bool = true }
+@derive(Copy) struct Warned { symbol: u64, is_function: bool, number: u64 }
 
 /// An error that follows from another: the missing name, the place of the first error, and its own line.
 struct Follower { name: str, cause: u64, line: u64 }
@@ -96,17 +101,24 @@ struct Follower { name: str, cause: u64, line: u64 }
 /// Brings the file up to date before a form runs that may never end: withdraws the warnings that no longer hold and
 /// adds new ones, which a later form may settle.
 fn update_warnings(mut rt: Rt, mut said: Said, out: str) needs { std.Unsafe, std.sys.Stdio, std.sys.Fs } {
-    for i in 0..said.warnings.len() {
-        let w = said.warnings[i]
-        if !w.is_open || is_open(rt, OpenName { symbol: w.symbol, is_function: w.is_function, place: 0 }) { continue }
-        said.warnings[i].is_open = false
-        append(out, "{\"event\":\"withdrawn\",\"id\":${w.number},\"reason\":\"${if rt.reported.contains(w.symbol) { "happened" } else { "defined" }}\"}\n")
+    let kept: u64 = 0
+    let errors = rt.reported.len() + rt.failed.len()
+    for i in 0..said.open.len() {
+        let w = said.open[i]
+        if !is_known(rt, w.symbol, w.is_function) && (errors == said.errors || !is_settled(rt, w.symbol, w.is_function)) { said.open[kept] = w; kept += 1; continue }
+        let _ = said.names.remove(name_key(w.symbol, w.is_function))
+        // A definition that failed has a report, which names it.
+        let is_defined = !is_settled(rt, w.symbol, w.is_function)
+        append(out, "{\"event\":\"withdrawn\",\"id\":${w.number},\"reason\":\"${if is_defined { "defined" } else { "happened" }}\"}\n")
     }
+    said.open.truncate(kept)
+    said.errors = errors
     for w in name_warnings(mut rt, said.next) {
-        if said.warnings.any(|x| x.is_open && x.symbol == w.symbol && x.is_function == w.is_function) { continue }
+        if !said.names.insert(name_key(w.symbol, w.is_function)) { continue }
         let d = w.report
-        d.id = said.warnings.len() + 1
-        said.warnings.push(Warned { symbol: w.symbol, is_function: w.is_function, number: d.id })
+        said.written += 1
+        d.id = said.written
+        said.open.push(Warned { symbol: w.symbol, is_function: w.is_function, number: d.id })
         append(out, as_json(rt, d))
     }
     said.next = rt.open_names.len()
@@ -119,21 +131,24 @@ fn is_definition(text: [u8], at: u64) -> bool {
     head == "DEFUN" || head == "DEFMACRO" || head == "DEFSTRUCT" || head == "DEFPACKAGE" || head == "IN-PACKAGE"
 }
 
+/// The errors that came of one definition that failed: how many, and the lines of the first ten.
+struct Followers { name: str, cause: u64, count: u64 = 0, lines: str = "" }
+
 /// One line for each definition that failed, about the errors that came of it.
 fn report_followers(rt: Rt, said: Said) needs { std.sys.Stdio } {
-    let done: Vec<str> = []
+    let all: Vec<Followers> = []
+    let known: Map<str, u64> = Map.new()
     for f in said.followers {
-        if done.contains(f.name) { continue }
-        done.push(f.name.clone())
-        let count: u64 = 0
-        let lines = ""
-        for g in said.followers {
-            if g.name != f.name { continue }
-            count += 1
-            if count <= 10 { lines.push(if count == 1 { "${g.line}" } else { ", ${g.line}" }) }
-        }
-        let forms = if count == 1 { "1 later form failed only because" } else { "$count later forms failed only because" }
-        std.sys.Stdio.eprintln("${rt.file}: $forms ${f.name} is not defined (see ${short_place(rt, f.cause)}): ${if count == 1 { "line" } else { "lines" }} $lines${if count > 10 { ", ..." } else { "" }}")
+        // Two packages may each have the name.
+        let key = "${f.cause} ${f.name}"
+        let i = known.get(key) ?? all.len()
+        if i == all.len() { known.insert(key, i); all.push(Followers { name: f.name.clone(), cause: f.cause }) }
+        all[i].count += 1
+        if all[i].count <= 10 { all[i].lines.push(if all[i].count == 1 { "${f.line}" } else { ", ${f.line}" }) }
+    }
+    for g in all {
+        let forms = if g.count == 1 { "1 later form failed only because" } else { "${g.count} later forms failed only because" }
+        std.sys.Stdio.eprintln("${rt.file}: $forms ${g.name} is not defined (see ${short_place(rt, g.cause)}): ${if g.count == 1 { "line" } else { "lines" }} ${g.lines}${if g.count > 10 { ", ..." } else { "" }}")
     }
 }
 

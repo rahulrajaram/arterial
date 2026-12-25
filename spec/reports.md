@@ -34,6 +34,7 @@ FILE:LINE:COLUMN: error[CODE]: message
   offers the one name that is at most 2 letters away (1 if it has fewer than 5, none if fewer than 3) and nearer than every other: of the variables or local functions that the text shows
   around that place, then of the functions that the current package can use. It also says if a variable is used as a function, a function or macro as a variable, a macro as a function, if a macro was defined
   only after the call was compiled, or if another package has the function. Nothing is offered from outside of what EVAL runs. Without a sure advice there is none.
+  Functions are those of the package in which the form was read. After 20 million comparisons in one run (each close one counts 50) no function is offered any more.
 - **Accessors of structures** are like built-in functions: the call is at fault, not the DEFSTRUCT.
 - **Standard functions** check the number of their arguments when the call runs, like others, after the arguments are evaluated.
 - **Arguments** show what the parameters hold now. Optional parameters that got their default are shown; `&rest` arguments are written out one by one.
@@ -83,7 +84,7 @@ The others have `"event":"diagnostic"` and:
 | `caused_by` | the place of the error that left the name undefined |
 
 Warnings are written before each form that can do more than define something, so they are there even if it never ends. A later form may settle one:
-then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, or `happened` if an error has named it. Those left at the end are the ones in the text.
+then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, or `happened` if an error has named it, also as a definition that failed. Those left at the end are the ones in the text.
 
 Keys may be added. A program that reads the file should ignore keys and events that it doesn't know.
 
