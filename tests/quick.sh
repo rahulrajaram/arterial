@@ -18,7 +18,12 @@ since() { seconds $((${EPOCHREALTIME/./} - start)); }
 declare -A name=() began=()
 slowest= longest=0
 run() { # name, command...: starts a check
-  TMPDIR=${memory:-$disk} FAILED=$PWD/$out/$1.lisp "${@:2}" >"$out/$1.log" 2>&1 &
+  (
+    # 6 GiB for each process, so that a program that never stops allocating cannot fill the machine. Most of what counts is only
+    # reserved: 4 GiB are too few for arterial to refuse a circular object, and unit tests need more than 6 for several heaps.
+    case $1 in unit-*) ;; *) ulimit -d 6291456 2>/dev/null ;; esac
+    TMPDIR=${memory:-$disk} FAILED=$PWD/$out/$1.lisp "${@:2}"
+  ) >"$out/$1.log" 2>&1 &
   name[$!]=$1 began[$1]=${EPOCHREALTIME/./}
 }
 # One database each, because two builds in one cancel each other. --foreground keeps Blood in the group.
