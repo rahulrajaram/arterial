@@ -67,7 +67,7 @@ FILE:LINE:COLUMN: error[CODE]: message
   The output still has the value line of each, and the file of diagnostics a record of each, with `caused_by`. Once the program has used MAKUNBOUND or PROGV, which can take a value away again, this is no longer said of variables, only of functions.
 - **A mistake in the text**, which no Lisp could read, is an error, and nothing after it is read. The forms before it have run. The value line is `ERROR READER-ERROR`, or `ERROR END-OF-FILE`
   if the text ends inside a form; the exit status is 1. The report marks the character or name at fault, or where the innermost list, string or name began that is not finished.
-  A note says what was not run. Warnings about names are left out, as the rest may define them. Codes: `reader-error`, `end-of-file`, and
+  A note says what was not run. Another one names the first line whose indentation does not fit the parentheses before it, if there is one. Warnings about names are left out, as the rest may define them. Codes: `reader-error`, `end-of-file`, and
   `reader-error/unmatched` for a closing parenthesis too many, `/comma` for a comma outside a template, `/no-package` and `/not-exported` for a name with a package prefix.
 - **A notation that arterial lacks** is a refusal, `refused[reader]`, at the character where the reader stopped. If it can't tell which of the two it is, it is a refusal.
 
