@@ -4,7 +4,9 @@ A Common Lisp compiler written in [Blood](https://github.com/anomalyco/blood). T
 near-instant edit loop and answers that are never silently wrong.
 
 It is at an early stage: a reader, macros, and a one-pass native x86-64 compiler for a small
-subset of the language. Anything outside that subset is refused with a message.
+subset of the language. Anything outside that subset is refused with a message. Known exceptions, where
+arterial gives a wrong answer without a message, are listed under
+[Known wrong answers](LIMITS.md#known-wrong-answers) in LIMITS.md.
 
 Sizes, pauses, speed and missing parts are in [LIMITS.md](LIMITS.md).
 
