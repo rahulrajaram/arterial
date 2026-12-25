@@ -37,9 +37,10 @@ run r.lisp; check "refusal" 3 'a' "r.lisp:1:13: refused: FIND-CLASS is not suppo
     |             ^^^^^^^^^^^^^^^\n"
 # So do the lines about a definition that failed, and the warnings at the end.
 printf '%s\n' '(defun g () (if))' '(princ "x" *error-output*)' '(g)' '(defun h () (nowhere))' '(princ "y" *error-output*)' >g.lisp
-run g.lisp; check "later errors and warnings" 1 '' 'g.lisp:1:13: error[program-error]: IF needs 2 or 3 arguments
+run g.lisp; check "later errors and warnings" 1 '' 'g.lisp:1:13: error[program-error]: IF needs a test and one or two forms
   1 | (defun g () (if))
     |             ^^^^
+  note: syntax: (if TEST-FORM THEN-FORM [ELSE-FORM])
   note: so G is not defined
 xy
 g.lisp: 1 later form failed only because G is not defined (see 1:13): line 3
@@ -109,7 +110,7 @@ fi
 
 # The file of diagnostics can become impossible to write later. The program waits in its first form until the text is read.
 mkdir gone; echo '(dotimes (i 20000) (princ "a line")) (car 5) (car 6) (princ "end")' >k.lisp
-{ timeout 20 "$program" --diagnostics gone/d.json k.lisp 2>err; echo $? >code; } | { sleep 0.3; rm -r gone; tail -c 3; } >out
+{ timeout 20 "$program" --diagnostics gone/d.json k.lisp 2>err; echo $? >code; } | { for i in {1..500}; do [ -e gone/d.json ] && break; sleep 0.02; done; rm -r gone; tail -c 3; } >out
 code=$(cat code); grep -v '^ \|error' err >err2; mv err2 err; check "diagnostics that cannot be written later" 2 'end' 'arterial: cannot write gone/d.json\n'
 
 # Text that waits comes out first, whatever ends the program: an exhausted stack or heap, or a signal, whose status stays.

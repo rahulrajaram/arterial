@@ -542,6 +542,11 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
                           do (push n inner))
                     (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) inner))) (cdr args)))))
             (t (all args))))))))
+(defun defines-lisps-name-p (x)
+  "True if a DEFUN or DEFMACRO in X defines NIL or T."
+  (and (consp x)
+       (or (and (member (car x) '(defun defmacro)) (consp (cdr x)) (member (cadr x) '(nil t)))
+           (defines-lisps-name-p (car x)) (defines-lisps-name-p (cdr x)))))
 (defun operator-case (operator &optional bare)
   "A use of OPERATOR, valid or mutated; or if BARE, without any arguments."
   (let* ((form (loop (let ((*variables* '())) (catch 'retry (return (make-form 0 operator))))))
@@ -558,9 +563,9 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
     (unless (malformed-dot-p items)
       (values (let ((*print-pretty* nil))
                 (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))" whole))
-              ;; An exit without its target is an error by arterial's choice, so what has exits may be either.
+              ;; An exit without its target and a new definition of NIL are errors by arterial's choice, so what has them may be either.
               (cond (accepted "F")
-                    ((and standard (not (intersection '(go return return-from) (leaves whole)))) "refused")
+                    ((and standard (not (intersection '(go return return-from) (leaves whole))) (not (defines-lisps-name-p whole))) "refused")
                     (t "rejected"))
               (cond (accepted 'accepted) ((not standard) 'invalid) (t 'refused-or-undefined))))))
 (defun each-operator (names)
