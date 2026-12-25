@@ -10,7 +10,8 @@
 ;;; `case-key` is an atom other than T and OTHERWISE.
 
 ;; Some types, compound and not; each can also head a declaration of its own (3.3.3).
-(define type-name (or integer fixnum function t nil (list integer (? (or 0 5 7)) (? (or 0 5 7)))))
+(define type-name (or function-type integer fixnum t nil (list integer (? (or 0 5 7)) (? (or 0 5 7)))))
+(define function-type (or function (list function (? (list (* known-or-new-type)) (? known-or-new-type)))))
 (define known-or-new-type (or type-name own-symbol)) ; a symbol that names no type yet can come to name one
 ;; Declarations (3.3). Arterial checks their form and acts on SPECIAL only; a type is not looked at, which 3.3 permits.
 (define declaration
@@ -18,7 +19,7 @@
            (* (or (list special (* own-var))
                   (list (or ignore ignorable dynamic-extent) (* (or var (list function symbol))))
                   (list type known-or-new-type (* own-var)) (list type-name (* own-var))
-                  (list ftype (or function (list function (? (list (* known-or-new-type)) (? known-or-new-type)))) (* symbol))
+                  (list ftype function-type (* symbol))
                   (list (or inline notinline) (* symbol))
                   (list optimize (* (or speed (list safety 1)))))))))
 (define body (seq declaration (* form)))

@@ -68,6 +68,7 @@
   (cond ((atom x) t)
         ((not (symbolp (car x)))
          (and (match 'lambda-expression (list (car x)) #'null) (every-form-p (cdr x))))
+        ((eq (car x) 'lambda) (match 'lambda-expression (list x) #'null)) ; the macro of 3.8
         ((gethash (car x) *operators*)
          (destructuring-bind (section arterial grammar) (gethash (car x) *operators*)
            (declare (ignore section))
@@ -264,10 +265,14 @@
       (values (let ((*print-pretty* nil)) (format nil "(~(~a~) f ~:[()~;~:*~s~] 1)" operator (unflat items)))
               (cond (accepted "F") (standard "refused")
                     ;; In a macro's list, or beside a repeated or unknown name, arterial may find something it lacks first.
-                    ;; DEFVAR of a standard name is undefined (11.1.2.1.2), so that a refusal is right too.
-                    ((or (eq kind 'macro) (intersection '(defvar defparameter) (leaves items)) (member '&other (leaves items)) (not (distinct-p (unflat items)))) "rejected")
+                    ;; DEFVAR of a standard name is undefined (11.1.2.1.2), so that a refusal is right too. A misplaced DECLARE and
+                    ;; a malformed argument are errors, but can stand behind a name that is refused, such as (&REST ...).
+                    ((or (eq kind 'macro) (intersection '(defvar defparameter declare) (leaves items)) (calls-marker-p items) (member '&other (leaves items)) (not (distinct-p (unflat items)))) "rejected")
                     (t "ERROR PROGRAM-ERROR"))
               (cond (accepted 'accepted) (standard 'standard-but-refused) (t 'invalid))))))
+(defun calls-marker-p (x)
+  "True if a list inside of X begins with a lambda-list keyword, as if it were a function."
+  (and (consp x) (or (and (consp (car x)) (symbolp (caar x)) (marker-p (caar x))) (calls-marker-p (car x)) (calls-marker-p (cdr x)))))
 (defun malformed-dot-p (items)
   "True if a mutation left a DOT that no text can express."
   (let ((at (member 'dot items)))
@@ -459,6 +464,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
         (destructuring-bind (name . args) x
           (case name
             ((quote declare) t)
+            (lambda (or *as-supported* (function-scoped-p args blocks tags variables)))
             (locally (every (lambda (y) (scoped-p y blocks tags (append (declared-special args) variables))) args))
             (function (or (atom (car args)) *as-supported* (function-scoped-p (cdar args) blocks tags variables)))
             ((flet labels)
