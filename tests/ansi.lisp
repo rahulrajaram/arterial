@@ -97,20 +97,28 @@
       (dolist (x (append definitions (list form)))
         (let ((*print-circle* (or (circular-p x) (names-one-symbol-twice-p x)))) (prin1 x out) (terpri out))))))
 
+;;; These ask for a package or a symbol that only other tests of the suite make.
+(defvar *not-alone* '("FIND-SYMBOL.9" "FIND-SYMBOL.10" "FIND-SYMBOL.11" "FIND-SYMBOL.15" "FIND-SYMBOL.16"))
+
 ;;; Judging. OUTPUT holds a line for each definition and one for the test itself.
+(defun one-value (form values)
+  "FORM, or one whose only value is the list of its values if the test expects none or several, as only the first is printed."
+  (if (= (length values) 1) form `(multiple-value-list ,form)))
 (defun matches (line values)
-  (and (= (length values) 1)
-       (handler-case (with-suite-syntax
-                       (multiple-value-bind (x end) (read-from-string line)
-                         (and (= end (length line)) (funcall (find-symbol "EQUALP-WITH-CASE" :rt) x (first values)))))
-         (error () nil))))
+  (let ((expected (if (= (length values) 1) (first values) values)))
+    (handler-case (with-suite-syntax
+                    (multiple-value-bind (x end) (read-from-string line)
+                      (and (= end (length line)) (funcall (find-symbol "EQUALP-WITH-CASE" :rt) x expected))))
+      (error () nil))))
 (defun starts-with (prefix line) (and line (eql (mismatch prefix line) (length prefix))))
 (defun judge (status output definitions values)
   "The verdict, and the line that explains it."
-  (let ((line (car (last output))))
+  ;; A string in the result of the test itself may hold line breaks.
+  (let* ((own (or (nthcdr definitions output) (last output)))
+         (line (format nil "~{~a~^~%~}" own)))
     (cond ((= status 3) (values :refused line))
           ((/= status 0) (values :crashed (format nil "status ~d ~a" status (or (car output) ""))))
-          ((/= (length output) (1+ definitions)) (values :fail (format nil "~d lines of output" (length output))))
+          ((< (length output) (1+ definitions)) (values :fail (format nil "~d lines of output" (length output))))
           ;; The program lacks something the suite made in a way this file didn't notice.
           ((or (starts-with "ERROR UNDEFINED-FUNCTION" line) (starts-with "ERROR UNBOUND-VARIABLE" line))
            (values (if (with-suite-syntax
@@ -163,6 +171,7 @@
     (format t "ansi:~{ ~d ~(~a~),~} of ~d; ~d forms of the suite did not load~%"
             (loop for verdict in '(:pass :fail :refused :crashed :unrunnable) collect (length (those verdict)) collect verdict)
             (length verdicts) (length *broken*))
+    (with-open-file (out (format nil "~a/done" *work*) :direction :output) (write-line "done" out))
     (if (or (those :fail) (those :crashed)) 1 0)))
 
 ;;; Several processes, because one takes 20 s to write the programs alone. Each does every Nth test from start to end.
@@ -171,14 +180,15 @@
   (flet ((get-it (slot entry) (funcall (find-symbol slot :rt) entry)))
     (let* ((tests (loop for (id . entry) in entries
                         collect (let ((definitions (needed (get-it "FORM" entry))))
-                                  (write-program id (get-it "FORM" entry) definitions)
+                                  (write-program id (one-value (get-it "FORM" entry) (get-it "VALS" entry)) definitions)
                                   (list id (get-it "NAME" entry) (length definitions) (get-it "VALS" entry)))))
            (results (run-programs *work*)))
       (loop for (id name definitions values) in tests
             collect (destructuring-bind (status . output) (or (gethash id results) (error "no result for ~a" name))
                       (multiple-value-bind (verdict line) (judge status output definitions values)
+                        (when (and (eq verdict :fail) (member (princ-to-string name) *not-alone* :test #'string=)) (setf verdict :unrunnable))
                         ;; As text, so that the parent needs no package to read it.
-                        (list id verdict (princ-to-string name) line)))))))
+                        (list id verdict (princ-to-string name) (substitute #\Space #\Newline (or line "")))))))))
 (defun share (entries n of)
   "Runs in a process of its own: the verdicts on every OFth entry from N on, written to a file."
   (setf *work* (format nil "~a/~d" *work* n))
