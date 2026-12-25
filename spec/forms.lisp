@@ -1,4 +1,4 @@
-;;; The syntax of the 25 special operators (CLHS 3.1.2.1.2.1) and of the macros arterial has.
+;;; The syntax of the 25 special operators (CLHS 3.1.2.1.2.1) and of selected macros and functions.
 ;;; See README.md for the notation. Lambda lists come from lambda-lists.lisp. Terminals:
 ;;; `form` is an atom, a call whose arguments are forms, or a use of an operator below;
 ;;; `compound` is a form that is a list; `object` is anything; `symbol` is any symbol; `string` is a string;
@@ -6,7 +6,8 @@
 ;;; These must also be visible where they stand, and arterial refuses them if not (the standard leaves that undefined):
 ;;; `block-name` names an enclosing block, `go-tag` a tag of an enclosing TAGBODY, `lexical` a lexical variable.
 
-(define declaration (? (refused (list declare (* object)))))                          ; 3.3; needs no check yet
+;; So far only SPECIAL declarations (3.3.4, 3.8).
+(define declaration (* (refused (list declare (* (list special (* var)))))))
 (define body (seq declaration (* form)))
 (define documented-body (seq declaration (? (refused string)) declaration (* form)))  ; 3.4.11
 (define function-name (or symbol (list setf symbol)))
@@ -22,7 +23,7 @@
 (operator eval-when "3.8" refused
   (seq (list (* (or :compile-toplevel :load-toplevel :execute compile load eval))) (* form)))
 (operator flet "5.3" refused (seq local-functions body))
-(operator function "5.3" refused (or function-name lambda-expression))
+(operator function "5.3" supported (or symbol (refused (list setf symbol)) lambda-expression))
 (operator go "5.3" supported go-tag)
 (operator if "5.3" supported (seq form form (? form)))
 (operator labels "5.3" refused (seq local-functions body))
@@ -46,9 +47,17 @@
 
 (operator and "5.3" supported (* form))
 (operator cond "5.3" supported (* (list (+ form))))
+(operator defparameter "5.3" refused (seq var form (? string)))
+(operator defvar "5.3" refused (seq var (? form (? string))))
 (operator dolist "6.2" supported (seq (list var form (? form)) loop-body))
 (operator dotimes "6.2" supported (seq (list var form (? form)) loop-body))
+(operator multiple-value-bind "5.3" refused (seq (list (* var)) form body))
+(operator multiple-value-list "5.3" refused form)
+(operator multiple-value-setq "5.3" refused (seq (list (* lexical)) form))
+(operator nth-value "5.3" refused (seq form form))
 (operator or "5.3" supported (* form))
 (operator return "5.3" supported (? form))                        ; needs an enclosing block named NIL
 (operator unless "5.3" supported (seq form (* form)))
+(operator values "5.3" refused (* form))
+(operator values-list "5.3" refused form)
 (operator when "5.3" supported (seq form (* form)))

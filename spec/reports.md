@@ -15,6 +15,7 @@ FILE:LINE: TYPE: message
   An error in the number of arguments belongs to the caller.
 - **Arguments** show what the parameters hold now. Optional parameters that got their default are shown; `&rest` arguments are written out one by one.
 - **Length.** At most 50 frames, then `  N more`. A newline inside a printed object is shown as `\n`, so each frame is one line.
+  Each printed value stops after 200 characters, followed by `...`, and printing really stops there, so a circular list cannot run on.
 - **While a macro runs**, its frame is followed by `top level` with the line of the macro call.
 - **A redefined function** that is still running keeps its old lines.
 - **A refusal** looks the same with the word `refused` in place of the type: `FILE:LINE: refused: message`. No handler sees it. Exit status 3.

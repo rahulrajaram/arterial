@@ -1,0 +1,200 @@
+/// Exact integers of any size, on memory the caller provides.
+///
+/// An integer is a slice of 64-bit words, lowest first, in two's complement: the top bit of the last word is the
+/// sign. It has at least one word and never more than it needs, so every integer has exactly one form.
+/// Zero is the one word 0, and `[x.to_u64()]` is the integer `x: i64`.
+///
+/// Nothing here allocates. Each operation has a `_room` function that says how many words its result can need,
+/// given the lengths of the operands. The operation writes into `out` and returns how many words it used; the
+/// words after those hold nothing useful. An operand not in shortest form, or too little room, traps.
+namespace bignum
+
+const ONES: u64 = 0xffff_ffff_ffff_ffff
+
+/// Whether `a` is a valid integer: at least one word, and no last word that only repeats the sign.
+pub fn is_shortest(a: [u64]) -> bool {
+    let n = a.len()
+    n == 1 || n > 1 && a[n - 1] != sign_of(a[n - 2])
+}
+
+pub fn is_negative(a: [u64]) -> bool requires is_shortest(a) { a[a.len() - 1] >> 63 == 1 }
+
+/// What every word above one with this value would hold: all zeros or all ones.
+@inline(always) @overflow(wrap) fn sign_of(w: u64) -> u64 { 0 - (w >> 63) }
+@inline(always) fn extension(a: [u64]) -> u64 { sign_of(a[a.len() - 1]) }
+
+/// How many of the first `n` words are needed.
+@inline fn shortened(a: [u64], n: u64) -> u64 {
+    let k = n
+    while k > 1 && a[k - 1] == sign_of(a[k - 2]) { k -= 1 }
+    k
+}
+
+pub fn compare(a: [u64], b: [u64]) -> Ordering requires is_shortest(a) && is_shortest(b) {
+    let negative = is_negative(a)
+    if negative != is_negative(b) { return if negative { .Less } else { .Greater } }
+    let n = a.len()
+    // With equal signs, the longer number is further from zero.
+    if n != b.len() { return if (n < b.len()) != negative { .Less } else { .Greater } }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    .Equal
+}
+
+// ---- adding
+
+pub fn add_room(a: u64, b: u64) -> u64 { std.num.max(a, b) + 1 }
+
+pub fn add(a: [u64], b: [u64], mut out: [u64]) -> u64
+    requires is_shortest(a) && is_shortest(b) && out.len() >= add_room(a.len(), b.len())
+{
+    add_flipped(a, b, 0, mut out)
+}
+
+/// `a - b`, in the room of `add_room`.
+pub fn subtract(a: [u64], b: [u64], mut out: [u64]) -> u64
+    requires is_shortest(a) && is_shortest(b) && out.len() >= add_room(a.len(), b.len())
+{
+    add_flipped(a, b, ONES, mut out)
+}
+
+pub fn negate_room(a: u64) -> u64 { a + 1 }
+
+pub fn negate(a: [u64], mut out: [u64]) -> u64 requires is_shortest(a) && out.len() >= negate_room(a.len()) {
+    add_flipped([0u64], a, ONES, mut out)
+}
+
+/// `a + b` when `flip` is 0, and `a - b`, which is `a + not b + 1`, when it is all ones.
+@inline(always) @overflow(wrap) fn add_flipped(a: [u64], b: [u64], flip: u64, mut out: [u64]) -> u64 {
+    let both = std.num.min(a.len(), b.len())
+    let most = std.num.max(a.len(), b.len())
+    let a_above = extension(a)
+    let b_above = extension(b) ^ flip
+    let carry = flip != 0
+    for i in 0..both {
+        let (s, c) = a[i].carrying_add(b[i] ^ flip, carry)
+        out[i] = s
+        carry = c
+    }
+    // At most one of these runs.
+    for i in both..a.len() {
+        let (s, c) = a[i].carrying_add(b_above, carry)
+        out[i] = s
+        carry = c
+    }
+    for i in both..b.len() {
+        let (s, c) = a_above.carrying_add(b[i] ^ flip, carry)
+        out[i] = s
+        carry = c
+    }
+    out[most] = a_above + b_above + (if carry { 1u64 } else { 0u64 })
+    shortened(out, most + 1)
+}
+
+// ---- bits
+
+/// Common Lisp's ten functions of two integers, named without their LOG: `AndC1` is LOGANDC1, `(not a) and b`.
+@derive(Copy, Eq, Show) pub enum Logic { And, AndC1, AndC2, Eqv, Nand, Nor, Or, OrC1, OrC2, Xor }
+
+pub fn logic_room(a: u64, b: u64) -> u64 { std.num.max(a, b) }
+
+/// Combines each pair of bits. A negative number has ones without end above its last word.
+pub fn logic(op: Logic, a: [u64], b: [u64], mut out: [u64]) -> u64
+    requires is_shortest(a) && is_shortest(b) && out.len() >= logic_room(a.len(), b.len())
+{
+    // All but two are `and` with some of its operands and its result inverted.
+    let (flip_a, flip_b, flip_out) = match op {
+        .And => (0u64, 0u64, 0u64),
+        .AndC1 => (ONES, 0u64, 0u64),
+        .AndC2 => (0u64, ONES, 0u64),
+        .Nor => (ONES, ONES, 0u64),
+        .Nand => (0u64, 0u64, ONES),
+        .OrC1 => (0u64, ONES, ONES),
+        .OrC2 => (ONES, 0u64, ONES),
+        .Or => (ONES, ONES, ONES),
+        .Xor => (0u64, 0u64, 0u64),
+        .Eqv => (0u64, 0u64, ONES)
+    }
+    let exclusive = op is .Xor | .Eqv
+    let a_above = extension(a)
+    let b_above = extension(b)
+    let n = std.num.max(a.len(), b.len())
+    for i in 0..n {
+        let x = (if i < a.len() { a[i] } else { a_above }) ^ flip_a
+        let y = (if i < b.len() { b[i] } else { b_above }) ^ flip_b
+        out[i] = (if exclusive { x ^ y } else { x & y }) ^ flip_out
+    }
+    shortened(out, n)
+}
+
+/// `-a - 1`, which inverts every bit. Needs as much room as `a`.
+pub fn complement(a: [u64], mut out: [u64]) -> u64 requires is_shortest(a) && out.len() >= a.len() {
+    for i in 0..a.len() { out[i] = ~a[i] }
+    a.len()
+}
+
+/// Whether bit `i` is set. Bits above the last word repeat the sign.
+pub fn bit(a: [u64], i: u64) -> bool requires is_shortest(a) {
+    let w = if i / 64 < a.len() { a[i / 64] >> i % 64 } else { extension(a) }
+    w & 1 == 1
+}
+
+/// The number of ones in `a`, or of zeros if it is negative: LOGCOUNT.
+pub fn count_bits(a: [u64]) -> u64 requires is_shortest(a) {
+    let above = extension(a)
+    let total: u64 = 0
+    for w in a { total += (w ^ above).popcount() }
+    total
+}
+
+/// The bits needed for `a` without its sign: INTEGER-LENGTH.
+pub fn bit_length(a: [u64]) -> u64 requires is_shortest(a) {
+    let n = a.len()
+    n * 64 - (a[n - 1] ^ extension(a)).leading_zeros()
+}
+
+// ---- shifts
+
+pub fn shift_left_room(a: u64, bits: u64) -> u64 { a + bits / 64 + 1 }
+
+/// `a * 2^bits`.
+pub fn shift_left(a: [u64], bits: u64, mut out: [u64]) -> u64
+    requires is_shortest(a) && out.len() >= shift_left_room(a.len(), bits)
+{
+    let whole = bits / 64
+    let part = bits % 64
+    for i in 0..whole { out[i] = 0 }
+    let below: u64 = 0
+    for i in 0..a.len() {
+        out[whole + i] = a[i] << part | spill(below, part)
+        below = a[i]
+    }
+    out[whole + a.len()] = extension(a) << part | spill(below, part)
+    shortened(out, whole + a.len() + 1)
+}
+
+/// The bits of `w` that a left shift by `part` moves into the next word: none when `part` is 0.
+@inline(always) fn spill(w: u64, part: u64) -> u64 { w >> 1 >> 63 - part }
+
+pub fn shift_right_room(a: u64, bits: u64) -> u64 { if bits / 64 < a { a - bits / 64 } else { 1 } }
+
+/// `a / 2^bits`, rounded down.
+pub fn shift_right(a: [u64], bits: u64, mut out: [u64]) -> u64
+    requires is_shortest(a) && out.len() >= shift_right_room(a.len(), bits)
+{
+    let whole = bits / 64
+    let part = bits % 64
+    if whole >= a.len() {
+        out[0] = extension(a)
+        return 1
+    }
+    let n = a.len() - whole
+    for i in 0..n {
+        let above = if i + 1 < n { a[whole + i + 1] } else { extension(a) }
+        out[i] = a[whole + i] >> part | above << 1 << 63 - part
+    }
+    shortened(out, n)
+}

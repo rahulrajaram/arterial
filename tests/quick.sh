@@ -35,7 +35,7 @@ trap 'stop; exit 130' INT TERM
 
 run build compile build build arterial.main -o arterial
 run build-stress compile stress build arterial_stress.main -o "$out/stress/arterial"
-run unit compile unit test src pkg/x64 pkg/execmem
+run unit compile unit test src pkg/x64 pkg/execmem pkg/bignum
 status=0
 while [ ${#name[@]} -gt 0 ]; do
   wait -n -p pid "${!name[@]}"; code=$?
@@ -57,14 +57,15 @@ while [ ${#name[@]} -gt 0 ]; do
       run standard tests/standard.sh
       run values tests/values.sh
       run symbols tests/symbols.sh
+      run memory-map tests/memory-map.sh
+      run function-values tests/function-values.sh 200
       run compare tests/compare.sh 4 300
-      run grammar tests/grammar.sh 200
-      run function-values tests/function-values.sh 300 ;;
+      run grammar tests/grammar.sh 200 ;;
     build-stress)
       run standard-stress "$out/stress/tests/standard.sh"
       run values-stress "$out/stress/tests/values.sh" ;;
   esac
 done
 echo "quick: $(since) s; slowest part: $slowest, $(seconds $longest) s."
-echo "Left out: grammar.sh past 200 cases a grammar, function-values.sh past 300, compare.sh past 4 seeds, the rest of stress.sh, ansi.sh, benchmarks."
+echo "Left out: grammar.sh and function-values.sh past 200 cases, compare.sh past 4 seeds, the rest of stress.sh, ansi.sh, benchmarks."
 exit $status
