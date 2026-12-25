@@ -44,7 +44,7 @@ namespace arterial
 const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
 /// What leaves its answer in the processor's flags.
-@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Symbolp, Stringp, Packagep }
+@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Null, Consp, Atom, Integerp, Evenp, Symbolp, Stringp, Packagep }
 
 @derive(Copy) enum Operator {
     Arithmetic(Arithmetic)
@@ -53,6 +53,8 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
     Increment, Decrement, Remainder, Modulo, Cons, List, ListStar, Car, Cdr, Char
     /// Of what is known to be a string.
     StringLength
+    /// Stores the second value into the cdr of the first, which is known to be a cons. The result is the second.
+    SetCdr
     Ask(Request)
 }
 @derive(Copy, Eq) enum Arithmetic { Add, Subtract, Multiply }
@@ -304,7 +306,8 @@ fn read_operator(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64>
         return .Some(t.add(if name == "AND" { .And(all) } else { .Or(all) }))
     }
     if name == "LET" || name == "LET*" { return .Some(read_let(mut rt, mut t, args, name == "LET*")?) }
-    if name == "SETQ" { return .Some(read_setq(mut rt, mut t, args)?) }
+    if name == "SETQ" || name == "SETF" { return .Some(read_setq(mut rt, mut t, name, args)?) }
+    if name == "PUSH" { return .Some(read_push(mut rt, mut t, args)?) }
     if name == "BLOCK" { return .Some(read_block(mut rt, mut t, args)?) }
     if name == "RETURN-FROM" || name == "RETURN" { return .Some(read_return(mut rt, mut t, name, args)?) }
     if name == "FUNCTION" { return .Some(read_named_function(mut rt, mut t, args)?) }
@@ -335,6 +338,9 @@ fn read_function(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64>
         let all = read_all(mut rt, mut t, args)?
         return .Some(t.add(.Test { predicate: p, args: all }))
     }
+    if name == "SECOND" { return .Some(read_two_steps(mut rt, mut t, name, args, .Car, .Cdr)?) }
+    if name == "CAAR" { return .Some(read_two_steps(mut rt, mut t, name, args, .Car, .Car)?) }
+    if name == "CDDR" { return .Some(read_two_steps(mut rt, mut t, name, args, .Cdr, .Cdr)?) }
     let .Some(operator) = operator_of(name) else { return .None }
     match operator {
         .Arithmetic(a) => {
@@ -351,6 +357,16 @@ fn read_function(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64>
     .Some(t.add(.Operation { operation: operator, args: all }))
 }
 
+/// `outer` of `inner` of the one argument.
+fn read_two_steps(mut rt: Rt, mut t: Tree, name: str, args: Parts, outer: Operator, inner: Operator) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    arity(name, args, 1)?
+    let argument = read_all(mut rt, mut t, args)?
+    let first = t.add(.Operation { operation: inner, args: argument })
+    t.waiting.push(first)
+    let step = t.take(t.waiting.len() - 1)
+    t.add(.Operation { operation: outer, args: step })
+}
+
 fn comparison(name: str) -> Option<x64.Cond> {
     if name == "=" { return .Some(.Equal) }
     if name == "<" { return .Some(.Less) }
@@ -361,11 +377,13 @@ fn comparison(name: str) -> Option<x64.Cond> {
 }
 
 fn predicate(name: str) -> Option<Predicate> {
-    if name == "EQ" { return .Some(.Eq) }
+    // Every number is a fixnum so far, so EQL is the same.
+    if name == "EQ" || name == "EQL" { return .Some(.Eq) }
     if name == "NOT" || name == "NULL" { return .Some(.Null) }
     if name == "CONSP" { return .Some(.Consp) }
     if name == "ATOM" { return .Some(.Atom) }
     if name == "INTEGERP" { return .Some(.Integerp) }
+    if name == "EVENP" { return .Some(.Evenp) }
     if name == "SYMBOLP" { return .Some(.Symbolp) }
     if name == "STRINGP" { return .Some(.Stringp) }
     if name == "PACKAGEP" { return .Some(.Packagep) }
@@ -387,6 +405,7 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "CDR" || name == "REST" { return .Some(.Cdr) }
     if name == "CHAR" { return .Some(.Char) }
     if name == "%string-length" { return .Some(.StringLength) }
+    if name == "%set-cdr" { return .Some(.SetCdr) }
     if name == "%string" { return .Some(.Ask(.StringOf)) }
     if name == "%string-upcase" { return .Some(.Ask(.Upcase)) }
     if name == "%reverse-string" { return .Some(.Ask(.ReverseString)) }
@@ -434,17 +453,41 @@ fn read_cond(mut rt: Rt, mut t: Tree, clauses: Parts) -> u64 needs { Sys, execme
     t.add(.Cond(all))
 }
 
-fn read_setq(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    if args.len % 2 != 0 { fail refuse("odd number of arguments to SETQ") }
+/// The number of the variable that `name` sets.
+fn read_place(mut rt: Rt, mut t: Tree, name: str, place: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if name != "SETQ" && is_cons(place) {
+        let head = car(place)
+        fail refuse("$name of ${if is_symbol(head) { "a (${symbol_name(head)} ...)" } else { "this" }} place is not supported yet")
+    }
+    check_binding_name(rt, place)?
+    if find_name(t.variable_names, place) is .Some(v) { return v }
+    check_not_captured(rt, t.outer.variables, "variable", place)?
+    fail refuse("$name of ${symbol_name(place)}: only lexical variables are supported")
+}
+
+/// `(push item place)`: the item comes first, and only then the old value.
+fn read_push(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    arity("PUSH", args, 2)?
+    let place = part(rt, args, 1)
+    let variable = read_place(mut rt, mut t, "PUSH", place)?
+    let form = part(rt, args, 0)
+    let item = read_form(mut rt, mut t, form)?
+    let old = t.add(.Variable(variable))
+    t.waiting.push(item)
+    t.waiting.push(old)
+    let both = t.take(t.waiting.len() - 2)
+    let value = t.add(.Operation { operation: .Cons, args: both })
+    t.add(.Assign { variable: variable, value: value })
+}
+
+/// SETQ, and SETF of variables.
+fn read_setq(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if args.len % 2 != 0 { fail refuse("odd number of arguments to $name") }
     if args.len == 0 { return t.add(.Nil) }
     let start = t.waiting.len()
     for i in 0..args.len / 2 {
         let s = part(rt, args, i * 2)
-        check_binding_name(rt, s)?
-        let .Some(variable) = find_name(t.variable_names, s) else {
-            check_not_captured(rt, t.outer.variables, "variable", s)?
-            fail refuse("SETQ of ${symbol_name(s)}: only lexical variables are supported")
-        }
+        let variable = read_place(mut rt, mut t, name, s)?
         let form = part(rt, args, i * 2 + 1)
         let value = read_form(mut rt, mut t, form)?
         let node = t.add(.Assign { variable: variable, value: value })
