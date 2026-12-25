@@ -12,7 +12,7 @@
 (define documented-body (seq declaration (? (refused string)) declaration (* form)))  ; 3.4.11
 (define function-name (or symbol (list setf symbol)))
 (define lambda-expression (list lambda (list ordinary) documented-body))              ; 3.1.2.1.2.4
-(define local-functions (list (* (list function-name (list ordinary) documented-body))))
+(define local-functions (list (* (list (or symbol (refused (list setf symbol))) (list ordinary) documented-body))))
 (define binding (or var (list var (? form))))
 (define tagged-body (* (or tag compound)))                                            ; an atom is a tag, even NIL
 (define loop-body (seq declaration tagged-body))
@@ -22,11 +22,11 @@
 (operator catch "5.3" refused (seq form (* form)))
 (operator eval-when "3.8" refused
   (seq (list (* (or :compile-toplevel :load-toplevel :execute compile load eval))) (* form)))
-(operator flet "5.3" refused (seq local-functions body))
+(operator flet "5.3" supported (seq local-functions body))
 (operator function "5.3" supported (or symbol (refused (list setf symbol)) lambda-expression))
 (operator go "5.3" supported go-tag)
 (operator if "5.3" supported (seq form form (? form)))
-(operator labels "5.3" refused (seq local-functions body))
+(operator labels "5.3" supported (seq local-functions body))
 (operator let "5.3" supported (seq (list (* binding)) body))      ; a name bound twice: undefined, refused
 (operator let* "5.3" supported (seq (list (* binding)) body))     ; a name bound twice: allowed
 (operator load-time-value "3.8" refused (seq form (? (or t nil))))
