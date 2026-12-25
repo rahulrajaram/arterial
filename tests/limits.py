@@ -24,7 +24,7 @@ LIMITS=[
 ('not even those from `gensym`','(dotimes (i 499000) (gensym)) :end',':END','(dotimes (i 500000) (gensym)) :end','a program can use at most 500000 symbols'),
 ('between 2 and 3 million definitions',AGAIN%2000000,':END',AGAIN%3000000,'code memory exhausted'),
 ('Integers of 1,048,576 bits','(let ((x (expt 2 1048574))) (< 0 (+ (- x 1) x)))','T','(let ((x (expt 2 1048574))) (+ x x))','an integer can have at most 1048576 bits'),
-('about 315,650 digits','(= (ash 1 1048574) (expt 2 1048574))','T','(ash 1 1048575)','an integer can have at most 1048576 bits'),
+('about 315,650 digits','(= (ash -1 1048575) (* -2 (ash 1 1048574)) (* -2 (expt 2 1048574)))','T','(ash 1 1048575)','an integer can have at most 1048576 bits'),
 ('multiplying two half as long','(let ((x (expt 2 524287))) (= (* x x) (expt 2 1048574)))','T','(let ((x (expt 2 524288))) (* x x))','an integer can have at most 1048576 bits'),
 ('67,108,863 characters',UP+'(length (format nil "~a~a" (up 25 "x") (subseq (up 25 "x") 1)))','67108863',UP+'(length (up 26 "x"))','a string can have at most 67108863 characters'),
 ('8,388,608 entries',FILL+'(fill-it 8388608)','8388608',FILL+'(fill-it 8388609)','a hash table can have at most 8388608 entries'),
