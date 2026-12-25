@@ -94,10 +94,10 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Changing places | `setf` of parts of strings; `rotatef`, `psetf`, `psetq` | `setf`, `push`, `pushnew`, `pop`, `incf` and `decf` of variables, parts of lists, slots of structures, `getf` and `gethash` |
 | Loops | `do`, `do*`, `prog`; `loop` without clauses, counting with `from` or `below`, and its clauses `do`, `while`, `when`, `sum`, `count`, `append`, `repeat` and `with` | `dotimes`, `dolist`, `tagbody`; `loop` with `for` over lists, `collect` and `always` |
 | Lists | `last`, `butlast`, `nconc`, `mapc`, `mapcan`, `maplist`, `acons`, `pairlis`, `union`, `list-length`, `assoc-if` | `append`, `reverse`, `nreverse`, `mapcar`, `member`, `assoc`, `getf` |
-| Sequences | `sort`, `position`, `find-if`, `remove-if-not`, `remove-duplicates`, `map`, `coerce` | `length`, `subseq`, `find`, `count`, `reduce`, `every` |
-| Arrays | `make-array`, `vector`, `aref`, `make-string`, `vector-push-extend`, `#(1 2)` | |
-| Numbers | floats, ratios and `/`; `floor`, `truncate`, `round`, `abs`, `expt`, `sqrt`, `logand`, `ash`, `random`; integers beyond 63 bits | `+`, `-`, `*`, `mod`, `rem`, `min`, `max` |
-| Input and output | output to the terminal or a file: `(print 1)`, `(format t "a")`; `open`, `with-open-file`, `read-line`, `with-input-from-string`, `parse-integer` | Each top-level form's value is printed. `format nil`, `with-output-to-string` |
+| Sequences | `sort`, `position`, `find-if`, `remove-if-not`, `remove-duplicates`, `map` | `length`, `subseq`, `find`, `count`, `reduce`, `every`, `coerce` |
+| Arrays | `make-array` with other than one dimension, or with `:adjustable` or `:fill-pointer`; `vector-push-extend`; `setf` of an element | `make-array`, `vector`, `aref`, `svref`, `elt`, `fill`, `replace`, `make-string`, `#(1 2)` |
+| Numbers | floats, ratios; `sqrt`, `random`, `gcd`; integers beyond 63 bits | `+`, `-`, `*`, `mod`, `rem`, `min`, `max`; `floor`, `truncate`, `round`, `abs`, `expt`, `logand`, `ash`; `/` if nothing is left over |
+| Input and output | output to the terminal or a file: `(print 1)`, `(format t "a")`; `open`, `with-open-file`, `read-line`, `with-input-from-string` | Each top-level form's value is printed. `format nil`, `with-output-to-string`, `parse-integer` |
 | `format` | `~f`, `~t`, `~<`, `~r` without a base | `~a ~s ~d ~x ~b ~o ~c ~p ~% ~& ~* ~? ~{ ~[ ~(` |
 | Classes | `defclass`, `defgeneric`, `defmethod`, `make-instance`, `with-slots` | |
 | Binding the printer's and reader's variables | `*print-base*`, `*standard-output*` and the others of the standard | Your own special variables |
@@ -105,4 +105,4 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Files and tools | `load`, `require`, `compile-file`, `use-package`, `trace`, `time`, `sleep`, `get-universal-time` | |
 | Reader | `#+`, `#-`, `#.`, `#x`, `#p` | `#'`, `#\a`, backquote |
 
-No threads. Strings can't be changed ✓. Lists can be, by `setf`, `push` and the like and by `nreverse` ✓; `rplaca` and `rplacd` are missing ✓. A structure can't be redefined with other slots ✓.
+No threads. Strings and vectors can be changed only by `fill` and `replace` ✓. Lists can be, by `setf`, `push` and the like and by `nreverse` ✓; `rplaca` and `rplacd` are missing ✓. A structure can't be redefined with other slots ✓.

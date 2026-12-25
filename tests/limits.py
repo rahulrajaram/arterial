@@ -43,10 +43,11 @@ LIMITS=[
 REFUSED=[
 ('a handler that would take it is refused',DOWN+'(handler-case (down 9000000) (storage-condition () 1))','a handler that would take this is not supported'),
 ('floats, ratios','1.5','floats are not supported'),
-('ratios and `/`','(/ 1 3)','/ is not supported'),
+('floats, ratios','(/ 1 3)','a quotient that is no integer is not supported'),
 ('integers beyond 63 bits','4611686018427387904','needs a bignum'),
-('Arrays','(make-array 3)','MAKE-ARRAY is not supported'),
-('`#(1 2)`','#(1 2)','reader macro starting with # is not supported'),
+('with other than one dimension',"(make-array '(2 2))",'only arrays with one dimension are supported'),
+('`:adjustable` or `:fill-pointer`','(make-array 3 :fill-pointer 0)','MAKE-ARRAY does not support'),
+('`setf` of an element','(let ((v (vector 1))) (setf (aref v 0) 2))','SETF of a (AREF ...) place'),
 ('Classes','(defclass a () ())','DEFCLASS is not supported'),
 ('`defgeneric`','(defgeneric g (x))','DEFGENERIC is not supported'),
 ('or a file','(open "x")','OPEN is not supported'),
@@ -54,7 +55,7 @@ REFUSED=[
 ('`compile-file`','(compile-file "x")','COMPILE-FILE is not supported'),
 ('`rplaca` and `rplacd` are missing','(rplaca (list 1) 2)','RPLACA is not supported'),
 ('`rplaca` and `rplacd` are missing','(rplacd (list 1) 2)','RPLACD is not supported'),
-("Strings can't be changed",'(let ((s "a")) (setf (char s 0) #\\b))','not supported'),
+('can be changed only by `fill` and `replace`','(let ((s "a")) (setf (char s 0) #\\b))','not supported'),
 ("A structure can't be redefined with other slots",'(defstruct s a) (defstruct s a b)','structure'),
 ]
 
@@ -91,6 +92,11 @@ WORKS=[
 ('`member`, `assoc`, `getf`',"(list (append '(1) '(2)) (reverse '(1 2)) (nreverse (list 1 2)) (mapcar #'1+ '(1)) (member 2 '(1 2)) (assoc 1 '((1 . 2))) (getf '(:a 1) :a))",'((1 2) (2 1) (2 1) (2) (2) (1 . 2) 1)'),
 ('`reduce`, `every`',"(list (length \"ab\") (subseq \"abc\" 1) (find 1 '(1)) (count 1 '(1 1)) (reduce #'+ '(1 2)) (every #'evenp '(2)))",'(2 "bc" 1 2 3 T)'),
 ('`mod`, `rem`, `min`, `max`','(list (+ 1 2) (- 1 2) (* 2 3) (mod -7 2) (rem -7 2) (min 1 2) (max 1 2))','(3 -1 6 1 -1 1 2)'),
+('`floor`, `truncate`, `round`, `abs`, `expt`, `logand`, `ash`; `/` if nothing is left over','(list (floor 7 2) (truncate -7 2) (round 7 2) (abs -1) (expt 2 3) (logand 6 3) (ash 1 4) (/ 6 3))','(3 -3 4 1 8 2 16 2)'),
+('`make-array`, `vector`, `aref`, `svref`, `elt`, `fill`, `replace`, `make-string`, `#(1 2)`',"(list (make-array 1 :initial-element 0) (aref (vector 1 2) 1) (svref #(1 2) 0) (elt #(1 2) 1) (fill (vector 1) 3) (replace (vector 1 2) #(5)) (make-string 1 :initial-element #\\a))",'(#(0) 2 1 2 #(3) #(5 2) "a")'),
+('Strings and vectors can be changed only by `fill` and `replace`','(let ((s (make-string 2)) (v (vector 1 2))) (fill s #\\a) (replace s "b") (replace v #(3)) (list s v))','("ba" #(3 2))'),
+('`parse-integer`','(parse-integer "12")','12'),
+('`every`, `coerce`',"(coerce '(1 2) 'vector)",'#(1 2)'),
 ('`format nil`, `with-output-to-string`','(list (format nil "~a" 1) (with-output-to-string (s) (princ 1 s)))','("1" "1")'),
 ('~? ~{ ~[ ~(','(format nil "~a ~s ~d ~x ~b ~o ~c ~p~*~?~{~a~}~[a~]~(A~)~&~%" 1 "a" 1 255 2 8 #\\a 2 0 "~a" (list 1) (list 1 2) 0)',''),
 ('Your own special variables','(defvar *v* 1) (defun g () *v*) (let ((*v* 2)) (g))','2'),
@@ -124,7 +130,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defmacro','let','locally','when','setf','loop','from','below','while','sum','count','append','repeat','with','format'}
+above={'defun','defmacro','let','locally','when','setf','loop','from','below','while','sum','count','append','repeat','with','format','make-array'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)
