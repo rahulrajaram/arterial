@@ -5,7 +5,7 @@ What arterial can't do, or not well, at this revision. Answers that differ from 
 
 How a limit shows:
 - **Refused:** the program stops with a message on standard error and exit status 3. No handler can catch it, and nothing wrong is returned.
-- **Error:** the form ends with a Lisp error and a report, and the next form runs. The exit status is still 0, so look for `ERROR` in the output.
+- **Error:** the form ends with a Lisp error and a report, and the next form runs. The exit status at the end is 1 ✓.
 
 ## Sizes
 
@@ -36,7 +36,7 @@ Where nothing is said about the future, no change is planned.
   with `mmap failed` or `cannot reserve code memory` and status 3. If the machine itself runs out of memory, the system may kill arterial without a message.
 - **One very large form.** No memory is reclaimed while a form is being read. A form that doesn't fit into the free memory is refused with `heap exhausted while reading`.
 - **Handlers.** An exhausted stack or heap can't be handled: a handler that would take it is refused ✓.
-- **Reports** show 50 calls and 200 characters of each value ✓. They give the line, not the column.
+- **Reports** show 3 calls, or 50 in the file that `--diagnostics` writes, and 200 characters of each value ✓.
 - **Text** must be UTF-8. For another file the message is only `cannot read`.
 
 ## Time
@@ -74,11 +74,7 @@ Operations: 400,000 turns of a loop (2 million new keys), processor time without
 
 ## Known wrong answers
 
-arterial should refuse what it can't do. In this case it gives a wrong answer without a message ✓. A repair is being written.
-
-| Case | arterial | Right |
-| --- | --- | --- |
-| A `&key` parameter whose variable is a pattern with its own `&key`, in `destructuring-bind` or `defmacro`: `(destructuring-bind (&key ((:a (&key b)) nil a-p)) '(:a ()) (list b a-p))` | `(NIL NIL)`: whether the outer argument was given is wrong | `(NIL T)` |
+None is known at this revision. Where the standard leaves a choice, see [KNOWN-DIFFERENCES.md](KNOWN-DIFFERENCES.md).
 
 ## Missing
 

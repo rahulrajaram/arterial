@@ -96,13 +96,14 @@ WORKS=[
 ('backquote',"(list #'car #\\a `(1 ,@(list 2)))",'(#<FUNCTION'),
 ]
 
-def run(source):
-    """Exit status, last line of the output, and the reports."""
+def run(source,*options):
+    """Exit status, last line of the output, and the reports; with --diagnostics these are what it wrote."""
     with tempfile.TemporaryDirectory() as d:
         open(d+'/p.lisp','w').write(source+'\n')
-        try: r=sp.run([program,'p.lisp'],cwd=d,capture_output=True,text=True,timeout=120)
+        try: r=sp.run([program,*options,'p.lisp'],cwd=d,capture_output=True,text=True,timeout=120)
         except sp.TimeoutExpired: return 'no end after 120 s','',''
-    return r.returncode,(r.stdout.splitlines() or [''])[-1],r.stderr
+        report=open(d+'/out').read() if options else r.stderr
+    return r.returncode,(r.stdout.splitlines() or [''])[-1],report
 
 done=bad=0
 def check(what,ok,got):
@@ -113,7 +114,7 @@ def check(what,ok,got):
 def refused(r,message): return r[0]==3 and message in r[2]
 for what,at,want,beyond,end in LIMITS:
     r=run(at); check(what,r[:2]==(0,want),r)
-    r=run(beyond); check(what,r[:2]==(0,'ERROR '+end) if re.fullmatch('[A-Z-]+',end) else refused(r,end),r)
+    r=run(beyond); check(what,r[:2]==(1,'ERROR '+end) if re.fullmatch('[A-Z-]+',end) else refused(r,end),r)
 for what,source,message in REFUSED:
     r=run(source); check(what,refused(r,message),r)
 for what,source,message in EVERYDAY:
@@ -127,20 +128,18 @@ for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)
 for what,source,want in WORKS:
     r=run(source); check(what,r[0]==0 and 'ERROR' not in r[1] and (r[1].startswith(want) or r[1]==want),r)
-# Known wrong answers, as they are today. When one is repaired this fails: then its row goes from the document, and its line from here.
-for what,source,wrong in [
-    ("`(destructuring-bind (&key ((:a (&key b)) nil a-p)) '(:a ()) (list b a-p))`","(destructuring-bind (&key ((:a (&key b)) nil a-p)) '(:a ()) (list b a-p))",'(NIL NIL)'),
-    ('in `destructuring-bind` or `defmacro`',"(defmacro m (&key ((:a (&key b)) '(:b 7) a-p)) (list 'list b a-p)) (m)",'(7 T)')]:
-    r=run(source); check(what,r[:2]==(0,wrong),r)
 NEST="(defvar *l* 'x) (dotimes (i %d) (setq *l* (list *l*))) "
+DEEP="1,000 lists inside each other in a macro's lambda list"
 for form in ["(eval (list 'defmacro 'm *l* 1))","(eval (list 'destructuring-bind *l* nil 1))"]:
-    for n in [1002,4200,100000]: r=run(NEST%n+form); check("1,000 lists inside each other in a macro's lambda list",r[0]==3,r)
-r=run(NEST%1000+"(eval (list 'destructuring-bind *l* (list 'quote *l*) ''end))"); check("1,000 lists inside each other in a macro's lambda list",r[:2]==(0,'END'),r)
+    for n in [1002,4200,100000]: r=run(NEST%n+form); check(DEEP,refused(r,'patterns are nested more than 1000 deep'),r)
+r=run(NEST%1000+"(eval (list 'destructuring-bind *l* (list 'quote *l*) ''end))"); check(DEEP,r[:2]==(0,'END'),r)
 PLACE="(defvar *x* nil) (let ((p '*x*)) (dotimes (i %d) (setq p (list 'getf p ''a))) (eval (list 'setf p 1)))"
 r=run(PLACE%40); check('About 40 places inside each other',r[:2]==(0,'1'),r)
 r=run(PLACE%50); check('About 40 places inside each other',refused(r,'so many places inside'),r)
 r=run("(let ((a (list 1)) (b (list 1)) (h (make-hash-table :test 'equal))) (setf (cdr a) a (cdr b) b (gethash a h) 1) (gethash b h))"); check('Ends the comparison of circular keys',refused(r,'circular or share too many parts'),r)
 r=run('(defun k (n) (let ((l nil)) (dotimes (i n) (setq l (list l))) l)) (equal (k 1000000) (k 1000000))'); check('nested 1,000,000 deep',r[:2]==(0,'T'),r)
-r=run(DOWN+'(down 9000000)'); check('50 calls',r[2].count('(DOWN ')==50 and ' more' in r[2],r)
+r=run(DOWN+'(down 9000000)'); check('show 3 calls',r[2].count('  in (DOWN ')==3 and ' more' in r[2],r)
+r=run(DOWN+'(down 9000000)','--diagnostics','out'); check('or 50 in the file that `--diagnostics` writes',r[2].count('"call":"(DOWN ')==50,r)
+r=run('(car 1) 2'); check('The exit status at the end is 1',r[:2]==(1,'2'),r)
 r=run('(car (format nil "~300a" 1))'); check('200 characters of each value',re.search('1 {190,199}\\.\\.\\.',r[2]) is not None,r)
 print(f'limits: {done} checks, {bad} failures'); sys.exit(bad>0)

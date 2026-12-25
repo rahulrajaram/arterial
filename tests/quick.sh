@@ -56,11 +56,14 @@ while [ ${#name[@]} -gt 0 ]; do
   case $check in
     build)
       run standard tests/standard.sh
+      run status tests/status.sh
       run values tests/values.sh
       EVERY=4 run symbols tests/symbols.sh
       run memory-map tests/memory-map.sh
       run function-values tests/function-values.sh 200
       run reports tests/reports.py
+      run messages tests/messages.py
+      run numbers tests/numbers.py
       run compare tests/compare.sh 4 300
       run grammar tests/grammar.sh 200 ;;
     build-stress)

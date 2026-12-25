@@ -4,25 +4,91 @@ The standard leaves the debugger's output to the implementation (CLHS 9.1.4.1, I
 on standard output do not change: a failed form still prints `ERROR TYPE`. The report goes to standard error.
 
 ```
-FILE:LINE: TYPE: message
-  FILE:LINE: (NAME ARG...)
-  FILE:LINE: top level
+FILE:LINE:COLUMN: error[CODE]: message
+  LINE | the source line
+       |     ^^^^ label
+  help: what may be meant
+  note: found in the expansion of MACRO
+  note: something else that matters
+  in (NAME ARG...), called at LINE:COLUMN, M times in a row
+  N more
 ```
 
-- **First line.** LINE is where the list at fault begins; for a variable, where the form around it begins. The message holds the offending value or name,
-  printed readably. If a macro made the form, LINE is that of the macro call and the message ends with `in the expansion of NAME`.
-- **Frames**, innermost first. Each has the line of the call it is making; the first has the line of the error. Built-in functions have no frame.
-  An error in the number of arguments belongs to the caller.
+- **First line.** LINE and COLUMN, both from 1, are where the form at fault begins. Columns count
+  characters. If a macro made the form, it is the macro call. The message holds the offending value or name, printed readably.
+- **CODE** names the kind of error, and never changes its meaning: the condition type in small letters, for some followed by `/` and a finer name.
+  `arterial --explain CODE` prints what it means and exits with 0, or with 2 if there is no such code. Programs should ignore finer names they don't know.
+- **Source line.** The carets mark the form, up to the end of its first line. Of a long line, 120 bytes around the fault are shown. A fault at the end
+  of the text has no source line.
+- **Frames**, innermost first. Each has the place of the form in its caller that called it. Built-in functions have no frame. The form at top level has none either.
+  A form that EVAL runs has the frame `(EVAL FORM)`. The place of what goes wrong in it is that of the call of EVAL.
+- **Wrong arguments** belong to the caller. The message has the number needed and the number given; the label names the parameters that are
+  missing; if there are too many and the call is written as `(NAME ARG...)`, the place is the first argument that does not fit. A note shows the lambda list, and
+  where the definition begins. A keyword that the function does not take is marked where it stands, with a similar name of a parameter if there is just one.
+- **A value of the wrong type.** The message is `argument N of NAME must be A TYPE, got VALUE`, and the place is that argument if the call is written as `(NAME ARG...)`. The label
+  shows what a call or a variable there gave. An argument given by keyword is named by it.
+  If the value isn't surely the argument as it was given, but may be a part of it, the message is `NAME needed A TYPE, got VALUE`; if a macro made the form, `expected A TYPE, got VALUE`.
+  The code is `type-error/nil` if the value is NIL. A help line asks whether the first two arguments are in the wrong order only if each fits in the other's place.
+  When a function that was given to another, such as MAPCAR, meets the value, the message names that function.
+- **A name without a meaning** is marked where it stands, if the form at fault has it as its operator or a part, or only once deeper inside; otherwise the form is. A help line
+  offers the one name that is at most 2 letters away (1 if it has fewer than 5, none if fewer than 3) and nearer than every other: of the variables or local functions that the text shows
+  around that place, then of the functions that the current package can use. It also says if a variable is used as a function, a function or macro as a variable, a macro as a function, if a macro was defined
+  only after the call was compiled, or if another package has the function. Nothing is offered from outside of what EVAL runs. Without a sure advice there is none.
+  Functions are those of the package in which the form was read. After 20 million comparisons in one run (each close one counts 50) no function is offered any more.
+- **Accessors of structures** are like built-in functions: the call is at fault, not the DEFSTRUCT.
+- **Standard functions** check the number of their arguments when the call runs, like others, after the arguments are evaluated.
 - **Arguments** show what the parameters hold now. Optional parameters that got their default are shown; `&rest` arguments are written out one by one.
   With both `&rest` and `&key`, only the `&rest` elements are shown, as they include the keys. A function without a name shows as `(LAMBDA ARG...)`.
-- **Length.** At most 50 frames, then `  N more`. A newline inside a printed object is shown as `\n`, so each frame is one line.
+- **The same call many times in a row**, from the same place with the same values, is one line with their number. At most 1000 calls are looked at for that.
+- **Length.** The text has at most 3 frames, the file of diagnostics 50, then how many more. A newline inside a printed object is shown as `\n`, so each frame is one line.
   Each printed value stops after 200 characters, followed by `...`, and printing really stops there, so a circular list cannot run on.
-- **While a macro runs**, its frame is followed by `top level` with the line of the macro call. Its error ends the top-level form that contains the call, even if the call
+- **While a macro runs**, its frame is the last, called at the macro call. Its error ends the top-level form that contains the call, even if the call
   would never have run or stands inside a `defun`, which then defines nothing. The standard permits this: the compiler may signal errors from macro
   expansion (CLHS 3.2.5), and evaluation may share its strategy (CLHS 3.1). SBCL defines the function, and the error comes when it is called.
-- **A redefined function** that is still running keeps its old lines.
-- **A refusal** looks the same with the word `refused` in place of the type: `FILE:LINE: refused: message`. No handler sees it. Exit status 3.
-- **The reader**: `FILE:LINE:COLUMN: reader: message`, columns from 1. At the end of the file the message ends with
+- **A malformed form**, one that no Lisp allows, is a `program-error` at the innermost form that is wrong, and nothing of the top-level form
+  around it has run. If a standard macro made the wrong form and arterial cannot be sure that the program is at fault, it is a refusal.
+- **An error in a cleanup**, after an error that ends the form, has a report of its own. The first error comes first, and the value line names it.
+- **A condition that the program signals** has the code `condition` (`control-error` or `program-error` if it is of exactly that type), and its message is `NAME: REPORT`. An error while that report is made is reported
+  in its place, with the note `while reporting NAME`. Handlers and the value line still see NAME, and the exit status is 1.
+- **A redefined function** that is still running keeps its old places.
+- **A refusal** has the word `refused` in place of `error[CODE]`. No handler sees it; a note says so if the program has any there. Exit status 3, even after errors.
+- **After an error** in a top-level form the program goes on with the next form. The exit status at the end is 1, and 0 only if no form ended in an error.
+- **Warnings** come at the end of the run, on standard error: `warning[undefined-function]` and `warning[unbound-variable]` for each name that a form uses, that nothing has defined, given a value or declared special by then
+  and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, variables that it gives to BOUNDP, SET, PROGV or a SPECIAL declaration, and
+  everything if the program was refused, as the rest of it may define the names.
+- **A definition that ended in an error** has a note: `so NAME is not defined`, or `the older definition of NAME still stands`;
+  for a variable, `so NAME has no value`, or `the older value of NAME still stands`. After a PROGN, nothing is said of names that mean something, as it may have defined them. If the only error of a later form is that exactly that name is not
+  defined, it gets no report of its own, but all such forms get one line: `FILE: N later forms failed only because NAME is not defined (see LINE:COLUMN): lines ...`.
+  The output still has the value line of each, and the file of diagnostics a record of each, with `caused_by`.
+- **The reader** stops the program with `refused[reader]` at the character where it stopped. At the end of the file the message ends with
   `the form that began on line N is not finished`, N being the outermost one.
 
+## The file of diagnostics
+
+`arterial --diagnostics OUT FILE` also writes OUT: one JSON object a line, each written whole as soon as it is known. The first is
+`{"event":"run","file":FILE,"hash":H}`, H being the 64-bit FNV-1a hash of the text in hexadecimal, so that a reader can tell whether FILE has changed since.
+The others have `"event":"diagnostic"` and:
+
+| Key | Value |
+|---|---|
+| `severity` | `error`, `refused` or `warning` |
+| `id` | the number of a warning |
+| `code`, `condition` | CODE and the condition type. A refusal has no condition, and an empty code unless it is the reader's |
+| `file`, `start`, `end` | `[LINE,COLUMN]`; `end` is after the last character. Without a known place there is no `start` or `end` |
+| `form` | where the form at fault begins, if `start` is a part of it |
+| `operator`, `argument`, `expected`, `got` | for a TYPE-ERROR, as far as they are known: the function, the number of the argument from 1, the type that was needed as a type specifier, and the value |
+| `message`, `label`, `help` | as in the text; `label` and `help` only if there is one |
+| `expansion` | the macros that made the form |
+| `frames`, `more` | up to 50 of `{"call":TEXT,"at":[LINE,COLUMN],"times":M}`, with `times` if it is more than 1, and how many are left out |
+| `notes` | the other notes |
+| `caused_by` | the place of the error that left the name undefined; only if this error has no report of its own in the text |
+
+Warnings are written before each form that can do more than define something, so they are there even if it never ends. A later form may settle one:
+then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, or `happened` if an error has named it, also as a definition that failed. Those left at the end are the ones in the text.
+
+Keys may be added. A program that reads the file should ignore keys and events that it doesn't know.
+
 Checked by `tests/reports.py`: programs with reports written by hand, and each again with blank lines put in front, which must move every line by that many.
+It takes the reports from the file of diagnostics and requires the text to say the same.
+`tests/messages.py` calls the library's functions with many values and tries what the reports say: that a value of the type asked for is taken and no other,
+and that the advice on the order, on `#'NAME` and on similar names works.

@@ -1,0 +1,120 @@
+/// What to say when a call gives a function the wrong arguments.
+namespace arterial
+
+/// A call that the arguments of `unit` did not fit. `given` is how many there were, if that is known. `rest` is the part
+/// of the argument list, or of a macro's form, at which a helper stopped, and `helper` is its name. `keys` are the keys that the function
+/// takes, if it was about them.
+struct WrongCall { unit: Unit, name: str, is_macro: bool, given: Option<u64>, helper: str, rest: u64, keys: u64 = 0 }
+
+/// `f` is the frame that found the mistake, and `callee` that of the function which got the arguments. They are the same if
+/// the function's entry code found it, with the count in `datum`.
+fn mistake_of(rt: Rt, f: Frame, callee: Frame, datum: u64) -> WrongCall needs { std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    if callee.unit.name != 0 { print_atom(rt, callee.unit.name, mut b) }
+    let is_macro = caller_of(rt, callee) is .Some(c) && c.unit.code == rt.expand_at
+    let m = WrongCall { unit: callee.unit, name: one_line(b), is_macro: is_macro, given: .None, helper: "", rest: 0 }
+    if f.rbp == callee.rbp {
+        if is_fixnum(datum) { m.given = .Some(datum / 2) }
+        return m
+    }
+    // The helper that signals takes one argument, the list where another one stopped.
+    m.rest = load(f.rbp + 16)
+    if caller_of(rt, f) is .Some(h) && h.unit.name != 0 {
+        m.helper = symbol_name(h.unit.name)
+        // The second of its three arguments.
+        if m.helper == "%check-keys" { m.keys = load(h.rbp + 24) }
+    }
+    // A macro function has the form, and a function with optional parameters keeps the count below its frame.
+    let count = if is_macro { length_of(rt, load(callee.rbp + 16)) } else { load(callee.rbp - 8) }
+    if is_macro { if count > 0 { m.given = .Some(count - 1) } }
+    else if is_fixnum(count) { m.given = .Some(count / 2) }
+    m
+}
+
+/// The number of elements of a list, or 0 for anything else, as a circular one.
+fn length_of(rt: Rt, list: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    let at = list
+    while is_readable(rt, at) && is_cons(at) && n <= most_conses(rt) { n += 1; at = cdr(at) }
+    if at == rt.nil { n } else { 0 }
+}
+
+/// The signature in the program's text, or in the library's.
+fn signature_of(rt: Rt, u: Unit) -> Option<Signature> needs { std.Unsafe } {
+    let name = if u.name == 0 { "" } else { symbol_name(u.name) }
+    if !u.is_library { return if u.place == 0 || u.place >> 32 != 0 { .None } else { signature_at(rt.source, u.place - 1, name) } }
+    for d in LIBRARY { if d.name == name { return signature_at(std.bytes.of_str(d.text), 0, name) } }
+    .None
+}
+
+/// Completes `d`, the report of `m`. `place` is that of the call.
+fn explain_arguments(rt: Rt, m: WrongCall, place: u64, mut d: Diagnostic) needs { std.Unsafe } {
+    let called = if m.name == "" { "the LAMBDA expression" } else { m.name }
+    d.message = "wrong arguments to $called"
+    let .Some(s) = signature_of(rt, m.unit) else { return }
+    let inside = text_of(std.bytes.of_str(s.text), Span { from: 1, to: s.text.len() - 1 })
+    let shown = one_line_text(inside.replace("\n", " "))
+    let whole = if m.name == "" { "it takes ($shown) and" } else if shown == "" { "(${m.name})" } else { "(${m.name} $shown)" }
+    d.notes.push(if m.unit.is_library { whole } else { "$whole is defined at ${short_place(rt, m.unit.place)}" })
+    // The parts of the call, if it is written there as a call of this function and not made by a macro or FUNCALL.
+    let call: Vec<Span> = []
+    if place != 0 && (place >> 32 == 0 || m.is_macro) { call = parts_of(rt.source, start_of(place) - 1) }
+    if call.len() == 0 || name_in(rt.source, call[0]) != m.name { call = [] }
+    if m.helper == "%check-keys" { explain_keys(rt, m, s, called, call, mut d); return }
+    let .Some(given) = m.given else { return }
+    let most = s.most()
+    let too_many = if most is .Some(n) { given > n } else { false }
+    if given >= s.required && !too_many {
+        // The count is right, so a list inside does not have the shape that the lambda list gives it.
+        d.message = "an argument of $called does not have the shape that its lambda list gives"
+        return
+    }
+    let needs = if most is .Some(n) { if n == s.required { plural(n) } else { "${s.required} to ${plural(n)}" } } else { "at least ${plural(s.required)}" }
+    d.message = "$called needs $needs, got $given"
+    if !too_many {
+        let missing = ""
+        for i in given..s.required { missing.push(if i == given { "" } else if i + 1 == s.required { " and " } else { ", " }); missing.push(s.names[i]) }
+        d.label = "$missing ${if s.required - given == 1 { "is" } else { "are" }} missing"
+        return
+    }
+    if call.len() != given + 1 { return }
+    let first = call[(most ?? 0) + 1]
+    d.start = first.from + 1
+    d.end = call[given].to
+    d.label = if given - (most ?? 0) == 1 { "one too many" } else { "${given - (most ?? 0)} too many" }
+}
+
+fn plural(n: u64) -> str { if n == 1 { "1 argument" } else { "$n arguments" } }
+
+/// The arguments for &key parameters: a keyword without a value, something else where a keyword belongs, or one
+/// that the function does not take.
+fn explain_keys(rt: Rt, m: WrongCall, s: Signature, called: str, call: Vec<Span>, mut d: Diagnostic) needs { std.Unsafe } {
+    if !is_readable(rt, m.rest) || !is_cons(m.rest) { return }
+    let key = car(m.rest)
+    let b = std.bytes.Bytes.new()
+    push_value_shown(rt, key, mut b)
+    let shown = one_line(b)
+    // Where it is written: as many parts from the end of the call as the rest of the list has.
+    let left = length_of(rt, m.rest)
+    if left > 0 && left < call.len() && m.given == .Some(call.len() - 1) {
+        d.start = call[call.len() - left].from + 1
+        d.end = call[call.len() - left].to
+    }
+    let is_keyword = is_readable(rt, key) && is_symbol(key) && flags(key) & KEYWORD != 0
+    // A key can be any symbol, if the lambda list says so.
+    let is_key = false
+    let at = m.keys
+    while is_cons(at) { if car(at) == key { is_key = true }; at = cdr(at) }
+    if left % 2 == 1 && (is_keyword || is_key) {
+        d.message = "$called got $shown without a value"
+        d.label = "a keyword needs a value after it"
+        return
+    }
+    d.code = "program-error/unknown-key"
+    if !is_keyword {
+        d.message = "$called got $shown where a keyword belongs"
+        return
+    }
+    d.message = "$called does not take the keyword $shown"
+    if similar(symbol_name(key), s.keys) is .Some(k) { d.help = "did you mean :$k?" }
+}

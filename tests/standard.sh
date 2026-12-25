@@ -3,6 +3,7 @@
 # Usage: tests/standard.sh. FAILED=FILE saves the first failing program there. An open finding, or a program marked `later`, that starts to pass is a failure too: remove its mark.
 set -u
 cd "$(dirname "$0")/.."
+. tests/answer.sh
 [ -x ./arterial ] || { echo "build first: blood build arterial.main -o arterial"; exit 2; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 check() { # program, line with the mark and the expected answer; the first word written says how it went
@@ -10,7 +11,7 @@ check() { # program, line with the mark and the expected answer; the first word 
   mark=${line%%=> *} want=${line#*=> }
   printf '%s\n' "$program" >"$p"
   got=$(timeout 10 ./arterial "$p" 2>/dev/null); status=$?
-  case $status in 0) got=${got//$'\n'/ | } ;; 3) got=refused ;; *) got="crash or timeout, status $status" ;; esac
+  judge $status "$got"; got=${got//$'\n'/ | }
   if [ "$got" = "$want" ]; then
     if [ -z "$mark" ]; then echo pass; return; fi
     echo "bad FIXED ${mark% }: remove its mark: $program"

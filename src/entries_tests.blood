@@ -9,7 +9,7 @@ fn clean_result_of(program: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
         let base = (ctx_get(s.rt, CTX_CHAIN), ctx_get(s.rt, CTX_STACK_TOP))
         let out = ""
         while true {
-            let r = s.next() catch { Refused { what } => .Some("refused: $what") }
+            let r = s.next() catch { Refused { what, .. } => .Some("refused: $what") }
             let .Some(text) = r else { break }
             out = "$out$text\n"
             assert base == (ctx_get(s.rt, CTX_CHAIN), ctx_get(s.rt, CTX_STACK_TOP))
@@ -34,7 +34,7 @@ test "EVAL returns all values, and sees global names only" {
             ("(flet ((f () 1)) (eval '(f)))", "ERROR UNDEFINED-FUNCTION F"),
             // Each part of a PROGN is evaluated before the next is compiled.
             ("(eval '(progn (defmacro m (x) (list 'list x x)) (defun f () (m 4)) (f)))", "(4 4)"),
-            ("(eval '(progn 1 . 2))", "refused: dotted list in a form"),
+            ("(eval '(progn 1 . 2))", "ERROR PROGRAM-ERROR"),
         ] { assert clean_result_of(program) == "$program => $want\n" }
     } }
 }
@@ -63,7 +63,7 @@ test "exits, handlers and cleanups work through EVAL and macro functions" {
             ("(defvar *l* nil) (list (handler-bind ((error (lambda (c) (setq *l* (cons 'seen *l*))))) (handler-case (eval '(eval '(car 1))) (error () 2))) *l*)", "*L*\n(2 NIL)"),
             // A refusal is for no handler.
             ("(ignore-errors (eval '(sleep 1)))", "refused: SLEEP is not supported here"),
-            ("(ignore-errors (eval '(dotimes 5)))", "refused: expanding DOTIMES signalled PROGRAM-ERROR"),
+            ("(ignore-errors (eval '(with-simple-restart 5)))", "refused: expanding WITH-SIMPLE-RESTART signalled PROGRAM-ERROR"),
         ] { assert clean_result_of(program) == "$program => $want\n" }
     } }
 }
@@ -115,11 +115,14 @@ test "a throw can leave 20,000 calls of EVAL" {
 
 test "a report shows what EVAL was given, with the line of the call, and the callers beyond" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        let s = Session.new("(defun f (x)\n(list 1\n(eval (list 'car x))))\n(f 5)\n(unwind-protect (eval '(car 7))\n(eval '(car 8)))") catch { _ => { assert false; return } }
+        let s = Session.new("(defun f (x)\n(list 1\n(eval (list 'car x))))\n(f 5)\n(unwind-protect (eval '(car 7))\n(eval '(car 8)))\n(funcall #'eval '(car 9))") catch { _ => { assert false; return } }
         for _ in 0..2 { let _ = s.next() catch { _ => .None } }
-        assert s.rt.report == "-:3: TYPE-ERROR: 5 has the wrong type\n  -:3: (EVAL (CAR 5))\n  -:3: (F 5)\n  -:4: top level"
+        assert report_texts(s.rt) == "-:3:1: error[type-error/argument]: expected a list, got 5\n  3 | (eval (list 'car x))))\n    | ^^^^^^^^^^^^^^^^^^^^\n  in (EVAL (CAR 5)), called at 3:1\n  in (F 5), called at 4:1"
         let _ = s.next() catch { _ => .None }
-        assert s.rt.report == "-:5: TYPE-ERROR: 7 has the wrong type\n  -:5: (EVAL (CAR 7))\n  -:5: top level\n-:6: TYPE-ERROR: 8 has the wrong type\n  -:6: (EVAL (CAR 8))\n  -:6: top level"
+        assert report_texts(s.rt) == "-:5:17: error[type-error/argument]: expected a list, got 7\n  5 | (unwind-protect (eval '(car 7))\n    |                 ^^^^^^^^^^^^^^^\n  in (EVAL (CAR 7)), called at 5:17\n-:6:1: error[type-error/argument]: expected a list, got 8\n  6 | (eval '(car 8)))\n    | ^^^^^^^^^^^^^^^\n  in (EVAL (CAR 8)), called at 6:1"
+        // What runs is not the form at its place, so that form's operator is not named.
+        let _ = s.next() catch { _ => .None }
+        assert report_texts(s.rt).contains(": expected a list, got 9\n")
     } }
 }
 
@@ -130,7 +133,7 @@ test "a refusal inside EVAL, a macro function or a PROGN has the line of its own
             let s = Session.new(program) catch { _ => { assert false; return } }
             let refused = false
             while !refused { let _ = s.next() catch { Refused { .. } => { refused = true; .None } } }
-            assert "$program ${line_of(s.rt.place)}" == "$program $line"
+            assert "$program ${position(s.rt.source, [], start_of(s.rt.place) - 1).line}" == "$program $line"
         }
     } }
 }

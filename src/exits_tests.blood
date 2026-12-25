@@ -125,10 +125,11 @@ test "errors in cleanups are reported after the first, which the value line name
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let (out, report) = results_and_reports("(defun f (x)\n (unwind-protect (error \"first ~a\" x)\n (car 2)))\n(unwind-protect (f 1) (throw 'gone 3))", Memory {})
         assert out == "F\nERROR SIMPLE-ERROR\n"
-        let lines = report.lines()
-        assert lines[0].contains("first") && lines[1].contains("(F 1)")
-        assert lines[3].contains("2 has the wrong type") && lines[4].contains("(F 1)")
-        assert lines[6].contains("no CATCH is waiting for GONE") && lines.len() == 8
+        let heads: Vec<str> = []
+        for l in report.lines() { if l.starts_with("-:") || l.starts_with("  in ") { heads.push(l.clone()) } }
+        assert heads.len() == 5 && heads[0].contains("first") && heads[1] == "  in (F 1), called at 4:17"
+        assert heads[2] == "-:3:7: error[type-error/argument]: argument 1 of CAR must be a list, got 2" && heads[3] == heads[1]
+        assert heads[4].contains("no CATCH is waiting for GONE")
     } }
 }
 
@@ -155,15 +156,36 @@ test "cleanups run when the heap or the stack is full" {
 
 test "a call in a cleanup that a standard macro cannot read is refused, whatever happened before it" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        let refused = "refused: expanding DOTIMES signalled PROGRAM-ERROR"
-        for (form, first) in [("(car 1)", "TYPE-ERROR: 1 has the wrong type"), ("(error \"first\")", "SIMPLE-ERROR: first"), ("(fill-up nil)", "HEAP-EXHAUSTED: no memory is left")] {
-            let (out, reports) = results_and_reports("(defun fill-up (l) (dotimes (i 9000000 l) (setq l (cons i l)))) (unwind-protect $form (eval '(dotimes 5))) (list 'next)", Memory { bytes: 67108864 })
-            assert "$form ${out.ends_with(refused)} ${reports.contains(first)} ${reports.contains(refused)}" == "$form true true true"
+        let refused = "refused: expanding WITH-SIMPLE-RESTART signalled PROGRAM-ERROR"
+        for (form, first) in [("(car 1)", "argument 1 of CAR must be a list, got 1"), ("(error \"first\")", "error[simple-error]: first"), ("(fill-up nil)", "no memory is left")] {
+            // The error of the macro itself is not reported: the refusal names it.
+            let (out, reports) = results_and_reports("(defun fill-up (l) (dotimes (i 9000000 l) (setq l (cons i l)))) (unwind-protect $form (eval '(with-simple-restart 5))) (list 'next)", Memory { bytes: 67108864 })
+            assert "$form ${out.ends_with(refused)} ${reports.contains(first)} ${reports.contains("RESTART needs") || reports.contains("[program-error")}" == "$form true true false"
         }
         // The error in the macro is meant, whatever the condition is called that is being reported.
         for name in ["heap-exhausted", "other"] {
-            let program = "(define-condition $name (error) () (:report (lambda (c s) (eval '(dotimes 5)) (princ \"x\" s)))) (error '$name) (list 'next)"
+            let program = "(define-condition $name (error) () (:report (lambda (c s) (eval '(with-simple-restart 5)) (princ \"x\" s)))) (error '$name) (list 'next)"
             assert "$name ${results_and_reports(program, Memory {}).0.ends_with(refused)}" == "$name true"
         }
+    } }
+}
+
+/// Each step of an exit out of this must take the same time, however many cleanups are still to come.
+test "leaving 200000 cleanups by an exit or an error takes one pass" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defvar *n* 0) (defun f (n) (if (eql n 0) END (unwind-protect (f (- n 1)) (setq *n* (+ *n* 1)))))"
+        for (end, call, want) in [("(throw 'a 7)", "(list (catch 'a (f 200000)) *n*)", "(7 200000)"), ("(car 1)", "(list (ignore-errors (f 200000)) *n*)", "(NIL 200000)")] {
+            let s = Session.new("${program.replace("END", end)} $call") catch { _ => { assert false; return } }
+            let last = ""
+            while true { last = (s.next() catch { _ => { assert false; return } }) ?? break }
+            assert last == want
+        }
+    } }
+}
+
+/// Each keeps something in a cell of the context block, and must not take the other's.
+test "a cleanup runs after an index that does not fit" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(list (handler-case (unwind-protect (char \"abc\" 5) (list 1)) (error () 'e)) (catch 'a (unwind-protect (throw 'a 1) (list 2))))") == "(E 1)\n"
     } }
 }

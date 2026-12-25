@@ -23,7 +23,7 @@ the code is wrong, unless an entry misstates the standard.
 | `places.lisp` | Place evaluation order, CASE and ECASE, equality, parity and extrema | `tests/grammar.sh` |
 | `values.tsv` | Which values of an inner form each form passes on | `tests/values.sh` |
 | `dependencies.tsv` | What a compiled definition depends on, and which changes make it out of date | the tests of slice 3, to come |
-| `reports.md` | What an error report looks like | `tests/reports.py` |
+| `reports.md` | What an error report looks like | `tests/reports.py`, `tests/messages.py` |
 
 Entries say how firm the standard is. `required`: it fixes the behaviour. `permitted`: it leaves a choice, and
 the entry records ours. `undefined`: it says nothing or calls it undefined, so any safe behaviour will do.
@@ -73,7 +73,7 @@ with the same expected answers (CLHS 3.8). Literal rows keep their original sour
 | `(or X ...)` | any one X |
 | `(all X ...)` | the whole input, which every X must match |
 | `(list X ...)` | one element that is a list matching the sequence |
-| `(refused X)` | standard syntax that arterial refuses |
+| `(refused X)` | standard syntax that arterial refuses. What the grammar rejects is a `program-error` |
 | `(at-most-once K X)` | X, if K occurs at most once |
 | `dot` | the dot of a dotted list |
 | `"."` | that character, unescaped |

@@ -1,0 +1,204 @@
+/// One error or refusal, and its two forms: text for a reader and a line of JSON for a program.
+/// The format is in spec/reports.md.
+namespace arterial
+
+/// How many calls the text shows. The JSON line has up to `MAX_FRAMES`.
+const TEXT_FRAMES: u64 = 3
+/// The longest part of a source line that is shown.
+const MAX_LINE: u64 = 120
+
+/// A call that had not returned, and the place it was made from.
+/// `times` says how often it stands there in a row, called from the same place with the same values.
+struct Called { call: str, at: u64, times: u64 = 1 }
+
+/// `condition` is empty for a refusal and a warning. Places are as in `Rt.place`, but without the macro.
+struct Diagnostic {
+    code: str
+    condition: str
+    message: str
+    start: u64 = 0
+    /// Where the form begins that `start` lies in.
+    form: u64 = 0
+    /// For a value of the wrong type: the function that could not take it, which argument it was, counted from 1, the
+    /// type that was needed, and the value. Empty or 0 if that isn't known.
+    operator: str = ""
+    argument: u64 = 0
+    expected: str = ""
+    got: str = ""
+    /// Where the text at fault ends, as an offset, and what to say under it.
+    end: u64 = 0
+    label: str = ""
+    /// The macros whose expansion contains the form at fault.
+    expansion: Vec<str> = []
+    frames: Vec<Called> = []
+    more: u64 = 0
+    help: str = ""
+    notes: Vec<str> = []
+    is_warning: bool = false
+    /// The number of a warning, under which it may be withdrawn.
+    id: u64 = 0
+    /// The place of the error that this one follows from, or 0.
+    caused_by: u64 = 0
+    /// The name that error left undefined.
+    missing: str = ""
+}
+
+fn Diagnostic.severity(d: Diagnostic) -> str { if d.is_warning { "warning" } else if d.is_error() { "error" } else { "refused" } }
+
+fn Diagnostic.is_error(d: Diagnostic) -> bool { d.condition != "" }
+
+/// `FILE:LINE:COLUMN`, or `FILE` for no place.
+fn shown_place(rt: Rt, place: u64) -> str {
+    if place == 0 { return rt.file.clone() }
+    let p = position(rt.source, rt.positions, place - 1)
+    "${rt.file}:${p.line}:${p.column}"
+}
+
+/// `LINE:COLUMN` in the same file.
+fn short_place(rt: Rt, place: u64) -> str {
+    if place == 0 { return "?" }
+    let p = position(rt.source, rt.positions, place - 1)
+    "${p.line}:${p.column}"
+}
+
+fn as_text(rt: Rt, d: Diagnostic) -> str {
+    let kind = if d.code == "" { d.severity() } else { "${d.severity()}[${d.code}]" }
+    let out = "${shown_place(rt, d.start)}: $kind: ${d.message}"
+    if d.start != 0 { push_excerpt(rt, d, mut out) }
+    if d.help != "" { out.push("\n  help: ${d.help}") }
+    for m in d.expansion { out.push("\n  note: found in the expansion of $m") }
+    for n in d.notes { out.push("\n  note: $n") }
+    let more = d.more
+    for i in 0..d.frames.len() {
+        if i >= TEXT_FRAMES { more += d.frames[i].times; continue }
+        out.push("\n  in ${d.frames[i].call}, called at ${short_place(rt, d.frames[i].at)}${if d.frames[i].times > 1 { ", ${d.frames[i].times} times in a row" } else { "" }}")
+    }
+    if more > 0 { out.push("\n  $more more") }
+    out
+}
+
+/// The line at fault with carets under the part that is meant. A part that goes on over the end of the line is
+/// marked up to there.
+fn push_excerpt(rt: Rt, d: Diagnostic, mut out: str) {
+    let start = d.start - 1
+    if start >= rt.source.len() { return }
+    let from = start
+    // Not all of a very long line is looked at.
+    while from > 0 && rt.source[from - 1] != 10 && start - from <= MAX_LINE { from -= 1 }
+    let to = start
+    while to < rt.source.len() && rt.source[to] != 10 && to - start <= MAX_LINE { to += 1 }
+    let is_cut = to - from > MAX_LINE && start - from > MAX_LINE / 2
+    if is_cut {
+        from = start - MAX_LINE / 4
+        while rt.source[from] & 192 == 128 { from += 1 }
+    }
+    let last = std.num.min(to, from + MAX_LINE)
+    while last < to && rt.source[last] & 192 == 128 { last -= 1 }
+    let number = "${position(rt.source, rt.positions, start).line}"
+    out.push("\n  $number | ${if is_cut { "..." } else { "" }}${one_line_text(text_of(rt.source, Span { from: from, to: last }))}${if last < to { "..." } else { "" }}")
+    out.push("\n  ${repeat(" ", number.len())} | ${if is_cut { "   " } else { "" }}")
+    for i in from..start { if rt.source[i] == 9 { out.push("\t") } else { out.push(repeat(" ", columns_of(rt.source, i))) } }
+    let end = std.num.min(std.num.max(d.end, start + 1), last)
+    let marks: u64 = 0
+    for i in start..end { marks += columns_of(rt.source, i) }
+    out.push(repeat("^", std.num.max(marks, 1)))
+    if d.label != "" { out.push(" ${d.label}") }
+}
+
+/// How many columns of a terminal the character takes that begins with byte `i`: none if that is inside of one, and two for the
+/// scripts of East Asia and most pictures.
+fn columns_of(text: [u8], i: u64) -> u64 {
+    let b = text[i].to_u64()
+    if b & 192 == 128 { return 0 }
+    if b < 225 || i + 2 >= text.len() { return 1 }
+    let c = (b & 15) << 12 | (text[i + 1].to_u64() & 63) << 6 | text[i + 2].to_u64() & 63
+    if b >= 240 { return if b == 240 && (text[i + 1] == 159 && text[i + 2] >= 140 || text[i + 1] >= 160) { 2 } else { 1 } }
+    let wide = c >= 0x1100 && c < 0x1160 || c >= 0x2e80 && c < 0xa4d0 && c != 0x303f || c >= 0xac00 && c < 0xd7a4 || c >= 0xf900 && c < 0xfb00 || c >= 0xfe30 && c < 0xfe70 || c >= 0xff00 && c < 0xff61 || c >= 0xffe0 && c < 0xffe7
+    if wide { 2 } else { 1 }
+}
+
+/// Control characters would spoil the terminal. A tab stays.
+fn one_line_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) { if b >= 32 && b != 127 || b == 9 { out.push_byte(b) } }
+    out.to_str() ?? "?"
+}
+
+fn repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+fn push_key(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(",\"$key\":")
+    std.json.push_str(mut out, value)
+}
+
+fn push_place(rt: Rt, mut out: std.bytes.Bytes, key: str, offset: u64) {
+    let p = position(rt.source, rt.positions, offset)
+    out.push_str(",\"$key\":[${p.line},${p.column}]")
+}
+
+/// One line. `end` is the position after the last character.
+fn as_json(rt: Rt, d: Diagnostic) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"event\":\"diagnostic\",\"severity\":\"${d.severity()}\"")
+    if d.id != 0 { out.push_str(",\"id\":${d.id}") }
+    push_key(mut out, "code", d.code)
+    if d.is_error() { push_key(mut out, "condition", d.condition) }
+    push_key(mut out, "file", rt.file)
+    if d.start != 0 {
+        push_place(rt, mut out, "start", d.start - 1)
+        if d.form != 0 && d.form != d.start { push_place(rt, mut out, "form", d.form - 1) }
+        push_place(rt, mut out, "end", std.num.max(d.end, d.start - 1))
+    }
+    push_key(mut out, "message", d.message)
+    if d.label != "" { push_key(mut out, "label", d.label) }
+    if d.operator != "" { push_key(mut out, "operator", d.operator) }
+    if d.argument != 0 { out.push_str(",\"argument\":${d.argument}") }
+    if d.expected != "" { push_key(mut out, "expected", d.expected); push_key(mut out, "got", d.got) }
+    push_all(mut out, "expansion", d.expansion)
+    out.push_str(",\"frames\":[")
+    for i in 0..d.frames.len() {
+        out.push_str(if i > 0 { ",{\"call\":" } else { "{\"call\":" })
+        std.json.push_str(mut out, d.frames[i].call)
+        if d.frames[i].at != 0 { push_place(rt, mut out, "at", d.frames[i].at - 1) }
+        if d.frames[i].times > 1 { out.push_str(",\"times\":${d.frames[i].times}") }
+        out.push_str("}")
+    }
+    out.push_str("],\"more\":${d.more}")
+    if d.help != "" { push_key(mut out, "help", d.help) }
+    push_all(mut out, "notes", d.notes)
+    if d.caused_by != 0 { push_place(rt, mut out, "caused_by", d.caused_by - 1) }
+    out.push_str("}\n")
+    out.to_str() ?? "{}\n"
+}
+
+fn push_all(mut out: std.bytes.Bytes, key: str, values: Vec<str>) {
+    out.push_str(",\"$key\":[")
+    for i in 0..values.len() {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, values[i])
+    }
+    out.push_str("]")
+}
+
+/// The first line of a file of diagnostics: which text they are about.
+fn run_event(rt: Rt) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"event\":\"run\"")
+    push_key(mut out, "file", rt.file)
+    push_key(mut out, "hash", text_hash(rt.source))
+    out.push_str("}\n")
+    out.to_str() ?? "{}\n"
+}
+
+/// FNV-1a, 64 bits, in hexadecimal.
+@overflow(wrap) fn text_hash(text: [u8]) -> str {
+    let h: u64 = 14695981039346656037
+    for b in text { h = (h ^ b.to_u64()) * 1099511628211 }
+    let out = ""
+    for i in 0..16u64 { let digit = h >> (60 - i * 4) & 15; out.push(text_of(std.bytes.of_str("0123456789abcdef"), Span { from: digit, to: digit + 1 })) }
+    out
+}
