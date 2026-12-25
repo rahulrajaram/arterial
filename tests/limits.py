@@ -137,12 +137,11 @@ for what,source,wrong in [
     ('called with a condition of a type made from both',READERS+"(define-condition c (a b) ()) (msg (make-condition 'c :m 1 :n 2))",'2'),
     ('that function would be replaced, too',"(defun msg (x) (list x)) "+READERS+"(handler-case (msg 5) (error (e) (type-of e)))",'TYPE-ERROR')]:
     r=run(source); check(what,r[:2]==(0,wrong),r)
-# Known crashes, in the same way.
 NEST="(defvar *l* 'x) (dotimes (i %d) (setq *l* (list *l*))) "
+DEEP="1,000 lists inside each other in a macro's lambda list"
 for form in ["(eval (list 'defmacro 'm *l* 1))","(eval (list 'destructuring-bind *l* nil 1))"]:
-    r=run(NEST%4000+form); check('up to 4,000 lists inside each other',r[0]==3,r)
-    r=run(NEST%4200+form); check('4,200 crash',r[0] in (101,-11),r)
-    r=run(NEST%100000+form); check('exit status 101 or 139',r[0] in (101,-11),r) # a shell shows signal 11 as 139
+    for n in [1002,4200,100000]: r=run(NEST%n+form); check(DEEP,refused(r,'patterns are nested more than 1000 deep'),r)
+r=run(NEST%1000+"(eval (list 'destructuring-bind *l* (list 'quote *l*) ''end))"); check(DEEP,r[:2]==(0,'END'),r)
 r=run('(defun k (n) (let ((l nil)) (dotimes (i n) (setq l (list l))) l)) (equal (k 1000000) (k 1000000))'); check('nested 1,000,000 deep',r[:2]==(0,'T'),r)
 r=run(DOWN+'(down 9000000)'); check('show 3 calls',r[2].count('  in (DOWN ')==3 and ' more' in r[2],r)
 r=run(DOWN+'(down 9000000)','--diagnostics','out'); check('or 50 in the file that `--diagnostics` writes',r[2].count('"call":"(DOWN ')==50,r)

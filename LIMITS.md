@@ -19,6 +19,7 @@ How a limit shows:
 | 67,108,863 characters in a string ✓ | refused | A string's length has to fit its header. Each character takes 4 bytes. |
 | 8,388,608 entries in a hash table ✓ | refused | Split the table. |
 | 1,000 nested parentheses, in the text and again after macros are expanded ✓ | refused | The quote before a list counts as a level. Reading and compiling take stack for each. Lists made while running can be nested 1,000,000 deep. |
+| 1,000 lists inside each other in a macro's lambda list ✓ | refused | As for parentheses. Only a program that builds such a list and gives it to `eval` meets this. |
 | 4,000 values that one function holds at once: variables, or arguments of a call ✓ | refused | Keeps each call inside the reserve at the end of the stack. Pass a list instead. |
 | 8,191 required parameters ✓ | refused | The most that the processor's return instruction can remove. |
 | About 8 million arguments through `apply` ✓ | error `STACK-EXHAUSTED` | They are passed on the stack. Use `reduce`. |
@@ -83,13 +84,6 @@ written while an error leaves `format`; the others are about `:reader` in `defin
 | The same reader, called with a condition of a type made from both, `(define-condition c (a b) ())` | the slot of `b` | the slot of `a` |
 
 Until the readers are repaired, give each condition type reader names of its own, and none that a function of the program has: that function would be replaced, too.
-
-## Known crashes
-
-Here arterial itself ends with a backtrace and exit status 101 or 139, instead of refusing the program ✓. Forms after it don't run. A repair is being checked.
-
-- **A very deep pattern in a macro's lambda list**, in `defmacro` or `destructuring-bind`: up to 4,000 lists inside each other are accepted or refused, 4,200 crash. Only
-  a program that builds such a list and gives it to `eval` meets this, because in the text more than 1,000 are refused.
 
 ## Missing
 
