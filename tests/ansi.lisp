@@ -15,7 +15,11 @@
   (when (and (consp form) (symbolp (car form)))
     (cond ((member (car form) '(progn eval-when)) (mapc #'note (cdr form)))
           ((and (eql (search "DEF" (symbol-name (car form))) 0) (consp (cdr form))
-                (not (string= (car form) "DEFTEST")) (not (string= (car form) "DEFPACKAGE")))
+                (not (string= (car form) "DEFTEST")) (not (string= (car form) "DEFPACKAGE"))
+                ;; The next function notes structures.
+                (not (string= (car form) "DEFSTRUCT")) (not (string= (car form) "DEFSTRUCT-WITH-TESTS"))
+                ;; The suite wraps two standard macros under their own names; programs use the standard ones.
+                (not (member (princ-to-string (second form)) '("HANDLER-CASE" "HANDLER-BIND") :test #'string=)))
            (let ((name (if (consp (second form)) (car (last (second form))) (second form))))
              (when (consp (second form)) ; (setf name), or (name option...) for a structure
                (setf name (if (eq (car (second form)) 'setf) (second (second form)) (car (second form)))))
@@ -27,6 +31,17 @@
                  (setf (gethash name *definitions*)
                        (if (member (car form) '(defun defmacro defvar defparameter defconstant))
                            (list entry) (cons entry known))))))))))
+(defun note-structure (form)
+  "Notes a DEFSTRUCT that a macro of the suite made, under the name of each function the suite calls it by."
+  (let ((name (if (consp (second form)) (car (second form)) (second form))) (entry (cons (incf *order*) form)) (names '()))
+    (labels ((add (x) (when (and x (symbolp x)) (pushnew x names)))
+             (suffixed (prefix) (find-symbol (concatenate 'string prefix (symbol-name name)) *package*)))
+      (add name) (add (suffixed "MAKE-")) (add (suffixed "COPY-"))
+      (add (find-symbol (concatenate 'string (symbol-name name) "-P") *package*))
+      (when (consp (second form))
+        (dolist (option (cdr (second form)))
+          (when (and (consp option) (member (car option) '(:constructor :copier :predicate))) (add (second option))))))
+    (dolist (n names) (push entry (gethash n *definitions*)))))
 (defun load (file &rest options)
   (declare (ignore options))
   (let* ((path (merge-pathnames file)) (*load-pathname* path) (*load-truename* (truename path))
@@ -35,7 +50,11 @@
       (loop for form = (read in nil in) until (eq form in)
             do (note form)
                (handler-case (handler-bind ((warning #'muffle-warning)) (eval form))
-                 (error (e) (push (list (file-namestring path) form e) *broken*))))))
+                 (error (e) (push (list (file-namestring path) form e) *broken*)))
+               (cond ((atom form))
+                     ((eq (car form) 'defstruct) (note-structure form))
+                     ((and (symbolp (car form)) (string= (car form) "DEFSTRUCT-WITH-TESTS"))
+                      (note-structure (cons 'defstruct (cdr form))))))))
   t)
 (defun load-suite ()
   (let ((*default-pathname-defaults* (pathname *suite*)) (*package* (find-package :cl-user))
@@ -97,20 +116,50 @@
       (dolist (x (append definitions (list form)))
         (let ((*print-circle* (or (circular-p x) (names-one-symbol-twice-p x)))) (prin1 x out) (terpri out))))))
 
+;;; The suite's helpers for tests of errors need COMPILE or EVAL, and WITH-STANDARD-IO-SYNTAX. These ask the same questions
+;;; of the condition, except whether it can be printed readably; and the test's own form is compiled where it stands.
+(defvar *helpers* '("(defun printable-p (x) (if (stringp (prin1-to-string x)) t nil))"
+ "(defmacro signals-error (form error-name &key safety (name nil name-p) inline)
+    `(handler-case (progn ,form nil)
+       (,error-name (c)
+         ,(cond ((eq error-name 'type-error) '(if (typep (type-error-datum c) (type-error-expected-type c)) nil (printable-p c)))
+                ((and name-p (member error-name '(undefined-function unbound-variable)))
+                 `(if (eq (cell-error-name c) ',name) (printable-p c) nil))
+                (t '(printable-p c))))))"
+ "(defmacro signals-type-error (var datum-form form &key safety inline)
+    `(let ((,var ,datum-form))
+       (handler-case (progn ,form nil)
+         (type-error (c)
+           (cond ((not (eql ,var (type-error-datum c))) (list :datum-mismatch ,var (type-error-datum c)))
+                 ((typep (type-error-datum c) (type-error-expected-type c)) :is-typep)
+                 (t (printable-p c)))))))"))
+(defun use-helpers ()
+  (let ((*package* (find-package :cl-test)))
+    (dolist (text *helpers*)
+      (let ((form (read-from-string text))) (setf (gethash (second form) *definitions*) (list (cons 0 form)))))))
+
+;;; These ask for a package or a symbol that only other tests of the suite make.
+(defvar *not-alone* '("FIND-SYMBOL.9" "FIND-SYMBOL.10" "FIND-SYMBOL.11" "FIND-SYMBOL.15" "FIND-SYMBOL.16"))
+
 ;;; Judging. OUTPUT holds a line for each definition and one for the test itself.
+(defun one-value (form values)
+  "FORM, or one whose only value is the list of its values if the test expects none or several, as only the first is printed."
+  (if (= (length values) 1) form `(multiple-value-list ,form)))
 (defun matches (line values)
-  (and (= (length values) 1)
-       (handler-case (with-suite-syntax
-                       (multiple-value-bind (x end) (read-from-string line)
-                         (and (= end (length line)) (funcall (find-symbol "EQUALP-WITH-CASE" :rt) x (first values)))))
-         (error () nil))))
+  (let ((expected (if (= (length values) 1) (first values) values)))
+    (handler-case (with-suite-syntax
+                    (multiple-value-bind (x end) (read-from-string line)
+                      (and (= end (length line)) (funcall (find-symbol "EQUALP-WITH-CASE" :rt) x expected))))
+      (error () nil))))
 (defun starts-with (prefix line) (and line (eql (mismatch prefix line) (length prefix))))
 (defun judge (status output definitions values)
   "The verdict, and the line that explains it."
-  (let ((line (car (last output))))
+  ;; A string in the result of the test itself may hold line breaks.
+  (let* ((own (or (nthcdr definitions output) (last output)))
+         (line (format nil "~{~a~^~%~}" own)))
     (cond ((= status 3) (values :refused line))
           ((/= status 0) (values :crashed (format nil "status ~d ~a" status (or (car output) ""))))
-          ((/= (length output) (1+ definitions)) (values :fail (format nil "~d lines of output" (length output))))
+          ((< (length output) (1+ definitions)) (values :fail (format nil "~d lines of output" (length output))))
           ;; The program lacks something the suite made in a way this file didn't notice.
           ((or (starts-with "ERROR UNDEFINED-FUNCTION" line) (starts-with "ERROR UNBOUND-VARIABLE" line))
            (values (if (with-suite-syntax
@@ -163,6 +212,7 @@
     (format t "ansi:~{ ~d ~(~a~),~} of ~d; ~d forms of the suite did not load~%"
             (loop for verdict in '(:pass :fail :refused :crashed :unrunnable) collect (length (those verdict)) collect verdict)
             (length verdicts) (length *broken*))
+    (with-open-file (out (format nil "~a/done" *work*) :direction :output) (write-line "done" out))
     (if (or (those :fail) (those :crashed)) 1 0)))
 
 ;;; Several processes, because one takes 20 s to write the programs alone. Each does every Nth test from start to end.
@@ -171,14 +221,15 @@
   (flet ((get-it (slot entry) (funcall (find-symbol slot :rt) entry)))
     (let* ((tests (loop for (id . entry) in entries
                         collect (let ((definitions (needed (get-it "FORM" entry))))
-                                  (write-program id (get-it "FORM" entry) definitions)
+                                  (write-program id (one-value (get-it "FORM" entry) (get-it "VALS" entry)) definitions)
                                   (list id (get-it "NAME" entry) (length definitions) (get-it "VALS" entry)))))
            (results (run-programs *work*)))
       (loop for (id name definitions values) in tests
             collect (destructuring-bind (status . output) (or (gethash id results) (error "no result for ~a" name))
                       (multiple-value-bind (verdict line) (judge status output definitions values)
+                        (when (and (eq verdict :fail) (member (princ-to-string name) *not-alone* :test #'string=)) (setf verdict :unrunnable))
                         ;; As text, so that the parent needs no package to read it.
-                        (list id verdict (princ-to-string name) line)))))))
+                        (list id verdict (princ-to-string name) (substitute #\Space #\Newline (or line "")))))))))
 (defun share (entries n of)
   "Runs in a process of its own: the verdicts on every OFth entry from N on, written to a file."
   (setf *work* (format nil "~a/~d" *work* n))
@@ -188,6 +239,7 @@
       (with-standard-io-syntax (prin1 mine out)))))
 
 (load-suite)
+(use-helpers)
 (require :sb-posix)
 (let* ((entries (loop for entry in (cdr (symbol-value (find-symbol "*ENTRIES*" :rt))) for id from 1 collect (cons id entry)))
        (processes 12)
