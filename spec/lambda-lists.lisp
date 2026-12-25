@@ -35,7 +35,7 @@
   (seq (* (or var (list var (? specializer)))) optional rest key aux))
 (lambda-list macro "3.4.4" (define-compiler-macro defmacro macrolet define-setf-expander) supported
   (at-most-once &environment macro-parts))
-(lambda-list destructuring "3.4.5" (destructuring-bind) supported ; so far only nested in a macro's
+(lambda-list destructuring "3.4.5" (destructuring-bind) supported
   (or (seq whole (* pattern) optional-pattern rest-pattern key-pattern aux)
       (seq whole (* pattern) optional-pattern dot var)))
 (lambda-list boa "3.4.6" (defstruct) refused          ; as ordinary; missing defaults come from the slots
