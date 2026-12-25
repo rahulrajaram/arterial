@@ -99,7 +99,7 @@
 (defun judge (status output definitions values)
   "The verdict, and the line that explains it."
   (let ((line (car (last output))))
-    (cond ((= status 3) (values :refused (subseq line (min (length line) (length "arterial: unsupported or invalid: ")))))
+    (cond ((= status 3) (values :refused line))
           ((/= status 0) (values :crashed (format nil "status ~d ~a" status (or (car output) ""))))
           ((/= (length output) (1+ definitions)) (values :fail (format nil "~d lines of output" (length output))))
           ;; The program lacks something the suite made in a way this file didn't notice.
@@ -115,9 +115,11 @@
   "Runs every program and returns a table from its number to (status . output lines)."
   (sb-ext:run-program "/bin/bash"
     ;; Two processes for each test and no more, because there are 22,000. HEAD ends a program that prints without end;
-    ;; the tests after it then have no result, which stops the report.
-    ;; Standard error has the reports of errors too, so it counts only when arterial refused the program or crashed.
-    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout 10 \"$0\" \"$p\" 2>\"$p.err\"; s=$?; [ $s = 0 ] || printf '\\n%s' \"$(<\"$p.err\")\"; printf '\\n=== end %s\\n' $s; done; }
+    ;; the tests after it then have no result, which stops the report. Standard error is kept apart: its first line says why
+    ;; a program was refused, and the reports of errors are no part of the answers.
+    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout 10 \"$0\" \"$p\" 2>\"$p.err\"; s=$?; why=
+                  [ $s = 0 ] || read -r why <\"$p.err\"; why=${why#*refused: }; why=${why#*reader: }
+                  printf '\\n=== end %s %s\\n' $s \"$why\"; done; }
                 export -f run
                 find \"$1\" -name '*.lisp' -print0 | xargs -0 -P 2 -n 40 bash -c 'run \"$@\" | head -c 50000000 >\"$1.out\"' \"$0\""
           (concatenate 'string *arterial* "/arterial") *work*)
@@ -130,7 +132,9 @@
               do (cond ((starts-with "=== end " line)
                         ;; The added line break makes an empty line when the output already ended in one.
                         (when (equal (car lines) "") (pop lines))
-                        (setf (gethash id table) (cons (parse-integer line :start 8) (or (nreverse lines) (list "")))))
+                        (multiple-value-bind (status end) (parse-integer line :start 8 :junk-allowed t)
+                          (when (< (1+ end) (length line)) (push (subseq line (1+ end)) lines))
+                          (setf (gethash id table) (cons status (or (nreverse lines) (list ""))))))
                        ((starts-with "=== " line) (setf id (parse-integer line :start 4) lines '()))
                        (t (push line lines))))))))
 
