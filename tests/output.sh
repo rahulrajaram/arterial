@@ -25,6 +25,10 @@ report='p.lisp:1:40: error[type-error/argument]: argument 1 of CAR must be a lis
 run p.lisp; check "without values" 1 'ab' "WARNING: w\n$report"
 run --print-values p.lisp; check "with values" 1 'a\n"a"\n(1 2)\nNIL\nERROR TYPE-ERROR\nb\n"b"\n' "WARNING: w\n$report"
 
+# Large integers and vectors.
+printf '%s' '(princ (expt 2 100)) (terpri) (format t "~D ~S~%" (- (expt 10 20)) (vector "a" (expt 2 64))) (princ (vector "a" #\b))' >big.lisp
+run big.lisp; check "large integers and vectors" 0 '1267650600228229401496703205376\n-100000000000000000000 #("a" 18446744073709551616)\n#(a b)' ''
+
 # A report begins a line of its own, and a refusal keeps what was written before it.
 printf '%s' "(princ \"e\" *error-output*) (car 5)" >p.lisp
 run p.lisp; check "report after an open line" 1 '' 'e
@@ -37,9 +41,10 @@ run r.lisp; check "refusal" 3 'a' "r.lisp:1:13: refused: FIND-CLASS is not suppo
     |             ^^^^^^^^^^^^^^^\n"
 # So do the lines about a definition that failed, and the warnings at the end.
 printf '%s\n' '(defun g () (if))' '(princ "x" *error-output*)' '(g)' '(defun h () (nowhere))' '(princ "y" *error-output*)' >g.lisp
-run g.lisp; check "later errors and warnings" 1 '' 'g.lisp:1:13: error[program-error]: IF needs 2 or 3 arguments
+run g.lisp; check "later errors and warnings" 1 '' 'g.lisp:1:13: error[program-error]: IF needs a test and one or two forms
   1 | (defun g () (if))
     |             ^^^^
+  note: syntax: (if TEST-FORM THEN-FORM [ELSE-FORM])
   note: so G is not defined
 xy
 g.lisp: 1 later form failed only because G is not defined (see 1:13): line 3
@@ -102,6 +107,20 @@ if [ -e /dev/full ]; then
     |                      ^\narterial: the output cannot be written\n'
   got=$(grep -o '"code":"[a-z/-]*"' d.json | tr '\n' ' '); count=$((count + 1))
   [ "$got" = '"code":"type-error/argument" "code":"output" ' ] || { bad=$((bad + 1)); echo "FAIL the record of a full output: $got"; }
+  # So is what is found out while text still waits: an error, a warning, a refusal, and a name that nothing defines.
+  # full NAME PROGRAM CODES ERR: runs it on one line, with that text and those codes in the file.
+  full() {
+    printf '%s' "$2" >full.lisp; : >out; timeout 20 "$program" --diagnostics d.json full.lisp >/dev/full 2>err; code=$?
+    got=$(grep -o '"code":"[a-z/-]*"' d.json | cut -d'"' -f4 | tr '\n' ' ')
+    [ "$got" = "$3" ] || { bad=$((bad + 1)); echo "FAIL the records of $1: $got"; }
+    grep -v '^ ' err >lines; mv lines err; check "$1, then a full output" 2 '' "$4$none"
+  }
+  full "an error" '(let ((x 5)) (princ "abc") (car x))' 'type-error/argument output ' 'full.lisp:1:33: error[type-error/argument]: argument 1 of CAR must be a list, got 5\n'
+  full "an error of the library" '(let ((x 5)) (princ "abc") (length x))' 'type-error/argument output ' 'full.lisp:1:36: error[type-error/argument]: argument 1 of LENGTH must be a list, a vector or a string, got 5\n'
+  full "a warning" '(let ((x 5)) (princ "abc") (warn "~D is odd" x) (princ "d") (warn "not this"))' 'output ' 'WARNING: 5 is odd\n'
+  full "a refusal" "(let ((x 'c)) (princ \"abc\") (eval (list 'find-class x)))" ' output ' 'full.lisp:1:29: refused: FIND-CLASS is not supported here\n'
+  full "a name" '(defun f () (nowhere)) (princ "abc")' 'undefined-function output ' 'full.lisp:1:14: warning[undefined-function]: there is no function NOWHERE\n'
+  full "a name defined later" '(defun f () (nowhere)) (princ "abc") (defun nowhere () 1)' 'undefined-function output ' ''
   printf '%s' '(princ "b" *error-output*) (princ "a")' >m.lisp
   timeout 20 "$program" m.lisp >/dev/full 2>err; code=$?; check "the message after an open line" 2 '' 'b\narterial: the output cannot be written\n'
   timeout 20 "$program" --explain type-error >/dev/full 2>err; code=$?; check "an explanation to a full output" 2 '' "$none"
@@ -109,7 +128,7 @@ fi
 
 # The file of diagnostics can become impossible to write later. The program waits in its first form until the text is read.
 mkdir gone; echo '(dotimes (i 20000) (princ "a line")) (car 5) (car 6) (princ "end")' >k.lisp
-{ timeout 20 "$program" --diagnostics gone/d.json k.lisp 2>err; echo $? >code; } | { sleep 0.3; rm -r gone; tail -c 3; } >out
+{ timeout 20 "$program" --diagnostics gone/d.json k.lisp 2>err; echo $? >code; } | { for i in {1..500}; do [ -e gone/d.json ] && break; sleep 0.02; done; rm -r gone; tail -c 3; } >out
 code=$(cat code); grep -v '^ \|error' err >err2; mv err2 err; check "diagnostics that cannot be written later" 2 'end' 'arterial: cannot write gone/d.json\n'
 
 # Text that waits comes out first, whatever ends the program: an exhausted stack or heap, or a signal, whose status stays.

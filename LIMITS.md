@@ -24,7 +24,7 @@ top-level form, by `finish-output` and `force-output`, for each line on a termin
 | 64 MiB of stack: about 2 million nested calls of a small function ✓ | error `STACK-EXHAUSTED` | Fixed size. A call in tail position takes stack, too: write long loops with `dotimes`, `dolist` or `tagbody`. We mean to turn a function's calls of itself in tail position into loops later; other calls will keep taking stack, so that error reports stay complete. |
 | 500,000 symbols ✓, a few of them arterial's own | refused | Symbols are never freed, not even those from `gensym`, and every collection visits each. Use strings or integers as keys for data. |
 | 256 MiB of compiled code: between 2 and 3 million definitions of one small function ✓ | refused | Replaced definitions are not given back yet. We mean to change that. Restart a program that redefines without end. |
-| Integers from -4611686018427387904 to 4611686018427387903 (63 bits) ✓ | refused, never wrapped | Larger integers are planned. |
+| Integers of 1,048,576 bits, about 315,650 digits ✓ | refused | Printing one that long takes about a second, and multiplying two half as long a tenth of one. |
 | 67,108,863 characters in a string ✓ | refused | A string's length has to fit its header. Each character takes 4 bytes. |
 | 8,388,608 entries in a hash table ✓ | refused | Split the table. |
 | 1,000 nested parentheses, in the text and again after macros are expanded ✓ | refused | The quote before a list counts as a level. Reading and compiling take stack for each. Lists made while running can be nested 1,000,000 deep. |
@@ -75,11 +75,13 @@ The longest pauses come while the data is still growing. Single pauses over 100 
 | `member`, found at the tenth place | 62 | 14 |
 | `format` with `~a ~5d ~s` | 1,971 | 784 |
 | Adding a key to a growing hash table | 399 | 161 |
+| `+` with a result beyond 63 bits | 162 | 20 |
+| `*` of two numbers of 97 bits | 240 | 60 |
 
 Faster hash tables are being worked on. `format` reads its control string at every call.
 
 Both tables: December 2026, both programs on the same x86-64 server processor of 2016 at 2.4 GHz. Times on a current desktop are likely shorter. They vary from run to run. Pauses: a build with a clock around each collection, median and longest of 3 to 5 runs.
-Operations: 400,000 turns of a loop (2 million new keys), processor time without the empty loop, fastest of 7 runs.
+Operations: 400,000 turns of a loop (2 million new keys), processor time without the empty loop, fastest of 7 runs. For the integers beyond 63 bits: 2 million turns, fastest of 5 runs.
 
 ## Known wrong answers
 
@@ -105,13 +107,13 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Lists | `acons`, `pairlis`, `union`, `list-length`, `tree-equal`, `rassoc` | `append`, `reverse`, `nreverse`, `nconc`, `last`, `butlast`, `mapcar`, `mapc`, `mapcan`, `maplist`, `member`, `assoc`, `assoc-if`, `getf` |
 | Sequences | `merge`, `mismatch`, `map-into`, `nsubstitute` | `length`, `subseq`, `find`, `count`, `reduce`, `every`, `coerce`; `sort`, `position`, `find-if`, `remove-if-not`, `remove-duplicates`, `substitute`, `map` |
 | Arrays | `make-array` with other than one dimension, or with `:adjustable` or `:fill-pointer`; `vector-push-extend`; `setf` of an element | `make-array`, `vector`, `aref`, `svref`, `elt`, `fill`, `replace`, `make-string`, `#(1 2)` |
-| Numbers | floats, ratios; `sqrt`, `random`, `gcd`; integers beyond 63 bits | `+`, `-`, `*`, `mod`, `rem`, `min`, `max`; `floor`, `truncate`, `round`, `abs`, `expt`, `logand`, `ash`; `/` if nothing is left over |
+| Numbers | floats, ratios; `sqrt`, `random`, `isqrt`; bit operations of integers beyond 63 bits | `+`, `-`, `*`, `mod`, `rem`, `min`, `max`; `floor`, `truncate`, `round`, `abs`, `expt`, `gcd`, `lcm`, `logand`, `ash`; `/` if nothing is left over |
 | Input and output | `open`, `with-open-file`, `read-line`, `with-input-from-string` | Output to the terminal: `print`, `princ`, `write-line`, `(format t "a")` ✓. `--print-values` also prints each top-level form's value. `format nil`, `with-output-to-string`, `parse-integer` |
 | `format` | `~f`, `~t`, `~<`, `~r` without a base | `~a ~s ~d ~x ~b ~o ~c ~p ~% ~& ~* ~? ~{ ~[ ~(` |
 | Classes | `defclass`, `defgeneric`, `defmethod`, `make-instance`, `with-slots` | |
 | Binding the printer's and reader's variables | `*print-base*`, `*standard-input*` and the others of the standard | Your own special variables; `*standard-output*`, `*error-output*`, `*trace-output*` ✓ |
-| Values and functions | `prog1`, `prog2`, `the`, `fboundp`, `fdefinition`, `documentation`, `compile` | `eval`, `funcall`, `apply`, `multiple-value-bind`, `complement`, `constantly` |
+| Values and functions | `prog1`, `prog2`, `the`, `documentation`, `compile` | `eval`, `funcall`, `apply`, `multiple-value-bind`, `complement`, `constantly`, `fboundp`, `fdefinition` |
 | Files and tools | `load`, `require`, `compile-file`, `use-package`, `trace`, `time`, `sleep`, `get-universal-time` | |
-| Reader | `#+`, `#-`, `#.`, `#x`, `#p` | `#'`, `#\a`, backquote |
+| Reader | `#.`, `#p` | `#'`, `#\a`, `#+`, `#-`, `#x`, backquote |
 
 No threads. Strings and vectors can be changed only by `fill`, `replace` and `sort` ✓. Lists can be, by `setf`, `push` and the like, and by `nreverse`, `nconc`, `mapcan` and `sort` ✓; `rplaca` and `rplacd` are missing ✓. A structure can't be redefined with other slots ✓.

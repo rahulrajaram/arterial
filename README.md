@@ -28,7 +28,7 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 
 ## What works
 
-- Fixnums (63-bit), symbols, keywords, conses, lists, and backquote. Symbol escapes (`\a`, `|a b|`).
+- Integers of any size up to 1,048,576 bits: `+`, `-`, `*`, comparisons, printing in any base and `parse-integer`. Symbols, keywords, conses, lists, and backquote. Symbol escapes (`\a`, `|a b|`).
 - Characters and strings of any Unicode characters: `char`, `stringp`, `string`, `string-upcase`, and `length` and
   `reverse` of strings. `fill` and `replace` change them.
 - `if`, `cond`, `and`, `or`, `when`, `unless`, `let`, `let*`, `setq` on lexical variables, `progn`,
@@ -45,6 +45,9 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - `first`, `rest`, `equal`, `mapcar`, `reduce`, and `error`.
 - `eval`, with exits, handlers and all values through it. Macro functions can do anything other functions can.
 - `read-from-string`, for the syntax that a file can have. A mistake in the text is a `reader-error` or an `end-of-file`.
+- `#+` and `#-` with `*features*`, which holds `:arterial`, `:common-lisp`, `:x86-64`, `:linux` and `:unix` at first. It has no `:ansi-cl`, as much of
+  the standard is missing. Integers in other bases: `#b`, `#o`, `#x` and `#36r`.
+- `fboundp`, `fmakunbound`, and `symbol-function` and `fdefinition`, also with `setf`; not for macros, special operators and names like `(setf car)`.
 - functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`, and closures; `flet` and `labels`;
   `return-from` and `go` out of closures, `catch`, `throw` and `unwind-protect`. Cleanups also run after an error that ends a top-level form
 - Special variables: `defvar`, `defparameter`, `defconstant`, `progv`, `symbol-value`, `set`, `boundp`, `makunbound`; `declaim`, `proclaim`,
@@ -54,7 +57,7 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - Hash tables, conditions (`define-condition`, `handler-case`, `handler-bind`, `restart-case`), `setf`,
   `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format`, `intern`, `eval-when`, and `loop`.
 
-Not yet: integers beyond 63 bits, ratios, floats, arrays with other than one dimension, CLOS, input, files, `load`,
+Not yet: bit operations of integers beyond 63 bits, ratios, floats, arrays with other than one dimension, CLOS, input, files, `load`,
 `macrolet`, the package functions that change a package, threads and compiled files. `spec/symbols.tsv` lists every standard name.
 
 ## Test
@@ -100,6 +103,8 @@ changed; write `v[i].x = 1` to change the element.
 | Path | Contents |
 | --- | --- |
 | `src/reader.blood` | Text to Lisp data |
+| `src/conditionals.blood` | `#+` and `#-`, and reading over what they leave out |
+| `src/functions.blood` | The function of a symbol as a value |
 | `src/reading.blood` | `read-from-string` |
 | `src/lambda_list.blood` | Lambda lists, and the core forms they turn into |
 | `src/standard.blood` | The names Common Lisp defines |

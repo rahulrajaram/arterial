@@ -11,6 +11,7 @@ the code is wrong, unless an entry misstates the standard.
 | `macro-characters.tsv` | The standard macro characters and the characters after `#`, with examples | `tests/grammar.sh` |
 | `literals.lisp` | String and character syntax and the names from `characters.tsv` | `tests/grammar.sh` |
 | `tokens.lisp` | What a token means: number, symbol, keyword or error | `tests/grammar.sh` |
+| `features.lisp` | Tests of features after `#+` and `#-`, and the text that they leave out | `tests/grammar.sh` |
 | `lambda-lists.lisp` | The ten kinds of lambda list; two are checked so far, DEFUN's (also LAMBDA's) and DEFMACRO's | `tests/grammar.sh` |
 | `calls.lisp` | FUNCALL, APPLY and direct calls of lambda expressions | `tests/grammar.sh` |
 | `forms.lisp` | Syntax and scope rules of the 25 special operators and of selected macros and functions | `tests/grammar.sh` |

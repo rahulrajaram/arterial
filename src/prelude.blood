@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 430] = [
+const LIBRARY: [Definition; 440] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -118,6 +118,13 @@ const LIBRARY: [Definition; 430] = [
   (if (%constantp symbol) (error "a constant cannot be changed:" symbol) (%known-variable symbol)))"# },
     Definition { name: "SET", text: r#"(defun set (symbol value) (progn (%changeable symbol) (%set-value symbol value)))"# },
     Definition { name: "MAKUNBOUND", text: r#"(defun makunbound (symbol) (progn (%changeable symbol) (%unbind symbol) symbol))"# },
+    // Global functions: see functions.blood.
+    Definition { name: "FBOUNDP", text: r#"(defun fboundp (name) (%is-fbound name t))"# },
+    Definition { name: "FMAKUNBOUND", text: r#"(defun fmakunbound (name) (%forget-function name t))"# },
+    Definition { name: "SYMBOL-FUNCTION", text: r#"(defun symbol-function (symbol) (or (%function-of symbol nil) (eval (list 'function symbol))))"# },
+    Definition { name: "FDEFINITION", text: r#"(defun fdefinition (name) (or (%function-of name t) (eval (list 'function name))))"# },
+    Definition { name: "%set-symbol-function", text: r#"(defun %set-symbol-function (symbol function) (%set-function symbol nil function))"# },
+    Definition { name: "%set-fdefinition", text: r#"(defun %set-fdefinition (name function) (%set-function name t function))"# },
     // For PROGV. The first changes nothing yet, so that an error in it leaves nothing to undo.
     Definition { name: "%old-values", text: r#"(defun %old-values (symbols)
   (let ((out nil))
@@ -203,7 +210,8 @@ const LIBRARY: [Definition; 430] = [
     (return-from %equal
       (cond ((eq a b) t)
             ((consp a) (when (and (consp b) (%equal (car a) (car b))) (setq a (cdr a)) (setq b (cdr b)) (go next)))
-            ((and (stringp a) (stringp b)) (%equal-strings a b))))))"# },
+            ((and (stringp a) (stringp b)) (%equal-strings a b))
+            (t (eql a b))))))"# },
     Definition { name: "MAPCAR", text: r#"(defun mapcar (f list &rest more)
   (let ((out nil))
     (if (not more) (dolist (x list (reverse out)) (setq out (cons (funcall f x) out)))
@@ -222,16 +230,19 @@ const LIBRARY: [Definition; 430] = [
   (unless (and (integerp end) (<= 0 end n)) (%wrong-type end 18 n))
   (unless (and (integerp start) (<= 0 start end)) (%wrong-type start 9 end)))"# },
     // The elements of a sequence from `start` to `end`, as a list.
+    // The length of a sequence, or END if a list goes on behind it: what comes there doesn't matter, and the list may be circular.
+    Definition { name: "%length-to", text: r#"(defun %length-to (s end)
+  (if (and (consp s) (integerp end) (<= 0 end))
+    (let ((n 0) (at s))
+      (tagbody next (when (and (< n end) (consp at)) (setq at (cdr at)) (setq n (1+ n)) (go next)))
+      (if (listp at) n (length s)))
+    (progn
+      ; The length is part of what is said about a wrong bound, but a circular list has none.
+      (if (and end (not (and (integerp end) (<= 0 end))) (%circle s)) (%wrong-type end 19 0))
+      (length s))))"# },
     Definition { name: "%elements", text: r#"(defun %elements (s start end)
   (if (and (eq start 0) (null end) (listp s)) s
-    (let ((n 0) (out nil) (i 0) (at s))
-      ; The length is part of what is said about a wrong bound, but a circular list has none.
-      (unless (and (integerp end) (<= 0 end)) (if (and end (%circle s)) (%wrong-type end 19 0)))
-      ; With an END, what comes after it doesn't matter: the list may be circular.
-      (if (and (integerp end) (<= 0 end) (consp s))
-          (tagbody next (when (and (< n end) (consp at)) (setq at (cdr at)) (setq n (1+ n)) (go next)))
-          (setq n (length s)))
-      (unless (listp at) (if (consp s) (length s)))
+    (let ((n (%length-to s end)) (out nil) (i 0))
       (unless end (setq end n))
       (%check-bounds start end n)
       (cond ((vectorp s)
@@ -1190,7 +1201,7 @@ const LIBRARY: [Definition; 430] = [
                ((eq type 'restart) '(%structure-p %key 2))
                ((%condition-number type) (list '%is-condition '%key (%condition-number type)))
                ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
-               ((%memq type '(fixnum bit unsigned-byte boolean vector simple-vector array simple-array simple-string sequence)) (list 'typep '%key (list 'quote type)))
+               ((%memq type '(fixnum bignum bit unsigned-byte boolean vector simple-vector array simple-array simple-string sequence)) (list 'typep '%key (list 'quote type)))
                (t (%refuse "this type is not supported here, or not defined yet:" type))))
         ((not (consp type)) (%refuse "malformed type:" type))
         ((or (eq (car type) 'or) (eq (car type) 'and))
@@ -1214,7 +1225,9 @@ const LIBRARY: [Definition; 430] = [
                ((eq type 'list) (or (null object) (consp object)))
                ((eq type 'atom) (atom object))
                ((eq type 'string) (stringp object))
-               ((or (eq type 'integer) (eq type 'fixnum)) (integerp object))
+               ((eq type 'integer) (integerp object))
+               ((eq type 'fixnum) (%fixnump object))
+               ((eq type 'bignum) (and (integerp object) (not (%fixnump object))))
                ((eq type 'character) (%characterp object))
                ((eq type 'keyword) (%keywordp object))
                ((eq type 'function) (%functionp object))
@@ -1403,20 +1416,26 @@ const LIBRARY: [Definition; 430] = [
     Definition { name: "%all-different", text: r#"(defun %all-different (numbers)
   (dolist (x numbers) (= x))
   (tagbody next
-    (when numbers (if (%memq (car numbers) (cdr numbers)) (return-from %all-different nil)) (setq numbers (cdr numbers)) (go next)))
+    (when numbers (if (member (car numbers) (cdr numbers)) (return-from %all-different nil)) (setq numbers (cdr numbers)) (go next)))
   t)"# },
     Definition { name: "/=", text: r#"(defun /= (x &rest more) (%all-different (cons x more)))"# },
+    Definition { name: "GCD", text: r#"(defun gcd (&rest all)
+  (let ((out 0)) (dolist (x all out) (unless (integerp x) (%wrong-type x 2 0)) (setq out (%gcd out x)))))"# },
+    Definition { name: "LCM", text: r#"(defun lcm (&rest all)
+  (let ((out 1))
+    (dolist (x all (abs out))
+      (unless (integerp x) (%wrong-type x 2 0))
+      (setq out (if (eq x 0) 0 (* x (%quotient out (%gcd out x))))))))"# },
     Definition { name: "ABS", text: r#"(defun abs (x) (if (< x 0) (- x) x))"# },
     Definition { name: "LOGAND", text: r#"(defun logand (&rest all) (let ((out -1)) (dolist (x all out) (setq out (%and out x)))))"# },
     Definition { name: "LOGIOR", text: r#"(defun logior (&rest all) (let ((out 0)) (dolist (x all out) (setq out (%or out x)))))"# },
     Definition { name: "LOGXOR", text: r#"(defun logxor (&rest all) (let ((out 0)) (dolist (x all out) (setq out (%xor out x)))))"# },
     Definition { name: "LOGNOT", text: r#"(defun lognot (x) (%xor x -1))"# },
+    // No integer is as long as the fixnum farthest from 0, so that it does for all counts beyond.
     Definition { name: "ASH", text: r#"(defun ash (x count)
-  (cond ((= x 0) (= count) 0)
-        ((< 62 count) (%refuse "integer result needs a bignum:" (list 'ash x count)))
-        ((< 0 count) (dotimes (i count x) (setq x (* x 2))))
-        ((< count -61) (if (< x 0) -1 0))
-        (t (let ((n 1)) (dotimes (i (- count)) (setq n (* n 2))) (values (floor x n))))))"# },
+  (unless (integerp x) (%wrong-type x 2 0))
+  (unless (integerp count) (%wrong-type count 2 0))
+  (%shift x (if (%fixnump count) count (if (< count 0) -4611686018427387904 4611686018427387903))))"# },
     Definition { name: "EXPT", text: r#"(defun expt (x power)
   (= x)
   (if (< power 0) (%refuse "EXPT with a negative power is not supported:" power))
@@ -1495,18 +1514,26 @@ const LIBRARY: [Definition; 430] = [
     Definition { name: "PARSE-INTEGER", text: r#"(defun parse-integer (string &key (start 0) end (radix 10) junk-allowed)
   (%bounded string start end)
   (unless (<= 2 radix 36) (%slot radix 0 0))
-  (let ((i start) (n 0) (sign 1) (digits nil) (end (or end (%string-length string))))
+  (let ((i start) (n 0) (part 0) (scale 1) (sign 1) (digits nil) (end (or end (%string-length string))))
     (flet ((skip () (tagbody next (when (and (< i end) (%memq (char string i) '(#\Space #\Tab #\Newline #\Return #\Page))) (setq i (1+ i)) (go next)))))
       (skip)
       (when (< i end)
         (cond ((char= (char string i) #\-) (setq sign -1) (setq i (1+ i))) ((char= (char string i) #\+) (setq i (1+ i)))))
       (tagbody next
         (let ((digit (if (< i end) (digit-char-p (char string i) radix))))
-          (when digit (setq digits t) (setq n (- (* n radix) digit)) (setq i (1+ i)) (go next))))
+          (when digit
+            (setq digits t)
+            ;; Several digits at once go to N, which may be long. PART and SCALE stay fixnums.
+            (when (< 72057594037927936 scale) (setq n (+ (* n scale) part)) (setq part 0) (setq scale 1))
+            (setq part (+ (* part radix) digit))
+            (setq scale (* scale radix))
+            (setq i (1+ i))
+            (go next))))
+      (setq n (* sign (+ (* n scale) part)))
       (unless junk-allowed
         (skip)
         (unless (and digits (= i end)) (error 'parse-error)))
-      (values (if digits (if (= sign 1) (- n) n)) i))))"# },
+      (values (if digits n) i))))"# },
     Definition { name: "CHAR=", text: r#"(defun char= (x &rest more)
   (let ((so (char= x x))) (dolist (y more so) (unless (char= x y) (setq so nil)))))"# },
     Definition { name: "CHAR-UPCASE", text: r#"(defun char-upcase (x)
@@ -1633,7 +1660,7 @@ const LIBRARY: [Definition; 430] = [
   (%check-list s)
   (if more (%walk f s more nil) (dolist (x s t) (unless (funcall f x) (return nil)))))"# },
     Definition { name: "EQUALP", text: r#"(defun equalp (a b) (%equalp a b))"# },
-    // Numbers are EQ if they are =, because all are fixnums so far.
+    // Numbers are EQL if they are =, because all are integers so far.
     Definition { name: "%equalp", text: r#"(defun %equalp (a b)
   (tagbody next
     (return-from %equalp
@@ -1645,6 +1672,7 @@ const LIBRARY: [Definition; 430] = [
             ((vectorp a)
              (and (vectorp b) (= (length a) (length b))
                   (dotimes (i (length a) t) (unless (%equalp (aref a i) (aref b i)) (return nil)))))
+            ((integerp a) (eql a b))
             ((hash-table-p a) (%same-tables a b nil))
             (t (let ((n (%same-structures a b)))
                  (when n
@@ -1707,7 +1735,7 @@ const LIBRARY: [Definition; 430] = [
     // Stores the elements of FROM in V, from I on, and returns V.
     Definition { name: "%fill-from", text: r#"(defun %fill-from (v from i) (dolist (x (%elements from 0 nil) v) (%set-aref v i x) (setq i (1+ i))))"# },
     Definition { name: "FILL", text: r#"(defun fill (s item &key (start 0) end)
-  (let ((n (length s)))
+  (let ((n (%length-to s end)))
     (unless end (setq end n))
     (%check-bounds start end n)
     (if (listp s)
@@ -1716,13 +1744,25 @@ const LIBRARY: [Definition; 430] = [
       (tagbody next (when (< start end) (%set-aref s start item) (setq start (1+ start)) (go next))))
     s))"# },
     // The elements of B are taken first, so that A may be the same sequence.
+    // The length of the list A, or where it is after taking the elements of NEW from START on, if it goes on there.
+    Definition { name: "%length-for", text: r#"(defun %length-for (a new start)
+  (if (and (integerp start) (<= 0 start))
+    (let ((n 0) (at a))
+      (tagbody next
+        (when (and (consp at) (or (< n start) new))
+          (if (<= start n) (setq new (cdr new)))
+          (setq at (cdr at))
+          (setq n (1+ n))
+          (go next)))
+      (if (listp at) n (length a)))
+    (length a)))"# },
     Definition { name: "REPLACE", text: r#"(defun replace (a b &key (start1 0) end1 (start2 0) end2)
-  (let ((n (length a)) (new (%elements b start2 end2)))
+  (let* ((new (%elements b start2 end2)) (n (if (or end1 (vectorp a)) (%length-to a end1) (%length-for a new start1))))
     (unless end1 (setq end1 n))
     (%check-bounds start1 end1 n)
     (if (listp a)
       (let ((at a) (i 0))
-        (if (eq a b) (setq new (%append2 new nil)))
+        (if (eq a b) (setq new (%elements new 0 (%length-to new (- end1 start1)))))
         (tagbody next
           (when (and new (< i end1))
             (when (<= start1 i) (%set-car at (car new)) (setq new (cdr new)))
@@ -1745,7 +1785,7 @@ const LIBRARY: [Definition; 430] = [
     Definition { name: "%upgraded", text: r#"(defun %upgraded (type)
   (cond ((eq type t) t)
         ((%memq type '(character base-char standard-char extended-char)) 'character)
-        ((%memq type '(fixnum integer symbol keyword cons list atom function package hash-table string vector simple-vector simple-string sequence)) t)
+        ((%memq type '(fixnum bignum integer symbol keyword cons list atom function package hash-table string vector simple-vector simple-string sequence)) t)
         ((and type (symbolp type) (%structure-number type nil)) t)
         (t (%refuse "an array with this element type is not supported:" type))))"# },
     Definition { name: "MAKE-ARRAY", text: r#"(defun make-array (dimensions &key (element-type t) (initial-element nil given) (initial-contents nil listed) adjustable fill-pointer displaced-to displaced-index-offset)
