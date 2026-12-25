@@ -430,8 +430,11 @@
                   (intern (format nil "~a-~a" op kind))))))
 
 (defun place-case ()
-  (let ((rule (assoc 'places *rules*)))
-    (destructuring-bind (kind form &optional extra) (first (generate (fifth rule)))
+  (let* ((rule (assoc 'places *rules*)) (program (generate (fifth rule))))
+    ;; One that uses a part marked as refused is refused as a whole.
+    (unless (let ((*standard* nil)) (fits (fifth rule) program))
+      (setf rule (substitute 'refused 'supported rule :end 4)))
+    (destructuring-bind (kind form &optional extra) (first program)
       (ecase kind
         (modification (modification-case rule form extra))
         (branch

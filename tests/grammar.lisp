@@ -454,8 +454,10 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
             (return (and (member nil blocks) (all args)))
             (tagbody (tagged args blocks variables))
             (go (member (car args) tags))
-            (setq (loop for (v form) on args by #'cddr
-                        always (and (member v variables) (scoped-p form blocks tags variables))))
+            ((setq setf)
+             (loop for (v form) on args by #'cddr
+                   always (and (member v variables) (scoped-p form blocks tags variables))))
+            (push (and (member (second args) variables) (scoped-p (first args) blocks tags variables)))
             (cond (every #'all args))
             ((dolist dotimes)
              (destructuring-bind ((v form . result) . body) args
@@ -490,6 +492,12 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
                 (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))" whole))
               (if accepted "F" "refused")
               (cond (accepted 'accepted) ((not standard) 'invalid) (t 'refused-or-undefined))))))
+(defun each-operator (names)
+  "A function that makes a case for each of NAMES in turn, first without arguments."
+  (let ((left names) (bare t))
+    (lambda ()
+      (unless left (setf left names bare nil))
+      (operator-case (pop left) bare))))
 (defun check-operators ()
   "Every special operator has a grammar, and spec/symbols.tsv agrees on which operators are refused."
   (with-open-file (in "spec/symbols.tsv")
@@ -535,10 +543,7 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
         (check-operators)
         (write-cases "defun" (lambda () (lambda-list-case 'ordinary 'defun)))
         (write-cases "defmacro" (lambda () (lambda-list-case 'macro 'defmacro)))
-        (write-cases "operators" (let ((names (operator-names)) (bare t))
-                                   (lambda ()
-                                     (unless names (setf names (operator-names) bare nil))
-                                     (operator-case (pop names) bare)))))
+        (write-cases "operators" (each-operator (operator-names))))
       ;; The same seed must give the same calls with or without the earlier checks.
       (setf *random-state* (sb-ext:seed-random-state (parse-integer seed)))
       (load-grammar "spec/lambda-lists.lisp" "spec/calls.lisp")
@@ -556,5 +561,9 @@ blocks and tags only those inside it and BLOCKS, which holds its own name if it 
       (write-cases "packages" #'package-case)
       (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/eval.lisp")
       (write-cases "eval" #'evaluation-case)
-      (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/eval.lisp" "spec/places.lisp")
-      (write-cases "places" #'place-case))))
+      (let ((others (operator-names)))
+        (load-grammar "spec/lambda-lists.lisp" "spec/forms.lisp" "spec/eval.lisp" "spec/places.lisp")
+        (write-cases "places" #'place-case)
+        (unless *as-supported*
+          (check-operators)
+          (write-cases "place-operators" (each-operator (set-difference (operator-names) others))))))))
