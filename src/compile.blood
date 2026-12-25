@@ -15,6 +15,8 @@ const ERR_HEAP: u64 = 7
 const ERR_STACK: u64 = 8
 /// Not an error: Lisp code has stopped until there is room.
 const WANTS_ROOM: u64 = 255
+/// Lisp code wants a request answered.
+const WANTS_ANSWER: u64 = 254
 
 /// Keeps every frame inside STACK_MARGIN.
 const MAX_DEPTH: u64 = 4000
@@ -115,6 +117,16 @@ fn compare_tag(mut f: Fn, tag: u64) {
     f.a.mov32(.Rcx, .Rax)
     f.a.alu32_imm(.And, .Rcx, 15)
     f.a.alu32_imm(.Cmp, .Rcx, tag.to_i64())
+}
+
+/// Sets the flags so that Equal means rax is a string. Clobbers rcx.
+fn compare_string(mut f: Fn) {
+    let done = f.a.new_label()
+    compare_tag(mut f, TAG_OBJECT)
+    f.a.jump_if(.NotEqual, done)
+    f.a.load8(.Rcx, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+    f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_STRING << 4).to_i64())
+    f.a.bind(done)
 }
 
 /// Loads a symbol, a fixnum or a character.
@@ -292,6 +304,7 @@ fn gen_flags(mut f: Fn, t: Tree, predicate: Predicate, args: List) -> x64.Cond f
         .Null => { gen_child(mut f, t, args, 0)?; compare_nil(mut f); .Equal }
         .Integerp => { gen_child(mut f, t, args, 0)?; f.a.test8_imm(.Rax, 1); .Equal }
         .Symbolp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_SYMBOL); .Equal }
+        .Stringp => { gen_child(mut f, t, args, 0)?; compare_string(mut f); .Equal }
         .Consp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_CONS); .Equal }
         .Atom => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_CONS); .NotEqual }
     }
@@ -414,6 +427,42 @@ fn gen_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Re
                 pop_left(mut f)
                 emit_cons(mut f)
             }
+        }
+        .StringLength => {
+            gen_child(mut f, t, args, 0)?
+            // The header's upper bits are the number of bytes, 4 for each character.
+            f.a.load(.Rax, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+            f.a.shift(.Right, .Rax, 37)
+        }
+        .Char => {
+            gen_pair(mut f, t, args)?
+            // The index waits in rsi: whatever is wrong has to be in rax.
+            f.a.mov(.Rsi, .Rax)
+            f.a.pop(.Rax)
+            f.depth -= 1
+            compare_string(mut f)
+            trap_if(mut f, .NotEqual, ERR_TYPE)
+            f.a.mov(.Rdx, .Rax)
+            f.a.mov(.Rax, .Rsi)
+            check_fixnum(mut f)
+            f.a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
+            f.a.shift(.Right, .Rcx, 37)
+            // Unsigned, so that a negative index is too large.
+            f.a.alu(.Cmp, .Rax, .Rcx)
+            trap_if(mut f, .AboveEqual, ERR_TYPE)
+            f.a.load32(.Rax, x64.at_index(.Rdx, .Rax, .Two, 8 - TAG_OBJECT.to_i64()))
+            f.a.shift(.Left, .Rax, 8)
+            f.a.alu_imm(.Or, .Rax, CHARACTER.to_i64())
+        }
+        .Ask(request) => {
+            let depth = f.depth
+            gen_pushed(mut f, t, args)?
+            let answered = f.a.new_label()
+            f.a.mov_imm(.Rax, request.number())
+            f.a.lea_label(.Rcx, answered)
+            f.a.jump_mem(field(CTX_ASK))
+            f.a.bind(answered)
+            reset_depth(mut f, depth)
         }
         .Car | .Cdr => {
             gen_child(mut f, t, args, 0)?
@@ -612,6 +661,10 @@ fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe 
         let stopped = ctx_get(rt, CTX_ERROR)
         if stopped == WANTS_ROOM {
             if !make_room(mut rt) { return Outcome.Error { code: ERR_HEAP, datum: rt.nil } }
+            before_lisp(rt)
+            v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
+        } else if stopped == WANTS_ANSWER {
+            if answer(mut rt)? is .Some(error) { return error }
             before_lisp(rt)
             v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
         } else if stopped == ERR_UNDEFINED && is_library_function(ctx_get(rt, CTX_DATUM)) {

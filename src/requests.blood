@@ -1,0 +1,90 @@
+/// Work that Lisp code asks the host to do.
+///
+/// The code has pushed the arguments, stops through `request_stub` with the number of the request, and goes on
+/// behind it with the result in rax. The arguments stay on the Lisp stack, the only place where the collector
+/// finds them, so they are read again after making room, and nothing else is kept meanwhile.
+namespace arterial
+
+@derive(Copy, Eq) enum Request {
+    /// The string that a symbol or a character designates.
+    StringOf
+    /// A string, a start and an end: a copy with the characters between them in upper case.
+    Upcase
+    /// A copy of a string from the last character to the first.
+    ReverseString
+}
+
+/// Answers the request that Lisp code has stopped with, leaving the result where resuming loads it.
+/// Returns the error to end the form with, if there is one.
+fn answer(mut rt: Rt) -> Option<Outcome> needs { Sys, std.Unsafe } fails { Refused } {
+    let number = ctx_get(rt, CTX_REQUEST)
+    let v = if number == Request.StringOf.number() { string_of(mut rt)? }
+        else if number == Request.Upcase.number() { upcase(mut rt)? }
+        else { assert number == Request.ReverseString.number(); reverse_string(mut rt)? }
+    let .Value(result) = v else { return .Some(v) }
+    ctx_set(rt, CTX_SAVED_RAX, result)
+    .None
+}
+
+fn Request.number(r: Request) -> u64 { match r { .StringOf => 0, .Upcase => 1, .ReverseString => 2 } }
+
+/// Argument `i` of a request with `n` arguments.
+fn argument(rt: Rt, n: u64, i: u64) -> u64 needs { std.Unsafe } { load(ctx_get(rt, CTX_SAVED_RSP) + (n - 1 - i) * 8) }
+
+/// Makes sure that a string of `length` characters fits, as Lisp code does for a cons: by the same limit, which
+/// in a macro function is its budget. Every value held by the caller may have moved afterwards.
+fn has_room_for_string(mut rt: Rt, length: u64) -> bool needs { Sys, std.Unsafe } {
+    let bytes = object_size(header(KIND_STRING, 0, length * 4))
+    if ctx_get(rt, CTX_ALLOC) + bytes <= ctx_get(rt, CTX_HEAP_LIMIT) { return true }
+    ctx_set(rt, CTX_NEEDED, bytes)
+    make_room(mut rt)
+}
+
+fn type_error(datum: u64) -> Outcome { .Error { code: ERR_TYPE, datum: datum } }
+fn heap_error(rt: Rt) -> Outcome { .Error { code: ERR_HEAP, datum: rt.nil } }
+
+fn string_of(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let x = argument(rt, 1, 0)
+    let codes: Vec<u32> = []
+    if is_character(x) { codes.push(character_code(x)) }
+    else if is_symbol(x) {
+        let r = Reader.new(symbol_name(x))
+        while r.at < r.text.len() { codes.push(next_code(mut r, "inside a name")?) }
+    } else { return type_error(x) }
+    if !has_room_for_string(mut rt, codes.len()) { return heap_error(rt) }
+    .Value(new_string(mut rt, codes)?)
+}
+
+fn upcase(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let length = string_length(argument(rt, 3, 0))
+    let from = argument(rt, 3, 1)
+    let to = argument(rt, 3, 2)
+    if to == rt.nil { to = length * 2 }
+    // As unsigned numbers, negative ones are too large.
+    if !is_fixnum(to) || to > length * 2 { return type_error(to) }
+    if !is_fixnum(from) || from > to { return type_error(from) }
+    if !has_room_for_string(mut rt, length) { return heap_error(rt) }
+    let s = argument(rt, 3, 0)
+    let codes: Vec<u32> = Vec.with_capacity(length)
+    for i in 0..length {
+        let c = string_code(s, i)
+        codes.push(if i >= from / 2 && i < to / 2 { upper_case(c) } else { c })
+    }
+    .Value(new_string(mut rt, codes)?)
+}
+
+/// CLHS 13.1.4.3: only characters that correspond one to one have case.
+fn upper_case(c: u32) -> u32 {
+    if c < 128 { return if c >= 97 && c <= 122 { c - 32 } else { c } }
+    let upper = std.text.upper_char(std.text.Char(c))
+    if std.text.lower_char(upper).to_u64() == c.to_u64() { upper.to_u64().to_u32() } else { c }
+}
+
+fn reverse_string(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let length = string_length(argument(rt, 1, 0))
+    if !has_room_for_string(mut rt, length) { return heap_error(rt) }
+    let s = argument(rt, 1, 0)
+    let codes: Vec<u32> = Vec.with_capacity(length)
+    for i in 0..length { codes.push(string_code(s, length - 1 - i)) }
+    .Value(new_string(mut rt, codes)?)
+}
