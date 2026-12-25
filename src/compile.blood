@@ -1277,30 +1277,7 @@ fn emit_pop_list(mut f: Fn) {
             f.a.shift(.Left, .Rax, 8)
             f.a.alu_imm(.Or, .Rax, CHARACTER.to_i64())
         }
-        .Svref => {
-            gen_pair(mut f, t, args)?
-            f.a.mov(.Rsi, .Rax)
-            f.a.pop(.Rax)
-            f.depth -= 1
-            emit_element(mut f)
-            f.a.load(.Rax, x64.at_index(.Rdx, .Rax, .Four, 8 - TAG_OBJECT.to_i64()))
-        }
-        .SetSvref => {
-            let depth = f.depth
-            gen_pushed(mut f, t, args)?
-            f.a.load(.Rax, slot(f.depth - 2))
-            f.a.load(.Rsi, slot(f.depth - 1))
-            emit_element(mut f)
-            f.a.load(.Rcx, slot(f.depth))
-            emit_set(mut f, x64.at_index(.Rdx, .Rax, .Four, 8 - TAG_OBJECT.to_i64()), .Rcx)
-            f.a.mov(.Rax, .Rcx)
-            reset_depth(mut f, depth)
-        }
-        .VectorLength => {
-            gen_child(mut f, t, args, 0)?
-            f.a.load(.Rax, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
-            emit_vector_length(mut f, .Rax)
-        }
+        .Svref | .Aref | .SetSvref | .SetAref | .VectorLength => gen_array_operation(mut f, t, operation, args)?
         .Ask(request) => {
             let depth = f.depth
             gen_pushed(mut f, t, args)?
@@ -1342,6 +1319,41 @@ fn emit_pop_list(mut f: Fn) {
     f.a.load(.Rax, x64.at_index(.Rdx, .Rax, .Eight, (STORE_ENTRIES + part).to_i64() - TAG_OBJECT.to_i64()))
 }
 
+/// A function of its own, because its variables would take host stack at every level of nested forms.
+@inline(never) fn gen_array_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Refused } {
+    let depth = f.depth
+    if operation is .VectorLength {
+        gen_child(mut f, t, args, 0)?
+        f.a.load(.Rax, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+        emit_vector_length(mut f, .Rax)
+        return
+    }
+    if operation is .SetSvref || operation is .SetAref {
+        gen_pushed(mut f, t, args)?
+        if operation is .SetAref { emit_set_aref(mut f) } else { emit_set_svref(mut f) }
+        reset_depth(mut f, depth)
+        return
+    }
+    gen_pair(mut f, t, args)?
+    f.a.mov(.Rsi, .Rax)
+    f.a.pop(.Rax)
+    f.depth -= 1
+    if operation is .Aref { emit_aref(mut f) } else {
+        emit_element(mut f)
+        f.a.load(.Rax, x64.at_index(.Rdx, .Rax, .Four, 8 - TAG_OBJECT.to_i64()))
+    }
+}
+
+/// Like `emit_set_aref`, for a simple vector only.
+fn emit_set_svref(mut f: Fn) {
+    f.a.load(.Rax, slot(f.depth - 2))
+    f.a.load(.Rsi, slot(f.depth - 1))
+    emit_element(mut f)
+    f.a.load(.Rcx, slot(f.depth))
+    emit_set(mut f, x64.at_index(.Rdx, .Rax, .Four, 8 - TAG_OBJECT.to_i64()), .Rcx)
+    f.a.mov(.Rax, .Rcx)
+}
+
 /// Turns the header of a simple vector into the length as a fixnum.
 fn emit_vector_length(mut f: Fn, r: x64.Reg) {
     f.a.shift(.Right, r, 7)
@@ -1360,6 +1372,64 @@ fn emit_vector_length(mut f: Fn, r: x64.Reg) {
     // Unsigned, so that a negative index is too large.
     f.a.alu(.Cmp, .Rax, .Rcx)
     trap_if(mut f, .AboveEqual, ERR_TYPE)
+}
+
+/// Checks that rsi is an index into the string in rax, and leaves the string in rdx and the index in rax.
+fn emit_character_index(mut f: Fn) {
+    f.a.mov(.Rdx, .Rax)
+    f.a.mov(.Rax, .Rsi)
+    check_fixnum(mut f)
+    f.a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
+    f.a.shift(.Right, .Rcx, 37)
+    // Unsigned, so that a negative index is too large.
+    f.a.alu(.Cmp, .Rax, .Rcx)
+    trap_if(mut f, .AboveEqual, ERR_TYPE)
+}
+
+/// The element rsi of the array in rax: a simple vector or a string.
+@inline(never) fn emit_aref(mut f: Fn) {
+    let other = f.a.new_label()
+    let done = f.a.new_label()
+    compare_kind(mut f, KIND_VECTOR)
+    f.a.jump_if(.NotEqual, other)
+    emit_element(mut f)
+    f.a.load(.Rax, x64.at_index(.Rdx, .Rax, .Four, 8 - TAG_OBJECT.to_i64()))
+    f.a.jump(done)
+    f.a.bind(other)
+    compare_kind(mut f, KIND_STRING)
+    trap_if(mut f, .NotEqual, ERR_TYPE)
+    emit_character_index(mut f)
+    f.a.load32(.Rax, x64.at_index(.Rdx, .Rax, .Two, 8 - TAG_OBJECT.to_i64()))
+    f.a.shift(.Left, .Rax, 8)
+    f.a.alu_imm(.Or, .Rax, CHARACTER.to_i64())
+    f.a.bind(done)
+}
+
+/// Stores the value pushed last, as the element that the index before it gives, in the array before that.
+@inline(never) fn emit_set_aref(mut f: Fn) {
+    let other = f.a.new_label()
+    let done = f.a.new_label()
+    f.a.load(.Rax, slot(f.depth - 2))
+    f.a.load(.Rsi, slot(f.depth - 1))
+    compare_kind(mut f, KIND_VECTOR)
+    f.a.jump_if(.NotEqual, other)
+    emit_element(mut f)
+    f.a.load(.Rcx, slot(f.depth))
+    emit_set(mut f, x64.at_index(.Rdx, .Rax, .Four, 8 - TAG_OBJECT.to_i64()), .Rcx)
+    f.a.jump(done)
+    f.a.bind(other)
+    compare_kind(mut f, KIND_STRING)
+    trap_if(mut f, .NotEqual, ERR_TYPE)
+    emit_character_index(mut f)
+    f.a.mov(.Rsi, .Rax)
+    f.a.load(.Rax, slot(f.depth))
+    compare_character(mut f)
+    trap_if(mut f, .NotEqual, ERR_TYPE)
+    f.a.mov(.Rcx, .Rax)
+    f.a.shift(.Right, .Rcx, 8)
+    f.a.store32(x64.at_index(.Rdx, .Rsi, .Two, 8 - TAG_OBJECT.to_i64()), .Rcx)
+    f.a.bind(done)
+    f.a.load(.Rax, slot(f.depth))
 }
 
 /// Looks for a key in a table as `look_up` does, if the key is compared as a word. The key, the table and a value were

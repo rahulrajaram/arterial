@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 326] = [
+const LIBRARY: [Definition; 339] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -134,8 +134,9 @@ const LIBRARY: [Definition; 326] = [
           %end))
        (let ((,var nil)) ,@(if all (%declared all (list result)) (list result))))))"# },
     Definition { name: "LENGTH", text: r#"(defun length (x)
-  (if (stringp x) (%string-length x) (let ((n 0)) (dolist (y x n) (setq n (1+ n))))))"# },
-    Definition { name: "REVERSE", text: r#"(defun reverse (x) (if (stringp x) (%reverse-string x) (%reverse x)))"# },
+  (cond ((stringp x) (%string-length x)) ((simple-vector-p x) (%vector-length x)) (t (let ((n 0)) (dolist (y x n) (setq n (1+ n)))))))"# },
+    Definition { name: "REVERSE", text: r#"(defun reverse (x)
+  (cond ((stringp x) (%reverse-string x)) ((simple-vector-p x) (%vector-of (%reverse (%elements x 0 nil)) (length x))) (t (%reverse x))))"# },
     Definition { name: "%reverse", text: r#"(defun %reverse (list) (let ((out nil)) (dolist (x list out) (setq out (cons x out)))))"# },
     Definition { name: "%append2", text: r#"(defun %append2 (a b) (dolist (x (%reverse a) b) (setq b (cons x b))))"# },
     Definition { name: "APPEND", text: r#"(defun append (&rest lists)
@@ -198,14 +199,16 @@ const LIBRARY: [Definition; 326] = [
           (go next))))))"# },
     // The elements of a sequence from `start` to `end`, as a list.
     Definition { name: "%elements", text: r#"(defun %elements (s start end)
-  (if (and (eq start 0) (null end) (not (stringp s))) s
+  (if (and (eq start 0) (null end) (listp s)) s
     (let ((n (length s)) (out nil) (i 0))
       (unless end (setq end n))
       (unless (<= 0 start end n) (car start)) ; a TYPE-ERROR
-      (if (stringp s)
-          (progn (setq i start) (tagbody next (when (< i end) (setq out (cons (char s i) out)) (setq i (1+ i)) (go next))))
-          (dolist (x s) (if (and (<= start i) (< i end)) (setq out (cons x out))) (setq i (1+ i))))
-      (reverse out))))"# },
+      (cond ((vectorp s)
+             (setq i end)
+             (tagbody next (when (< start i) (setq i (1- i)) (setq out (cons (aref s i) out)) (go next)))
+             out)
+            (t (dolist (x s) (if (and (<= start i) (< i end)) (setq out (cons x out))) (setq i (1+ i)))
+               (reverse out))))))"# },
     Definition { name: "REDUCE", text: r#"(defun reduce (f s &key key from-end (start 0) end (initial-value nil given))
   (let ((l (%elements s start end)))
     (if from-end (setq l (reverse l)))
@@ -1092,7 +1095,7 @@ const LIBRARY: [Definition; 326] = [
                ((eq type 'restart) '(%structure-p %key 2))
                ((%condition-number type) (list '%is-condition '%key (%condition-number type)))
                ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
-               ((%memq type '(fixnum bit unsigned-byte boolean)) (list 'typep '%key (list 'quote type)))
+               ((%memq type '(fixnum bit unsigned-byte boolean vector simple-vector array simple-array simple-string sequence)) (list 'typep '%key (list 'quote type)))
                (t (%refuse "this type is not supported here, or not defined yet:" type))))
         ((not (consp type)) (%refuse "malformed type:" type))
         ((or (eq (car type) 'or) (eq (car type) 'and))
@@ -1126,6 +1129,10 @@ const LIBRARY: [Definition; 326] = [
                ((eq type 'boolean) (or (null object) (eq object t)))
                ((eq type 'bit) (or (eql object 0) (eql object 1)))
                ((eq type 'unsigned-byte) (and (integerp object) (<= 0 object)))
+               ((%memq type '(vector array simple-array)) (vectorp object))
+               ((eq type 'simple-vector) (simple-vector-p object))
+               ((eq type 'simple-string) (stringp object))
+               ((eq type 'sequence) (or (listp object) (vectorp object)))
                ((%condition-number type) (if (%is-condition object (%condition-number type)) t nil))
                ((%structure-number type nil) (eql (%structure-type object) (%structure-number type nil)))
                (t (%refuse "this type is not supported here, or not defined yet:" type))))
@@ -1156,6 +1163,7 @@ const LIBRARY: [Definition; 326] = [
         ((symbolp object) 'symbol)
         ((consp object) 'cons)
         ((stringp object) 'string)
+        ((simple-vector-p object) 'simple-vector)
         ((integerp object) 'integer)
         ((%characterp object) 'character)
         ((%functionp object) 'function)
@@ -1204,7 +1212,7 @@ const LIBRARY: [Definition; 326] = [
       (%set-cdr last list)
       out)))"# },
     Definition { name: "NREVERSE", text: r#"(defun nreverse (x)
-  (if (stringp x) (%reverse-string x)
+  (if (vectorp x) (%fill-from x (reverse x) 0)
     (let ((out nil))
       (tagbody next
         (when (consp x) (let ((rest (cdr x))) (%set-cdr x out) (setq out x) (setq x rest)) (go next)))
@@ -1440,17 +1448,21 @@ const LIBRARY: [Definition; 326] = [
       (unless end (setq end n))
       (unless (<= 0 start end n) (car start))
       (%part s start end))
-    (progn
-      (%check-list s)
-      (if (and (eq start 0) (null end)) (%append2 s nil) (%elements s start end)))))"# },
+    (if (simple-vector-p s) (let ((l (%elements s start end))) (%vector-of l (length l)))
+      (progn
+        (%check-list s)
+        (if (and (eq start 0) (null end)) (%append2 s nil) (%elements s start end))))))"# },
+    // A new list of the elements of all these sequences.
+    Definition { name: "%all-elements", text: r#"(defun %all-elements (sequences)
+  (let ((out nil)) (dolist (s sequences (nreverse out)) (dolist (x (%elements s 0 nil)) (setq out (cons x out))))))"# },
     Definition { name: "CONCATENATE", text: r#"(defun concatenate (type &rest all)
   (cond ((or (eq type 'string) (eq type 'simple-string))
          (let ((parts nil))
            (dolist (s all (%join parts))
              (if (stringp s) (setq parts (cons s parts))
-               (dolist (x s) (unless (characterp x) (char-code x)) (setq parts (cons (%string x) parts)))))))
-        ((eq type 'list)
-         (let ((out nil)) (dolist (s all (nreverse out)) (dolist (x (%elements s 0 nil)) (setq out (cons x out))))))
+               (dolist (x (%elements s 0 nil)) (unless (characterp x) (char-code x)) (setq parts (cons (%string x) parts)))))))
+        ((eq type 'list) (%all-elements all))
+        ((or (eq type 'vector) (eq type 'simple-vector)) (let ((l (%all-elements all))) (%vector-of l (length l))))
         (t (%refuse "CONCATENATE does not support this type:" type))))"# },
     Definition { name: "MEMBER", text: r#"(defun member (item list &key key test test-not)
   (let ((f (or test-not test)))
@@ -1519,6 +1531,9 @@ const LIBRARY: [Definition; 326] = [
             ((and (stringp a) (stringp b))
              (%equal-folded a b))
             ((and (%characterp a) (%characterp b)) (setq a (%string a)) (setq b (%string b)) (go next))
+            ((vectorp a)
+             (and (vectorp b) (= (length a) (length b))
+                  (dotimes (i (length a) t) (unless (%equalp (aref a i) (aref b i)) (return nil)))))
             ((hash-table-p a) (%same-tables a b nil))
             (t (let ((n (%same-structures a b)))
                  (when n
@@ -1552,6 +1567,81 @@ const LIBRARY: [Definition; 326] = [
     Definition { name: "SYMBOL-NAME", text: r#"(defun symbol-name (symbol) (%symbol-package symbol) (%string symbol))"# },
     Definition { name: "KEYWORDP", text: r#"(defun keywordp (object) (%keywordp object))"# },
     Definition { name: "STRINGP", text: r#"(defun stringp (x) (stringp x))"# },
+    Definition { name: "ARRAYP", text: r#"(defun arrayp (x) (vectorp x))"# },
+    Definition { name: "AREF", text: r#"(defun aref (array &rest indices)
+  (if (and indices (null (cdr indices))) (aref array (car indices))
+    (progn
+      (unless (arrayp array) (%slot array 0 0))
+      (error "wrong number of indices for an array with one dimension: ~A" (length indices)))))"# },
+    Definition { name: "ELT", text: r#"(defun elt (s i)
+  (if (listp s)
+    (let ((n i))
+      (unless (and (integerp i) (<= 0 i)) (%slot i 0 0))
+      (dolist (x s (%slot i 0 0)) (if (= n 0) (return x)) (setq n (1- n))))
+    (aref s i)))"# },
+    // Stores the elements of FROM in V, from I on, and returns V.
+    Definition { name: "%fill-from", text: r#"(defun %fill-from (v from i) (dolist (x (%elements from 0 nil) v) (%set-aref v i x) (setq i (1+ i))))"# },
+    Definition { name: "FILL", text: r#"(defun fill (s item &key (start 0) end)
+  (let ((n (length s)))
+    (unless end (setq end n))
+    (unless (<= 0 start end n) (car start))
+    (if (listp s)
+      (let ((at s) (i 0))
+        (tagbody next (when (< i end) (if (<= start i) (%set-car at item)) (setq at (cdr at)) (setq i (1+ i)) (go next))))
+      (tagbody next (when (< start end) (%set-aref s start item) (setq start (1+ start)) (go next))))
+    s))"# },
+    // The elements of B are taken first, so that A may be the same sequence.
+    Definition { name: "REPLACE", text: r#"(defun replace (a b &key (start1 0) end1 (start2 0) end2)
+  (let ((n (length a)) (new (%elements b start2 end2)))
+    (unless end1 (setq end1 n))
+    (unless (<= 0 start1 end1 n) (car start1))
+    (if (listp a)
+      (let ((at a) (i 0))
+        (if (eq a b) (setq new (%append2 new nil)))
+        (tagbody next
+          (when (and new (< i end1))
+            (when (<= start1 i) (%set-car at (car new)) (setq new (cdr new)))
+            (setq at (cdr at))
+            (setq i (1+ i))
+            (go next))))
+      (tagbody next (when (and new (< start1 end1)) (%set-aref a start1 (car new)) (setq new (cdr new)) (setq start1 (1+ start1)) (go next))))
+    a))"# },
+    Definition { name: "COPY-SEQ", text: r#"(defun copy-seq (s) (subseq s 0))"# },
+    Definition { name: "%string-of", text: r#"(defun %string-of (list)
+  (let ((s (%make-string (length list) #\Space))) (%fill-from s list 0)))"# },
+    Definition { name: "COERCE", text: r#"(defun coerce (object type)
+  (cond ((typep object type) object)
+        ((eq type 'list) (%elements object 0 nil))
+        ((%memq type '(vector simple-vector array simple-array)) (let ((l (%elements object 0 nil))) (%vector-of l (length l))))
+        ((or (eq type 'string) (eq type 'simple-string)) (%string-of (%elements object 0 nil)))
+        ((eq type 'character) (let ((s (string object))) (if (= (length s) 1) (char s 0) (%slot object 0 0))))
+        (t (%refuse "COERCE does not support this type for the object:" type))))"# },
+    // What an array for elements of this type can hold: T or CHARACTER.
+    Definition { name: "%upgraded", text: r#"(defun %upgraded (type)
+  (cond ((eq type t) t)
+        ((%memq type '(character base-char standard-char extended-char)) 'character)
+        ((%memq type '(fixnum integer symbol keyword cons list atom function package hash-table string vector simple-vector simple-string sequence)) t)
+        ((and type (symbolp type) (%structure-number type nil)) t)
+        (t (%refuse "an array with this element type is not supported:" type))))"# },
+    Definition { name: "MAKE-ARRAY", text: r#"(defun make-array (dimensions &key (element-type t) (initial-element nil given) (initial-contents nil listed) adjustable fill-pointer displaced-to displaced-index-offset)
+  (if (or adjustable fill-pointer displaced-to displaced-index-offset) (%refuse "MAKE-ARRAY does not support" '(:adjustable :fill-pointer :displaced-to)))
+  (let ((n dimensions) (characters (eq (%upgraded element-type) 'character)))
+    (when (listp n)
+      (if (or (null n) (cdr n)) (%refuse "only arrays with one dimension are supported, not" n))
+      (setq n (car n)))
+    (unless (and (integerp n) (<= 0 n)) (%slot n 0 0))
+    (if (and given listed) (error "MAKE-ARRAY takes only one of :INITIAL-ELEMENT and :INITIAL-CONTENTS"))
+    (cond (listed
+           (let ((l (%elements initial-contents 0 nil)))
+             (unless (= (length l) n) (error "~A elements are given for an array of ~A" (length l) n))
+             (if characters (%string-of l) (%vector-of l n))))
+          (characters (make-string n :initial-element (if given initial-element (code-char 0))))
+          (t (%make-vector n initial-element)))))"# },
+    Definition { name: "MAKE-STRING", text: r#"(defun make-string (n &key (initial-element (code-char 0)) (element-type 'character))
+  (unless (eq (%upgraded element-type) 'character) (%refuse "a string cannot have the element type" element-type))
+  (unless (and (integerp n) (<= 0 n)) (%slot n 0 0))
+  (unless (%characterp initial-element) (%slot initial-element 0 0))
+  (%make-string n initial-element))"# },
     Definition { name: "SIMPLE-VECTOR-P", text: r#"(defun simple-vector-p (x) (simple-vector-p x))"# },
     Definition { name: "SVREF", text: r#"(defun svref (v i) (svref v i))"# },
     Definition { name: "VECTOR", text: r#"(defun vector (&rest all) (%vector-of all (length all)))"# },
