@@ -10,6 +10,21 @@ struct Structure {
     read_only: Vec<u64>
     /// What only the types of conditions have: see conditions.blood.
     condition: Option<Condition> = .None
+    /// Whether its definition failed, so that the name does not mean it. Objects of it can still exist.
+    is_gone: bool = false
+}
+
+/// What a definition has registered while its functions are still to be compiled. Their forms can use it. If one of them is
+/// malformed, `undo` takes it all back; `keep` is for when nothing in it can fail any more.
+struct Draft {
+    /// The number of a type, or 0.
+    type_: u64
+    /// The name of a variable that is special now, or 0.
+    special: u64
+    /// Whether the type or variable was there before, or a definition of it inside this one has succeeded.
+    stays: bool
+    /// Readers of the type, each with what it read before, or zeros.
+    readers: Vec<(u64, (u64, u64))> = []
 }
 const MAX_SLOTS: u64 = 1000
 /// The type of a string stream. Its slot holds a cons, whose CAR is the list of the parts, the last one first.
@@ -29,7 +44,7 @@ fn slot_of(v: u64, i: u64) -> u64 needs { std.Unsafe } { load(v - TAG_OBJECT + S
 
 /// The number of the type that `name` names now, or 0, which no type has.
 fn structure_number(rt: Rt, name: u64) -> u64 {
-    for i in 1..rt.structures.len() { if rt.structures[i].name == name { return i } }
+    for i in 1..rt.structures.len() { if rt.structures[i].name == name && !rt.structures[i].is_gone { return i } }
     0
 }
 
@@ -79,7 +94,9 @@ fn structure_request(mut rt: Rt, r: Request) -> Outcome needs { std.Unsafe } fai
                 rt.condition_readers.insert(f, (argument(rt, 3, 1) / 2, entry_of(function_of(f))))
                 return .Value(rt.nil)
             }
-            rt.readers.insert(argument(rt, 3, 0), (argument(rt, 3, 1) / 2, argument(rt, 3, 2) / 2))
+            let n = rt.drafts.len()
+            if n > 0 { rt.drafts[n - 1].readers.push((f, rt.readers.get(f) ?? (0, 0))) }
+            rt.readers.insert(f, (argument(rt, 3, 1) / 2, argument(rt, 3, 2) / 2))
             .Value(rt.nil)
         }
         // The number of slots if both are structures of one type.
@@ -88,7 +105,14 @@ fn structure_request(mut rt: Rt, r: Request) -> Outcome needs { std.Unsafe } fai
             slot_count(rt, x) * 2
         } else { rt.nil })
         .SlotOf => .Value(slot_of(x, y / 2))
-        _ => .Value(define_structure(mut rt, x, elements(rt, car(y))?, elements(rt, cdr(y))?)? * 2)
+        // (%defined TYPE) or (%defined NAME) returns T.
+        .Defined => { keep(mut rt, argument(rt, 1, 0)); .Value(rt.t) }
+        _ => {
+            let known = rt.structures.len()
+            let n = define_structure(mut rt, x, elements(rt, car(y))?, elements(rt, cdr(y))?)?
+            draft_type(mut rt, n, known)
+            .Value(n * 2)
+        }
     }
 }
 
@@ -125,8 +149,43 @@ fn slot_names(s: Structure) -> str needs { std.Unsafe } {
     "$out)"
 }
 
-/// (%top-level MACRO) is in the expansion of a macro that defines a type while it is expanded. Below the top level, the
-/// definition might never run, so the type must not exist yet.
-@inline(never) fn read_top_level(rt: Rt, args: Parts) -> u64 needs { std.Unsafe } fails { Refused } {
+/// The type with number `n` is being defined. Before, there were `known` types.
+fn draft_type(mut rt: Rt, n: u64, known: u64) { rt.drafts.push(Draft { type_: n, special: 0, stays: n < known }) }
+
+/// What was drafted for `x`, a type's number as a value or a variable, is defined, whatever becomes of a definition around it.
+fn keep(mut rt: Rt, x: u64) needs { std.Unsafe } {
+    let n: u64 = if is_fixnum(x) { x / 2 } else { 0 }
+    let s: u64 = if n == 0 { x } else { 0 }
+    let done: Option<Draft> = .None
+    let i = rt.drafts.len()
+    while i > 0 {
+        i -= 1
+        if rt.drafts[i].type_ != n || rt.drafts[i].special != s { continue }
+        if done is .Some(inner) {
+            rt.drafts[i].stays = true
+            rt.drafts[i].readers = rt.drafts[i].readers.filter(|r| !inner.readers.any(|own| own.0 == r.0))
+        } else { done = .Some(rt.drafts.remove(i) catch { _ => { return } }) }
+    }
+}
+
+/// Takes back what the drafts from number `from` on have registered. This runs no Lisp and allocates nothing in the heap.
+fn undo(mut rt: Rt, from: u64) needs { std.Unsafe } {
+    while rt.drafts.len() > from {
+        let d = rt.drafts.pop() catch { _ => { return } }
+        let i = d.readers.len()
+        while i > 0 {
+            i -= 1
+            let (f, before) = d.readers[i]
+            if before.0 != 0 { rt.readers.insert(f, before) } else { let _ = rt.readers.remove(f) }
+        }
+        if d.stays { continue }
+        if d.special != 0 { set_flags(d.special, flags(d.special) & (0xffff_ffff_ffff_ffff ^ SPECIAL)) }
+        if d.type_ != 0 { rt.structures[d.type_].is_gone = true }
+    }
+}
+
+/// (%together MACRO TYPE DEFUN...) in the expansion of a macro that defines a type while it is expanded: all the functions are
+/// compiled before one of them is defined. Below the top level, the definition might never run, so the type must not exist yet.
+@inline(never) fn read_together(rt: Rt, args: Parts) -> u64 needs { std.Unsafe } fails { Refused } {
     fail refuse("${symbol_name(part(rt, args, 0))} is supported only at top level")
 }

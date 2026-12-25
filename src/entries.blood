@@ -28,6 +28,7 @@ struct Entry {
     nesting: u64
     handling: u64
     is_doubtful: bool
+    drafts: u64
     /// The form that is being compiled, or running if `is_running`.
     part: Option<Begun> = .None
     is_running: bool = false
@@ -61,7 +62,7 @@ fn open(mut rt: Rt, waits: bool, evaluates: bool) -> bool needs { std.Unsafe } {
     rt.entries.push(Entry {
         waits: waits, rsp: ctx_get(rt, CTX_SAVED_RSP), rbp: ctx_get(rt, CTX_SAVED_RBP), resume: ctx_get(rt, CTX_RESUME)
         top: top, record: record, begun: begun, held: rt.held.len(), work: rt.work.len()
-        using: rt.using.len(), using_base: rt.using_base, place: rt.place, nesting: rt.nesting, handling: rt.handling, is_doubtful: rt.is_doubtful
+        using: rt.using.len(), using_base: rt.using_base, place: rt.place, nesting: rt.nesting, handling: rt.handling, is_doubtful: rt.is_doubtful, drafts: rt.drafts.len()
     })
     if evaluates { rt.using_base = rt.using.len() }
     store(record, ctx_get(rt, CTX_CHAIN))
@@ -78,7 +79,11 @@ fn open(mut rt: Rt, waits: bool, evaluates: bool) -> bool needs { std.Unsafe } {
 fn close(mut rt: Rt) -> bool needs { std.Unsafe } {
     end_part(mut rt)
     let e = rt.entries.pop() catch { _ => { assert false; return false } }
-    if e.begun is .Some(b) { drop_units(mut rt, b, 0) }
+    if e.begun is .Some(b) {
+        drop_units(mut rt, b, 0)
+        // What is complete is no draft any more. The entry of a macro function leaves its drafts to the one that wants the expansion.
+        undo(mut rt, e.drafts)
+    }
     rt.held.truncate(e.held)
     rt.work.truncate(e.work)
     rt.using.truncate(e.using)
@@ -349,8 +354,7 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
         add_forms(mut rt, [], parts[from..parts.len()], nesting)?
         return .None
     }
-    // See read_top_level: here is where the form is right.
-    if name == "%top-level" { rt.result = rt.nil; rt.result_count = 1; return .None }
+    if name == "%together" { define_together(mut rt, x)?; rt.result = rt.nil; rt.result_count = 1; return .None }
     if name != "DEFUN" && name != "DEFMACRO" { return .Some(compile_part(mut rt, x)?) }
     let defined = define(mut rt, name, x)?
     rt.result = defined
@@ -397,8 +401,38 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
         add_work(mut rt, standard(mut rt, "LOCALLY", all)?, .One, place, nesting + 1)
         return .None
     }
-    if name == "%top-level" { rt.result = rt.nil; rt.result_count = 1; return .None }
+    if name == "%together" {
+        // As one function, it is compiled before any of it runs.
+        let all = parts[0..n].to_vec()
+        let forms = elements(rt, cdr(form))?
+        for d in forms[2..forms.len()] { all.push(d) }
+        all.push(list_of(rt, [intern_in(mut rt, INTERNAL_PACKAGE, "%defined")?, forms[1]])?)
+        return .Some(compile_part(mut rt, standard(mut rt, "LOCALLY", all)?)?)
+    }
     .Some(compile_part(mut rt, x)?)
+}
+
+/// Evaluates (%together MACRO TYPE DEFUN...) at top level: see read_together.
+@inline(never) fn define_together(mut rt: Rt, x: u64) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let type_ = car(cdr(cdr(x)))
+    let place = rt.place
+    let at = rt.held.len()
+    rt.held.push(cdr(cdr(cdr(x))))
+    let names: Vec<u64> = []
+    while is_cons(rt.held[at]) {
+        let d = car(rt.held[at])
+        rt.held[at] = cdr(rt.held[at])
+        rt.place = place
+        let _ = enter_form(mut rt, d)
+        let (s, function) = compile_definition(mut rt, "DEFUN", d)?
+        names.push(s)
+        rt.held.push(function)
+    }
+    // From here on nothing can fail.
+    for i in 0..names.len() { set_definition(rt, "DEFUN", names[i], rt.held[at + 1 + i]) }
+    keep(mut rt, type_)
+    rt.held.truncate(at)
+    rt.place = place
 }
 
 /// Where in `parts`, which follow EVAL-WHEN, the forms begin that are evaluated. It is the end if none are. A
@@ -448,12 +482,22 @@ fn compile_part(mut rt: Rt, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe 
 
 /// Evaluates (DEFUN ...) or (DEFMACRO ...) at top level, and returns the name.
 fn define(mut rt: Rt, head: str, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let (s, function) = compile_definition(mut rt, head, x)?
+    set_definition(rt, head, s, function)
+    s
+}
+
+/// The name in (DEFUN ...) or (DEFMACRO ...), and its new function.
+fn compile_definition(mut rt: Rt, head: str, x: u64) -> (u64, u64) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let parts = elements(rt, cdr(x))?
     check_definition(rt, head, parts)?
     let s = parts[0]
     let lowered = lower_definition(mut rt, head, parts)?
     let entry = compile_function(mut rt, s, lowered)?
-    let function = new_function(mut rt, entry)?
+    (s, new_function(mut rt, entry)?)
+}
+
+fn set_definition(rt: Rt, head: str, s: u64, function: u64) needs { std.Unsafe } {
     if head == "DEFUN" {
         set_function(s, function)
         set_macro(s, 0)
@@ -461,7 +505,6 @@ fn define(mut rt: Rt, head: str, x: u64) -> u64 needs { Sys, execmem.Sys, std.Un
         set_macro(s, function)
         set_function(s, rt.undefined)
     }
-    s
 }
 
 /// Refuses what cannot follow DEFUN or DEFMACRO, except in the lambda list and the body.
