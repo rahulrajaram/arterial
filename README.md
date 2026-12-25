@@ -6,6 +6,8 @@ near-instant edit loop and answers that are never silently wrong.
 It is at an early stage: a reader, macros, and a one-pass native x86-64 compiler for a small
 subset of the language. Anything outside that subset is refused with a message.
 
+Sizes, pauses, speed and missing parts are in [LIMITS.md](LIMITS.md).
+
 ## Build and run
 
 You need Blood 0.0.22 on Linux x86-64.
@@ -58,6 +60,7 @@ conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
                               # PROGRAM comes from: blood build arterial_stress.main -o PROGRAM --lto full
     tests/values.sh           # which forms pass on multiple values, from spec/values.tsv; no SBCL needed
     tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
+    tests/limits.py           # the sizes in LIMITS.md, at the limit and beyond; needs Python and 4 GiB of memory
     tests/ansi.sh             # the ANSI suite; needs SBCL, and ANSI_TEST=/path/to/ansi-test
 
 A script that lacks a tool it needs prints SKIP and exits 77. That is not a pass.
