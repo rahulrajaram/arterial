@@ -23,6 +23,9 @@ pub const STRESS: Memory = Memory { bytes: 16777216, stress: true }
 const STRESS_RANGE: u64 = 274877906944
 
 const CODE_BYTES: u64 = 268435456
+/// The constant table holds every value in generated code that is neither a symbol nor a fixnum. It lies
+/// directly before the code, which reads it relative to itself.
+const MAX_CONSTANTS: u64 = 8388608
 const STACK_BYTES: u64 = 67108864
 const SYMBOL_BYTES: u64 = 268435456
 /// Every collection visits every symbol. This many take 8 to 9 ms, and the budget is 10.
@@ -57,9 +60,17 @@ const CTX_SAVED_RDI: u64 = 120
 const CTX_SAVED_RSP: u64 = 128
 const CTX_SAVED_RBP: u64 = 136
 const CTX_NEEDED: u64 = 144
-/// The constant table: every value in generated code that is neither a symbol nor a fixnum.
-const CTX_CONSTANTS: u64 = 4096
-const MAX_CONSTANTS: u64 = 8388608
+
+/// A definition, or a form that is running: its code, and what of the constant table was added for it.
+/// Ends are exclusive.
+@derive(Copy) struct Unit {
+    /// The symbol it defines, or 0 for a form.
+    name: u64
+    code: u64
+    code_end: u64
+    constants: u64
+    constants_end: u64
+}
 
 struct Rt {
     ctx: u64
@@ -95,6 +106,8 @@ struct Rt {
     operators: Vec<str> = [""]
     /// How many entries of the constant table are in use.
     constants: u64 = 0
+    /// Everything compiled and not dropped, in the order of its code.
+    units: Vec<Unit> = []
     /// Where generated code contains the address of a symbol. An image loaded elsewhere needs these.
     addresses: Vec<u64> = []
     /// True while the prelude, which may define standard functions, is loading.
@@ -113,17 +126,17 @@ fn map_or_refuse(len: u64, prot: i32) -> u64 needs { Sys, execmem.Sys, std.Unsaf
 }
 
 fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let ctx = map_or_refuse(CTX_CONSTANTS + MAX_CONSTANTS * 8, PROT_READ_WRITE)?
+    let ctx = map_or_refuse(PAGE, PROT_READ_WRITE)?
     let mapped = if memory.stress { STRESS_RANGE } else { memory.bytes * 2 }
     let heap = map_or_refuse(mapped, if memory.stress { PROT_NONE } else { PROT_READ_WRITE })?
     if memory.stress && Sys.protect(heap, memory.bytes, PROT_READ_WRITE) != 0 { fail Refused { what: "mprotect failed" } }
     let stack = map_or_refuse(STACK_BYTES, PROT_READ_WRITE)?
     let symbol_space = map_or_refuse(SYMBOL_BYTES, PROT_READ_WRITE)?
-    let code = try { execmem.Region.new(CODE_BYTES)? } catch {
+    let code = try { execmem.Region.with_data(CODE_BYTES, MAX_CONSTANTS * 8)? } catch {
         _ => { fail Refused { what: "cannot reserve code memory" } }
     }
     // These are barely used at first, and zeroing a huge page for each would show in the startup time.
-    let _ = Sys.advise(ctx, CTX_CONSTANTS + MAX_CONSTANTS * 8, MADV_NOHUGEPAGE)
+    let _ = Sys.advise(code.data(), MAX_CONSTANTS * 8, MADV_NOHUGEPAGE)
     let _ = Sys.advise(symbol_space, SYMBOL_BYTES, MADV_NOHUGEPAGE)
     let rt = Rt {
         ctx: ctx, code: move code, symbol_space: symbol_space, stress: memory.stress
@@ -187,13 +200,16 @@ fn new_symbol(mut rt: Rt, name: str, flags: u64) -> u64 needs { std.Unsafe } fai
     s
 }
 
-/// Adds `v` to the constant table and returns where it is in the context block.
+/// Where entry `i` of the constant table is.
+@inline fn constant_at(rt: Rt, i: u64) -> u64 { rt.code.data() + i * 8 }
+
+/// Adds `v` to the constant table and returns where it is.
 fn add_constant(mut rt: Rt, v: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     if rt.constants >= MAX_CONSTANTS { fail Refused { what: "too many constants" } }
-    let offset = CTX_CONSTANTS + rt.constants * 8
-    ctx_set(rt, offset, v)
+    let at = constant_at(rt, rt.constants)
+    store(at, v)
     rt.constants += 1
-    offset
+    at
 }
 
 fn intern(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
