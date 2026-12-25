@@ -34,7 +34,7 @@ def calls():
         yield from ((f,(*base,':'+a,v,':'+b,w)) for a,b in zip(keys,keys[1:]) if a.startswith('start') for v in('0','2','5') for w in('0','1','5'))
 
 # From each of these, one argument at a time takes every value. The calls in MORE show what is still missing then.
-FROM={2:[("#'car","'(1 2)"),('5',"'(1 2)"),('"abc"','"abc"'),('5','5'),("'(1 2)",'0'),('#\\a','#\\a')],
+FROM={2:[("#'car","'(1 2)"),('5',"'(1 2)"),('"abc"','"abc"'),('5','5'),("'(1 2)",'0'),('#\\a','#\\a'),("'a","'a")],
   3:[("#'+","'(1 2)","'(1 2)"),("'list","'(1 2)","'(1 2)"),('5','5','5'),('"abc"','0','2'),("'a",'(make-hash-table)','5')]}
 MORE=[('maphash',('(make-hash-table)',"#'car")),('mapcar',("#'+","'(a 1)")),('concatenate',("'list","'(1 . 2)")),('gethash',('(make-hash-table)','nil')),
   ('remhash',('(make-hash-table)','nil')),('nth',('nil','nil')),('subseq',('"abc"','nil','0')),('subseq',("'((a . 1))",'nil')),('subseq',('nil','nil')),
