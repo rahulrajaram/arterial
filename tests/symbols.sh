@@ -21,7 +21,7 @@ export tmp
 ask() { # role, name, program, expected: writes one line to $tmp/fail if arterial disagrees
   local f=$tmp/$BASHPID.lisp got status
   printf '%s\n' "$3" >"$f"
-  got=$(timeout 10 ./arterial "$f" 2>/dev/null); status=$?
+  got=$(timeout 10 ./arterial --print-values "$f" 2>/dev/null); status=$?
   judge $status "$got"; got=${got//$'\n'/ | }
   echo "$1" >>"$tmp/asked"
   [ "$got" = "$4" ] || printf '%s\t%s\t%s\twant %s\tgot %s\n' "$1" "$2" "$3" "$4" "$got" >>"$tmp/fail"

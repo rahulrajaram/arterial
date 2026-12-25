@@ -14,7 +14,7 @@ export sbcl tmp
 save() { [ -z "${FAILED:-}" ] || [ -e "$FAILED" ] || cp "$1" "$FAILED"; }
 one() { # name, program
   local got status
-  timeout 20 ./arterial "$2" >"$tmp/$1.got" 2>"$tmp/$1.err"; status=$?
+  timeout 20 ./arterial --print-values "$2" >"$tmp/$1.got" 2>"$tmp/$1.err"; status=$?
   judge $status "$(<"$tmp/$1.got")"
   [ "$got" = "$(<"$tmp/$1.got")" ] || { echo "FAIL $1: ${got:0:200} $(cat "$tmp/$1.err")"; save "$2"; return 1; }
   timeout 60 "$sbcl" --noinform --no-sysinit --no-userinit --disable-debugger --load tests/reference.lisp --quit \

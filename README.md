@@ -15,14 +15,16 @@ Sizes, pauses, speed and missing parts are in [LIMITS.md](LIMITS.md).
 You need Blood 0.0.22 on Linux x86-64.
 
     blood build arterial.main -o arterial --lto full
-    ./arterial tests/programs/basics.lisp
+    ./arterial --print-values tests/programs/basics.lisp
 
 Without `--lto full` it builds in about a third of the time and gives the same answers, but runs up to a third
 more instructions: Blood 0.0.22 then leaves calls of very small functions in place. `tests/quick.sh` builds that way.
 
-arterial evaluates each form in the file and prints its value or its error. An error ends only its own form.
-The exit status is 0 if all is well, 1 if any form ended in an error, 2 for bad usage or an unreadable file, and 3 if
-the program needs something arterial does not support. That stops the program, and counts even after errors.
+arterial evaluates each form in the file and prints what the program writes. With `--print-values` before the
+file it also prints the value or the error of each form on a line of its own; all tests use that. An error ends only
+its own form. Reports of errors go to standard error in both cases.
+The exit status is 0 if all is well, 1 if any form ended in an error, 2 for bad usage, an unreadable file or output that
+cannot be written, and 3 if the program needs something arterial does not support. That stops the program, and counts even after errors.
 
 ## What works
 
@@ -48,10 +50,11 @@ the program needs something arterial does not support. That stops the program, a
 - Special variables: `defvar`, `defparameter`, `defconstant`, `progv`, `symbol-value`, `set`, `boundp`, `makunbound`; `declaim`, `proclaim`,
   `locally` and `declare`. Of the declarations only `special` has an effect (see KNOWN-DIFFERENCES.md).
 
+- Output to the terminal and to strings: `format` with most of its directives, `princ`, `print`, `write-string` and the like.
 - Hash tables, conditions (`define-condition`, `handler-case`, `handler-bind`, `restart-case`), `setf`,
-  `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format` to a string, `intern`, `eval-when`, and part of `loop`.
+  `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format`, `intern`, `eval-when`, and part of `loop`.
 
-Not yet: integers beyond 63 bits, ratios, floats, arrays with other than one dimension, CLOS, output to the terminal, files, `load`,
+Not yet: integers beyond 63 bits, ratios, floats, arrays with other than one dimension, CLOS, input, files, `load`,
 `macrolet`, the package functions that change a package, threads and compiled files. `spec/symbols.tsv` lists every standard name.
 
 ## Test
@@ -66,6 +69,7 @@ Not yet: integers beyond 63 bits, ratios, floats, arrays with other than one dim
     tests/stress.sh PROGRAM   # all of the above with a collection at every allocation, each one checked;
                               # PROGRAM comes from: blood build arterial_stress.main -o PROGRAM --lto full
     tests/values.sh           # which forms pass on multiple values, from spec/values.tsv; no SBCL needed
+    tests/output.sh           # what the program writes, where, and its exit status
     tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
     tests/stores.py           # every store into an object goes through one function; reads the sources, needs Python
     tests/messages.py         # that error messages are true and their advice works, over many calls; needs Python
@@ -100,6 +104,8 @@ changed; write `v[i].x = 1` to change the element.
 | `src/lambda_list.blood` | Lambda lists, and the core forms they turn into |
 | `src/standard.blood` | The names Common Lisp defines |
 | `src/tree.blood` | Lisp data to a tree, with macros expanded and names resolved |
+| `src/output.blood` | What a program writes to standard output and to the error output, and the buffer |
+| `src/signals.blood` | The handler that writes the buffer when a signal ends the program |
 | `src/setf.blood` | Places: what SETF, PUSH, POP and the like store into |
 | `src/compile.blood` | The tree to machine code |
 | `src/entries.blood` | Running and leaving code: top-level forms, `eval` and macro functions |

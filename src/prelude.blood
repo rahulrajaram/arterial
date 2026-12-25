@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 394] = [
+const LIBRARY: [Definition; 398] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -439,7 +439,10 @@ const LIBRARY: [Definition; 394] = [
   (let ((condition (%to-condition datum 'simple-warning arguments)))
     (unless (%is-condition condition (%condition-number 'warning)) (%wrong-type condition 23 0))
     (restart-case (signal condition) (muffle-warning () (return-from warn nil)))
-    (let ((text (let ((%handlers nil)) (%report-text condition)))) (%warning (if text text (%print condition t))))
+    (fresh-line *error-output*)
+    (write-string "WARNING: " *error-output*)
+    (let ((%handlers nil)) (%show condition (not (%has-report condition)) (%output *error-output*)))
+    (terpri *error-output*)
     nil))"# },
     Definition { name: "CERROR", text: r#"(defun cerror (control datum &rest arguments)
   (let ((condition (%to-condition datum 'simple-error (if (%is-condition datum (%condition-number 'condition)) nil arguments))))
@@ -587,6 +590,8 @@ const LIBRARY: [Definition; 394] = [
         (setq values (cons (cond (found (car (cdr found))) (init (funcall init)) (t '%unbound)) values))
         (setq keys (cdr keys))))
     (%new-condition type (%reverse values))))"# },
+    Definition { name: "%has-report", text: r#"(defun %has-report (condition)
+  (or (%condition-part (%condition-type condition) -3) (%is-condition condition (%condition-number 'simple-condition))))"# },
     // What the condition's own report writes, or NIL if its type has none that the standard describes.
     Definition { name: "%report-text", text: r#"(defun %report-text (condition)
   (let ((report (%condition-part (%condition-type condition) -3)))
@@ -595,13 +600,19 @@ const LIBRARY: [Definition; 394] = [
            (%format-to-string (%condition-slot condition 'simple-condition :format-control)
                               (%condition-slot condition 'simple-condition :format-arguments)))
           (t nil))))"# },
+    // The stream that a function writes to (CLHS 21.1.4). T is the terminal, whatever *STANDARD-OUTPUT* is. A terminal stream has
+    // a number, which output.blood knows, where others have a list.
+    Definition { name: "%output", text: r#"(defun %output (stream)
+  (cond ((null stream) *standard-output*) ((eq stream t) (%make-structure 1 1)) (t stream)))"# },
+    Definition { name: "FINISH-OUTPUT", text: r#"(defun finish-output (&optional stream) (%write stream "") (%send-out nil) nil)"# },
+    Definition { name: "FORCE-OUTPUT", text: r#"(defun force-output (&optional stream) (%write stream "") (%send-out nil) nil)"# },
     // A stream that collects a string is a structure with a list of the parts, the last one first. The stream of a ~( has
     // no parts, and behind them the stream it writes to and the state of %CASED.
     Definition { name: "%string-stream", text: r#"(defun %string-stream () (%make-structure 1 (list nil)))"# },
     Definition { name: "%write", text: r#"(defun %write (stream string)
-  (unless (%structure-p stream 1) (%refuse "output is supported only to a string stream, not to" stream))
-  (let ((parts (%slot stream 1 0)))
-    (cond ((null (cdr parts)) (%add-part parts string))
+  (let ((parts (%slot (%output stream) 1 0)))
+    (cond ((integerp parts) (%write-out parts string))
+          ((null (cdr parts)) (%add-part parts string))
           ((consp (cdr parts)) (%write (car (cdr parts)) (%cased string (cdr (cdr parts)))))
           (t (%refuse "this stream is used after the WITH-OUTPUT-TO-STRING or FORMAT that made it:" stream)))
     string))"# },
@@ -646,10 +657,12 @@ const LIBRARY: [Definition; 394] = [
   (%write stream "")
   (if (%begins-line stream) nil (progn (terpri stream) t)))"# },
     // Whether what is written next begins a line.
-    Definition { name: "%begins-line", text: r#"(defun %begins-line (stream &aux (state (%slot stream 1 0)) (parts (car state)))
+    Definition { name: "%begins-line", text: r#"(defun %begins-line (stream &aux (state (%slot (%output stream) 1 0)) (parts nil))
+  (if (integerp state) (return-from %begins-line (%line-begins state)))
+  (setq parts (car state))
   (if (consp (cdr state)) (return-from %begins-line (%begins-line (car (cdr state)))))
   (if parts (eq (char (car parts) (- (%string-length (car parts)) 1)) #\Newline) t))"# },
-    Definition { name: "PRINC", text: r#"(defun princ (object &optional stream) (%write stream "") (%show object nil stream) object)"# },
+    Definition { name: "PRINC", text: r#"(defun princ (object &optional stream) (%write stream "") (%show object nil (%output stream)) object)"# },
     Definition { name: "PRIN1", text: r#"(defun prin1 (object &optional stream) (%write stream (%shown object t)) object)"# },
     Definition { name: "PRINT", text: r#"(defun print (object &optional stream)
   (terpri stream)
@@ -657,6 +670,7 @@ const LIBRARY: [Definition; 394] = [
   (%write stream " ")
   object)"# },
     Definition { name: "%stream-text", text: r#"(defun %stream-text (stream)
+  (if (or (not (%structure-p stream 1)) (integerp (%slot stream 1 0))) (%wrong-type stream 26 0))
   (if (consp (cdr (%slot stream 1 0))) (%refuse "the text of a stream inside ~( of FORMAT cannot be taken:" stream))
   (%join (car (%slot stream 1 0))))"# },
     Definition { name: "PRINC-TO-STRING", text: r#"(defun princ-to-string (object) (%shown object nil))"# },
@@ -686,11 +700,13 @@ const LIBRARY: [Definition; 394] = [
         (t (%print object nil))))"# },
     // A state is (STREAM ARGUMENTS-LEFT . ALL-ARGUMENTS).
     Definition { name: "FORMAT", text: r#"(defun format (destination control &rest arguments)
-  (if destination
-      (progn (%write destination "")
-             (%format-run control (%list* destination arguments arguments))
-             nil)
-      (%format-to-string control arguments)))"# },
+  (if (stringp destination) (%refuse "FORMAT to a string is not supported:" destination))
+  (if (null destination)
+      (%format-to-string control arguments)
+      (let ((stream (if (eq destination t) *standard-output* destination)))
+        (%write stream "")
+        (%format-run control (%list* stream arguments arguments))
+        nil)))"# },
     Definition { name: "%format-to-string", text: r#"(defun %format-to-string (control arguments)
   (let ((stream (%string-stream))) (%format-run control (%list* stream arguments arguments)) (%stream-text stream)))"# },
     Definition { name: "%format-run", text: r#"(defun %format-run (control state)

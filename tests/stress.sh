@@ -10,7 +10,7 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 ln -s "$PWD/tests" "$PWD/spec" "$PWD/src" "$tmp/"
 ln -s "$program" "$tmp/arterial"
 echo '(defun f (l) (tagbody again (setq l (cons 1 l)) (go again))) (f nil) (list 1 2)' >"$tmp/full.lisp"
-[ "$("$tmp/arterial" "$tmp/full.lisp")" = $'F\nERROR HEAP-EXHAUSTED\n(1 2)' ] || { echo "FAIL: a full heap"; exit 1; }
+[ "$("$tmp/arterial" --print-values "$tmp/full.lisp")" = $'F\nERROR HEAP-EXHAUSTED\n(1 2)' ] || { echo "FAIL: a full heap"; exit 1; }
 status=0
 run() { "$tmp/tests/$1" "${@:2}" >"$tmp/$1.log" 2>&1; echo $? >"$tmp/$1.status"; }
 run symbols.sh & run standard.sh & run values.sh & run compare.sh 16 200 & run grammar.sh 300 & run function-values.sh 300 & run reports.py & wait

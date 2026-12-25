@@ -17,7 +17,7 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 check() {
   for want; do
     p=${want%.want}.lisp
-    got=$(timeout 10 "$ARTERIAL" "$p" 2>/dev/null); status=$?
+    got=$(timeout 10 "$ARTERIAL" --print-values "$p" 2>/dev/null); status=$?
     expected=$(<"$want")
     judge $status "$got"
     # `rejected` stands for an error or a refusal.

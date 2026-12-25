@@ -7,6 +7,15 @@ How a limit shows:
 - **Refused:** the program stops with a message on standard error and exit status 3. No handler can catch it, and nothing wrong is returned.
 - **Error:** the form ends with a Lisp error and a report, and the next form runs. The exit status at the end is 1 ✓.
 
+What a program writes to standard output waits in a buffer of 64 KiB while its own code runs. It is written before a report, at the end of each
+top-level form, by `finish-output` and `force-output`, for each line on a terminal, and also when the program fails or a signal ends it. The last text, at most 64 KiB, is lost only
+- if the signal is KILL, which no program can handle, or a real-time signal;
+- if a signal ends the program and the reader of a pipe or terminal does not take the text within two seconds in all; then the exit status is that of KILL. The first process of a container is not
+  ended so: it waits until the text is taken, or the container is stopped by force;
+- if a signal ends the program and the system gives it no timer for that limit;
+- if a signal comes just while the program itself writes the buffer: then what is not yet written is lost, rather than some of it written twice;
+- if arterial itself breaks (`blood trap`) while it makes the text of a number, a name or a string.
+
 ## Sizes
 
 | Limit | Beyond it | Why, and a way round |
@@ -97,10 +106,10 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Sequences | `merge`, `mismatch`, `map-into`, `nsubstitute` | `length`, `subseq`, `find`, `count`, `reduce`, `every`, `coerce`; `sort`, `position`, `find-if`, `remove-if-not`, `remove-duplicates`, `substitute`, `map` |
 | Arrays | `make-array` with other than one dimension, or with `:adjustable` or `:fill-pointer`; `vector-push-extend`; `setf` of an element | `make-array`, `vector`, `aref`, `svref`, `elt`, `fill`, `replace`, `make-string`, `#(1 2)` |
 | Numbers | floats, ratios; `sqrt`, `random`, `gcd`; integers beyond 63 bits | `+`, `-`, `*`, `mod`, `rem`, `min`, `max`; `floor`, `truncate`, `round`, `abs`, `expt`, `logand`, `ash`; `/` if nothing is left over |
-| Input and output | output to the terminal or a file: `(print 1)`, `(format t "a")`; `open`, `with-open-file`, `read-line`, `with-input-from-string` | Each top-level form's value is printed. `format nil`, `with-output-to-string`, `parse-integer` |
+| Input and output | `open`, `with-open-file`, `read-line`, `with-input-from-string` | Output to the terminal: `print`, `princ`, `write-line`, `(format t "a")` ✓. `--print-values` also prints each top-level form's value. `format nil`, `with-output-to-string`, `parse-integer` |
 | `format` | `~f`, `~t`, `~<`, `~r` without a base | `~a ~s ~d ~x ~b ~o ~c ~p ~% ~& ~* ~? ~{ ~[ ~(` |
 | Classes | `defclass`, `defgeneric`, `defmethod`, `make-instance`, `with-slots` | |
-| Binding the printer's and reader's variables | `*print-base*`, `*standard-output*` and the others of the standard | Your own special variables |
+| Binding the printer's and reader's variables | `*print-base*`, `*standard-input*` and the others of the standard | Your own special variables; `*standard-output*`, `*error-output*`, `*trace-output*` ✓ |
 | Values and functions | `prog1`, `prog2`, `the`, `fboundp`, `fdefinition`, `documentation`, `compile` | `eval`, `funcall`, `apply`, `multiple-value-bind`, `complement`, `constantly` |
 | Files and tools | `load`, `require`, `compile-file`, `use-package`, `trace`, `time`, `sleep`, `get-universal-time` | |
 | Reader | `#+`, `#-`, `#.`, `#x`, `#p` | `#'`, `#\a`, backquote |

@@ -8,7 +8,7 @@ check() { # status, output, program
   printf '%s' "$3" >"$tmp/p.lisp"
   local got status
   runs=$((runs + 1))
-  got=$(timeout 10 ./arterial "$tmp/p.lisp" 2>/dev/null); status=$?
+  got=$(timeout 10 ./arterial --print-values "$tmp/p.lisp" 2>/dev/null); status=$?
   [ "$status" = "$1" ] && [ "${got//$'\n'/ | }" = "$2" ] && return
   echo "FAIL $3"; echo "  want status $1: $2"; echo "  got  status $status: ${got//$'\n'/ | }"; bad=1
 }

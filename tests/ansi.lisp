@@ -188,7 +188,7 @@
     ;; Two processes for each test and no more, because there are 22,000. HEAD ends a program that prints without end;
     ;; the tests after it then have no result, which stops the report. Standard error is kept apart: its first line says why
     ;; a program was refused, and the reports of errors are no part of the answers.
-    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout 10 \"$0\" \"$p\" 2>\"$p.err\"; s=$?; why=
+    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout 10 \"$0\" --print-values \"$p\" 2>\"$p.err\"; s=$?; why=
                   [ $s -le 1 ] || read -r why <\"$p.err\"; why=${why#*refused: }; why=${why#*reader: }
                   printf '\\n=== end %s %s\\n' $s \"$why\"; done; }
                 export -f run

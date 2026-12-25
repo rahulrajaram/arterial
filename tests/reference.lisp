@@ -16,7 +16,9 @@
   (with-open-file (in (car (last sb-ext:*posix-argv*)))
     (loop for form = (read in nil in)
           until (eq form in)
-          do (write-line
-              (handler-case (prin1-to-string (eval form))
-                (storage-condition () "ERROR STACK-EXHAUSTED")
-                (error (e) (cl-user::describe-error e)))))))
+          do (let ((line (handler-case (prin1-to-string (eval form))
+                           (storage-condition () "ERROR STACK-EXHAUSTED")
+                           (error (e) (cl-user::describe-error e)))))
+               ;; A value begins a line, also after output that ended in the middle of one.
+               (fresh-line)
+               (write-line line)))))

@@ -81,7 +81,7 @@ def report(source,printed):
     source=source+['']
     with tempfile.TemporaryDirectory() as d:
         open(d+'/p.lisp','w').write('\n'.join(source))
-        try: r=sp.run([program,'--diagnostics','out','p.lisp'],cwd=d,capture_output=True,text=True,timeout=20)
+        try: r=sp.run([program,'--print-values','--diagnostics','out','p.lisp'],cwd=d,capture_output=True,text=True,timeout=20)
         except sp.TimeoutExpired: return None,'no end after 20 s'
         events=[json.loads(l) for l in open(d+'/out')] if os.path.exists(d+'/out') else []
     printed.extend(r.stdout.splitlines())

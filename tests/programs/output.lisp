@@ -1,0 +1,53 @@
+;;; Output to the terminal: every function with every stream it can be given, and where values begin.
+(defvar *functions*
+  (list (lambda (s) (print "a" s)) (lambda (s) (prin1 "a" s)) (lambda (s) (princ "a" s)) (lambda (s) (terpri s))
+        (lambda (s) (fresh-line s)) (lambda (s) (write-string "bcd" s :start 1)) (lambda (s) (write-line "é" s))
+        (lambda (s) (write-char #\x s)) (lambda (s) (finish-output s)) (lambda (s) (force-output s))
+        (lambda (s) (format (if s s t) "~&f~%~&g~a~:(~a~a~)" 1 "aB" "cD"))))
+(defun try (f s)
+  (handler-case (funcall f s) (type-error () (princ "[type-error]"))))
+(defun try-all (s) (mapcar (lambda (f) (try f s)) *functions*))
+(try-all nil)
+(try-all t)
+(try-all *standard-output*)
+(try-all 5)
+(try-all 'terminal)
+(let ((s (make-string-output-stream))) (list (try-all s) (get-output-stream-string s)))
+;; NIL is the variable's value, but T is the terminal, whatever the variable is.
+(let ((s (make-string-output-stream)))
+  (list (let ((*standard-output* s)) (try-all nil)) (get-output-stream-string s)))
+(let ((s (make-string-output-stream)))
+  (list (let ((*standard-output* s)) (princ "here" s) (princ "there" t) (format t "here") (fresh-line t) (fresh-line)) (get-output-stream-string s)))
+(with-output-to-string (*standard-output*) (try-all nil))
+;; The variable has its old value again, however its binding ends.
+(block nil (let ((*standard-output* (make-string-output-stream))) (princ "lost") (return 1)))
+(princ "back")
+(catch 'k (let ((*standard-output* (make-string-output-stream))) (princ "lost") (throw 'k 2)))
+(princ "back")
+(let ((*standard-output* (make-string-output-stream))) (princ "lost") (car 3))
+(princ "back")
+(defun keep () (setq *standard-output* *standard-output*) (princ "kept"))
+(keep)
+;; A value begins a line if the output did not end one.
+(princ "a
+")
+(princ "")
+(write-char #\Newline)
+(format t "~%~%")
+(progn (princ "text") (car 5))
+(progn (princ "text
+") (car 5))
+(fresh-line)
+(list (fresh-line) (princ "b") (fresh-line) (fresh-line))
+;; WARN writes to *ERROR-OUTPUT*.
+(defun warned (f) (with-output-to-string (*error-output*) (funcall f)))
+(warned (lambda () (warn "x~a" 1)))
+(warned (lambda () (princ "a" *error-output*) (warn "~&y") (princ "b" *error-output*)))
+(warned (lambda () (handler-bind ((warning (lambda (c) (princ c *error-output*) (muffle-warning c)))) (warn "z"))))
+(with-output-to-string (*trace-output*) (princ 1 *trace-output*))
+;; A report and output from inside another output.
+(define-condition say (error) () (:report (lambda (c s) (princ "x" s) (princ "y") (fresh-line s))))
+(progn (princ (make-condition 'say)) nil)
+(progn (format t "1~(A~a~)2" (make-condition 'say)) nil)
+(with-output-to-string (s) (format s "~a" (make-condition 'say)))
+(write-line "é€𝄞")

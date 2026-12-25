@@ -15,7 +15,7 @@ check() { # one row of the table
     case $passes in all) kept=$count ;; one) kept=$((count < 1 ? count : 1)) ;; none) kept=0 ;; *) echo "WRONG row: $form"; return ;; esac
     for ((v = 1; v <= 20; v++)); do if ((v <= kept)); then want+=("$v"); else want+=(NIL); fi; done
     printf '(multiple-value-bind (%s) %s (list %s))\n' "$vars" "${form//_/(values${given:+ $given})}" "$vars" >"$p"
-    got=$(timeout 20 "$RUN" "$p" 2>/dev/null); code=$?
+    got=$(timeout 20 "$RUN" --print-values "$p" 2>/dev/null); code=$?
     [ $code = 3 ] && got=refused
     if [ "$status" = refused ] && [ "$got" = refused ]; then echo refused
     elif [ "$status" = supported ] && [ $code = 0 ] && [ "$got" = "(${want[*]})" ]; then echo ok

@@ -50,8 +50,7 @@ REFUSED=[
 ('`setf` of an element','(let ((v (vector 1))) (setf (aref v 0) 2))','SETF of a (AREF ...) place'),
 ('Classes','(defclass a () ())','DEFCLASS is not supported'),
 ('`defgeneric`','(defgeneric g (x))','DEFGENERIC is not supported'),
-('or a file','(open "x")','OPEN is not supported'),
-('output to the terminal','(print 1)','only to a string stream'),
+('`open`','(open "x")','OPEN is not supported'),
 ('`compile-file`','(compile-file "x")','COMPILE-FILE is not supported'),
 ('`rplaca` and `rplacd` are missing','(rplaca (list 1) 2)','RPLACA is not supported'),
 ('`rplaca` and `rplacd` are missing','(rplacd (list 1) 2)','RPLACD is not supported'),
@@ -76,15 +75,16 @@ EVERYDAY=[
 ('`below`','(loop for i below 3 collect i)','LOOP does not support FOR with BELOW'),
 *[('`%s`'%w,"(loop for x in '(1) %s x)"%w,'this clause of LOOP is not supported: '+w.upper()) for w in ('do','while','when','sum','count','append')],
 *[('`%s`'%w,'(loop %s x collect 1)'%w,'this clause of LOOP is not supported: '+w.upper()) for w in ('repeat','with')],
-('`(format t "a")`','(format t "a")','only to a string stream'),
 ('`~f`','(format nil "~f" 1)','FORMAT does not support this directive'),('`~t`','(format nil "~t")','FORMAT does not support this directive'),
 ('`~<`','(format nil "~<a~>")','FORMAT does not support this directive'),('`~r` without a base','(format nil "~r" 1)','only with a base'),
-('`*print-base*`','(let ((*print-base* 2)) 1)','binding the standard variable'),('`*standard-output*`','(let ((*standard-output* 1)) 1)','binding the standard variable'),
+('`*print-base*`','(let ((*print-base* 2)) 1)','binding the standard variable'),('`*standard-input*`','(let ((*standard-input* 1)) 1)','binding the standard variable'),
 *[('`%s`'%m,m+' 1','reader macro starting with #') for m in ('#+','#-','#.','#x','#p')],
 ]
 # What the third column says works, one program for each row that has it.
 WORKS=[
 ('`defun` and `defmacro` anywhere','(let ((n 0)) (defun bump () (setq n (1+ n))) (defun now () n)) (defun g () (defmacro m () 5)) (when t (defun h () 7)) (g) (bump) (list (now) (m) (h) (eval-when (:execute) 8))','(1 5 7 8)'),
+('Output to the terminal: `print`, `princ`, `write-line`, `(format t "a")` ✓','(list (print 1) (princ 2) (write-line "b") (format t "a"))','(1 2 "b" NIL)'),
+('`*standard-output*`, `*error-output*`, `*trace-output*` ✓','(with-output-to-string (*standard-output*) (let ((*trace-output* *standard-output*) (*error-output* *standard-output*)) (princ 1 *error-output*) (princ 2 *trace-output*)))','"12"'),
 ('by `setf`, `push` and the like, and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
 ('`defvar` and `defparameter` anywhere','(progn (defun f () 1) (defmacro m () 2)) (let ((x 3)) (defvar *a* x) (defparameter *b* x)) (list (f) (m) *a* *b*)','(1 2 3 3)'),
 ('slots of structures, `getf` and `gethash`',"(defstruct s a) (let ((l (list 1 2)) (p nil) (h (make-hash-table)) (s (make-s :a 5))) (push 0 (cadr l)) (setf (getf p :a) 2 (gethash 1 h) 3) (incf (car l)) (decf (s-a s)) (pushnew 7 p) (list (pop p) l p (gethash 1 h) (s-a s)))",'(7 (2 (0 . 2)) (:A 2) 3 4)'),
@@ -112,7 +112,7 @@ def run(source,*options):
     """Exit status, last line of the output, and the reports; with --diagnostics these are what it wrote."""
     with tempfile.TemporaryDirectory() as d:
         open(d+'/p.lisp','w').write(source+'\n')
-        try: r=sp.run([program,*options,'p.lisp'],cwd=d,capture_output=True,text=True,timeout=120)
+        try: r=sp.run([program,'--print-values',*options,'p.lisp'],cwd=d,capture_output=True,text=True,timeout=120)
         except sp.TimeoutExpired: return 'no end after 120 s','',''
         report=open(d+'/out').read() if options else r.stderr
     return r.returncode,(r.stdout.splitlines() or [''])[-1],report
