@@ -15,7 +15,11 @@
   (when (and (consp form) (symbolp (car form)))
     (cond ((member (car form) '(progn eval-when)) (mapc #'note (cdr form)))
           ((and (eql (search "DEF" (symbol-name (car form))) 0) (consp (cdr form))
-                (not (string= (car form) "DEFTEST")) (not (string= (car form) "DEFPACKAGE")))
+                (not (string= (car form) "DEFTEST")) (not (string= (car form) "DEFPACKAGE"))
+                ;; The next function notes structures.
+                (not (string= (car form) "DEFSTRUCT")) (not (string= (car form) "DEFSTRUCT-WITH-TESTS"))
+                ;; The suite wraps two standard macros under their own names; programs use the standard ones.
+                (not (member (princ-to-string (second form)) '("HANDLER-CASE" "HANDLER-BIND") :test #'string=)))
            (let ((name (if (consp (second form)) (car (last (second form))) (second form))))
              (when (consp (second form)) ; (setf name), or (name option...) for a structure
                (setf name (if (eq (car (second form)) 'setf) (second (second form)) (car (second form)))))
@@ -27,6 +31,17 @@
                  (setf (gethash name *definitions*)
                        (if (member (car form) '(defun defmacro defvar defparameter defconstant))
                            (list entry) (cons entry known))))))))))
+(defun note-structure (form)
+  "Notes a DEFSTRUCT that a macro of the suite made, under the name of each function the suite calls it by."
+  (let ((name (if (consp (second form)) (car (second form)) (second form))) (entry (cons (incf *order*) form)) (names '()))
+    (labels ((add (x) (when (and x (symbolp x)) (pushnew x names)))
+             (suffixed (prefix) (find-symbol (concatenate 'string prefix (symbol-name name)) *package*)))
+      (add name) (add (suffixed "MAKE-")) (add (suffixed "COPY-"))
+      (add (find-symbol (concatenate 'string (symbol-name name) "-P") *package*))
+      (when (consp (second form))
+        (dolist (option (cdr (second form)))
+          (when (and (consp option) (member (car option) '(:constructor :copier :predicate))) (add (second option))))))
+    (dolist (n names) (push entry (gethash n *definitions*)))))
 (defun load (file &rest options)
   (declare (ignore options))
   (let* ((path (merge-pathnames file)) (*load-pathname* path) (*load-truename* (truename path))
@@ -35,7 +50,11 @@
       (loop for form = (read in nil in) until (eq form in)
             do (note form)
                (handler-case (handler-bind ((warning #'muffle-warning)) (eval form))
-                 (error (e) (push (list (file-namestring path) form e) *broken*))))))
+                 (error (e) (push (list (file-namestring path) form e) *broken*)))
+               (cond ((atom form))
+                     ((eq (car form) 'defstruct) (note-structure form))
+                     ((and (symbolp (car form)) (string= (car form) "DEFSTRUCT-WITH-TESTS"))
+                      (note-structure (cons 'defstruct (cdr form))))))))
   t)
 (defun load-suite ()
   (let ((*default-pathname-defaults* (pathname *suite*)) (*package* (find-package :cl-user))
@@ -96,6 +115,28 @@
     (with-suite-syntax
       (dolist (x (append definitions (list form)))
         (let ((*print-circle* (or (circular-p x) (names-one-symbol-twice-p x)))) (prin1 x out) (terpri out))))))
+
+;;; The suite's helpers for tests of errors need COMPILE or EVAL, and WITH-STANDARD-IO-SYNTAX. These ask the same questions
+;;; of the condition, except whether it can be printed readably; and the test's own form is compiled where it stands.
+(defvar *helpers* '("(defun printable-p (x) (if (stringp (prin1-to-string x)) t nil))"
+ "(defmacro signals-error (form error-name &key safety (name nil name-p) inline)
+    `(handler-case (progn ,form nil)
+       (,error-name (c)
+         ,(cond ((eq error-name 'type-error) '(if (typep (type-error-datum c) (type-error-expected-type c)) nil (printable-p c)))
+                ((and name-p (member error-name '(undefined-function unbound-variable)))
+                 `(if (eq (cell-error-name c) ',name) (printable-p c) nil))
+                (t '(printable-p c))))))"
+ "(defmacro signals-type-error (var datum-form form &key safety inline)
+    `(let ((,var ,datum-form))
+       (handler-case (progn ,form nil)
+         (type-error (c)
+           (cond ((not (eql ,var (type-error-datum c))) (list :datum-mismatch ,var (type-error-datum c)))
+                 ((typep (type-error-datum c) (type-error-expected-type c)) :is-typep)
+                 (t (printable-p c)))))))"))
+(defun use-helpers ()
+  (let ((*package* (find-package :cl-test)))
+    (dolist (text *helpers*)
+      (let ((form (read-from-string text))) (setf (gethash (second form) *definitions*) (list (cons 0 form)))))))
 
 ;;; These ask for a package or a symbol that only other tests of the suite make.
 (defvar *not-alone* '("FIND-SYMBOL.9" "FIND-SYMBOL.10" "FIND-SYMBOL.11" "FIND-SYMBOL.15" "FIND-SYMBOL.16"))
@@ -198,6 +239,7 @@
       (with-standard-io-syntax (prin1 mine out)))))
 
 (load-suite)
+(use-helpers)
 (require :sb-posix)
 (let* ((entries (loop for entry in (cdr (symbol-value (find-symbol "*ENTRIES*" :rt))) for id from 1 collect (cons id entry)))
        (processes 12)
