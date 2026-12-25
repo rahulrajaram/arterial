@@ -67,11 +67,23 @@ fn is_lasting(v: u64) -> bool { is_fixnum(v) || is_character(v) || is_symbol(v) 
 
 fn hash_word(h: Hash, v: u64) -> Hash { Hash { bits: slotindex.mix(h.bits, v), has_address: h.has_address || !is_lasting(v) } }
 
+fn hash_string(h: Hash, v: u64, folds: bool) -> Hash needs { std.Unsafe } {
+    let n = string_length(v)
+    let bits = slotindex.mix(h.bits, n)
+    let at = v - TAG_OBJECT + 8
+    for i in 0..(n + 1) / 2 {
+        let word = load(at + i * 8)
+        bits = slotindex.mix(bits, if folds { upcase_word(word, 0, 0, 2) } else { word })
+    }
+    Hash { bits: bits, has_address: h.has_address }
+}
+
 /// What the test calls the same has the same hash.
 fn hash_of(rt: Rt, by: Test, key: u64) -> Hash needs { std.Unsafe } {
     let h = Hash { bits: 0, has_address: false }
     if by == Test.Eq || by == Test.Eql || (is_lasting(key) && !is_character(key)) { return hash_word(h, key) }
     let folds = by == Test.Equalp
+    if is_string(key) { return hash_string(h, key, folds) }
     // What is left to hash after `v`. A key without parts needs no memory of the host's for it.
     let left: Vec<u64> = []
     let v = key
@@ -82,14 +94,7 @@ fn hash_of(rt: Rt, by: Test, key: u64) -> Hash needs { std.Unsafe } {
             v = car(v)
             continue
         }
-        if is_string(v) {
-            let n = string_length(v)
-            h.bits = slotindex.mix(h.bits, n)
-            for i in 0..(n + 1) / 2 {
-                let word = load(v - TAG_OBJECT + 8 + i * 8)
-                h.bits = slotindex.mix(h.bits, if folds { upcase_word(word, 0, 0, 2) } else { word })
-            }
-        } else if folds && is_character(v) { h.bits = slotindex.mix(h.bits, upper_case(character_code(v).to_u64())) }
+        if is_string(v) { h = hash_string(h, v, folds) } else if folds && is_character(v) { h.bits = slotindex.mix(h.bits, upper_case(character_code(v).to_u64())) }
         else if folds && has_slots(rt, v) {
             h.bits = slotindex.mix(h.bits, structure_type(v))
             let i = slot_count(rt, v)
@@ -153,10 +158,15 @@ fn is_same(mut rt: Rt, by: Test, a: u64, b: u64, depth: u64) -> bool needs { std
     true
 }
 
+/// Whether the index is good: no hash depends on an address, or nothing has moved since.
+fn is_indexed(rt: Rt, table: u64) -> bool needs { std.Unsafe } {
+    let indexed = table_cell(table, TABLE_INDEXED)
+    indexed == rt.nil || indexed == rt.collections * 2
+}
+
 /// The number of the entry with this key. This allocates nothing in the heap.
 fn look_up(mut rt: Rt, table: u64, key: u64, depth: u64) -> Option<u64> needs { std.Unsafe } fails { Refused } {
-    let indexed = table_cell(table, TABLE_INDEXED)
-    if indexed != rt.nil && indexed != rt.collections * 2 { index_entries(rt, table) }
+    if !is_indexed(rt, table) { index_entries(rt, table) }
     let by = test_of(table)
     let entries = store_of(table)
     let search = slotindex.Search.new(short(hash_of(rt, by, key)))
@@ -173,7 +183,33 @@ fn index_entries(rt: Rt, table: u64) needs { std.Unsafe } {
     let entries = store_of(table)
     for i in 0..entries.slots() { store(entries.slot_at(i), 0) }
     set_table_cell(table, TABLE_INDEXED, rt.nil)
+    let by = test_of(table)
+    if by == Test.Eq || by == Test.Eql {
+        // As below, with less to do for each: the slots are far apart, and so the processor can wait for several at once.
+        let slots = entries.slots()
+        let index = entries.slot_at(0)
+        let has_address = false
+        for i in 0..table_number(table, TABLE_USED) {
+            let key = load(entries.key_at(i))
+            if key == rt.removed { continue }
+            let h = (slotindex.mix(0, key) & 0xffff_ffff).to_u32()
+            store(index + slotindex.free_slot(slots, h, { i => load(index + i * 8) }) * 8, slotindex.slot(h, i))
+            if !is_lasting(key) { has_address = true }
+        }
+        if has_address { set_table_cell(table, TABLE_INDEXED, rt.collections * 2) }
+        return
+    }
     for i in 0..table_number(table, TABLE_USED) { if load(entries.key_at(i)) != rt.removed { index_entry(rt, table, i) } }
+}
+
+/// Fills the empty index of `to` from the good one of a smaller store with the same entries.
+fn grow_index(from: Store, to: Store) needs { std.Unsafe } {
+    let slots = to.slots()
+    let index = to.slot_at(0)
+    for i in 0..from.slots() {
+        let word = load(from.slot_at(i))
+        if word != 0 { store(index + slotindex.free_slot(slots, (word >> 32).to_u32(), { i => load(index + i * 8) }) * 8, word) }
+    }
 }
 
 fn index_entry(rt: Rt, table: u64, i: u64) needs { std.Unsafe } {
@@ -258,9 +294,11 @@ fn put_entry(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } 
         if !has_room(mut rt, object_size(store_header(capacity * 2))) { return heap_error(rt) }
         let larger = alloc_object(mut rt, KIND_STORE, capacity * 4, slotindex.slots_for(capacity * 2) * 8)?
         let same = argument(rt, 3, 1)
+        let smaller = store_of(same)
+        let keeps_numbers = table_cell(same, TABLE_COUNT) == table_cell(same, TABLE_USED)
         move_entries(rt, same, Store { at: larger })
         set_table_cell(same, TABLE_STORE, larger + TAG_OBJECT)
-        index_entries(rt, same)
+        if keeps_numbers && is_indexed(rt, same) { grow_index(smaller, Store { at: larger }) } else { index_entries(rt, same) }
     }
     heap_error(rt)
 }
