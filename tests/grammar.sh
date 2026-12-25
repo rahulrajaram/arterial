@@ -3,6 +3,7 @@
 # Usage: tests/grammar.sh [COUNT] [SEED]. Needs SBCL to run the generator, but not for any answer. Exits 77 without it.
 # ARTERIAL is the program under test, ./arterial by default. GRAMMAR_AS_SUPPORTED=1 checks only calls, strings and
 # characters, and expects answers even where the grammar's entry still says `refused`.
+# FAILED=FILE saves the first failing program there.
 set -u
 cd "$(dirname "$0")/.."
 sbcl=${SBCL:-sbcl} count=${1:-1000}
@@ -21,6 +22,7 @@ check() {
       echo ok
     else
       printf 'FAIL %s\n  want %s\n  got  %s (status %s)\n' "$(<"$p")" "$expected" "$got" "$status" >&2
+      [ -z "${FAILED:-}" ] || [ -e "$FAILED" ] || cp "$p" "$FAILED"
     fi
   done
 }
