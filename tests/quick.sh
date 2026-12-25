@@ -62,6 +62,7 @@ while [ ${#name[@]} -gt 0 ]; do
       run function-values tests/function-values.sh 200
       run reports tests/reports.py
       run messages tests/messages.py
+      run numbers tests/numbers.py
       run compare tests/compare.sh 4 300
       run grammar tests/grammar.sh 200 ;;
     build-stress)

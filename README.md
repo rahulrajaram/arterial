@@ -61,6 +61,7 @@ conditions, `setf`, CLOS, `format`, `loop`, threads and compiled files.
     tests/values.sh           # which forms pass on multiple values, from spec/values.tsv; no SBCL needed
     tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
     tests/messages.py         # that error messages are true and their advice works, over many calls; needs Python
+    tests/numbers.py          # that no two constants of a family have the same number; needs Python
     tests/ansi.sh             # the ANSI suite; needs SBCL, and ANSI_TEST=/path/to/ansi-test
 
 A script that lacks a tool it needs prints SKIP and exits 77. That is not a pass.
