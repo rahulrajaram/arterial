@@ -157,10 +157,79 @@ fn plain_character(r: Reader) -> u8 fails { Refused } {
     c
 }
 
+/// Takes one character, of one to four bytes. The text of a program is always valid UTF-8.
+fn next_code(mut r: Reader, inside: str) -> u32 fails { Refused } {
+    if r.at >= r.text.len() { fail refuse_at(r, "end of file $inside") }
+    let first = r.text[r.at].to_u32()
+    r.at += 1
+    if first < 128 { return first }
+    let more: u64 = if first >= 240 { 3 } else if first >= 224 { 2 } else { 1 }
+    let code = first & (63u32 >> more.to_u32())
+    for _ in 0..more {
+        code = code << 6 | (r.text[r.at] & 63).to_u32()
+        r.at += 1
+    }
+    code
+}
+
+/// CLHS 2.4.5. The reader is at the opening quote.
+fn read_string(rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+    r.at += 1
+    let codes: Vec<u32> = []
+    while true {
+        let c = next_code(mut r, "inside a string")?
+        if c == 34 { break }
+        codes.push(if c == 92 { next_code(mut r, "inside a string")? } else { c })
+    }
+    new_string(rt, codes)?
+}
+
+/// CLHS 2.4.8.1. The reader is at the `#`, before a backslash: whatever character comes next is taken, and with it the rest of a token.
+fn read_character(mut r: Reader) -> u64 fails { Refused } {
+    r.at += 2
+    let codes: Vec<u32> = [next_code(mut r, "after #\\")?]
+    let multiple = false // inside |...|
+    while multiple || (r.at < r.text.len() && !is_delimiter(r.text[r.at])) {
+        let c = next_code(mut r, "inside |...|")?
+        if c == 124 { multiple = !multiple; continue }
+        if c == 58 && !multiple { fail refuse_at(r, "a character's name cannot contain a colon") }
+        codes.push(if c == 92 { next_code(mut r, "after a backslash")? } else { c })
+    }
+    if codes.len() == 1 { return character(codes[0]) }
+    let name = std.bytes.Bytes.new()
+    for c in codes { let _ = name.push_scalar(c) }
+    let text = name.to_str() ?? "?"
+    character(named_character(text) ?? fail refuse_at(r, "no character is named $text"))
+}
+
+/// CLHS 13.1.7, in any case. Besides the standard names: those of the control characters, and `U` with a code.
+fn named_character(name: str) -> Option<u32> {
+    let upper = std.text.ascii_upper_str(name)
+    for i in 0..32u64 { if std.text.ascii_upper_str(CONTROL_NAMES[i]) == upper { return .Some(i.to_u32()) } }
+    if upper == "SPACE" { return .Some(32) }
+    if upper == "RUBOUT" { return .Some(127) }
+    if upper == "LINEFEED" { return .Some(10) }
+    if upper == "NULL" { return .Some(0) }
+    let b = std.bytes.of_str(upper)
+    if b[0] != 85 { return .None }
+    let plus = b[1] == 43
+    let from: u64 = if plus { 2 } else { 1 }
+    let digits = b.len() - from
+    if digits > 8 || digits < (if plus { 1u64 } else { 4 }) { return .None }
+    let code: u64 = 0
+    for i in from..b.len() {
+        let c = b[i]
+        if !is_digit(c) && !(c >= 65 && c <= 70) { return .None }
+        code = code * 16 + (if is_digit(c) { c - 48 } else { c - 55 }).to_u64()
+    }
+    if is_character_code(code) { .Some(code.to_u32()) } else { .None }
+}
+
 fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
     let c = r.text[r.at]
-    if c == 34 { fail refuse_at(r, "strings are not supported") }
-    if c == 35 { fail refuse_at(r, "reader macros starting with # are not supported") }
+    if c == 34 { return read_string(rt, mut r)? }
+    if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 92 { return read_character(mut r)? }
+    if c == 35 { fail refuse_at(r, "this reader macro starting with # is not supported") }
     let is_internal = r.internal && c == 37
     let t = read_token(mut r)?
     let text = t.text.to_str() ?? fail refuse_at(r, "bad symbol")

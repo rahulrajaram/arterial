@@ -1,0 +1,120 @@
+/// Characters and strings: their layout, and reading back what was printed.
+namespace arterial
+
+/// The value of the only datum in `text`.
+fn read_whole(mut rt: Rt, text: str) -> u64 needs { std.Unsafe } {
+    let r = Reader.new(text)
+    let x = (read(mut rt, mut r) catch { _ => .None }) ?? 0
+    assert r.at == text.len()
+    x
+}
+
+fn printed(rt: Rt, v: u64) -> str needs { std.Unsafe } { describe(rt, .Value(v)) }
+
+/// Every code that is a character below 0x3100, then one in 97, and the last one.
+fn sample_of_codes() -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..1114112u64 { if is_character_code(i) && (i < 12544 || i % 97 == 0 || i == 1114111) { out.push(i.to_u32()) } }
+    out
+}
+
+test "what is printed reads back" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
+        let codes = sample_of_codes()
+        for c in codes { assert read_whole(mut rt, printed(rt, character(c))) == character(c) }
+        let s = new_string(rt, codes) catch { _ => 0 }
+        let again = read_whole(mut rt, printed(rt, s))
+        assert is_string(again) && string_length(again) == codes.len()
+        for i in 0..codes.len() { assert string_code(again, i) == codes[i] }
+    } }
+}
+
+test "a string of any length is sound in memory that was used before" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.with("", STRESS) catch { _ => { assert false; return } }
+        let _ = collect(mut rt, false, 0)
+        for i in 0..200u64 { store(ctx_get(rt, CTX_ALLOC) + i * 8, 0xffff_ffff_ffff_ffff) }
+        let codes: Vec<u32> = []
+        for n in 0..10u64 {
+            let s = new_string(rt, codes) catch { _ => 0 }
+            assert is_string(s) && string_length(s) == n
+            rt.held.push(s)
+            codes.push(0x7f00) // two of these side by side look like an address in the heap
+        }
+        // Its checks trap on anything but characters, and zeros after them.
+        assert collect(mut rt, false, 0)
+        for n in 0..10u64 {
+            assert string_length(rt.held[n]) == n
+            for i in 0..n { assert string_code(rt.held[n], i) == 0x7f00 }
+        }
+    } }
+}
+
+test "the length of a string fits its header up to the limit" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
+        let at = alloc(rt, 16) catch { _ => 0 }
+        // From 33,554,432 on, the highest bit of the header is set.
+        for n in [0u64, 1, 33554431, 33554432, MAX_STRING] {
+            store(at, header(KIND_STRING, 0, n * 4))
+            assert is_string(at + TAG_OBJECT) && string_length(at + TAG_OBJECT) == n
+        }
+        assert MAX_STRING * 4 < MAX_FIELD && (MAX_STRING + 1) * 4 >= MAX_FIELD
+    } }
+}
+
+test "a character is told from every other value" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
+        for c in sample_of_codes() {
+            let v = character(c)
+            assert is_character(v) && character_code(v) == c && !is_fixnum(v) && !is_cons(v) && !is_symbol(v) && !is_movable(v) && !is_string(v)
+        }
+        let s = new_string(rt, [97u32]) catch { _ => 0 }
+        for v in [s, rt.nil, 2, cons(rt, 2, 4) catch { _ => 0 }] { assert !is_character(v) }
+        // Other values may one day end in 1001, but not in this whole byte.
+        assert !is_character(character(97) + 16)
+        assert !is_string(load(rt.nil - TAG_SYMBOL + SYMBOL_NAME))
+    } }
+}
+
+test "strings over several lines (CLHS 2.4.5)" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("\"a\nb\"") == "\"a\nb\"\n"
+        assert result_of("\"a\\\nb\"") == "\"a\nb\"\n"
+        assert result_of("(list \"a\n\n;\" 1)\n(") == "(\"a\n\n;\" 1)\nrefused: line 4: end of file inside a list"
+        assert result_of("1 \"\n").starts_with("1\nrefused: line 2: end of file inside a string")
+        assert result_of("#\\\n") == "#\\Newline\n" && result_of("#\\").starts_with("refused: line 1: end of file")
+    } }
+}
+
+test "a string or a character stands wherever a value may" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for x in ["\"λ\"", "#\\a", "\"\""] {
+            assert result_of(x) == "$x\n" && result_of("'$x") == "$x\n" && result_of("'(1 . $x)") == "(1 . $x)\n"
+            assert result_of("(list $x '($x) (cons $x $x))") == "($x ($x) ($x . $x))\n"
+            assert result_of("(let ((v $x)) (setq v (list v $x)) `(,v $x ,$x ,@v . nil))").starts_with("refused: ")
+            assert result_of("(let ((v (list $x))) `(,v $x ,$x ,@v))") == "(($x) $x $x $x)\n"
+            assert result_of("(defun f (&optional (a $x) &key (b $x)) (list a b)) (f) (f $x :b $x)") == "F\n($x $x)\n($x $x)\n"
+            assert result_of("(defmacro m (a) (list 'list a $x)) (m $x)") == "M\n($x $x)\n"
+            assert result_of("(cond ($x) (t 1))") == "$x\n" && result_of("(cond (nil 1) (t $x))") == "$x\n"
+            assert result_of("(block b (return-from b $x))") == "$x\n" && result_of("(and 1 $x)") == "$x\n" && result_of("(or nil $x)") == "$x\n"
+            assert result_of("(dolist (v (list $x)) (progn $x))") == "NIL\n" && result_of("(progn 1 $x)") == "$x\n"
+            for bad in ["($x)", "(let ($x) 1)", "(let (($x 1)) 1)", "(setq $x 1)", "(defun $x () 1)", "(defun f ($x) 1)", "(block $x 1)", "(tagbody $x)",
+                "(tagbody (go $x))", "(defmacro f (&key (($x a))) 1)", "(dolist ($x nil) 1)"] {
+                assert result_of("2 $bad").starts_with("2\nrefused: ")
+            }
+        }
+    } }
+}
+
+test "characters that look like an old address are not taken for one" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.with("", STRESS) catch { _ => { assert false; return } }
+        // Side by side these are 0x7f0000001001, which is what a cons at 0x7f0000001000 looks like.
+        let _ = new_string(rt, [0x1001u32, 0x7f00]) catch { _ => 0 }
+        assert is_movable(0x7f00_0000_1001)
+        check_no_old_address(rt, false, 0x7f00_0000_1000, 0x7f00_0000_1100)
+    } }
+}

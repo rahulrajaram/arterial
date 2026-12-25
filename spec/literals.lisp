@@ -8,5 +8,5 @@
 (define string-element (or plain newline (seq "\\" (or source special newline))))
 
 ;; (literal NAME SECTION LEVEL ARTERIAL GRAMMAR)
-(literal string "2.4.5" required refused (seq "\"" (* string-element) "\""))
-(literal character "2.4.8.1" required refused (seq "#" "\\" (or source named-character)))
+(literal string "2.4.5" required supported (seq "\"" (* string-element) "\""))
+(literal character "2.4.8.1" required supported (seq "#" "\\" (or source named-character)))
