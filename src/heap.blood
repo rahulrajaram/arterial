@@ -47,7 +47,7 @@ const CTX_HEAP_LIMIT: u64 = 32
 const CTX_ALLOC: u64 = 40
 const CTX_NIL: u64 = 48
 const CTX_T: u64 = 56
-/// Where generated code goes for the error `n` is at `CTX_EXITS + n * 8`. These cells and those above are the ones
+/// Where generated code goes for the error `n`, up to 8, is at `CTX_EXITS + n * 8`; `exit_cell` knows the others. These cells and those above are the ones
 /// that such code uses most: a distance below 128 makes its instructions shorter.
 const CTX_EXITS: u64 = 56
 /// Where generated code goes when it has no room to allocate, with the place to retry in rcx. This is the cell
@@ -72,6 +72,10 @@ const CTX_ASK: u64 = 224
 const CTX_REQUEST: u64 = 232
 /// Like CTX_ROOM, for code that has set CTX_NEEDED itself.
 const CTX_ROOM_SIZED: u64 = 240
+/// The newest binding of a special variable that a running form has to undo, or 0. See `emit_bind`.
+const CTX_CHAIN: u64 = 248
+/// The exits for the errors after the eighth: room for 16.
+const CTX_MORE_EXITS: u64 = 256
 /// The values of a form that returns other than one: see `gen_as`. Whoever receives them takes them out before
 /// anything else runs, so the collector never meets one that is still needed.
 const CTX_VALUES: u64 = 512
@@ -179,6 +183,9 @@ struct Rt {
     nil: u64 = 0
     t: u64 = 0
     quote: u64 = 0
+    declare: u64 = 0
+    /// The names that (DECLAIM (DECLARATION ...)) announced.
+    declarations: Vec<u64> = []
 }
 
 @inline fn ctx_get(rt: Rt, off: u64) -> u64 needs { std.Unsafe } { load(rt.ctx + off) }
@@ -216,7 +223,7 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     ctx_set(rt, CTX_RAISE, raise_at)
     let exits = Exits {}
     let exits_at = install(mut rt, exit_stubs(mut exits))?
-    for error in 1..ERR_STACK + 1 { ctx_set(rt, CTX_EXITS + error * 8, exits_at + exits.offsets[error - 1]) }
+    for error in 1..LAST_ERROR + 1 { ctx_set(rt, exit_cell(error), exits_at + exits.offsets[error - 1]) }
     let room_at = install(mut rt, room_stub())?
     ctx_set(rt, CTX_ROOM, room_at)
     let ask_at = install(mut rt, request_stub())?
@@ -236,6 +243,10 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     for p in first_packages() { let _ = add_package(mut rt, p.clone())? }
     rt.nil = add_symbol(mut rt, COMMON_LISP, "NIL", 0, EXPORTED)?
     rt.t = add_symbol(mut rt, COMMON_LISP, "T", 0, EXPORTED)?
+    for s in [rt.nil, rt.t] {
+        set_cell(value_cell_of(s), s)
+        set_flags(s, flags(s) | SPECIAL | CONSTANT)
+    }
     ctx_set(rt, CTX_NIL, rt.nil)
     ctx_set(rt, CTX_T, rt.t)
     let function = add_constant(mut rt, rt.nil)?
@@ -245,6 +256,7 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     rt.units.push(Unit { name: 0, code: origin, code_end: rt.code.next(), constants: 0, constants_end: 2, table: 0, table_end: 0, uses: 0, uses_end: 0, is_library: false })
     add_standard_names(mut rt)?
     rt.quote = standard_symbol(rt, "QUOTE")
+    rt.declare = standard_symbol(rt, "DECLARE")
     mark_library(mut rt)?
     rt
 }
@@ -341,6 +353,7 @@ fn new_symbol(mut rt: Rt, name: str, flags: u64) -> u64 needs { std.Unsafe } fai
     set_function(s, rt.undefined)
     set_macro(s, 0)
     set_flags(s, flags)
+    set_cell(value_cell_of(s), if flags & KEYWORD != 0 { s } else { rt.undefined })
     s
 }
 
