@@ -15,8 +15,16 @@ const EXPORTED: u64 = 1
 /// DEFPACKAGE named it in :SHADOW, so it may differ from what a used package exports.
 const SHADOWING: u64 = 2
 const ENTRY_BITS: u64 = 15
-/// Stands for the entry of a standard symbol that nothing has named so far. No symbol has this address.
-const UNMADE: u64 = 16 | EXPORTED
+
+/// What a name finds in a package: a symbol, as an entry with its bits, or a standard one that nothing has named so far
+/// and that has yet to be made.
+@derive(Copy, Eq) enum Named { Unmade, Symbol(u64) }
+
+/// All standard symbols are exported.
+fn is_exported(e: Named) -> bool { match e { .Unmade => true, .Symbol(bits) => bits & EXPORTED != 0 } }
+
+/// Whether it is the symbol `s`. One that has yet to be made is no symbol that there is.
+fn is_symbol_of(e: Named, s: u64) -> bool { match e { .Unmade => false, .Symbol(bits) => entry_symbol(bits) == s } }
 
 /// The packages there are from the start: see `first_packages`. Number 0 stands for no package.
 const COMMON_LISP: u64 = 1
@@ -48,18 +56,18 @@ fn find_package(rt: Rt, name: str) -> Option<u64> {
 }
 
 /// The entry of the symbol that `name` finds in package `p`. An inherited one has the bits of its own package.
-fn find_entry(rt: Rt, p: u64, name: str) -> Option<u64> {
+fn find_entry(rt: Rt, p: u64, name: str) -> Option<Named> {
     if own_entry(rt, p, name) is .Some(e) { return .Some(e) }
     for u in rt.packages[p].uses {
-        if own_entry(rt, u, name) is .Some(e) && e & EXPORTED != 0 { return .Some(e) }
+        if own_entry(rt, u, name) is .Some(e) && is_exported(e) { return .Some(e) }
     }
     .None
 }
 
-/// The entry of a symbol that is present in package `p`, or `UNMADE`.
-fn own_entry(rt: Rt, p: u64, name: str) -> Option<u64> {
-    if rt.packages[p].names.lookup_str(name) is .Some(e) { return .Some(e) }
-    if p == COMMON_LISP && is_among(STANDARD_NAMES, name) { .Some(UNMADE) } else { .None }
+/// The entry of a symbol that is present in package `p`.
+fn own_entry(rt: Rt, p: u64, name: str) -> Option<Named> {
+    if rt.packages[p].names.lookup_str(name) is .Some(e) { return .Some(.Symbol(e)) }
+    if p == COMMON_LISP && is_among(STANDARD_NAMES, name) { .Some(.Unmade) } else { .None }
 }
 
 fn entries(names: Map<str, u64>) -> Vec<(str, u64)> {
@@ -79,9 +87,12 @@ fn add_symbol(mut rt: Rt, p: u64, name: str, marks: u64, entry: u64) -> u64 need
     s
 }
 
+/// The symbol of an entry that `name` has found.
+fn made(mut rt: Rt, e: Named, name: str) -> u64 needs { std.Unsafe } fails { Refused } { match e { .Unmade => make_standard(mut rt, name)?, .Symbol(bits) => entry_symbol(bits) } }
+
 /// The symbol that `name` finds in package `p`, made there if it finds none.
 fn intern_in(mut rt: Rt, p: u64, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
-    if find_entry(rt, p, name) is .Some(e) { return if e == UNMADE { make_standard(mut rt, name)? } else { entry_symbol(e) } }
+    if find_entry(rt, p, name) is .Some(e) { return made(mut rt, e, name)? }
     if p == COMMON_LISP { fail refuse("COMMON-LISP has no symbol $name, and no new one can be made there") }
     add_symbol(mut rt, p, name, if p == KEYWORD_PACKAGE { KEYWORD } else if p == INTERNAL_PACKAGE { INTERNAL } else { 0 }, if p == KEYWORD_PACKAGE { EXPORTED } else { 0 })?
 }
@@ -100,7 +111,7 @@ fn print_symbol(rt: Rt, s: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
     if rt.plain { out.push_str(name); return }
     if flags(s) & KEYWORD != 0 { out.push_str(":") }
     else if home == 0 || home == INTERNAL_PACKAGE { out.push_str("#:") }
-    else if entry_symbol(find_entry(rt, rt.package, name) ?? 0) != s {
+    else if !is_symbol_of(find_entry(rt, rt.package, name) ?? .Unmade, s) {
         push_name(rt.packages[home].name, mut out)
         let e = rt.packages[home].names.lookup_str(name) ?? 0
         out.push_str(if e & EXPORTED != 0 { ":" } else { "::" })
@@ -195,7 +206,7 @@ fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fail
         let p = designated_package(rt, argument(rt, 2, 1))?
         if r is .Intern { return intern_in(mut rt, p, name)? }
         // How the package has the name now (CLHS FIND-SYMBOL), or NIL.
-        let how = if own_entry(rt, p, name) is .Some(e) { if e & EXPORTED != 0 { "EXTERNAL" } else { "INTERNAL" } }
+        let how = if own_entry(rt, p, name) is .Some(e) { if is_exported(e) { "EXTERNAL" } else { "INTERNAL" } }
             else if find_entry(rt, p, name) is .Some(_) { "INHERITED" } else { return rt.nil }
         return intern_keyword(mut rt, how)?
     }
@@ -223,7 +234,7 @@ fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fail
 }
 
 fn make_if_standard(mut rt: Rt, name: str) needs { std.Unsafe } fails { Refused } {
-    if own_entry(rt, COMMON_LISP, name) == .Some(UNMADE) { let _ = make_standard(mut rt, name)? }
+    if own_entry(rt, COMMON_LISP, name) == .Some(Named.Unmade) { let _ = make_standard(mut rt, name)? }
 }
 
 /// A table being planned for a package: entries as in `Package.names`, but 0 stands for a symbol still to be made.
@@ -233,9 +244,9 @@ struct Plan {
 }
 
 /// The symbol that a used package exports as `name`.
-fn inherited(rt: Rt, uses: [u64], name: str) -> Option<u64> {
+fn inherited(rt: Rt, uses: [u64], name: str) -> Option<Named> {
     for u in uses {
-        if own_entry(rt, u, name) is .Some(e) && e & EXPORTED != 0 { return .Some(e & ~ENTRY_BITS) }
+        if own_entry(rt, u, name) is .Some(e) && is_exported(e) { return .Some(e) }
     }
     .None
 }
@@ -298,7 +309,7 @@ fn define_package(mut rt: Rt, name_given: u64, options_given: u64) -> u64 needs 
             let n = new_name(values[i])?
             make_if_standard(mut rt, n)?
             let e = find_entry(rt, from, n) ?? fail conflict(values[0], "there is no symbol $n in ${rt.packages[from].name}")
-            imported.push((n, e & ~ENTRY_BITS, kind != "IMPORT-FROM"))
+            imported.push((n, made(mut rt, e, n)? & ~ENTRY_BITS, kind != "IMPORT-FROM"))
         }
     }
     for n in interned { if shadowed.contains(n) || exported.contains(n) || imported.any(|i| i.0 == n) { fail twice(name_given, n) } }
@@ -312,7 +323,8 @@ fn define_package(mut rt: Rt, name_given: u64, options_given: u64) -> u64 needs 
     }
     for n in interned { if !plan.entries.contains(n) && inherited(rt, plan.uses, n) is .None { plan.entries.insert(n.clone(), 0) } }
     for n in exported {
-        let e = plan.entries.get(n) ?? inherited(rt, plan.uses, n) ?? 0
+        let e: u64 = plan.entries.get(n) ?? 0
+        if !plan.entries.contains(n) && inherited(rt, plan.uses, n) is .Some(i) { e = made(mut rt, i, n)? & ~ENTRY_BITS }
         plan.entries.insert(n.clone(), e | EXPORTED)
     }
 
@@ -342,7 +354,7 @@ fn check_conflicts(rt: Rt, datum: u64, name: str, plan: Plan) fails { NoPackage 
     for (n, e) in entries(plan.entries) {
         if e & SHADOWING != 0 { continue }
         for u in plan.uses {
-            if inherited(rt, [u], n) is .Some(s) && s != e & ~ENTRY_BITS { fail conflict(datum, "two symbols called $n would be accessible in $name") }
+            if inherited(rt, [u], n) is .Some(i) && !is_symbol_of(i, entry_symbol(e)) { fail conflict(datum, "two symbols called $n would be accessible in $name") }
         }
     }
     for u in plan.uses {
@@ -351,7 +363,7 @@ fn check_conflicts(rt: Rt, datum: u64, name: str, plan: Plan) fails { NoPackage 
         for (n, e) in entries(rt.packages[u].names) {
             if e & EXPORTED == 0 || plan.entries.contains(n) { continue }
             for v in plan.uses {
-                if inherited(rt, [v], n) is .Some(s) && s != e & ~ENTRY_BITS { fail conflict(datum, "two symbols called $n would be accessible in $name") }
+                if inherited(rt, [v], n) is .Some(i) && !is_symbol_of(i, entry_symbol(e)) { fail conflict(datum, "two symbols called $n would be accessible in $name") }
             }
         }
     }
@@ -363,7 +375,7 @@ fn check_user(rt: Rt, datum: u64, q: u64, p: u64, plan: Plan) fails { NoPackage 
         if e & EXPORTED == 0 { continue }
         let symbol = e & ~ENTRY_BITS
         let clash = if rt.packages[q].names.lookup_str(n) is .Some(own) { own & SHADOWING == 0 && own & ~ENTRY_BITS != symbol }
-            else { rt.packages[q].uses.any(|u| u != p && inherited(rt, [u], n) is .Some(s) && s != symbol) }
+            else { rt.packages[q].uses.any(|u| u != p && inherited(rt, [u], n) is .Some(i) && !is_symbol_of(i, entry_symbol(symbol))) }
         if clash { fail conflict(datum, "two symbols called $n would be accessible in ${rt.packages[q].name}") }
     }
 }
