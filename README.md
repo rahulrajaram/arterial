@@ -26,7 +26,7 @@ the program needs something arterial does not support. That stops the program, a
 
 ## What works
 
-- Fixnums (63-bit), larger integers that are only read, printed, compared with `eql` and used as keys, symbols, keywords, conses, lists, and backquote. Symbol escapes (`\a`, `|a b|`).
+- Integers of any size up to 1,048,576 bits: `+`, `-`, `*`, comparisons, printing in any base and `parse-integer`. Symbols, keywords, conses, lists, and backquote. Symbol escapes (`\a`, `|a b|`).
 - Characters and strings of any Unicode characters: `char`, `stringp`, `string`, `string-upcase`, and `length` and
   `reverse` of strings. `fill` and `replace` change them.
 - `if`, `cond`, `and`, `or`, `when`, `unless`, `let`, `let*`, `setq` on lexical variables, `progn`,
