@@ -42,9 +42,19 @@
               (list eq (list symbol-package s) *package*)
               (list eq (list symbol-package s) (list symbol-package a-token)))))
 
+;; The same without the functions that look symbols up.
+(define identities
+  (list list (list eq local-token a-token) (list eq local-token b-token)
+        (list eq a-token b-token) (list eq a-token alias-token)
+        (list eq local-token client-token)
+        (list eq (list symbol-package local-token) (list symbol-package a-token))
+        (list package-name (list symbol-package local-token))))
+
 ;; Only PRINT-NAMES tests printed prefixes (22.1.3.3.1).
-(program packages "11.2" required refused
+(program packages "11.2" required supported
   (or client client client
       (list print-names (list :use :cl (? provider)))
-      (list not-external (list :use :cl))
+      (list not-external (list :use :cl))))
+(program symbol-lookups "11.2" required refused
+  (or client client client
       (list gensym (list :use :cl))))

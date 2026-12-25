@@ -180,6 +180,7 @@
           (symbol-package
            (let ((s (one a)))
              (list (if (null s) (namespace :cl) (cdr (assoc s *homes*))))))
+          (package-name (list (namespace-name (one a))))
           (gensym (list (make-symbol "G")))
           (progn (body args))
           (list (list (mapcar #'one args)))
@@ -363,7 +364,7 @@
     (model-case rule (list form) (car form))))
 
 (defun package-case ()
-  (let* ((rule (assoc 'packages *rules*))
+  (let* ((rule (assoc (pick '(packages symbol-lookups)) *rules*))
          (public (format nil "X~d" (random 1000)))
          (private (format nil "Y~d" (random 1000)))
          (fresh (format nil "Z~d" (random 1000))))
@@ -385,12 +386,14 @@
                   (not-external (list (reference "QA-A:" private)))
                   (print-names '(a-token b-token hidden-token local-token))
                   (gensym (generate 'new-symbols))
-                  (t (append (loop for call in (generate 'lookups)
-                                   collect (subst call 'lookup (first (generate 'report-lookup))))
-                             (generate 'observations)
+                  (t (append (if (eq (car rule) 'packages)
+                                 (generate 'identities)
+                                 (append (loop for call in (generate 'lookups)
+                                               collect (subst call 'lookup (first (generate 'report-lookup))))
+                                         (generate 'observations)))
                              (when (eq kind 're-export)
                                `((eq a-token ,(reference "QA-C:" public)))))))))
-          (model-case rule
+          (model-case (if (eq kind 'conflict) (assoc 'packages *rules*) rule) ; it looks nothing up
                       (sublis names
                               (append (mapcar #'void (generate 'providers))
                                       (list (void `(defpackage :qa-c ,@options)))
