@@ -44,6 +44,8 @@ struct Fn {
     /// the number that the function's range starts with.
     variables: Vec<i64> = []
     blocks: Vec<x64.Label> = []
+    /// Whether every value of the block is wanted.
+    blocks_all: Vec<bool> = []
     tags: Vec<x64.Label> = []
     stubs: Vec<Stub> = []
     rooms: Vec<Room> = []
@@ -175,7 +177,7 @@ fn emit_closure(mut f: Fn, t: Tree, n: u64, later: Range) {
 }
 
 /// Allocates every function first, then gives them each other.
-fn gen_labels(mut f: Fn, t: Tree, functions: List, body: u64) fails { Refused } {
+fn gen_labels(mut f: Fn, t: Tree, functions: List, body: u64, wants_all: bool) fails { Refused } {
     let depth = f.depth
     let n = functions.len / 2
     // The variables were made one after another.
@@ -196,7 +198,7 @@ fn gen_labels(mut f: Fn, t: Tree, functions: List, body: u64) fails { Refused } 
             emit_set(mut f, capture(.Rdx, j), .Rax)
         }
     }
-    gen(mut f, t, body)?
+    gen_as(mut f, t, body, wants_all)?
     reset_depth(mut f, depth)
 }
 
@@ -291,14 +293,33 @@ fn emit_literal(mut f: Fn, v: u64) {
 }
 
 /// Compiles node `n` so that its value ends in rax. Nothing here runs or reads Lisp.
-fn gen(mut f: Fn, t: Tree, n: u64) fails { Refused } {
+fn gen(mut f: Fn, t: Tree, n: u64) fails { Refused } { gen_as(mut f, t, n, false)? }
+
+/// The same, but if `all`, for something that wants every value of the form. Then the carry flag says at the end
+/// whether there is something else than one value: if it is clear, rax holds the only one. If it is set, ecx says how many there are, rax
+/// holds the first, or NIL if there is none, and the cells from CTX_VALUES hold them all but, perhaps, the first.
+///
+/// A function returns this way, whatever its caller wants. All of them are made by `generate`, also those of the library.
+fn gen_as(mut f: Fn, t: Tree, n: u64, all: bool) fails { Refused } {
     let before = f.place
     f.place = t.nodes[n].place
-    gen_node(mut f, t, n)?
+    gen_node(mut f, t, n, all)?
+    if all && !hands_on(t.nodes[n].node) { f.a.clear_carry() }
     f.place = before
 }
 
-fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
+/// Whether the values of the node are those of a node in it or of a call, or it has said itself how many there are.
+/// The code after the last three is never reached.
+fn hands_on(n: Node) -> bool {
+    match n {
+        .Sequence(_) | .If { .. } | .Cond(_) | .And(_) | .Or(_) | .Let { .. } | .Block { .. } | .Labels { .. } | .BindValues { .. } => true
+        .Call { .. } | .CallValue { .. } | .Apply { .. } | .CallLocal { .. } | .Values(_) | .ValuesList(_) => true
+        .Leave { .. } | .Go(_) | .Unbound(_) => true
+        _ => false
+    }
+}
+
+fn gen_node(mut f: Fn, t: Tree, n: u64, wants_all: bool) fails { Refused } {
     match t.nodes[n].node {
         .Nil => emit_nil(mut f)
         .Literal(v) => emit_literal(mut f, v)
@@ -319,21 +340,27 @@ fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
                 emit_set(mut f, box_value(.Rdx), .Rax)
             } else { f.a.store(variable_slot(f, t, variable), .Rax) }
         }
-        .Sequence(all) => { for i in 0..all.len { gen(mut f, t, t.children[all.at + i])? } }
-        .If { condition, then, otherwise } => gen_if(mut f, t, condition, then, otherwise)?
-        .Cond(clauses) => gen_cond(mut f, t, clauses)?
-        .And(all) => gen_until(mut f, t, all, .Equal)?
-        .Or(all) => gen_until(mut f, t, all, .NotEqual)?
-        .Let { bindings, body } => gen_let(mut f, t, bindings, body)?
+        .Sequence(all) => { for i in 0..all.len { gen_as(mut f, t, t.children[all.at + i], wants_all && i + 1 == all.len)? } }
+        .If { condition, then, otherwise } => gen_if(mut f, t, condition, then, otherwise, wants_all)?
+        .Cond(clauses) => gen_cond(mut f, t, clauses, wants_all)?
+        .And(all) => gen_until(mut f, t, all, .Equal, wants_all)?
+        .Or(all) => gen_until(mut f, t, all, .NotEqual, wants_all)?
+        .Let { bindings, body } => gen_let(mut f, t, bindings, body, wants_all)?
+        .Values(all) => gen_values(mut f, t, all, wants_all)?
+        .ValuesList(list) => gen_values_list(mut f, t, list)?
+        .BindValues { variables, form, body } => gen_bind_values(mut f, t, variables, form, body, wants_all)?
         .Block { block, body } => {
             let depth = f.depth
-            gen(mut f, t, body)?
-            f.a.bind(f.blocks[block - t.functions[f.function].blocks.from])
+            let index = block - t.functions[f.function].blocks.from
+            f.blocks_all[index] = wants_all
+            gen_as(mut f, t, body, wants_all)?
+            f.a.bind(f.blocks[index])
             reset_depth(mut f, depth)
         }
         .Leave { block, value } => {
-            gen(mut f, t, value)?
-            f.a.jump(f.blocks[block - t.functions[f.function].blocks.from])
+            let index = block - t.functions[f.function].blocks.from
+            gen_as(mut f, t, value, f.blocks_all[index])?
+            f.a.jump(f.blocks[index])
         }
         .Tagbody(all) => gen_tagbody(mut f, t, all)?
         // Only `gen_tagbody` meets these.
@@ -393,7 +420,7 @@ fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
             f.depth = depth
         }
         .Closure(n) => emit_closure(mut f, t, n, Range {})
-        .Labels { functions, body } => gen_labels(mut f, t, functions, body)?
+        .Labels { functions, body } => gen_labels(mut f, t, functions, body, wants_all)?
     }
 }
 
@@ -516,52 +543,61 @@ fn gen_flags(mut f: Fn, t: Tree, predicate: Predicate, args: List) -> x64.Cond f
     }
 }
 
-fn gen_if(mut f: Fn, t: Tree, condition: u64, then: u64, else_: u64) fails { Refused } {
+fn gen_if(mut f: Fn, t: Tree, condition: u64, then: u64, else_: u64, wants_all: bool) fails { Refused } {
     let otherwise = f.a.new_label()
     let end = f.a.new_label()
     gen_test(mut f, t, condition, otherwise)?
-    gen(mut f, t, then)?
+    gen_as(mut f, t, then, wants_all)?
     f.a.jump(end)
     f.a.bind(otherwise)
-    gen(mut f, t, else_)?
+    gen_as(mut f, t, else_, wants_all)?
     f.a.bind(end)
 }
 
-fn gen_cond(mut f: Fn, t: Tree, clauses: List) fails { Refused } {
+fn gen_cond(mut f: Fn, t: Tree, clauses: List, wants_all: bool) fails { Refused } {
     let end = f.a.new_label()
+    // Where to go with exactly one value.
+    let one = f.a.new_label()
     for i in 0..clauses.len / 2 {
         let condition = t.children[clauses.at + i * 2]
         let body = t.children[clauses.at + i * 2 + 1]
         if body == NO_BODY {
             gen(mut f, t, condition)?
             compare_nil(mut f)
-            f.a.jump_if(.NotEqual, end)
+            f.a.jump_if(.NotEqual, one)
             continue
         }
         let next = f.a.new_label()
         gen_test(mut f, t, condition, next)?
-        gen(mut f, t, body)?
+        gen_as(mut f, t, body, wants_all)?
         f.a.jump(end)
         f.a.bind(next)
     }
     emit_nil(mut f)
+    f.a.bind(one)
+    if wants_all { f.a.clear_carry() }
     f.a.bind(end)
 }
 
 /// Evaluates until comparing a value with NIL gives `stop`, or until the last.
-fn gen_until(mut f: Fn, t: Tree, all: List, stop: x64.Cond) fails { Refused } {
-    let end = f.a.new_label()
-    for i in 0..all.len {
+fn gen_until(mut f: Fn, t: Tree, all: List, stop: x64.Cond, wants_all: bool) fails { Refused } {
+    // Only the last form can give more than one value.
+    let one = f.a.new_label()
+    for i in 0..all.len - 1 {
         gen_child(mut f, t, all, i)?
-        if i + 1 < all.len {
-            compare_nil(mut f)
-            f.a.jump_if(stop, end)
-        }
+        compare_nil(mut f)
+        f.a.jump_if(stop, one)
     }
+    gen_as(mut f, t, t.children[all.at + all.len - 1], wants_all)?
+    if !wants_all || all.len == 1 { f.a.bind(one); return }
+    let end = f.a.new_label()
+    f.a.jump(end)
+    f.a.bind(one)
+    f.a.clear_carry()
     f.a.bind(end)
 }
 
-fn gen_let(mut f: Fn, t: Tree, bindings: List, body: u64) fails { Refused } {
+fn gen_let(mut f: Fn, t: Tree, bindings: List, body: u64, wants_all: bool) fails { Refused } {
     let depth = f.depth
     for i in 0..bindings.len / 2 {
         let variable = t.children[bindings.at + i * 2]
@@ -572,7 +608,95 @@ fn gen_let(mut f: Fn, t: Tree, bindings: List, body: u64) fails { Refused } {
         if bindings.at != f.parameter_bindings { continue }
         if f.ready < f.parameters.len() && f.parameters[f.ready].holder is .Binding(b) && b == i { f.ready += 1 }
     }
-    gen(mut f, t, body)?
+    gen_as(mut f, t, body, wants_all)?
+    reset_depth(mut f, depth)
+}
+
+fn value_cell(i: u64) -> x64.Mem { field(CTX_VALUES + i * 8) }
+
+fn gen_values(mut f: Fn, t: Tree, all: List, wants_all: bool) fails { Refused } {
+    if all.len == 1 {
+        gen_child(mut f, t, all, 0)?
+        if wants_all { f.a.clear_carry() }
+        return
+    }
+    let depth = f.depth
+    if all.len == 0 { emit_nil(mut f) } else {
+        // A form can run anything, so none of the values goes to its cell before all are known.
+        gen_pushed(mut f, t, List { at: all.at, len: all.len - 1 })?
+        gen_child(mut f, t, all, all.len - 1)?
+        if wants_all {
+            f.a.store(value_cell(all.len - 1), .Rax)
+            for i in 1..all.len - 1 {
+                pop_left(mut f)
+                f.a.store(value_cell(all.len - 1 - i), .Rdx)
+            }
+            f.a.pop(.Rax)
+            f.depth -= 1
+        } else {
+            f.a.load(.Rax, slot(depth + 1))
+            reset_depth(mut f, depth)
+        }
+    }
+    if !wants_all { return }
+    f.a.mov_imm(.Rcx, all.len)
+    f.a.set_carry()
+}
+
+fn gen_values_list(mut f: Fn, t: Tree, list: u64) fails { Refused } {
+    gen(mut f, t, list)?
+    f.a.mov_imm(.Rdi, 0)
+    let again = f.a.new_label()
+    let done = f.a.new_label()
+    f.a.bind(again)
+    compare_nil(mut f)
+    f.a.jump_if(.Equal, done)
+    compare_tag(mut f, TAG_CONS)
+    trap_if(mut f, .NotEqual, ERR_TYPE)
+    f.a.alu32_imm(.Cmp, .Rdi, MAX_VALUES.to_i64())
+    trap_if(mut f, .Equal, ERR_ARGUMENTS)
+    f.a.load(.Rdx, x64.at(.Rax, 0 - TAG_CONS.to_i64()))
+    f.a.store(x64.at_index(CONTEXT, .Rdi, .Eight, CTX_VALUES.to_i64()), .Rdx)
+    f.a.load(.Rax, x64.at(.Rax, 8 - TAG_CONS.to_i64()))
+    f.a.alu32_imm(.Add, .Rdi, 1)
+    f.a.jump(again)
+    f.a.bind(done)
+    // rax is NIL here.
+    f.a.mov32(.Rcx, .Rdi)
+    f.a.test32(.Rcx, .Rcx)
+    f.a.load_if(.NotEqual, .Rax, value_cell(0))
+    f.a.set_carry()
+}
+
+/// After a form of which all values were wanted: makes ecx their number also when there is one.
+fn emit_count(mut f: Fn) {
+    let counted = f.a.new_label()
+    f.a.jump_if(.Below, counted)
+    f.a.mov_imm(.Rcx, 1)
+    f.a.bind(counted)
+}
+
+fn gen_bind_values(mut f: Fn, t: Tree, variables: List, form: u64, body: u64, wants_all: bool) fails { Refused } {
+    let depth = f.depth
+    gen_as(mut f, t, form, true)?
+    emit_count(mut f)
+    // All of them leave their cells before anything can allocate.
+    for i in 0..variables.len {
+        if i > 0 {
+            emit_nil(mut f)
+            f.a.alu32_imm(.Cmp, .Rcx, i.to_i64())
+            f.a.load_if(.Above, .Rax, value_cell(i))
+        }
+        push_value(mut f)?
+        set_slot(mut f, t, t.children[variables.at + i], 0 - f.depth.to_i64() * 8)
+    }
+    for i in 0..variables.len {
+        if !t.is_boxed(t.children[variables.at + i]) { continue }
+        f.a.load(.Rax, slot(depth + i + 1))
+        emit_box(mut f)
+        f.a.store(slot(depth + i + 1), .Rax)
+    }
+    gen_as(mut f, t, body, wants_all)?
     reset_depth(mut f, depth)
 }
 
@@ -814,7 +938,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
     let f = Fn { a: move a, entry: entry, function: n, place: t.functions[n].place, parameters: parameters.clone() }
     if parameters.any(|p| p.holder is .Binding(_)) && t.nodes[body].node is .Let { bindings, .. } { f.parameter_bindings = bindings.at }
     for _ in first..t.functions[n].variables.to { f.variables.push(0) }
-    for _ in t.functions[n].blocks.from..t.functions[n].blocks.to { f.blocks.push(f.a.new_label()) }
+    for _ in t.functions[n].blocks.from..t.functions[n].blocks.to { f.blocks.push(f.a.new_label()); f.blocks_all.push(false) }
     for _ in t.functions[n].tags.from..t.functions[n].tags.to { f.tags.push(f.a.new_label()) }
     f.a.bind(f.entry)
     f.a.push(.Rbp)
@@ -876,8 +1000,8 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         emit_box(mut f)
         f.a.store(variable_slot(f, t, first + j), .Rax)
     }
-    gen(mut f, t, body)?
-    // From here on nothing may touch the carry flag, which will say whether there is exactly one value.
+    gen_as(mut f, t, body, true)?
+    // From here on nothing may touch the carry flag, which says whether there is exactly one value.
     if has_rest {
         // Moves the return address up over the arguments. r10 is twice their number.
         f.a.load(.R10, slot(1))

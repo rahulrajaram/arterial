@@ -45,6 +45,12 @@ namespace arterial
     Closure(u64)
     /// Pairs of a variable and the number of a function. The functions can use all of these variables.
     Labels { functions: List, body: u64 }
+    /// At most `MAX_VALUES`.
+    Values(List)
+    /// The elements of a list as values.
+    ValuesList(u64)
+    /// Gives the variables, of which there are at least two, the values of `form`, and NIL to those left over.
+    BindValues { variables: List, form: u64, body: u64 }
 }
 @derive(Copy) struct Placed { node: Node, place: u64 }
 const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
@@ -479,9 +485,9 @@ enum OperatorKind { Condition, Scope, Control, Composed, Other }
 
 @inline(never) fn operator_kind(name: str) -> OperatorKind {
     for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
-    for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS"] { if name == x { return .Scope } }
+    for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "MULTIPLE-VALUE-BIND"] { if name == x { return .Scope } }
     for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO"] { if name == x { return .Control } }
-    for x in ["PUSH", "SECOND", "CAAR", "CDDR"] { if name == x { return .Composed } }
+    for x in ["PUSH", "SECOND", "CAAR", "CDDR", "VALUES", "%values-list"] { if name == x { return .Composed } }
     .Other
 }
 
@@ -502,6 +508,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Other }
     .Some(if name == "PROGN" { read_body(mut rt, mut t, args)? }
         else if name == "SETQ" || name == "SETF" { read_setq(mut rt, mut t, name, args)? }
         else if name == "LET" || name == "LET*" { read_let(mut rt, mut t, args, name == "LET*")? }
+        else if name == "MULTIPLE-VALUE-BIND" { read_bind_values(mut rt, mut t, args)? }
         else { read_local_functions(mut rt, mut t, args, name == "LABELS")? })
 }
 
@@ -521,9 +528,14 @@ enum OperatorKind { Condition, Scope, Control, Composed, Other }
     read_literal(mut rt, mut t, v)?
 }
 
-/// Reads a form that stands for two operations. A function of its own, so that the frames above stay small.
+/// Reads a form that stands for several operations or values. A function of its own, so that the frames above stay small.
 @inline(never) fn read_composed(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    .Some(if name == "PUSH" { read_push(mut rt, mut t, args)? } else { read_two_steps(mut rt, mut t, name, args)? })
+    // The function itself reports too many.
+    if name == "VALUES" && args.len > MAX_VALUES { return .None }
+    .Some(if name == "PUSH" { read_push(mut rt, mut t, args)? }
+        else if name == "VALUES" { read_values(mut rt, mut t, args)? }
+        else if name == "%values-list" { read_values_list(mut rt, mut t, args)? }
+        else { read_two_steps(mut rt, mut t, name, args)? })
 }
 
 /// Reads a call of a function that the compiler generates code for itself.
@@ -736,6 +748,44 @@ fn read_push(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.S
     let body = read_body(mut rt, mut t, rest_of(args, 1))?
     t.variable_names.truncate(scope)
     t.add(.Let { bindings: all, body: body })
+}
+
+@inline(never) fn read_values(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let all = read_all(mut rt, mut t, args)?
+    t.add(.Values(all))
+}
+
+@inline(never) fn read_values_list(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let list = read_body(mut rt, mut t, args)?
+    t.add(.ValuesList(list))
+}
+
+@inline(never) fn read_bind_values(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if args.len < 2 { fail refuse("MULTIPLE-VALUE-BIND needs a list of variables and a form") }
+    let names = hold(mut rt, part(rt, args, 0))?
+    let form = read_body(mut rt, mut t, Parts { at: args.at + 1, len: 1 })?
+    let scope = t.variable_names.len()
+    let start = t.waiting.len()
+    for i in 0..names.len {
+        let symbol = part(rt, names, i)
+        check_binding_name(rt, symbol)?
+        for j in 0..i { if part(rt, names, j) == symbol { fail refuse("variable bound twice in one MULTIPLE-VALUE-BIND") } }
+        let variable = t.declare(mut rt, symbol)
+        t.waiting.push(variable)
+        if names.len == 1 { t.waiting.push(form) }
+    }
+    let variables = t.take(start)
+    let body = read_body(mut rt, mut t, rest_of(args, 2))?
+    t.variable_names.truncate(scope)
+    // With fewer than two variables, a second value makes no difference.
+    if names.len == 1 { return t.add(.Let { bindings: variables, body: body }) }
+    if names.len == 0 {
+        t.waiting.push(form)
+        t.waiting.push(body)
+        let both = t.take(start)
+        return t.add(.Sequence(both))
+    }
+    t.add(.BindValues { variables: variables, form: form, body: body })
 }
 
 @inline(never) fn read_block(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
