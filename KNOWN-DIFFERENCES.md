@@ -31,6 +31,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   (CLHS 3.2.5). SBCL warns, and the error comes when the malformed part runs.
   The forms of a `progn` or `locally` at top level are top-level forms themselves: in `(progn (setq *n* 1) (if))` the first one runs.
   A definition with such a form in it leaves nothing behind: no type, function, reader or special variable, and what had the name before stays.
+  What a macro called in it defines for itself stays. A condition type that it defines below the failed one keeps that failed type as its parent:
+  once the failed one is defined correctly, a handler for it doesn't get conditions of the other, and defining the other again is refused.
 - **`go` without its tag and `return-from` without its block are malformed too.** The standard leaves both undefined.
 - **Macro calls are expanded also in code that can never run.** The standard leaves open when, and how often, a macro
   function is called. SBCL can leave such a call out, and expands in another order.
