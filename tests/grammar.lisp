@@ -52,7 +52,9 @@
   (case x
     (any (not (eql item #\:)))
     (var (variable-p item))
+    (own-var (and (variable-p item) (not (gethash (symbol-name item) *names*))))
     ((name symbol block-name) (symbolp item))
+    (own-symbol (and (symbolp item) (not (gethash (symbol-name item) *names*))))
     ((tag go-tag) (or (symbolp item) (integerp item)))
     (lexical (variable-p item))
     (object t)
@@ -108,7 +110,7 @@
     ((gethash x *chars*) (list (pick (gethash x *chars*))))
     (t (list (case x
                (any (if (chance 3) (list :escaped (pick "a1:.|\\ ;(A")) (pick "+-*/<>=.!?_^$%&~@#AEZ019[]{}")))
-               (var (fresh))
+               ((var own-var) (fresh))
                (name (pick '(:k quote other)))
                (form (if *call-defaults*
                          ;; The head is the variable being initialized (3.4.1).
@@ -116,6 +118,7 @@
                          (if (or (> depth 2) (chance 2)) (pick (list* nil 7 ''q 'w *variables*)) (make-form depth))))
                (compound (make-form depth))
                (symbol (pick '(nil b0 b1 :k)))
+               (own-symbol (pick '(b0 b1 :k)))
                (block-name (pick '(nil b0 b0 b1)))
                (tag (if (chance 2) (random 9) (fresh)))
                (go-tag (pick '(a0 5 5 3)))
@@ -261,7 +264,8 @@
       (values (let ((*print-pretty* nil)) (format nil "(~(~a~) f ~:[()~;~:*~s~] 1)" operator (unflat items)))
               (cond (accepted "F") (standard "refused")
                     ;; In a macro's list, or beside a repeated or unknown name, arterial may find something it lacks first.
-                    ((or (eq kind 'macro) (member '&other (leaves items)) (not (distinct-p (unflat items)))) "rejected")
+                    ;; DEFVAR of a standard name is undefined (11.1.2.1.2), so that a refusal is right too.
+                    ((or (eq kind 'macro) (intersection '(defvar defparameter) (leaves items)) (member '&other (leaves items)) (not (distinct-p (unflat items)))) "rejected")
                     (t "ERROR PROGRAM-ERROR"))
               (cond (accepted 'accepted) (standard 'standard-but-refused) (t 'invalid))))))
 (defun malformed-dot-p (items)
@@ -463,7 +467,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
                     (notany (lambda (n) (gethash (symbol-name n) *names*)) names) ; undefined (11.1.2.1.2), refused
                     (or *as-supported*
                         (every (lambda (d) (function-scoped-p (cdr d) blocks tags variables (cons (car d) blocks))) (car args)))
-                    (all (cdr args)))))
+                    (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) variables))) (cdr args)))))
             (block (every (lambda (y) (scoped-p y (cons (car args) blocks) tags variables)) (cdr args)))
             (return-from (and (member (car args) blocks) (all (cdr args))))
             (return (and (member nil blocks) (all args)))
