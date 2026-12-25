@@ -1,0 +1,123 @@
+# Limits
+
+What arterial can't do, or not well, at this revision. Answers that differ from other compilers are in [KNOWN-DIFFERENCES.md](KNOWN-DIFFERENCES.md).
+`tests/limits.py` checks what is marked ✓: for a size, one program at the limit and one beyond it.
+
+How a limit shows:
+- **Refused:** the program stops with a message on standard error and exit status 3. No handler can catch it, and nothing wrong is returned.
+- **Error:** the form ends with a Lisp error and a report, and the next form runs. The exit status at the end is 1 ✓.
+
+## Sizes
+
+| Limit | Beyond it | Why, and a way round |
+| --- | --- | --- |
+| 1 GiB of live data ✓, about 67 million conses | error `HEAP-EXHAUSTED` | Fixed size of the heap. The collector copies, so up to 2 GiB of memory can be in use. No setting yet. |
+| 64 MiB of stack: about 2 million nested calls of a small function ✓ | error `STACK-EXHAUSTED` | Fixed size. A call in tail position takes stack, too: write long loops with `dotimes`, `dolist` or `tagbody`. We mean to turn a function's calls of itself in tail position into loops later; other calls will keep taking stack, so that error reports stay complete. |
+| 500,000 symbols ✓, a few of them arterial's own | refused | Symbols are never freed, not even those from `gensym`, and every collection visits each. Use strings or integers as keys for data. |
+| 256 MiB of compiled code: between 2 and 3 million definitions of one small function ✓ | refused | Replaced definitions are not given back yet. We mean to change that. Restart a program that redefines without end. |
+| Integers from -4611686018427387904 to 4611686018427387903 (63 bits) ✓ | refused, never wrapped | Larger integers are planned. |
+| 67,108,863 characters in a string ✓ | refused | A string's length has to fit its header. Each character takes 4 bytes. |
+| 8,388,608 entries in a hash table ✓ | refused | Split the table. |
+| 1,000 nested parentheses, in the text and again after macros are expanded ✓ | refused | The quote before a list counts as a level. Reading and compiling take stack for each. Lists made while running can be nested 1,000,000 deep. |
+| 4,000 values that one function holds at once: variables, or arguments of a call ✓ | refused | Keeps each call inside the reserve at the end of the stack. Pass a list instead. |
+| 8,191 required parameters ✓ | refused | The most that the processor's return instruction can remove. |
+| About 8 million arguments through `apply` ✓ | error `STACK-EXHAUSTED` | They are passed on the stack. Use `reduce`. |
+| 64 values from one form ✓ | error `PROGRAM-ERROR` | Fixed space for them. Return a list. |
+| 1,000 slots in a structure or condition ✓ | refused | Put data into lists or tables. |
+| 4,095 packages, 4 of them arterial's own ✓ | refused | |
+| Numbers up to 100,000 as parameters of a `format` directive ✓ | refused | Guards against a slip that fills the memory. |
+
+Where nothing is said about the future, no change is planned.
+
+- **Little memory.** arterial reserves about 3 GiB of address space at the start, although it uses only what it needs. Under a tighter limit (`ulimit -v`) it stops
+  with `mmap failed` or `cannot reserve code memory` and status 3. If the machine itself runs out of memory, the system may kill arterial without a message.
+- **One very large form.** No memory is reclaimed while a form is being read. A form that doesn't fit into the free memory is refused with `heap exhausted while reading`.
+- **Handlers.** An exhausted stack or heap can't be handled: a handler that would take it is refused ✓.
+- **Reports** show 3 calls, or 50 in the file that `--diagnostics` writes, and 200 characters of each value ✓.
+- **Text** must be UTF-8. For another file the message is only `cannot read`.
+
+## Time
+
+**Nothing stops a program that doesn't end,** and interrupting it shows no report of where it was. Use `timeout`. `equalp` of two hash tables that contain themselves is
+such a case; the standard allows it. A way to stop a running form is planned.
+
+**Collection pauses** grow with the data that is live. arterial stops while it collects:
+
+| Live data | Usual pause | Longest seen |
+| --- | --- | --- |
+| Lists, 100 MiB | 48 ms | 97 ms |
+| Lists, 500 MiB | 258 ms | 572 ms |
+| Strings of 10 characters, 100 MiB | 47 ms | 107 ms |
+| Strings of 262,144 characters, 100 MiB | 26 ms | 37 ms |
+| Hash table with 4 million integers, 128 MiB | 43 ms | 74 ms |
+
+The longest pauses come while the data is still growing. Single pauses over 100 ms begin at about 75 MiB of lists. We mean to shorten them.
+
+**Slower than SBCL** (2.2.9, the version we compare with), in nanoseconds for one operation:
+
+| | arterial | SBCL |
+| --- | --- | --- |
+| `error` caught by `handler-case` | 1,553 | 181 |
+| `gethash` with an integer | 89 | 13 |
+| `string-downcase`, 11 characters | 161 | 35 |
+| `member`, found at the tenth place | 62 | 14 |
+| `format` with `~a ~5d ~s` | 1,971 | 784 |
+| Adding a key to a growing hash table | 399 | 161 |
+
+Faster hash tables are being worked on. `format` reads its control string at every call.
+
+Both tables: December 2026, both programs on the same x86-64 server processor of 2016 at 2.4 GHz. Times on a current desktop are likely shorter. They vary from run to run. Pauses: a build with a clock around each collection, median and longest of 3 to 5 runs.
+Operations: 400,000 turns of a loop (2 million new keys), processor time without the empty loop, fastest of 7 runs.
+
+## Known wrong answers
+
+arterial should refuse what it can't do. In these cases it gives a wrong answer without a message ✓. The first three are about text that a condition's report writes, or that is
+written while an error leaves `format`; the others are about `:reader` in `define-condition`. Repairs are being checked.
+
+| Case | arterial | Right |
+| --- | --- | --- |
+| `~&` at the start of a report: `(format nil "a~a" (handler-case (error "~&x") (error (c) c)))` | `ax`: the line break is lost | `a`, a new line, `x` |
+| A report that writes `IN` and then fails, printed to a stream after `a` | `a`: what the report wrote is lost | `aIN` |
+| An error inside `~(` and `~)`, after `AB` was written to a stream | `AB`: still in capitals | `ab` |
+| Two condition types, `a` and later `b`, with a slot of the same `:reader` name, called with a condition of type `a` | `TYPE-ERROR`: only the last definition is kept | the slot of `a` |
+| The same reader, called with a condition of a type made from both, `(define-condition c (a b) ())` | the slot of `b` | the slot of `a` |
+
+Until the readers are repaired, give each condition type reader names of its own, and none that a function of the program has: that function would be replaced, too.
+
+## Known crashes
+
+Here arterial itself ends with a backtrace and exit status 101 or 139, instead of refusing the program ✓. Forms after it don't run. A repair is being checked.
+
+- **A very deep pattern in a macro's lambda list**, in `defmacro` or `destructuring-bind`: up to 4,000 lists inside each other are accepted or refused, 4,200 crash. Only
+  a program that builds such a list and gives it to `eval` meets this, because in the text more than 1,000 are refused.
+
+## Missing
+
+- **Platform:** Linux on x86-64 only.
+- **Blood** is pre-alpha itself. arterial needs exactly version 0.0.22; another one may not build it.
+- **Language:** most programs written for other Lisps need something that is still missing. We ran 200 everyday forms on 2026-12-25: 67 work, 133 are refused, and
+  none gave a wrong answer. The next section lists what is missing. `spec/symbols.tsv` says for each of the 978 names of the standard what works.
+
+### Everyday forms that are refused
+
+The message names what is missing ✓. If a new version can do more, this table changes with it.
+
+| Area | Refused | What works |
+| --- | --- | --- |
+| Definitions | `defun` and `defmacro` inside another form, such as `let`, `locally`, `when` or a function, so a function can't share a variable of a `let` around it; `defun` of a `(setf name)` | Both at top level and in a top-level `progn`; `flet`, `labels`; closures; `defvar` and `defparameter` anywhere |
+| Other definitions | `eval-when`, `deftype`, `defsetf`, `define-modify-macro`, `define-symbol-macro`, `macrolet`, `symbol-macrolet` | `defstruct` without `:include`, `define-condition`, `defpackage` |
+| Changing places | `setf` of parts of lists, strings and structures; `incf`, `decf`, `pop`, `pushnew`, `rotatef`, `psetf`, `psetq` | `setf` of variables, `getf` and `gethash`; `push` on a variable |
+| Loops | `do`, `do*`, `prog`; `loop` without clauses, counting with `from` or `below`, and its clauses `do`, `while`, `when`, `sum`, `count`, `append`, `repeat` and `with` | `dotimes`, `dolist`, `tagbody`; `loop` with `for` over lists, `collect` and `always` |
+| Lists | `last`, `butlast`, `nconc`, `mapc`, `mapcan`, `maplist`, `acons`, `pairlis`, `union`, `list-length`, `assoc-if` | `append`, `reverse`, `nreverse`, `mapcar`, `member`, `assoc`, `getf` |
+| Sequences | `sort`, `position`, `find-if`, `remove-if-not`, `remove-duplicates`, `map`, `coerce` | `length`, `subseq`, `find`, `count`, `reduce`, `every` |
+| Arrays | `make-array`, `vector`, `aref`, `make-string`, `vector-push-extend`, `#(1 2)` | |
+| Numbers | floats, ratios and `/`; `floor`, `truncate`, `round`, `abs`, `expt`, `sqrt`, `logand`, `ash`, `random`; integers beyond 63 bits | `+`, `-`, `*`, `mod`, `rem`, `min`, `max` |
+| Input and output | output to the terminal or a file: `(print 1)`, `(format t "a")`; `open`, `with-open-file`, `read-line`, `with-input-from-string`, `parse-integer` | Each top-level form's value is printed. `format nil`, `with-output-to-string` |
+| `format` | `~f`, `~t`, `~<`, `~r` without a base | `~a ~s ~d ~x ~b ~o ~c ~p ~% ~& ~* ~? ~{ ~[ ~(` |
+| Classes | `defclass`, `defgeneric`, `defmethod`, `make-instance`, `with-slots` | |
+| Binding the printer's and reader's variables | `*print-base*`, `*standard-output*` and the others of the standard | Your own special variables |
+| Values and functions | `prog1`, `prog2`, `the`, `complement`, `constantly`, `fboundp`, `fdefinition`, `documentation`, `compile` | `eval`, `funcall`, `apply`, `multiple-value-bind` |
+| Files and tools | `load`, `require`, `compile-file`, `use-package`, `trace`, `time`, `sleep`, `get-universal-time` | |
+| Reader | `#+`, `#-`, `#.`, `#x`, `#p` | `#'`, `#\a`, backquote |
+
+No threads. Strings and conses can't be changed ✓. A structure can't be redefined with other slots ✓.

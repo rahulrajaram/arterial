@@ -42,8 +42,7 @@ function and a variable, so it has two rows.
 | `works` | For `supported` and `partial`: a program, ` => `, and its printed results joined by ` \| ` |
 | `lacks` | For `partial`: a program the standard allows and arterial refuses |
 
-QA owns the last three columns. A developer who supports something new names the rows it changes, and QA
-updates them while reviewing the change, before it merges.
+A change that supports something new updates the last three columns of its rows, and its review checks them before it merges.
 
 A program may not redefine any of these names as a function or macro, and may not bind the variables that
 arterial lacks. It may use other names, such as `LIST`, as lexical variables (CLHS 11.1.2.1.2).
