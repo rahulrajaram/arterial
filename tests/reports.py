@@ -61,18 +61,18 @@ def wrong_text(d,lines,source):
 
 advised=0
 def bad_advice(source,events):
-    """Follows each piece of advice on a name: with the advised text in place of the marked one, the same must not be said of it again."""
+    """Follows each piece of advice on a name: with the advised text in place of the marked one, the same must not be said of it again, and arterial must not refuse the program for it."""
     global advised
     for g in events:
         text=g.get('help',''); (line,column),(last,end)=g.get('start',(0,0)),g.get('end',(0,0))
-        m=re.search(r'did you mean (.+?)(?:, (?:a|the) .*)?\?$|has a function of this name: (.+)$|as a value it is written (.+)$|to call the function it holds: \((funcall) ',text,re.S)
+        m=re.search(r'did you mean (.+?)(?:, (?:a|the) .*)?\?$|has a (?:function|macro) of this name: (.+)$|as a value it is written (.+)$|to call the function it holds: \((funcall) ',text,re.S)
         if not m or line!=last: continue
         advised+=1; row=source[line-1]; old=row[column-1:end-1]; new=next(x for x in m.groups() if x)
         changed=source[:line-1]+[row[:column-1]+(new+' '+old if new=='funcall' else new)+row[end-1:]]+source[line:]
         if new==old: return f'advises what is there: {text}'
         with tempfile.TemporaryDirectory() as d:
             open(d+'/p.lisp','w').write('\n'.join(changed)); sp.run([program,'--diagnostics','out','p.lisp'],cwd=d,capture_output=True,timeout=20)
-            again=[e for e in map(json.loads,open(d+'/out')) if e.get('start')==g['start'] and e['code']==g['code']]
+            again=[e for e in map(json.loads,open(d+'/out')) if e.get('start')==g['start'] and e['code']==g['code'] or e.get('severity')=='refused' and not any(o.get('severity')=='refused' for o in events)]
         if again: return f'{text!r} does not help: {again[0]["message"]}'
     return ''
 
