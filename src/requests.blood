@@ -18,14 +18,61 @@ namespace arterial
     Refuse
     SymbolFrom
     StructureNumber
+    StructureType
+    StructureName
+    NoteReader
     HasOwnMacro
     DefineStructure
+    SameStructures
+    SlotOf
+    /// A string or a number, and whether it is GENSYM that asks and not MAKE-SYMBOL.
+    NewSymbol
+    /// See conditions.blood.
+    DefineCondition
+    ConditionPart
+    ConditionNumber
+    IsCondition
+    NewCondition
+    ConditionSlot
+    ConditionType
+    EndReport
+    /// The strings of a list as one, the last one first; the text that prints an object; a part of a string.
+    Join
+    Print
+    Part
+    /// The digits of a number in a base, without its sign; a string with its letters in another case.
+    Digits
+    Recase
+    /// Whether two strings are the same but for the case of letters.
+    EqualFolded
+    /// See handlers.blood.
+    ErrorDetail
+    Unhandled
+    Warning
     /// See packages.blood.
     DefinePackage
     InPackage
     FindPackage
     PackageName
     SymbolPackage
+    /// Without arguments; the others have a name and a package.
+    CurrentPackage
+    Intern
+    FindStatus
+    /// See declarations.blood.
+    Proclaim
+    DefineConstant
+    /// See tables.blood. Each has three arguments.
+    NewTable
+    FindEntry
+    PutEntry
+    RemoveEntry
+    ClearTable
+    SameTables
+    /// See entries.blood, where this is dealt with.
+    Eval
+    /// See reading.blood.
+    ReadFrom
 }
 
 /// Answers the request that Lisp code has stopped with, leaving the result where resuming loads it.
@@ -37,14 +84,31 @@ fn answer(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
         .Upcase => upcase(mut rt)?
         .ReverseString => reverse_string(mut rt)?
         .SignalError => signal_error(mut rt)?
-        .Refuse | .SymbolFrom | .StructureNumber | .HasOwnMacro | .DefineStructure => structure_request(mut rt, request)?
-        .DefinePackage | .InPackage | .FindPackage | .PackageName | .SymbolPackage => package_answer(mut rt, request)?
+        .Refuse | .SymbolFrom | .StructureNumber | .StructureType | .StructureName | .NoteReader | .HasOwnMacro | .DefineStructure | .SameStructures | .SlotOf => structure_request(mut rt, request)?
+        .NewSymbol => new_uninterned(mut rt)?
+        .DefineCondition | .ConditionPart | .ConditionNumber | .IsCondition | .NewCondition | .ConditionSlot | .ConditionType | .EndReport => condition_request(mut rt, request)?
+        .ErrorDetail | .Unhandled | .Warning => handler_request(mut rt, request)?
+        .Join => join(mut rt)?
+        .Print => print_to_string(mut rt)?
+        .Part => part_of_string(mut rt)?
+        .Digits => digits(mut rt)?
+        .ReadFrom => read_from(mut rt)?
+        .Recase => recase(mut rt)?
+        .EqualFolded => .Value(if is_same_string(argument(rt, 2, 0), argument(rt, 2, 1), true) { rt.t } else { rt.nil })
+        .DefinePackage | .InPackage | .FindPackage | .PackageName | .SymbolPackage | .CurrentPackage | .Intern | .FindStatus => package_answer(mut rt, request)?
+        .Proclaim => proclaim(mut rt)?
+        .DefineConstant => define_constant(mut rt)?
+        .NewTable | .FindEntry | .PutEntry | .RemoveEntry | .ClearTable | .SameTables => table_request(mut rt, request)?
+        .Eval => .Exit
     }
     if v is .Value(result) { ctx_set(rt, CTX_SAVED_RAX, result) }
     v
 }
 
-const REQUESTS: [Request; 14] = [.StringOf, .Upcase, .ReverseString, .SignalError, .DefinePackage, .InPackage, .FindPackage, .PackageName, .SymbolPackage, .Refuse, .SymbolFrom, .StructureNumber, .HasOwnMacro, .DefineStructure]
+const REQUESTS: [Request; 50] = [.StringOf, .Upcase, .ReverseString, .SignalError, .DefinePackage, .InPackage, .FindPackage, .PackageName, .SymbolPackage, .Refuse, .SymbolFrom, .StructureNumber, .StructureType, .StructureName, .NoteReader, .HasOwnMacro, .DefineStructure,
+    .NewSymbol, .DefineCondition, .ConditionPart, .ConditionNumber, .IsCondition, .NewCondition, .ConditionSlot, .ConditionType, .EndReport, .Join, .Print, .Part, .Proclaim, .DefineConstant, .SameStructures, .SlotOf, .CurrentPackage, .Intern, .FindStatus, .Digits, .Recase, .ErrorDetail, .Unhandled, .Warning,
+    .NewTable, .FindEntry, .PutEntry, .RemoveEntry, .ClearTable, .SameTables, .EqualFolded, .Eval, .ReadFrom]
+const EVAL_REQUEST: u64 = 48
 /// The number of a request is its place in the list.
 fn Request.number(r: Request) -> u64 {
     for i in 0..REQUESTS.len() { if REQUESTS[i] == r { return i } }
@@ -58,7 +122,11 @@ fn argument(rt: Rt, n: u64, i: u64) -> u64 needs { std.Unsafe } { load(ctx_get(r
 /// Makes sure that a string of `length` characters fits, as Lisp code does for a cons: by the same limit, which
 /// in a macro function is its budget. Every value held by the caller may have moved afterwards.
 fn has_room_for_string(mut rt: Rt, length: u64) -> bool needs { Sys, std.Unsafe } {
-    let bytes = object_size(header(KIND_STRING, 0, length * 4))
+    has_room(mut rt, object_size(header(KIND_STRING, 0, length * 4)))
+}
+
+/// The same for objects of `bytes` bytes together.
+fn has_room(mut rt: Rt, bytes: u64) -> bool needs { Sys, std.Unsafe } {
     if ctx_get(rt, CTX_ALLOC) + bytes <= ctx_get(rt, CTX_HEAP_LIMIT) { return true }
     ctx_set(rt, CTX_NEEDED, bytes)
     make_room(mut rt)
@@ -147,11 +215,23 @@ const NOT_ASCII: u64 = 0xffff_ff80_ffff_ff80
     word - (lower >> 2)
 }
 
+/// The same for lower case: from `A`, and after `Z`.
+@inline(always) @overflow(wrap) fn lower_case_ascii(word: u64) -> u64 {
+    let upper = word + 0x3f_0000_003f & ~(word + 0x25_0000_0025) & 0x80_0000_0080
+    word + (upper >> 2)
+}
+
 /// CLHS 13.1.4.3: only characters that correspond one to one have case.
 @inline fn upper_case(c: u64) -> u64 { if c < 128 { if c >= 97 && c <= 122 { c - 32 } else { c } } else { upper_case_beyond_ascii(c) } }
 fn upper_case_beyond_ascii(c: u64) -> u64 {
     let upper = std.text.upper_char(std.text.Char(c.to_u32()))
     if std.text.lower_char(upper).to_u64() == c { upper.to_u64() } else { c }
+}
+
+@inline fn lower_case(c: u64) -> u64 { if c < 128 { if c >= 65 && c <= 90 { c + 32 } else { c } } else { lower_case_beyond_ascii(c) } }
+fn lower_case_beyond_ascii(c: u64) -> u64 {
+    let lower = std.text.lower_char(std.text.Char(c.to_u32()))
+    if std.text.upper_char(lower).to_u64() == c { lower.to_u64() } else { c }
 }
 
 fn reverse_string(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
@@ -175,4 +255,157 @@ fn reverse_string(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refus
         store(out + length / 2 * 8, word & 0xffff_ffff)
     }
     .Value(out - 8 + TAG_OBJECT)
+}
+
+/// CLHS GENSYM and MAKE-SYMBOL. Symbols are not in the heap, so nothing moves.
+fn new_uninterned(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refused } {
+    let x = argument(rt, 2, 0)
+    let counts = argument(rt, 2, 1) != rt.nil
+    if is_string(x) {
+        let name = designated_name(x) ?? "?"
+        if counts { name = "$name${rt.gensyms}"; rt.gensyms += 1 }
+        return .Value(new_symbol(mut rt, name, 0)?)
+    }
+    // A number stands for the counter, which then stays as it is.
+    if !counts || !is_fixnum(x) || x.to_i64() < 0 { return type_error(mut rt, x, if counts { A_NAME_OR_COUNT } else { A_STRING }) }
+    .Value(new_symbol(mut rt, "G${x / 2}", 0)?)
+}
+
+/// What PRIN1 writes for the first argument, or PRINC if the second is NIL.
+fn print_to_string(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let x = argument(rt, 2, 0)
+    let out = std.bytes.Bytes.new()
+    rt.plain = argument(rt, 2, 1) == rt.nil
+    // The report of a condition would have to run in the middle.
+    let inner = rt.plain && holds_condition(rt, x)
+    if !inner { print(rt, x, mut out) }
+    rt.plain = false
+    if inner { fail refuse("PRINC of an object that contains a condition is not supported") }
+    let codes: Vec<u32> = []
+    for c in (out.to_str() ?? "?").chars() { codes.push(c.to_u64().to_u32()) }
+    if !has_room_for_string(mut rt, codes.len()) { return heap_error(rt) }
+    .Value(new_string(mut rt, codes)?)
+}
+
+/// Whether printing `x` meets a condition. Like printing, it does not end for a circular list.
+fn holds_condition(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
+    let open: Vec<u64> = [x]
+    while open.len() > 0 {
+        let at = open.pop() ?? rt.nil
+        if is_cons(at) { open.push(cdr(at)); open.push(car(at)) }
+        else if is_condition(rt, at) { return true }
+        else if is_structure(at) && !is_opaque(rt, at) { for i in 0..rt.structures[structure_type(at)].slots.len() { open.push(slot_of(at, i)) } }
+    }
+    false
+}
+
+fn join(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let length: u64 = 0
+    for s in elements(rt, argument(rt, 1, 0))? {
+        if !is_string(s) { return type_error(mut rt, s, A_STRING) }
+        length += string_length(s)
+    }
+    if length > MAX_STRING { fail refuse("a string can have at most $MAX_STRING characters") }
+    if !has_room_for_string(mut rt, length) { return heap_error(rt) }
+    let out = Writer { at: alloc_string(mut rt, length)? }
+    let parts = elements(rt, argument(rt, 1, 0))?
+    for i in 0..parts.len() {
+        let s = parts[parts.len() - 1 - i]
+        out.add_part(s, 0, string_length(s))
+    }
+    .Value(out.finish(length))
+}
+
+/// (%part STRING FROM TO): always a new string. The library has checked the numbers.
+fn part_of_string(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let from = argument(rt, 3, 1) / 2
+    let to = argument(rt, 3, 2) / 2
+    assert from <= to && to <= string_length(argument(rt, 3, 0))
+    if !has_room_for_string(mut rt, to - from) { return heap_error(rt) }
+    let out = Writer { at: alloc_string(mut rt, to - from)? }
+    out.add_part(argument(rt, 3, 0), from, to)
+    .Value(out.finish(to - from))
+}
+
+/// Fills a new string from the first character to the last, two in each word: `at` is where the next word goes, and
+/// `word` has the first half of it if `is_half`.
+struct Writer { at: u64, word: u64 = 0, is_half: bool = false }
+
+@inline fn Writer.push(mut w: Writer, code: u64) needs { std.Unsafe } {
+    if w.is_half {
+        store(w.at, w.word | code << 32)
+        w.at += 8
+    } else { w.word = code }
+    w.is_half = !w.is_half
+}
+
+/// Adds the characters of `s` from `from` to `to`.
+fn Writer.add_part(mut w: Writer, s: u64, from: u64, to: u64) needs { std.Unsafe } {
+    let i = from
+    let words = s - TAG_OBJECT + 8
+    if !w.is_half && from % 2 == 0 {
+        while i + 2 <= to {
+            store(w.at, load(words + i * 4))
+            w.at += 8
+            i += 2
+        }
+    }
+    while i < to {
+        w.push(load(words + i / 2 * 8) >> i % 2 * 32 & 0xffff_ffff)
+        i += 1
+    }
+}
+
+/// The string, which has `length` characters.
+fn Writer.finish(w: Writer, length: u64) -> u64 needs { std.Unsafe } {
+    if w.is_half { store(w.at, w.word) }
+    w.at - length / 2 * 8 - 8 + TAG_OBJECT
+}
+
+/// (%digits NUMBER BASE).
+fn digits(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let x = argument(rt, 2, 0).to_i64() / 2
+    let base = argument(rt, 2, 1) / 2
+    // The smallest number has 62 bits, so its opposite is no problem.
+    let left = (if x < 0 { 0 - x } else { x }).to_u64()
+    let codes: Vec<u32> = []
+    while left > 0 || codes.len() == 0 {
+        let d = (left % base).to_u32()
+        codes.push(if d < 10 { 48 + d } else { 55 + d })
+        left /= base
+    }
+    let out: Vec<u32> = []
+    for i in 0..codes.len() { out.push(codes[codes.len() - 1 - i]) }
+    if !has_room_for_string(mut rt, out.len()) { return heap_error(rt) }
+    .Value(new_string(mut rt, out)?)
+}
+
+/// (%recase STRING HOW), for ~( of FORMAT. HOW is 0 for lower case, 1 for words that begin with a capital, 2 for
+/// only the first letter as a capital, and 3 for upper case.
+fn recase(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let how = argument(rt, 2, 1) / 2
+    let length = string_length(argument(rt, 2, 0))
+    if !has_room_for_string(mut rt, length) { return heap_error(rt) }
+    let out = Writer { at: alloc_string(mut rt, length)? }
+    let s = argument(rt, 2, 0)
+    let inside = false
+    let done: u64 = 0
+    if how == 0 {
+        // Two ASCII characters at once, up to the first of any other kind.
+        while done + 2 <= length {
+            let word = load(s - TAG_OBJECT + 8 + done * 4)
+            if word & NOT_ASCII != 0 { break }
+            out.push(lower_case_ascii(word) & 0xffff_ffff)
+            out.push(lower_case_ascii(word) >> 32)
+            done += 2
+        }
+    }
+    for i in done..length {
+        let c = string_code(s, i).to_u64()
+        let capital = how == 3 || (how == 1 || how == 2) && !inside
+        out.push(if capital { upper_case(c) } else { lower_case(c) })
+        // A word is a run of letters and digits, of any script (CLHS STRING-CAPITALIZE).
+        inside = std.text.is_alphanumeric(std.text.Char(c.to_u32())) || how == 2 && inside
+    }
+    .Value(out.finish(length))
 }

@@ -5,11 +5,19 @@
 ;;; `var` is a symbol that may be bound; `tag` is a symbol or an integer.
 ;;; These must also be visible where they stand, and arterial refuses them if not (the standard leaves that undefined):
 ;;; `block-name` names an enclosing block, `go-tag` a tag of an enclosing TAGBODY, `lexical` a lexical variable.
+;;; `case-key` is an atom other than T and OTHERWISE.
 
-;; So far only SPECIAL declarations (3.3.4, 3.8).
-(define declaration (* (refused (list declare (* (list special (* var)))))))
+;; Declarations (3.3). Arterial checks their form and acts on SPECIAL only; a type is not looked at, which 3.3 permits.
+(define declaration
+  (* (list declare
+           (* (or (list special (* var))
+                  (list (or ignore ignorable dynamic-extent) (* (or var (list function symbol))))
+                  (list type integer (* var)) (list fixnum (* var)) (list (list integer 0 5) (* var))
+                  (list ftype (list function (list t) t) (* symbol))
+                  (list (or inline notinline) (* symbol))
+                  (list optimize (* (or speed (list safety 1)))))))))
 (define body (seq declaration (* form)))
-(define documented-body (seq declaration (? (refused string)) declaration (* form)))  ; 3.4.11
+(define documented-body (seq declaration (? string) declaration (* form)))  ; 3.4.11
 (define function-name (or symbol (list setf symbol)))
 (define lambda-expression (list lambda (list ordinary) documented-body))              ; 3.1.2.1.2.4
 (define local-functions (list (* (list (or symbol (refused (list setf symbol))) (list ordinary) documented-body))))
@@ -19,7 +27,7 @@
 
 ;; (operator NAME SECTION ARTERIAL GRAMMAR-OF-THE-ARGUMENTS)
 (operator block "5.3" supported (seq symbol (* form)))
-(operator catch "5.3" refused (seq form (* form)))
+(operator catch "5.3" supported (seq form (* form)))
 (operator eval-when "3.8" refused
   (seq (list (* (or :compile-toplevel :load-toplevel :execute compile load eval))) (* form)))
 (operator flet "5.3" supported (seq local-functions body))
@@ -30,34 +38,34 @@
 (operator let "5.3" supported (seq (list (* binding)) body))      ; a name bound twice: undefined, refused
 (operator let* "5.3" supported (seq (list (* binding)) body))     ; a name bound twice: allowed
 (operator load-time-value "3.8" refused (seq form (? (or t nil))))
-(operator locally "3.8" refused body)
+(operator locally "3.8" supported body)
 (operator macrolet "5.3" refused (seq (list (* (list symbol (list macro) documented-body))) body))
-(operator multiple-value-call "5.3" refused (seq form (* form)))
-(operator multiple-value-prog1 "5.3" refused (seq form (* form)))
+(operator multiple-value-call "5.3" supported (seq form (* form)))
+(operator multiple-value-prog1 "5.3" supported (seq form (* form)))
 (operator progn "5.3" supported (* form))
-(operator progv "5.3" refused (seq form form (* form)))
+(operator progv "5.3" supported (seq form form (* form)))
 (operator quote "3.8" supported object)
 (operator return-from "5.3" supported (seq block-name (? form)))
 (operator setq "5.3" supported (* lexical form))
 (operator symbol-macrolet "3.8" refused (seq (list (* (list var form))) body))
 (operator tagbody "5.3" supported tagged-body)                    ; a tag used twice: undefined, refused
 (operator the "3.8" refused (seq object form))
-(operator throw "5.3" refused (seq form form))
-(operator unwind-protect "5.3" refused (seq form (* form)))
+(operator throw "5.3" supported (seq form form))
+(operator unwind-protect "5.3" supported (seq form (* form)))
 
 (operator and "5.3" supported (* form))
 (operator cond "5.3" supported (* (list (+ form))))
-(operator defparameter "5.3" refused (seq var form (? string)))
-(operator defvar "5.3" refused (seq var (? form (? string))))
+(operator defparameter "5.3" supported (seq var form (? string)))
+(operator defvar "5.3" supported (seq var (? form (? string))))
 (operator dolist "6.2" supported (seq (list var form (? form)) loop-body))
 (operator dotimes "6.2" supported (seq (list var form (? form)) loop-body))
-(operator multiple-value-bind "5.3" refused (seq (list (* var)) form body))
-(operator multiple-value-list "5.3" refused form)
-(operator multiple-value-setq "5.3" refused (seq (list (* lexical)) form))
-(operator nth-value "5.3" refused (seq form form))
+(operator multiple-value-bind "5.3" supported (seq (list (* var)) form body)) ; a name bound twice: the section is silent, our choice to refuse
+(operator multiple-value-list "5.3" supported form)
+(operator multiple-value-setq "5.3" supported (seq (list (* lexical)) form))
+(operator nth-value "5.3" supported (seq form form))
 (operator or "5.3" supported (* form))
 (operator return "5.3" supported (? form))                        ; needs an enclosing block named NIL
 (operator unless "5.3" supported (seq form (* form)))
-(operator values "5.3" refused (* form))
-(operator values-list "5.3" refused form)
+(operator values "5.3" supported (* form))
+(operator values-list "5.3" supported (* form))                   ; a function: a wrong number of arguments is an error when it runs
 (operator when "5.3" supported (seq form (* form)))

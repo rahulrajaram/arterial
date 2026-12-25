@@ -1,0 +1,240 @@
+/// Declarations (CLHS 3.3), and the variables that they, DEFVAR, DEFPARAMETER and DEFCONSTANT make special.
+///
+/// SPECIAL changes what a program means. Of the others only the form is checked. Types are kept in the tree, for
+/// an option that would check them.
+namespace arterial
+
+/// What the declarations at the head of a body say.
+struct Declared {
+    /// How many forms they are.
+    forms: u64 = 0
+    specials: Vec<u64> = []
+    types: Vec<TypeOf> = []
+}
+/// The declared type of a variable, first as a place in `rt.held` and in the tree as a node that would load it.
+@derive(Copy) struct TypeOf { variable: u64, type_: u64 }
+
+/// Declarations whose arguments mean nothing to arterial. The others are SPECIAL, TYPE, FTYPE and types.
+const HINTS: str = "DYNAMIC-EXTENT IGNORABLE IGNORE INLINE NOTINLINE OPTIMIZE"
+
+/// The types of CLHS 4.2.3, which can stand in a declaration without TYPE.
+const TYPE_NAMES: str = r#"
+AND ARITHMETIC-ERROR ARRAY ATOM BASE-CHAR BASE-STRING BIGNUM BIT BIT-VECTOR BOOLEAN BROADCAST-STREAM
+BUILT-IN-CLASS CELL-ERROR CHARACTER CLASS COMPILED-FUNCTION COMPLEX CONCATENATED-STREAM CONDITION CONS
+CONTROL-ERROR DIVISION-BY-ZERO DOUBLE-FLOAT ECHO-STREAM END-OF-FILE EQL ERROR EXTENDED-CHAR FILE-ERROR
+FILE-STREAM FIXNUM FLOAT FLOATING-POINT-INEXACT FLOATING-POINT-INVALID-OPERATION FLOATING-POINT-OVERFLOW
+FLOATING-POINT-UNDERFLOW FUNCTION GENERIC-FUNCTION HASH-TABLE INTEGER KEYWORD LIST LOGICAL-PATHNAME LONG-FLOAT
+MEMBER METHOD METHOD-COMBINATION MOD NIL NOT NULL NUMBER OR PACKAGE PACKAGE-ERROR PARSE-ERROR PATHNAME
+PRINT-NOT-READABLE PROGRAM-ERROR RANDOM-STATE RATIO RATIONAL READER-ERROR READTABLE REAL RESTART SATISFIES
+SEQUENCE SERIOUS-CONDITION SHORT-FLOAT SIGNED-BYTE SIMPLE-ARRAY SIMPLE-BASE-STRING SIMPLE-BIT-VECTOR
+SIMPLE-CONDITION SIMPLE-ERROR SIMPLE-STRING SIMPLE-TYPE-ERROR SIMPLE-VECTOR SIMPLE-WARNING SINGLE-FLOAT
+STANDARD-CHAR STANDARD-CLASS STANDARD-GENERIC-FUNCTION STANDARD-METHOD STANDARD-OBJECT STORAGE-CONDITION STREAM
+STREAM-ERROR STRING STRING-STREAM STRUCTURE-CLASS STRUCTURE-OBJECT STYLE-WARNING SYMBOL SYNONYM-STREAM T
+TWO-WAY-STREAM TYPE-ERROR UNBOUND-SLOT UNBOUND-VARIABLE UNDEFINED-FUNCTION UNSIGNED-BYTE VECTOR WARNING
+"#
+
+fn is_declaration(rt: Rt, x: u64) -> bool needs { std.Unsafe } { is_cons(x) && car(x) == rt.declare }
+
+/// Takes the declarations from the head of `body`.
+fn take_declarations(mut rt: Rt, body: Parts) -> Declared needs { std.Unsafe } fails { Refused } {
+    let out = Declared {}
+    while out.forms < body.len && is_declaration(rt, part(rt, body, out.forms)) {
+        read_declaration(mut rt, mut out, part(rt, body, out.forms))?
+        out.forms += 1
+    }
+    out
+}
+
+/// Reads one form `(declare ...)`.
+@inline(never) fn read_declaration(mut rt: Rt, mut out: Declared, form: u64) needs { std.Unsafe } fails { Refused } {
+    for d in elements(rt, cdr(form))? {
+        let words = if is_cons(d) { elements(rt, d)? } else { fail refuse("a declaration must be a list") }
+        let args = words[1..words.len()]
+        let name = declaration_name(rt, words[0])?
+        if name == "SPECIAL" {
+            for s in args { check_special(rt, s)?; out.specials.push(s) }
+            continue
+        }
+        check_arguments(rt, name, args)?
+        if name != "TYPE" && name != "a type" { continue }
+        let from: u64 = if name == "TYPE" { 1 } else { 0 }
+        for i in from..args.len() {
+            // The caller drops this with the parts of its form.
+            rt.held.push(if from == 1 { args[0] } else { words[0] })
+            out.types.push(TypeOf { variable: args[i], type_: rt.held.len() - 1 })
+        }
+    }
+}
+
+/// Refuses what cannot follow `name` in a declaration or proclamation. SPECIAL is checked where it takes effect.
+@inline(never) fn check_arguments(rt: Rt, name: str, args: [u64]) needs { std.Unsafe } fails { Refused } {
+    if name == "IGNORE" || name == "IGNORABLE" || name == "DYNAMIC-EXTENT" {
+        for x in args { if !is_symbol(x) && !is_function_name(rt, x) { fail refuse("$name is about variables and (FUNCTION name)") } }
+    }
+    if name == "OPTIMIZE" {
+        for x in args { if !is_quality(rt, x) { fail refuse("OPTIMIZE needs qualities, alone or with a number from 0 to 3") } }
+    }
+    let has_type = name == "TYPE" || name == "FTYPE"
+    if has_type && args.len() == 0 { fail refuse("$name needs a type") }
+    let names = args[(if has_type { 1 } else { 0 })..args.len()]
+    if name == "INLINE" || name == "NOTINLINE" || name == "FTYPE" {
+        for x in names { if !names_function(rt, x) { fail refuse("$name is about names of functions") } }
+    }
+    if name == "TYPE" || name == "a type" {
+        for x in names { if !is_symbol(x) { fail refuse("a TYPE declaration is about variables") } }
+    }
+}
+
+/// Whether `x` can name a function: a symbol or (SETF symbol).
+fn names_function(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
+    is_symbol(x) || is_pair(rt, x) && is_symbol(car(x)) && operator_name(rt, car(x)) == "SETF" && is_symbol(car(cdr(x)))
+}
+
+/// Whether `x` is (FUNCTION name).
+fn is_function_name(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
+    is_pair(rt, x) && is_symbol(car(x)) && operator_name(rt, car(x)) == "FUNCTION" && names_function(rt, car(cdr(x)))
+}
+
+/// Whether `x` is a list of two.
+fn is_pair(rt: Rt, x: u64) -> bool needs { std.Unsafe } { is_cons(x) && is_cons(cdr(x)) && cdr(cdr(x)) == rt.nil }
+
+/// Whether `x` is a quality for OPTIMIZE. Which names there are is left to the implementation (CLHS OPTIMIZE).
+fn is_quality(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
+    if is_symbol(x) { return true }
+    is_pair(rt, x) && is_symbol(car(x)) && is_fixnum(car(cdr(x))) && car(cdr(x)) <= 6
+}
+
+/// The standard name of a declaration, "a type" for the name of one, or "" for what the program has announced
+/// with (DECLAIM (DECLARATION ...)).
+fn declaration_name(rt: Rt, x: u64) -> str needs { std.Unsafe } fails { Refused } {
+    if is_type_name(rt, x) || is_cons(x) && is_type_name(rt, car(x)) { return "a type" }
+    if !is_symbol(x) { fail refuse("a declaration must begin with a symbol") }
+    let name = operator_name(rt, x)
+    if name == "SPECIAL" || name == "TYPE" || name == "FTYPE" { return name }
+    for hint in std.text.split_whitespace(HINTS) { if name == hint { return name } }
+    if rt.declarations.contains(x) { return "" }
+    fail refuse("${symbol_name(x)} is no declaration")
+}
+
+fn is_type_name(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
+    if !is_symbol(x) { return false }
+    if flags(x) & STANDARD == 0 && x != rt.nil && x != rt.t { return structure_number(rt, x) != 0 }
+    let name = symbol_name(x)
+    for t in std.text.split_whitespace(TYPE_NAMES) { if name == t { return true } }
+    false
+}
+
+fn check_special(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
+    if !is_symbol(s) { fail refuse("a SPECIAL declaration is about variables") }
+    if flags(s) & CONSTANT != 0 { return }
+    check_binding_name(rt, s)?
+}
+
+fn is_special(d: Declared, s: u64) -> bool needs { std.Unsafe } { flags(s) & SPECIAL != 0 || d.specials.contains(s) }
+
+/// Makes the declarations of a body count, after its variables have become visible and before it is read.
+fn Tree.apply(mut t: Tree, mut rt: Rt, d: Declared) needs { std.Unsafe } fails { Refused } {
+    for s in d.specials { t.variable_names.push(Name { symbol: s, number: SPECIAL_HERE, function: t.current }) }
+    for x in d.types {
+        let .Some(n) = find_name(t.variable_names, x.variable) else { continue }
+        if n.number == SPECIAL_HERE { continue }
+        let type_ = rt.held[x.type_]
+        t.types.push(TypeOf { variable: n.number, type_: read_literal(mut rt, mut t, type_)? })
+    }
+}
+
+/// The body of a definition, without the documentation and the declarations at its head (CLHS 3.4.11). A string
+/// that nothing follows is the value.
+struct Body { from: u64 = 0, declarations: Vec<u64> = [] }
+
+fn split_body(rt: Rt, body: [u64]) -> Body needs { std.Unsafe } {
+    let out = Body {}
+    let is_documented = false
+    while out.from < body.len() {
+        let x = body[out.from]
+        if is_declaration(rt, x) { out.declarations.push(x) }
+        else if is_string(x) && !is_documented && out.from + 1 < body.len() { is_documented = true }
+        else { break }
+        out.from += 1
+    }
+    out
+}
+
+/// A form for LOCALLY.
+@inline(never) fn read_locally(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let scope = t.variable_names.len()
+    let declared = take_declarations(mut rt, args)?
+    t.apply(mut rt, declared)?
+    let body = read_body(mut rt, mut t, rest_of(args, declared.forms))?
+    t.variable_names.truncate(scope)
+    body
+}
+
+/// PROGV. The bindings are made while it runs, so the old values wait in a list.
+@inline(never) fn read_progv(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if args.len < 2 { fail refuse("PROGV needs a list of symbols and a list of values") }
+    note_unknown(mut rt)
+    let start = t.waiting.len()
+    for i in 0..2 {
+        let form = part(rt, args, i)
+        let value = read_form(mut rt, mut t, form)?
+        t.waiting.push(t.new_variable())
+        t.waiting.push(value)
+    }
+    let given = t.take(start)
+    let symbols = t.add(.Variable(t.children[given.at]))
+    t.waiting.push(symbols)
+    let only = t.take(start)
+    let old = t.add(.Call { function: internal(mut rt, "%old-values")?, args: only })
+    let values = t.add(.Variable(t.children[given.at + 2]))
+    let both = t.pair(symbols, values)
+    let set = t.add(.Call { function: internal(mut rt, "%set-all")?, args: both })
+    let body = read_body(mut rt, mut t, rest_of(args, 2))?
+    let rebind = t.add(.Rebind { old: old, set: set, body: body })
+    t.add(.Let { bindings: given, body: rebind })
+}
+
+/// CLHS PROCLAIM. Returns an error if the program is wrong.
+fn proclaim(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refused } {
+    let x = argument(rt, 1, 0)
+    if !is_cons(x) { return type_error(mut rt, x, A_LIST) }
+    let words = elements(rt, x)?
+    let args = words[1..words.len()]
+    if is_symbol(words[0]) && operator_name(rt, words[0]) == "DECLARATION" {
+        for s in args {
+            if !is_symbol(s) { return type_error(mut rt, s, A_SYMBOL) }
+            if !rt.declarations.contains(s) { rt.declarations.push(s) }
+        }
+        return .Value(rt.nil)
+    }
+    let name = declaration_name(rt, words[0])?
+    check_arguments(rt, name, args)?
+    if name == "SPECIAL" {
+        for s in args { check_special(rt, s)? }
+        for s in args { set_flags(s, flags(s) | SPECIAL) }
+    }
+    .Value(rt.nil)
+}
+
+/// What DEFCONSTANT does with a name and a value. Another value than before is an error: CLHS allows anything.
+fn define_constant(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refused } {
+    let s = argument(rt, 2, 0)
+    let v = argument(rt, 2, 1)
+    if !is_symbol(s) || flags(s) & CONSTANT == 0 {
+        check_binding_name(rt, s)?
+        set_flags(s, flags(s) | SPECIAL | CONSTANT)
+        set_cell(value_cell_of(s), v)
+        return .Value(s)
+    }
+    let old = load(value_cell_of(s))
+    if old == v { return .Value(s) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("the constant ")
+    print_atom(rt, s, mut out)
+    out.push_str(" is ")
+    push_value_shown(rt, old, mut out)
+    out.push_str(" and cannot become ")
+    push_value_shown(rt, v, mut out)
+    rt.detail = out.to_str() ?? "?"
+    .Error { code: ERR_SIMPLE, datum: s }
+}

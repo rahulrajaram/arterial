@@ -1,0 +1,27 @@
+# Known differences
+
+Where the standard leaves a choice and arterial chooses otherwise than SBCL.
+
+- **Type declarations are not checked.** SBCL treats `(declare (type fixnum x))` as an assertion and signals an
+  error when a value of another type is bound to `x`. arterial accepts the declaration and ignores it. Operations
+  still check their arguments, so a wrong type is reported where it matters, not where it was declared.
+- **`defconstant` with another value is an error without a way to continue.** The report names both values. SBCL
+  signals an error that offers to keep the old value or take the new one.
+- **An exit to something that is already being left is a `control-error`.** In
+  `(block a (block b (unwind-protect (return-from a 1) (return-from b 2))))` the second exit has no target any more.
+  The standard leaves this undefined; SBCL lets the second exit win.
+- **An error that nothing handles still ends its top-level form if a cleanup fails or tries to leave the form.** Every
+  error is reported, and the form's result is the first. SBCL enters its debugger.
+- **`~` at the end of a line in a format control skips only the spaces and tabs that follow.** So says CLHS 22.3.9.3; SBCL
+  also skips empty lines.
+- **A reader of a condition slot signals a `type-error` for any other object.** In SBCL it is a generic function, and the
+  error is that it has no applicable method.
+- **An exhausted stack or heap is a `storage-condition` and no `error`,** as in CLHS. A handler that would take one is refused.
+  In SBCL an exhausted heap is also an `error`.
+- **`~:(` and `~@(` take as part of a word what Unicode calls alphabetic or a number.** So `²`, a Roman numeral and a
+  combining vowel sign do not end a word. In SBCL they do.
+- **`prin1` of a character outside ASCII writes the character itself,** as in `#\é`. SBCL writes its Unicode name.
+- **`eval` compiles each part of a form just before it runs it.** What the compiler can't do ends the program where the
+  form is evaluated, and no handler sees it. SBCL evaluates simple calls without its compiler.
+- **Macro calls are expanded also in code that can never run.** The standard leaves open when, and how often, a macro
+  function is called. SBCL can leave such a call out, and expands in another order.

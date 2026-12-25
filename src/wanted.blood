@@ -23,7 +23,14 @@ const AN_INDEX: u64 = 10
 const A_STRUCTURE: u64 = 11
 const A_SEQUENCE: u64 = 12
 
-const WANTED: [Wanted; 13] = [
+const A_CHARACTER: u64 = 13
+const A_CHARACTER_CODE: u64 = 14
+const A_TABLE: u64 = 15
+/// `detail` is its number among the structures, or 0.
+const A_CONDITION: u64 = 16
+const A_NAME_OR_COUNT: u64 = 17
+
+const WANTED: [Wanted; 18] = [
     Wanted { text: "", lisp: "" }
     Wanted { text: "a number", lisp: "NUMBER" }
     Wanted { text: "an integer", lisp: "INTEGER" }
@@ -37,21 +44,36 @@ const WANTED: [Wanted; 13] = [
     Wanted { text: "", lisp: "" }
     Wanted { text: "", lisp: "" }
     Wanted { text: "a list or a string", lisp: "SEQUENCE" }
+    Wanted { text: "a character", lisp: "CHARACTER" }
+    Wanted { text: "a character code", lisp: "(MOD 1114112)" }
+    Wanted { text: "a hash table", lisp: "HASH-TABLE" }
+    Wanted { text: "a condition", lisp: "CONDITION" }
+    Wanted { text: "a string or a number from 0 up", lisp: "(OR STRING (INTEGER 0))" }
 ]
 
 fn wanted_text(rt: Rt, w: Want) -> str needs { std.Unsafe } {
     if w.row == AN_INDEX { return if w.detail == 0 { "an index into the string, which is empty" } else { "an index from 0 to ${w.detail - 1}" } }
-    // ETYPECASE asks for a slot of structure 0, which there is none of, when no clause fits.
+    // ETYPECASE asks for a slot of structure 0, which there is none of, when no clause fits. So do functions of the library
+    // for a type that has no row here.
     if w.row == A_STRUCTURE && w.detail == 0 { return "of a type that one of the clauses names" }
-    if w.row == A_STRUCTURE { return "a structure of type ${symbol_name(rt.structures[w.detail].name)}" }
+    if w.row == A_STRUCTURE {
+        let name = structure_name(rt, w.detail)
+        return if w.detail == STREAM_TYPE || w.detail == RESTART_TYPE { "a ${std.text.ascii_lower_str(name)}" } else { "a structure of type $name" }
+    }
+    if w.row == A_CONDITION && w.detail != 0 { return "a condition of type ${structure_name(rt, w.detail)}" }
     WANTED[w.row].text.clone()
 }
 
 fn wanted_type(rt: Rt, w: Want) -> str needs { std.Unsafe } {
     if w.row == AN_INDEX { return "(MOD ${w.detail})" }
     if w.row == A_STRUCTURE && w.detail == 0 { return "" }
-    if w.row == A_STRUCTURE { return symbol_name(rt.structures[w.detail].name) }
+    if w.row == A_STRUCTURE || w.row == A_CONDITION && w.detail != 0 { return structure_name(rt, w.detail) }
     WANTED[w.row].lisp.clone()
+}
+
+/// The two types of structures that are arterial's own have no symbol.
+fn structure_name(rt: Rt, n: u64) -> str needs { std.Unsafe } {
+    if n == STREAM_TYPE { "STRING-STREAM" } else if n == RESTART_TYPE { "RESTART" } else { symbol_name(rt.structures[n].name) }
 }
 
 /// Whether `v` is what the row wants. Only for rows that a mixed-up argument can satisfy.
@@ -65,6 +87,15 @@ fn is_wanted(rt: Rt, v: u64, row: u64) -> bool needs { std.Unsafe } {
 
 /// A `Want` in one word, as each check in the code being compiled has one. `detail` has 32 bits.
 fn packed_want(row: u64, argument: u64, detail: u64) -> u64 { row | argument << 8 | detail << 16 }
+
+fn unpacked_want(word: u64) -> Want { Want { row: word & 255, argument: word >> 8 & 255, detail: word >> 16 } }
+
+/// The last `Want` in one word, if the error `code` has one.
+fn wanted_word(rt: Rt, code: u64) -> u64 {
+    if code != ERR_TYPE { return 0 }
+    let w = rt.wanted ?? return 0
+    packed_want(w.row, w.argument, w.detail)
+}
 
 /// What is written behind the exit of a check for a type.
 fn push_want(mut a: x64.Asm, want: u64) {
@@ -86,7 +117,7 @@ fn want_at(rt: Rt, address: u64) -> Want needs { std.Unsafe } {
 /// Completes `d`, the report of a value `datum` of the wrong type. `innermost` is the frame of the check, `place` that of
 /// the form in the program.
 ///
-/// `accessor` is the function if it is one that DEFSTRUCT made: like a function of the library, it has no place of its own.
+/// `accessor` is the function if it is one that DEFSTRUCT or DEFINE-CONDITION made: like a function of the library, it has no place of its own.
 fn explain_type(rt: Rt, found: Want, accessor: Option<Unit>, datum: u64, innermost: Option<Frame>, place: u64, mut d: Diagnostic) needs { std.Unsafe } {
     let w = found
     let b = std.bytes.Bytes.new()
@@ -125,7 +156,10 @@ fn explain_type(rt: Rt, found: Want, accessor: Option<Unit>, datum: u64, innermo
     let text = wanted_text(rt, w)
     d.expected = wanted_type(rt, w)
     d.argument = argument
-    d.message = if w.row == A_STRUCTURE && w.detail == 0 { "$value is not of a type that one of the clauses names" }
+    let is_unknown = w.row == A_STRUCTURE && w.detail == 0 || w.row == 0
+    d.message = if is_unknown && d.operator != "" { "${d.operator} cannot take $value" }
+        else if is_unknown && innermost is .Some(f) && !f.unit.is_library { "$value is not of a type that one of the clauses names" }
+        else if is_unknown { "$value has the wrong type" }
         else if d.operator == "" { "expected $text, got $value" }
         else if argument == 0 { "${d.operator} needed $text, got $value" }
         else { "argument ${if called_argument == "" { "$argument" } else { called_argument }} of ${d.operator} must be $text, got $value" }
@@ -135,8 +169,8 @@ fn explain_type(rt: Rt, found: Want, accessor: Option<Unit>, datum: u64, innermo
     d.start = part.from + 1
     d.end = part.to
     let first = rt.source[part.from]
-    if first == 40 { d.label = "this gave ${short(value)}" }
-    else if is_variable_at(rt.source, part) { d.label = "this is ${short(value)}" }
+    if first == 40 { d.label = "this gave ${shortened(value)}" }
+    else if is_variable_at(rt.source, part) { d.label = "this is ${shortened(value)}" }
     if datum != rt.nil || first != 40 || other != 0 { return }
     let inner = parts_of(rt.source, part.from)
     if inner.len() > 0 && is_one_of(name_in(rt.source, inner[0]), LIST_READERS) {
@@ -155,7 +189,7 @@ fn is_one_of(name: str, names: [str]) -> bool {
 
 /// Whether the compiler itself checks the arguments of the form that this name begins.
 fn checks_arguments(head: str) -> bool {
-    head == "FUNCALL" || head == "APPLY" || head == "SECOND" || head == "CAAR" || head == "CDDR" || head == "EVENP"
+    head == "FUNCALL" || head == "APPLY" || head == "EVENP" || head == "ODDP" || head == "CHAR=" || sign(head) is .Some(_)
         || comparison(head) is .Some(_) || operator_of(head) is .Some(_) && !head.starts_with("%")
 }
 
@@ -169,7 +203,7 @@ fn is_variable_at(text: [u8], s: Span) -> bool {
 }
 
 /// A value for the space under a source line.
-fn short(value: str) -> str {
+fn shortened(value: str) -> str {
     let out = ""
     let n: u64 = 0
     for c in value.chars() {

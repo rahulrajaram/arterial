@@ -7,9 +7,9 @@
   (or (list funcall (list function (list lambda (list) inside)))
       (list multiple-value-call (list function values) (list values) inside)
       (list multiple-value-prog1 inside note (list values 8 9))
+      (list block destination (list let (list (list unused 0)) (list return-from destination inside)) 0)
       (list unwind-protect inside note (list values 7 6))
-      (list catch :end (list unwind-protect
-                             (list multiple-value-prog1 (list throw :end inside) note) note))
+      (list catch :end (list unwind-protect (list multiple-value-prog1 (list throw :end inside) note) note))
       (list block destination
             (list flet (list (list leave (list) (list unwind-protect (list return-from destination inside) note)))
                   (list leave)) 0)))
@@ -27,4 +27,4 @@
       (list nth-value (list nth-value index inside))
       (list primary (list values inside))))
 
-(program multiple-values "3.1.7" required refused consumer)
+(program multiple-values "3.1.7" required supported consumer)

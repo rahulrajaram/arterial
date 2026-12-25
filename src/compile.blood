@@ -16,17 +16,30 @@ const ERR_STACK: u64 = 8
 /// Only requests end in these.
 const ERR_PACKAGE: u64 = 9
 const ERR_SIMPLE: u64 = 10
+/// More values than there is room for.
+const ERR_VALUES: u64 = 11
+fn exit_cell(error: u64) -> u64 { if error <= 8 { CTX_EXITS + error * 8 } else { CTX_MORE_EXITS + (error - 9) * 8 } }
+const ERR_UNBOUND_SLOT: u64 = 12
+/// ERROR with a condition that the program made. `rt.unhandled` is what the value line says.
+const ERR_CONDITION: u64 = 13
+/// An exit to something that has ended.
+const ERR_CONTROL: u64 = 14
+/// The last one that code signals; the others come from the host.
+const LAST_ERROR: u64 = 14
+/// READ-FROM-STRING came to the end of the text, or found a mistake in it.
+const ERR_END: u64 = 15
+const ERR_READER: u64 = 16
 /// Not an error: Lisp code has stopped until there is room.
 const WANTS_ROOM: u64 = 255
 /// Lisp code wants a request answered.
 const WANTS_ANSWER: u64 = 254
+/// The unwinder has come to an entry, which the host has to close.
+const WANTS_CROSSING: u64 = 253
 
 /// Keeps every frame inside STACK_MARGIN.
 const MAX_DEPTH: u64 = 4000
 /// What `ret n` can pop.
 const MAX_PARAMETERS: u64 = 8191
-/// What the macro expanders for one top-level form may allocate between them. Nothing is collected until they end.
-const EXPANDER_BYTES: u64 = 268435456
 
 /// Where a check goes that fails. `is_left` says that the value at fault is in rdx, not rax.
 @derive(Copy) struct Stub { error: u64, label: x64.Label, is_left: bool, place: u64, ready: u64, want: u64 }
@@ -44,7 +57,16 @@ struct Fn {
     /// the number that the function's range starts with.
     variables: Vec<i64> = []
     blocks: Vec<x64.Label> = []
+    /// Whether every value of the block is wanted.
+    blocks_all: Vec<bool> = []
     tags: Vec<x64.Label> = []
+    /// What is to be undone here, and how much of it there was where each block and tag is.
+    bound: Vec<Bound> = []
+    blocks_bound: Vec<u64> = []
+    tags_bound: Vec<u64> = []
+    landings: Vec<Landing> = []
+    protects: Vec<Protect> = []
+    first_tag: u64 = 0
     stubs: Vec<Stub> = []
     rooms: Vec<Room> = []
     /// Where the code contains the address of a symbol.
@@ -58,7 +80,11 @@ struct Fn {
     records: Records = Records {}
 }
 
-@derive(Copy) pub enum Outcome { Value(u64), Error { code: u64, datum: u64 } }
+/// What a form has to undo at its end: the kind of its record, the symbol if that is a binding, and the depth after
+/// the record was pushed.
+@derive(Copy) struct Bound { kind: u64, symbol: u64, depth: u64 }
+
+@derive(Copy) pub enum Outcome { Value(u64), Error { code: u64, datum: u64 }, Exit }
 
 fn refuse(move what: str) -> Refused { Refused { what: what } }
 
@@ -104,8 +130,7 @@ fn trap_if(mut f: Fn, c: x64.Cond, error: u64) {
     if i >= 255 { return 0 }
     if !t.is_library { return if child.node is .Operation { .. } && child.place == f.place { 0 } else { i + 1 } }
     let .Variable(v) = child.node else { return 0 }
-    let own = t.functions[f.function]
-    if v < own.variables.from || v >= own.variables.from + own.required || t.variables[v].assigned { 0 } else { v - own.variables.from + 1 }
+    parameter_number(t, f, v)
 }
 
 fn push_value(mut f: Fn) fails { Refused } {
@@ -202,7 +227,7 @@ fn emit_closure(mut f: Fn, t: Tree, n: u64, later: Range) {
 }
 
 /// Allocates every function first, then gives them each other.
-fn gen_labels(mut f: Fn, t: Tree, functions: List, body: u64) fails { Refused } {
+@inline(never) fn gen_labels(mut f: Fn, t: Tree, functions: List, body: u64, wants_all: bool) fails { Refused } {
     let depth = f.depth
     let n = functions.len / 2
     // The variables were made one after another.
@@ -223,7 +248,7 @@ fn gen_labels(mut f: Fn, t: Tree, functions: List, body: u64) fails { Refused } 
             emit_set(mut f, capture(.Rdx, j), .Rax)
         }
     }
-    gen(mut f, t, body)?
+    gen_as(mut f, t, body, wants_all)?
     reset_depth(mut f, depth)
 }
 
@@ -233,6 +258,11 @@ fn emit_cons(mut f: Fn) {
     f.a.store(x64.at(ALLOC, 0), .Rdx)
     f.a.store(x64.at(ALLOC, 8), .Rax)
     emit_made(mut f, TAG_CONS)
+}
+
+@inline(never) fn check_symbol(mut f: Fn, t: Tree, args: List) {
+    compare_tag(mut f, TAG_SYMBOL)
+    trap_child(mut f, t, args, 0, .NotEqual, A_SYMBOL, 0)
 }
 
 @inline(never) fn check_fixnum(mut f: Fn, t: Tree, args: List, i: u64, row: u64) {
@@ -282,6 +312,63 @@ fn compare_character(mut f: Fn) {
     f.a.alu32_imm(.Cmp, .Rcx, CHARACTER.to_i64())
 }
 
+/// Pops a character and sets the flags so that Equal means it is the one in rax.
+@inline(never) fn compare_characters(mut f: Fn, t: Tree, args: List) {
+    compare_character(mut f)
+    trap_child(mut f, t, args, 1, .NotEqual, A_CHARACTER, 0)
+    pop_left(mut f)
+    f.a.mov32(.Rcx, .Rdx)
+    f.a.alu32_imm(.And, .Rcx, 255)
+    f.a.alu32_imm(.Cmp, .Rcx, CHARACTER.to_i64())
+    let l = stub(mut f, ERR_TYPE, true, packed_want(A_CHARACTER, argument_of(f, t, args, 0), 0))
+    f.a.jump_if(.NotEqual, l)
+    f.a.alu(.Cmp, .Rdx, .Rax)
+}
+
+/// Pops a string and sets the flags so that Equal means it has the same characters as the one in rax. The library makes
+/// sure that both are strings. What follows an odd last character is always zero, so whole words can be compared.
+@inline(never) fn compare_strings(mut f: Fn) {
+    let done = f.a.new_label()
+    let next = f.a.new_label()
+    pop_left(mut f)
+    // The headers are the same if the lengths are.
+    f.a.load(.Rcx, object_cell(.Rdx, 0))
+    f.a.alu_load(.Cmp, .Rcx, object_cell(.Rax, 0))
+    f.a.jump_if(.NotEqual, done)
+    f.a.shift(.Right, .Rcx, 36)
+    f.a.alu_imm(.Add, .Rcx, 7)
+    f.a.shift(.Right, .Rcx, 3)
+    f.a.jump_if(.Equal, done)
+    // From the last word to the first, which follows the header.
+    f.a.bind(next)
+    f.a.load(.Rsi, x64.at_index(.Rdx, .Rcx, .Eight, 0 - TAG_OBJECT.to_i64()))
+    f.a.alu_load(.Cmp, .Rsi, x64.at_index(.Rax, .Rcx, .Eight, 0 - TAG_OBJECT.to_i64()))
+    f.a.jump_if(.NotEqual, done)
+    f.a.alu_imm(.Sub, .Rcx, 1)
+    f.a.jump_if(.NotEqual, next)
+    f.a.bind(done)
+}
+
+/// A cell of an object of kind "other", whose value is in `r`.
+fn object_cell(r: x64.Reg, cell: u64) -> x64.Mem { x64.at(r, cell.to_i64() - TAG_OBJECT.to_i64()) }
+
+/// The code of the character in rax, as a fixnum. The bit that becomes its lowest is 0 in the tag.
+@inline(never) fn emit_character_code(mut f: Fn, t: Tree, args: List) {
+    compare_character(mut f)
+    trap_child(mut f, t, args, 0, .NotEqual, A_CHARACTER, 0)
+    f.a.shift(.Right, .Rax, 7)
+}
+
+/// The character with the code in rax. The library leaves out the surrogates.
+@inline(never) fn emit_code_character(mut f: Fn, t: Tree, args: List) {
+    check_fixnum(mut f, t, args, 0, A_CHARACTER_CODE)
+    // Unsigned, so that a negative code is too large.
+    f.a.alu_imm(.Cmp, .Rax, 1114112 * 2)
+    trap_child(mut f, t, args, 0, .AboveEqual, A_CHARACTER_CODE, 0)
+    f.a.shift(.Left, .Rax, 7)
+    f.a.alu_imm(.Or, .Rax, CHARACTER.to_i64())
+}
+
 fn compare_keyword(mut f: Fn) {
     let done = f.a.new_label()
     compare_tag(mut f, TAG_SYMBOL)
@@ -311,21 +398,186 @@ fn emit_structure(mut f: Fn, type_: u64, n: u64) {
     emit_made(mut f, TAG_OBJECT)
 }
 
+/// Sets the flags so that Equal means rax is NIL or a cons. Clobbers rcx.
+@inline(never) fn compare_list(mut f: Fn) {
+    let done = f.a.new_label()
+    compare_nil(mut f)
+    f.a.jump_if(.Equal, done)
+    compare_tag(mut f, TAG_CONS)
+    f.a.bind(done)
+}
+
+/// Leaves the number in rax there if comparing the one on the stack with it gives `keeps`, and that one otherwise.
+@inline(never) fn emit_better(mut f: Fn, t: Tree, args: List, keeps: x64.Cond) {
+    let done = f.a.new_label()
+    fixnum_pair(mut f, t, args)
+    f.a.alu(.Cmp, .Rdx, .Rax)
+    f.a.jump_if(keeps, done)
+    f.a.mov(.Rax, .Rdx)
+    f.a.bind(done)
+}
+
 /// Loads a symbol, a fixnum or a character.
 fn emit_literal(mut f: Fn, v: u64) {
     let at = f.a.mov_imm64(.Rax, v)
     if is_symbol(v) { f.addresses.push(at) }
 }
 
+fn emit_symbol(mut f: Fn, to: x64.Reg, s: u64) {
+    let at = f.a.mov_imm64(to, s)
+    f.addresses.push(at)
+}
+
+/// The value cell of the symbol in `r`.
+fn symbol_value(r: x64.Reg) -> x64.Mem { x64.at(r, SYMBOL_VALUE.to_i64() - TAG_SYMBOL.to_i64()) }
+
+/// Loads the value of the symbol in rax, which must have one. Clobbers rdx.
+fn emit_symbol_value(mut f: Fn) {
+    f.a.load(.Rdx, symbol_value(.Rax))
+    f.a.alu_load(.Cmp, .Rdx, field(CTX_UNDEFINED))
+    trap_if(mut f, .Equal, ERR_UNBOUND)
+    f.a.mov(.Rax, .Rdx)
+}
+
+/// What a record of the chain at CTX_CHAIN is for, as a fixnum. From its address up, a record is: the address of the
+/// one before it or 0, the kind, and two words that depend on it.
+///
+/// The old value of a symbol, after the symbol.
+const RECORD_BIND: u64 = 2
+/// A list of pairs of a symbol and its old value.
+const RECORD_REBIND: u64 = 4
+/// An exit object, and the address where the form goes on.
+const RECORD_EXIT: u64 = 6
+/// The tag of a CATCH, and the same, or 0 once an exit has passed it.
+const RECORD_CATCH: u64 = 8
+/// An UNWIND-PROTECT: `VALUES_LOST` or 0, and the address of its cleanup.
+const RECORD_PROTECT: u64 = 10
+/// The start of an entry: see entries.blood.
+const RECORD_ENTRY: u64 = 12
+const RECORD_KIND: u64 = 8
+const RECORD_FIRST: u64 = 16
+const RECORD_SECOND: u64 = 24
+const RECORD_WORDS: u64 = 4
+
+/// Pushes a record whose last two words have been pushed already. Clobbers rdx.
+fn emit_record(mut f: Fn, kind: u64) {
+    f.a.mov_imm(.Rdx, kind)
+    f.a.push(.Rdx)
+    f.a.push_mem(field(CTX_CHAIN))
+    f.a.store(field(CTX_CHAIN), .Rsp)
+    f.depth += RECORD_WORDS
+}
+
+/// Gives the special variable `s` the value in rax until `emit_unbind`. Clobbers rcx and rdx.
+fn emit_bind(mut f: Fn, s: u64) fails { Refused } {
+    if f.depth + RECORD_WORDS > MAX_DEPTH { fail refuse("a function needs too large a frame") }
+    emit_symbol(mut f, .Rcx, s)
+    f.a.push_mem(symbol_value(.Rcx))
+    f.a.push(.Rcx)
+    emit_record(mut f, RECORD_BIND)
+    f.bound.push(Bound { kind: RECORD_BIND, symbol: s, depth: f.depth })
+    emit_set(mut f, symbol_value(.Rcx), .Rax)
+}
+
+/// The word of the record pushed when the depth became `depth`.
+fn record_word(depth: u64, word: u64) -> x64.Mem { x64.at(.Rbp, word.to_i64() - depth.to_i64() * 8) }
+
+/// Undoes what comes after the first `keep`, the newest first. The values of a form that has ended, and the carry
+/// flag, stay as they are. Clobbers rdx, rsi, r10 and r11.
+fn emit_unbind(mut f: Fn, keep: u64) {
+    let i = f.bound.len()
+    if i == keep { return }
+    while i > keep {
+        i -= 1
+        let b = f.bound[i]
+        if b.kind == RECORD_REBIND { emit_unbind_list(mut f, b.depth); continue }
+        if b.kind == RECORD_EXIT {
+            f.a.load(.Rdx, record_word(b.depth, RECORD_FIRST))
+            f.a.mov_imm(.Rsi, 0)
+            emit_set(mut f, exit_target(.Rdx), .Rsi)
+            continue
+        }
+        // No plain exit passes an UNWIND-PROTECT.
+        if b.kind == RECORD_CATCH { continue }
+        f.a.load(.Rdx, record_word(b.depth, RECORD_SECOND))
+        emit_symbol(mut f, .Rsi, b.symbol)
+        emit_set(mut f, symbol_value(.Rsi), .Rdx)
+    }
+    f.a.load(.Rdx, record_word(f.bound[keep].depth, 0))
+    f.a.store(field(CTX_CHAIN), .Rdx)
+}
+
+/// The same for what one PROGV has bound.
+fn emit_unbind_list(mut f: Fn, depth: u64) {
+    // The flag waits in rsi, and the last shift puts it back.
+    f.a.mov_imm(.Rsi, 0)
+    f.a.set_if(.Below, .Rsi)
+    f.a.load(.Rdx, record_word(depth, RECORD_FIRST))
+    let again = f.a.new_label()
+    let done = f.a.new_label()
+    f.a.bind(again)
+    f.a.alu(.Cmp, .Rdx, NIL)
+    f.a.jump_if(.Equal, done)
+    f.a.load(.R10, x64.at(.Rdx, 0 - TAG_CONS.to_i64()))
+    f.a.load(.R11, x64.at(.R10, 8 - TAG_CONS.to_i64()))
+    f.a.load(.R10, x64.at(.R10, 0 - TAG_CONS.to_i64()))
+    emit_set(mut f, symbol_value(.R10), .R11)
+    f.a.load(.Rdx, x64.at(.Rdx, 8 - TAG_CONS.to_i64()))
+    f.a.jump(again)
+    f.a.bind(done)
+    f.a.shift(.Right, .Rsi, 1)
+}
+
 /// Compiles node `n` so that its value ends in rax. Nothing here runs or reads Lisp.
-fn gen(mut f: Fn, t: Tree, n: u64) fails { Refused } {
+fn gen(mut f: Fn, t: Tree, n: u64) fails { Refused } { gen_as(mut f, t, n, false)? }
+
+/// The same, but if `all`, for something that wants every value of the form. Then the carry flag says at the end
+/// whether there is something else than one value: if it is clear, rax holds the only one. If it is set, ecx says how many there are, rax
+/// holds the first, or NIL if there is none, and the cells from CTX_VALUES hold them all but, perhaps, the first.
+///
+/// A function returns this way, whatever its caller wants. All of them are made by `generate`, also those of the library.
+fn gen_as(mut f: Fn, t: Tree, n: u64, all: bool) fails { Refused } {
     let before = f.place
     f.place = t.nodes[n].place
-    gen_node(mut f, t, n)?
+    gen_node(mut f, t, n, all)?
+    if all && !hands_on(t.nodes[n].node) { f.a.clear_carry() }
     f.place = before
 }
 
-fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
+/// Whether the values of the node are those of a node in it or of a call, or it has said itself how many there are.
+/// The code after an exit is never reached.
+fn hands_on(n: Node) -> bool {
+    match n {
+        .Sequence(_) | .If { .. } | .Cond(_) | .And(_) | .Or(_) | .Let { .. } | .Block { .. } | .Labels { .. } | .BindValues { .. } => true
+        .Call { .. } | .CallValue { .. } | .Apply { .. } | .CallLocal { .. } | .Eval(_) | .Values(_) | .ValuesList(_) | .CallWithValues { .. } => true
+        .Rebind { .. } | .Leave { .. } | .Go(_) | .LeaveOut { .. } | .GoOut { .. } | .Throw { .. } | .Catch { .. } | .Protect { .. } => true
+        _ => false
+    }
+}
+
+/// Every node inside others has a frame of this function on the host's stack, so it only picks a function by the
+/// kind of the node, and each of those has the larger branches in functions of their own. See `read_operator`.
+fn gen_node(mut f: Fn, t: Tree, n: u64, wants_all: bool) fails { Refused } {
+    match node_kind(t.nodes[n].node) {
+        .Leaf => gen_leaf(mut f, t, n)?
+        .Call => gen_any_call(mut f, t, n)?
+        .Values => gen_receiver(mut f, t, n, wants_all)?
+        .Other => gen_other(mut f, t, n, wants_all)?
+    }
+}
+
+enum NodeKind { Leaf, Call, Values, Other }
+
+@inline(never) fn node_kind(n: Node) -> NodeKind {
+    match n {
+        .Nil | .Literal(_) | .Constant(_) | .Variable(_) | .SymbolValue(_) | .Function(_) | .Closure(_) | .Go(_) | .Tag(_) => .Leaf
+        .Call { .. } | .CallValue { .. } | .CallLocal { .. } | .Apply { .. } => .Call
+        .Eval(_) | .Values(_) | .ValuesList(_) | .ListOfValues(_) | .NthValue { .. } | .CallWithValues { .. } | .BindValues { .. } => .Values
+        _ => .Other
+    }
+}
+
+@inline(never) fn gen_leaf(mut f: Fn, t: Tree, n: u64) fails { Refused } {
     match t.nodes[n].node {
         .Nil => emit_nil(mut f)
         .Literal(v) => emit_literal(mut f, v)
@@ -334,52 +586,9 @@ fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
             emit_variable(mut f, t, .Rax, v)
             if t.is_boxed(v) { f.a.load(.Rax, box_value(.Rax)) }
         }
-        .Unbound(s) => {
+        .SymbolValue(s) => {
             emit_literal(mut f, s)
-            let l = plain_stub(mut f, ERR_UNBOUND)
-            f.a.jump(l)
-        }
-        .Assign { variable, value } => {
-            gen(mut f, t, value)?
-            if t.is_boxed(variable) {
-                emit_variable(mut f, t, .Rdx, variable)
-                emit_set(mut f, box_value(.Rdx), .Rax)
-            } else { f.a.store(variable_slot(f, t, variable), .Rax) }
-        }
-        .Sequence(all) => { for i in 0..all.len { gen(mut f, t, t.children[all.at + i])? } }
-        .If { condition, then, otherwise } => gen_if(mut f, t, condition, then, otherwise)?
-        .Cond(clauses) => gen_cond(mut f, t, clauses)?
-        .And(all) => gen_until(mut f, t, all, .Equal)?
-        .Or(all) => gen_until(mut f, t, all, .NotEqual)?
-        .Let { bindings, body } => gen_let(mut f, t, bindings, body)?
-        .Block { block, body } => {
-            let depth = f.depth
-            gen(mut f, t, body)?
-            f.a.bind(f.blocks[block - t.functions[f.function].blocks.from])
-            reset_depth(mut f, depth)
-        }
-        .Leave { block, value } => {
-            gen(mut f, t, value)?
-            f.a.jump(f.blocks[block - t.functions[f.function].blocks.from])
-        }
-        .Tagbody(all) => gen_tagbody(mut f, t, all)?
-        // Only `gen_tagbody` meets these.
-        .Tag(_) => assert false
-        .Go(tag) => f.a.jump(f.tags[tag - t.functions[f.function].tags.from])
-        .Test { predicate, args } => {
-            let c = gen_flags(mut f, t, predicate, args)?
-            emit_nil(mut f)
-            f.a.load_if(c, .Rax, field(CTX_T))
-        }
-        .Operation { operation, args } => gen_operation(mut f, t, operation, args)?
-        .Call { function, args } => {
-            let depth = f.depth
-            gen_pushed(mut f, t, args)?
-            f.a.mov_imm(.Rcx, args.len)
-            emit_literal(mut f, function)
-            f.a.load(.Rbx, SYMBOL_FUNCTION_CELL)
-            emit_call(mut f)
-            f.depth = depth
+            emit_symbol_value(mut f)
         }
         .Function(s) => {
             emit_literal(mut f, s)
@@ -388,48 +597,199 @@ fn gen_node(mut f: Fn, t: Tree, n: u64) fails { Refused } {
             trap_if(mut f, .Equal, ERR_UNDEFINED)
             f.a.mov(.Rax, .Rdx)
         }
-        .CallValue { function, args } => {
-            let depth = f.depth
-            gen(mut f, t, function)?
-            push_value(mut f)?
-            gen_pushed(mut f, t, args)?
-            f.a.load(.Rax, slot(depth + 1))
-            emit_designated(mut f, function_argument(t, f, function))
-            f.a.mov_imm(.Rcx, args.len)
-            emit_call(mut f)
-            reset_depth(mut f, depth)
-        }
-        .Apply { function, args } => gen_apply(mut f, t, function, args)?
-        .CallLocal { variable, args } => {
-            let depth = f.depth
-            gen_pushed(mut f, t, args)?
-            let n = t.variables[variable].function
-            if t.needs_itself(n) { emit_variable(mut f, t, .Rbx, variable) }
-            f.a.mov_imm(.Rcx, args.len)
-            if n == f.function {
-                f.a.call(f.entry)
-                record(mut f)
-            } else if t.functions[n].entry != 0 {
-                f.a.call_absolute(t.functions[n].entry)
-                record(mut f)
-            } else {
-                // Its code comes later than this.
-                if !t.needs_itself(n) { emit_variable(mut f, t, .Rbx, variable) }
-                emit_call(mut f)
-            }
-            f.depth = depth
-        }
         .Closure(n) => emit_closure(mut f, t, n, Range {})
-        .Labels { functions, body } => gen_labels(mut f, t, functions, body)?
+        .Go(tag) => {
+            let index = tag - t.functions[f.function].tags.from
+            emit_unbind(mut f, f.tags_bound[index])
+            f.a.jump(f.tags[index])
+        }
+        // Only `gen_tagbody` meets these.
+        .Tag(_) => assert false
+        _ => assert false
     }
+}
+
+/// Which required parameter of the function being compiled the variable is, from 1, or 0 if it is none or can have changed.
+fn parameter_number(t: Tree, f: Fn, v: u64) -> u64 {
+    let own = t.functions[f.function]
+    if v < own.variables.from || v >= own.variables.from + own.required || t.variables[v].assigned { 0 } else { v - own.variables.from + 1 }
 }
 
 /// Like `argument_of`, for what FUNCALL and APPLY call.
 @inline(never) fn function_argument(t: Tree, f: Fn, function: u64) -> u64 {
     if !t.is_library { return 1 }
     let .Variable(v) = t.nodes[function].node else { return 0 }
-    let own = t.functions[f.function]
-    if v < own.variables.from || v >= own.variables.from + own.required || t.variables[v].assigned { 0 } else { v - own.variables.from + 1 }
+    parameter_number(t, f, v)
+}
+
+@inline(never) fn gen_any_call(mut f: Fn, t: Tree, n: u64) fails { Refused } {
+    match t.nodes[n].node {
+        .Call { function, args } => gen_call(mut f, t, function, args)?
+        .CallValue { function, args } => gen_call_value(mut f, t, function, args)?
+        .CallLocal { variable, args } => gen_call_local(mut f, t, variable, args)?
+        .Apply { function, args } => gen_apply(mut f, t, function, args)?
+        _ => assert false
+    }
+}
+
+@inline(never) fn gen_receiver(mut f: Fn, t: Tree, n: u64, wants_all: bool) fails { Refused } {
+    match t.nodes[n].node {
+        .Values(all) => gen_values(mut f, t, all, wants_all)?
+        .ValuesList(list) => gen_values_list(mut f, t, list)?
+        .Eval(form) => gen_eval(mut f, t, form, wants_all)?
+        .ListOfValues(form) => gen_list_of_values(mut f, t, form)?
+        .NthValue { index, form } => gen_nth_value(mut f, t, index, form)?
+        .CallWithValues { function, form } => gen_call_with_values(mut f, t, function, form)?
+        .BindValues { variables, form, body } => gen_bind_values(mut f, t, variables, form, body, wants_all)?
+        _ => assert false
+    }
+}
+
+@inline(never) fn gen_other(mut f: Fn, t: Tree, n: u64, wants_all: bool) fails { Refused } {
+    match t.nodes[n].node {
+        .Assign { variable, value } => gen_assign(mut f, t, variable, value)?
+        .SetSymbol { symbol, value } => gen_set_symbol(mut f, t, symbol, value)?
+        .Rebind { old, set, body } => gen_rebind(mut f, t, old, set, body, wants_all)?
+        .Sequence(all) => gen_sequence(mut f, t, all, wants_all)?
+        .If { condition, then, otherwise } => gen_if(mut f, t, condition, then, otherwise, wants_all)?
+        .Cond(clauses) => gen_cond(mut f, t, clauses, wants_all)?
+        .And(all) => gen_until(mut f, t, all, .Equal, wants_all)?
+        .Or(all) => gen_until(mut f, t, all, .NotEqual, wants_all)?
+        .Let { bindings, body } => gen_let(mut f, t, bindings, body, wants_all)?
+        .Block { block, body } => gen_block(mut f, t, block, body, wants_all)?
+        .Leave { block, value } => gen_leave(mut f, t, block, value)?
+        .Tagbody { all, home } => gen_tagbody(mut f, t, all, t.tagbodies[home])?
+        .LeaveOut { exit, value } => gen_leave_out(mut f, t, exit, value)?
+        .GoOut { exit, tag } => gen_go_out(mut f, t, exit, tag)
+        .Catch { tag, body } => gen_catch(mut f, t, tag, body, wants_all)?
+        .Throw { tag, value } => gen_throw(mut f, t, tag, value)?
+        .Protect { form, cleanup } => gen_protect(mut f, t, form, cleanup, wants_all)?
+        .Test { predicate, args } => gen_truth(mut f, t, predicate, args)?
+        .Operation { operation, args } => gen_operation(mut f, t, operation, args)?
+        .Labels { functions, body } => gen_labels(mut f, t, functions, body, wants_all)?
+        _ => assert false
+    }
+}
+
+@inline(never) fn gen_assign(mut f: Fn, t: Tree, variable: u64, value: u64) fails { Refused } {
+    gen(mut f, t, value)?
+    if t.is_boxed(variable) {
+        emit_variable(mut f, t, .Rdx, variable)
+        emit_set(mut f, box_value(.Rdx), .Rax)
+    } else { f.a.store(variable_slot(f, t, variable), .Rax) }
+}
+
+@inline(never) fn gen_set_symbol(mut f: Fn, t: Tree, symbol: u64, value: u64) fails { Refused } {
+    gen(mut f, t, value)?
+    emit_symbol(mut f, .Rdx, symbol)
+    emit_set(mut f, symbol_value(.Rdx), .Rax)
+}
+
+@inline(never) fn gen_rebind(mut f: Fn, t: Tree, old: u64, set: u64, body: u64, wants_all: bool) fails { Refused } {
+    let depth = f.depth
+    if depth + RECORD_WORDS > MAX_DEPTH { fail refuse("a function needs too large a frame") }
+    gen(mut f, t, old)?
+    f.a.push(.Rax)
+    f.a.push(.Rax)
+    emit_record(mut f, RECORD_REBIND)
+    f.bound.push(Bound { kind: RECORD_REBIND, symbol: 0, depth: f.depth })
+    gen(mut f, t, set)?
+    gen_as(mut f, t, body, wants_all)?
+    end_bindings(mut f, f.bound.len() - 1)
+    reset_depth(mut f, depth)
+}
+
+/// Undoes the bindings after the first `keep` at the end of the form that made them.
+fn end_bindings(mut f: Fn, keep: u64) {
+    emit_unbind(mut f, keep)
+    f.bound.truncate(keep)
+}
+
+@inline(never) fn gen_block(mut f: Fn, t: Tree, block: u64, body: u64, wants_all: bool) fails { Refused } {
+    let depth = f.depth
+    let index = block - t.functions[f.function].blocks.from
+    f.blocks_all[index] = wants_all
+    f.blocks_bound[index] = f.bound.len()
+    let exit = t.blocks[block].exit
+    if exit != NO_EXIT { gen_with_exit(mut f, t, exit, body, wants_all)? } else { gen_as(mut f, t, body, wants_all)? }
+    f.a.bind(f.blocks[index])
+    reset_depth(mut f, depth)
+}
+
+@inline(never) fn gen_with_exit(mut f: Fn, t: Tree, exit: u64, body: u64, wants_all: bool) fails { Refused } {
+    let bound = f.bound.len()
+    let landing = f.a.new_label()
+    let finish = f.a.new_label()
+    open_exit(mut f, t, exit, landing)?
+    f.landings.push(Landing { label: landing, finish: finish, depth: f.depth, wants_all: wants_all, tags: Range {} })
+    gen_as(mut f, t, body, wants_all)?
+    f.a.bind(finish)
+    end_bindings(mut f, bound)
+}
+
+@inline(never) fn gen_leave(mut f: Fn, t: Tree, block: u64, value: u64) fails { Refused } {
+    let index = block - t.functions[f.function].blocks.from
+    gen_as(mut f, t, value, f.blocks_all[index])?
+    emit_unbind(mut f, f.blocks_bound[index])
+    f.a.jump(f.blocks[index])
+}
+
+@inline(never) fn gen_truth(mut f: Fn, t: Tree, predicate: Predicate, args: List) fails { Refused } {
+    let c = gen_flags(mut f, t, predicate, args)?
+    emit_nil(mut f)
+    f.a.load_if(c, .Rax, field(CTX_T))
+}
+
+@inline(never) fn gen_call(mut f: Fn, t: Tree, function: u64, args: List) fails { Refused } {
+    let depth = f.depth
+    gen_pushed(mut f, t, args)?
+    f.a.mov_imm(.Rcx, args.len)
+    emit_literal(mut f, function)
+    f.a.load(.Rbx, SYMBOL_FUNCTION_CELL)
+    emit_call(mut f)
+    f.depth = depth
+}
+
+@inline(never) fn gen_call_value(mut f: Fn, t: Tree, function: u64, args: List) fails { Refused } {
+    let depth = f.depth
+    gen(mut f, t, function)?
+    push_value(mut f)?
+    gen_pushed(mut f, t, args)?
+    f.a.load(.Rax, slot(depth + 1))
+    emit_designated(mut f, function_argument(t, f, function))
+    f.a.mov_imm(.Rcx, args.len)
+    emit_call(mut f)
+    reset_depth(mut f, depth)
+}
+
+@inline(never) fn gen_call_local(mut f: Fn, t: Tree, variable: u64, args: List) fails { Refused } {
+    let depth = f.depth
+    gen_pushed(mut f, t, args)?
+    let n = t.variables[variable].function
+    if t.needs_itself(n) { emit_variable(mut f, t, .Rbx, variable) }
+    f.a.mov_imm(.Rcx, args.len)
+    if n == f.function {
+        f.a.call(f.entry)
+        record(mut f)
+    } else if t.functions[n].entry != 0 {
+        f.a.call_absolute(t.functions[n].entry)
+        record(mut f)
+    } else {
+        // Its code comes later than this.
+        if !t.needs_itself(n) { emit_variable(mut f, t, .Rbx, variable) }
+        emit_call(mut f)
+    }
+    f.depth = depth
+}
+
+@inline(never) fn gen_nth_value(mut f: Fn, t: Tree, index: u64, form: u64) fails { Refused } {
+    gen_as(mut f, t, form, true)?
+    emit_count(mut f)
+    emit_value(mut f, index)
+}
+
+@inline(never) fn gen_sequence(mut f: Fn, t: Tree, all: List, wants_all: bool) fails { Refused } {
+    for i in 0..all.len { gen_as(mut f, t, t.children[all.at + i], wants_all && i + 1 == all.len)? }
 }
 
 /// The function cell of the symbol in rax.
@@ -455,7 +815,7 @@ fn emit_designated(mut f: Fn, argument: u64) {
 }
 
 /// Like `CallValue`, but pushes the elements of the last argument one by one, counting in edi.
-fn gen_apply(mut f: Fn, t: Tree, function: u64, args: List) fails { Refused } {
+@inline(never) fn gen_apply(mut f: Fn, t: Tree, function: u64, args: List) fails { Refused } {
     let depth = f.depth
     gen(mut f, t, function)?
     push_value(mut f)?
@@ -517,8 +877,20 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
     f.a.jump_if(.Equal, otherwise)
 }
 
+/// Sets the flags so that NotEqual means that the symbol in rax has a value, or that it is a constant.
+@inline(never) fn compare_symbol(mut f: Fn, t: Tree, args: List, for_value: bool) {
+    check_symbol(mut f, t, args)
+    if for_value {
+        f.a.load(.Rdx, symbol_value(.Rax))
+        f.a.alu_load(.Cmp, .Rdx, field(CTX_UNDEFINED))
+        return
+    }
+    f.a.load(.Rcx, x64.at(.Rax, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+    f.a.alu32_imm(.And, .Rcx, (CONSTANT | KEYWORD).to_i64())
+}
+
 /// Leaves the answer in the flags and returns the condition for true.
-fn gen_flags(mut f: Fn, t: Tree, predicate: Predicate, args: List) -> x64.Cond fails { Refused } {
+@inline(never) fn gen_flags(mut f: Fn, t: Tree, predicate: Predicate, args: List) -> x64.Cond fails { Refused } {
     match predicate {
         .Compare(c) => {
             gen_pair(mut f, t, args)?
@@ -534,96 +906,322 @@ fn gen_flags(mut f: Fn, t: Tree, predicate: Predicate, args: List) -> x64.Cond f
         }
         .Null => { gen_child(mut f, t, args, 0)?; compare_nil(mut f); .Equal }
         .Integerp => { gen_child(mut f, t, args, 0)?; f.a.test8_imm(.Rax, 1); .Equal }
-        .Evenp => {
+        .Evenp | .Oddp => {
             gen_child(mut f, t, args, 0)?
             check_fixnum(mut f, t, args, 0, AN_INTEGER)
             f.a.test8_imm(.Rax, 2)
-            .Equal
+            if predicate is .Evenp { .Equal } else { .NotEqual }
         }
+        .SameCharacters => { gen_pair(mut f, t, args)?; compare_characters(mut f, t, args); .Equal }
+        .SameStrings => { gen_pair(mut f, t, args)?; compare_strings(mut f); .Equal }
         .Symbolp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_SYMBOL); .Equal }
         .Stringp => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_STRING); .Equal }
         .Packagep => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_PACKAGE); .Equal }
         .Characterp => { gen_child(mut f, t, args, 0)?; compare_character(mut f); .Equal }
         .Functionp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_FUNCTION); .Equal }
+        .HashTablep => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_TABLE); .Equal }
         .Keywordp => { gen_child(mut f, t, args, 0)?; compare_keyword(mut f); .Equal }
         .Structure(type_) => { gen_child(mut f, t, args, 0)?; compare_structure(mut f, type_.to_u64()); .Equal }
+        .Boundp | .Constantp => { gen_child(mut f, t, args, 0)?; compare_symbol(mut f, t, args, predicate is .Boundp); .NotEqual }
         .Consp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_CONS); .Equal }
         .Atom => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_CONS); .NotEqual }
+        .Listp => { gen_child(mut f, t, args, 0)?; compare_list(mut f); .Equal }
     }
 }
 
-fn gen_if(mut f: Fn, t: Tree, condition: u64, then: u64, else_: u64) fails { Refused } {
+@inline(never) fn gen_if(mut f: Fn, t: Tree, condition: u64, then: u64, else_: u64, wants_all: bool) fails { Refused } {
     let otherwise = f.a.new_label()
     let end = f.a.new_label()
     gen_test(mut f, t, condition, otherwise)?
-    gen(mut f, t, then)?
+    gen_as(mut f, t, then, wants_all)?
     f.a.jump(end)
     f.a.bind(otherwise)
-    gen(mut f, t, else_)?
+    gen_as(mut f, t, else_, wants_all)?
     f.a.bind(end)
 }
 
-fn gen_cond(mut f: Fn, t: Tree, clauses: List) fails { Refused } {
+@inline(never) fn gen_cond(mut f: Fn, t: Tree, clauses: List, wants_all: bool) fails { Refused } {
     let end = f.a.new_label()
+    // Where to go with exactly one value.
+    let one = f.a.new_label()
     for i in 0..clauses.len / 2 {
         let condition = t.children[clauses.at + i * 2]
         let body = t.children[clauses.at + i * 2 + 1]
         if body == NO_BODY {
             gen(mut f, t, condition)?
             compare_nil(mut f)
-            f.a.jump_if(.NotEqual, end)
+            f.a.jump_if(.NotEqual, one)
             continue
         }
         let next = f.a.new_label()
         gen_test(mut f, t, condition, next)?
-        gen(mut f, t, body)?
+        gen_as(mut f, t, body, wants_all)?
         f.a.jump(end)
         f.a.bind(next)
     }
     emit_nil(mut f)
+    f.a.bind(one)
+    if wants_all { f.a.clear_carry() }
     f.a.bind(end)
 }
 
 /// Evaluates until comparing a value with NIL gives `stop`, or until the last.
-fn gen_until(mut f: Fn, t: Tree, all: List, stop: x64.Cond) fails { Refused } {
-    let end = f.a.new_label()
-    for i in 0..all.len {
+@inline(never) fn gen_until(mut f: Fn, t: Tree, all: List, stop: x64.Cond, wants_all: bool) fails { Refused } {
+    // Only the last form can give more than one value.
+    let one = f.a.new_label()
+    for i in 0..all.len - 1 {
         gen_child(mut f, t, all, i)?
-        if i + 1 < all.len {
-            compare_nil(mut f)
-            f.a.jump_if(stop, end)
-        }
+        compare_nil(mut f)
+        f.a.jump_if(stop, one)
     }
+    gen_as(mut f, t, t.children[all.at + all.len - 1], wants_all)?
+    if !wants_all || all.len == 1 { f.a.bind(one); return }
+    let end = f.a.new_label()
+    f.a.jump(end)
+    f.a.bind(one)
+    f.a.clear_carry()
     f.a.bind(end)
 }
 
-fn gen_let(mut f: Fn, t: Tree, bindings: List, body: u64) fails { Refused } {
+@inline(never) fn gen_let(mut f: Fn, t: Tree, bindings: List, body: u64, wants_all: bool) fails { Refused } {
     let depth = f.depth
+    let bound = f.bound.len()
     for i in 0..bindings.len / 2 {
         let variable = t.children[bindings.at + i * 2]
         gen_child(mut f, t, bindings, i * 2 + 1)?
         if t.is_boxed(variable) { emit_box(mut f) }
         push_value(mut f)?
         set_slot(mut f, t, variable, 0 - f.depth.to_i64() * 8)
+        if t.variables[variable].special != 0 { emit_bind(mut f, t.variables[variable].special)? }
         if bindings.at != f.parameter_bindings { continue }
         if f.ready < f.parameters.len() && f.parameters[f.ready].holder is .Binding(b) && b == i { f.ready += 1 }
     }
-    gen(mut f, t, body)?
+    gen_as(mut f, t, body, wants_all)?
+    end_bindings(mut f, bound)
     reset_depth(mut f, depth)
 }
 
-fn gen_tagbody(mut f: Fn, t: Tree, all: List) fails { Refused } {
+fn value_cell(i: u64) -> x64.Mem { field(CTX_VALUES + i * 8) }
+
+@inline(never) fn gen_values(mut f: Fn, t: Tree, all: List, wants_all: bool) fails { Refused } {
+    if all.len == 1 {
+        gen_child(mut f, t, all, 0)?
+        if wants_all { f.a.clear_carry() }
+        return
+    }
     let depth = f.depth
+    if all.len == 0 { emit_nil(mut f) } else {
+        // A form can run anything, so none of the values goes to its cell before all are known.
+        gen_pushed(mut f, t, List { at: all.at, len: all.len - 1 })?
+        gen_child(mut f, t, all, all.len - 1)?
+        if wants_all {
+            f.a.store(value_cell(all.len - 1), .Rax)
+            for i in 1..all.len - 1 {
+                pop_left(mut f)
+                f.a.store(value_cell(all.len - 1 - i), .Rdx)
+            }
+            f.a.pop(.Rax)
+            f.depth -= 1
+        } else {
+            f.a.load(.Rax, slot(depth + 1))
+            reset_depth(mut f, depth)
+        }
+    }
+    if !wants_all { return }
+    f.a.mov_imm(.Rcx, all.len)
+    f.a.set_carry()
+}
+
+/// Has the host evaluate the value of `form`.
+@inline(never) fn gen_eval(mut f: Fn, t: Tree, form: u64, wants_all: bool) fails { Refused } {
+    let depth = f.depth
+    gen(mut f, t, form)?
+    push_value(mut f)?
+    let answered = f.a.new_label()
+    f.a.mov_imm(.Rax, EVAL_REQUEST)
+    f.a.lea_label(.Rcx, answered)
+    f.a.jump_mem(field(CTX_ASK))
+    f.a.bind(answered)
+    record(mut f)
+    f.a.load(.Rcx, field(CTX_COUNT))
+    if wants_all { emit_count_as_carry(mut f) }
+    reset_depth(mut f, depth)
+}
+
+@inline(never) fn gen_values_list(mut f: Fn, t: Tree, list: u64) fails { Refused } {
+    gen(mut f, t, list)?
+    emit_spread(mut f)
+    f.a.set_carry()
+}
+
+/// The elements of the list in rax as values, and their number in ecx. Clobbers rdx and rdi.
+fn emit_spread(mut f: Fn) {
+    f.a.mov_imm(.Rdi, 0)
+    let again = f.a.new_label()
+    let done = f.a.new_label()
+    f.a.bind(again)
+    compare_nil(mut f)
+    f.a.jump_if(.Equal, done)
+    compare_tag(mut f, TAG_CONS)
+    trap_type(mut f, .NotEqual, packed_want(A_PROPER_LIST, 0, 0))
+    f.a.alu32_imm(.Cmp, .Rdi, MAX_VALUES.to_i64())
+    trap_if(mut f, .Equal, ERR_VALUES)
+    f.a.load(.Rdx, x64.at(.Rax, 0 - TAG_CONS.to_i64()))
+    f.a.store(x64.at_index(CONTEXT, .Rdi, .Eight, CTX_VALUES.to_i64()), .Rdx)
+    f.a.load(.Rax, x64.at(.Rax, 8 - TAG_CONS.to_i64()))
+    f.a.alu32_imm(.Add, .Rdi, 1)
+    f.a.jump(again)
+    f.a.bind(done)
+    // rax is NIL here.
+    f.a.mov32(.Rcx, .Rdi)
+    f.a.test32(.Rcx, .Rcx)
+    f.a.load_if(.NotEqual, .Rax, value_cell(0))
+}
+
+/// After a form of which all values were wanted: makes ecx their number also when there is one.
+fn emit_count(mut f: Fn) {
+    let counted = f.a.new_label()
+    f.a.jump_if(.Below, counted)
+    f.a.mov_imm(.Rcx, 1)
+    f.a.bind(counted)
+}
+
+/// rax = value `i`, which is not the first, or NIL if there are not that many. Needs their number in ecx.
+fn emit_value(mut f: Fn, i: u64) {
+    emit_nil(mut f)
+    f.a.alu32_imm(.Cmp, .Rcx, i.to_i64())
+    f.a.load_if(.Above, .Rax, value_cell(i))
+}
+
+/// Pushes all the values of `form`, and leaves their number in edi. The compiler does not know how many there
+/// are, so whoever calls this resets the depth, or pops them, before anything uses it.
+fn gen_pushed_values(mut f: Fn, t: Tree, form: u64) fails { Refused } {
+    gen_as(mut f, t, form, true)?
+    emit_count(mut f)
+    emit_push_values(mut f)
+}
+
+/// Pushes the values in rax, ecx and the value cells, and leaves their number in rdi. Clobbers rsi.
+fn emit_push_values(mut f: Fn) {
+    f.a.store(value_cell(0), .Rax)
+    f.a.mov32(.Rdi, .Rcx)
+    f.a.mov_imm(.Rsi, 0)
+    let again = f.a.new_label()
+    let done = f.a.new_label()
+    f.a.bind(again)
+    f.a.alu32(.Cmp, .Rsi, .Rdi)
+    f.a.jump_if(.Equal, done)
+    f.a.push_mem(x64.at_index(CONTEXT, .Rsi, .Eight, CTX_VALUES.to_i64()))
+    f.a.alu32_imm(.Add, .Rsi, 1)
+    f.a.jump(again)
+    f.a.bind(done)
+}
+
+@inline(never) fn gen_list_of_values(mut f: Fn, t: Tree, form: u64) fails { Refused } {
+    gen_pushed_values(mut f, t, form)?
+    emit_pop_list(mut f)
+}
+
+/// Makes a list of the rdi values on top of the stack, and takes them off it.
+fn emit_pop_list(mut f: Fn) {
+    emit_nil(mut f)
+    let again = f.a.new_label()
+    let done = f.a.new_label()
+    f.a.bind(again)
+    f.a.test32(.Rdi, .Rdi)
+    f.a.jump_if(.Equal, done)
+    f.a.pop(.Rdx)
+    emit_cons(mut f)
+    f.a.alu32_imm(.Sub, .Rdi, 1)
+    f.a.jump(again)
+    f.a.bind(done)
+}
+
+@inline(never) fn gen_call_with_values(mut f: Fn, t: Tree, function: u64, form: u64) fails { Refused } {
+    let depth = f.depth
+    gen(mut f, t, function)?
+    push_value(mut f)?
+    gen_pushed_values(mut f, t, form)?
+    f.a.load(.Rax, slot(depth + 1))
+    emit_designated(mut f, function_argument(t, f, function))
+    f.a.mov32(.Rcx, .Rdi)
+    emit_call(mut f)
+    reset_depth(mut f, depth)
+}
+
+@inline(never) fn gen_bind_values(mut f: Fn, t: Tree, variables: List, form: u64, body: u64, wants_all: bool) fails { Refused } {
+    let depth = f.depth
+    gen_as(mut f, t, form, true)?
+    emit_count(mut f)
+    // All of them leave their cells before anything can allocate.
+    for i in 0..variables.len {
+        if i > 0 { emit_value(mut f, i) }
+        push_value(mut f)?
+        set_slot(mut f, t, t.children[variables.at + i], 0 - f.depth.to_i64() * 8)
+    }
+    for i in 0..variables.len {
+        if !t.is_boxed(t.children[variables.at + i]) { continue }
+        f.a.load(.Rax, slot(depth + i + 1))
+        emit_box(mut f)
+        f.a.store(slot(depth + i + 1), .Rax)
+    }
+    gen_as(mut f, t, body, wants_all)?
+    reset_depth(mut f, depth)
+}
+
+@inline(never) fn gen_tagbody(mut f: Fn, t: Tree, all: List, home: Tagbody) fails { Refused } {
+    let start = f.depth
+    let bound = f.bound.len()
+    if home.exit != NO_EXIT {
+        let landing = f.a.new_label()
+        open_exit(mut f, t, home.exit, landing)?
+        // Whatever goes there goes to a tag.
+        f.landings.push(Landing { label: landing, finish: landing, depth: f.depth, wants_all: false, tags: home.tags })
+    }
+    let depth = f.depth
+    for i in 0..all.len {
+        if t.nodes[t.children[all.at + i]].node is .Tag(tag) { f.tags_bound[tag - t.functions[f.function].tags.from] = f.bound.len() }
+    }
     for i in 0..all.len {
         if t.nodes[t.children[all.at + i]].node is .Tag(tag) {
             f.a.bind(f.tags[tag - t.functions[f.function].tags.from])
             reset_depth(mut f, depth)
         } else { gen_child(mut f, t, all, i)? }
     }
+    if home.exit != NO_EXIT {
+        end_bindings(mut f, bound)
+        reset_depth(mut f, start)
+    }
     emit_nil(mut f)
 }
 
-fn gen_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Refused } {
+@inline(never) fn gen_symbol_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Refused } {
+    match operation {
+        .ValueOf => {
+            gen_child(mut f, t, args, 0)?
+            check_symbol(mut f, t, args)
+            emit_symbol_value(mut f)
+        }
+        .OldValue => {
+            gen_child(mut f, t, args, 0)?
+            f.a.load(.Rax, symbol_value(.Rax))
+        }
+        // The library has checked the symbol.
+        .SetValue => {
+            gen_pair(mut f, t, args)?
+            pop_left(mut f)
+            emit_set(mut f, symbol_value(.Rdx), .Rax)
+        }
+        .Unbind => {
+            gen_child(mut f, t, args, 0)?
+            f.a.load(.Rdx, field(CTX_UNDEFINED))
+            emit_set(mut f, symbol_value(.Rax), .Rdx)
+        }
+        _ => assert false
+    }
+}
+
+@inline(never) fn gen_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Refused } {
     match operation {
         .Arithmetic(a) => {
             if args.len > 2 { gen_sum(mut f, t, a, args)?; return }
@@ -684,17 +1282,20 @@ fn gen_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Re
             trap_child(mut f, t, args, 0, .NotEqual, A_STRUCTURE, slot.to_u64() / SLOTS_APART)
             f.a.load(.Rax, x64.at(.Rax, (STRUCTURE_SLOTS + slot.to_u64() % SLOTS_APART * 8).to_i64() - TAG_OBJECT.to_i64()))
         }
+        .TableCell(cell) => { gen_child(mut f, t, args, 0)?; emit_table_cell(mut f, t, args, cell.to_u64()) }
+        .Entry(part) => { gen_pair(mut f, t, args)?; emit_entry(mut f, part.to_u64()) }
         .StringLength => {
             gen_child(mut f, t, args, 0)?
             // The header's upper bits are the number of bytes, 4 for each character.
             f.a.load(.Rax, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
             f.a.shift(.Right, .Rax, 37)
         }
-        .SetCdr => {
-            gen_pair(mut f, t, args)?
-            pop_left(mut f)
-            f.a.store(x64.at(.Rdx, 8 - TAG_CONS.to_i64()), .Rax)
-        }
+        .Maximum => { gen_pair(mut f, t, args)?; emit_better(mut f, t, args, .LessEqual) }
+        .Minimum => { gen_pair(mut f, t, args)?; emit_better(mut f, t, args, .GreaterEqual) }
+        .CharCode => { gen_child(mut f, t, args, 0)?; emit_character_code(mut f, t, args) }
+        .CodeChar => { gen_child(mut f, t, args, 0)?; emit_code_character(mut f, t, args) }
+        .SetCar | .SetCdr => { gen_pair(mut f, t, args)?; emit_store(mut f, if operation is .SetCar { 0 } else { 8 }) }
+        .ValueOf | .OldValue | .SetValue | .Unbind => gen_symbol_operation(mut f, t, operation, args)?
         .Char => {
             gen_pair(mut f, t, args)?
             // The index waits in rsi: whatever is wrong has to be in rax.
@@ -726,17 +1327,53 @@ fn gen_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Re
             record(mut f)
             reset_depth(mut f, depth)
         }
-        .Car | .Cdr => {
+        .Car | .Cdr | .Second | .Third | .Caar | .Cddr => {
             gen_child(mut f, t, args, 0)?
-            let done = f.a.new_label()
-            compare_nil(mut f)
-            f.a.jump_if(.Equal, done)
-            compare_tag(mut f, TAG_CONS)
-            trap_child(mut f, t, args, 0, .NotEqual, A_LIST, 0)
-            f.a.load(.Rax, x64.at(.Rax, (if operation is .Car { 0 } else { 8 }) - TAG_CONS.to_i64()))
-            f.a.bind(done)
+            emit_steps(mut f, t, args, operation)
         }
     }
+}
+
+/// Stores rax at `offset` in the cons on the stack.
+@inline(never) fn emit_store(mut f: Fn, offset: i64) {
+    pop_left(mut f)
+    f.a.store(x64.at(.Rdx, offset - TAG_CONS.to_i64()), .Rax)
+}
+
+/// Leaves what a cell of the hash table in rax holds in rax. Anything else is a TYPE-ERROR.
+@inline(never) fn emit_table_cell(mut f: Fn, t: Tree, args: List, cell: u64) {
+    compare_kind(mut f, KIND_TABLE)
+    trap_child(mut f, t, args, 0, .NotEqual, A_TABLE, 0)
+    f.a.load(.Rax, x64.at(.Rax, cell.to_i64() - TAG_OBJECT.to_i64()))
+}
+
+/// Leaves the key or the value of an entry in rax: its number is there, and its table, known to be one, on the stack.
+@inline(never) fn emit_entry(mut f: Fn, part: u64) {
+    pop_left(mut f)
+    f.a.load(.Rdx, x64.at(.Rdx, TABLE_STORE.to_i64() - TAG_OBJECT.to_i64()))
+    // The number is a fixnum, twice what it says, and an entry has 16 bytes.
+    f.a.load(.Rax, x64.at_index(.Rdx, .Rax, .Eight, (STORE_ENTRIES + part).to_i64() - TAG_OBJECT.to_i64()))
+}
+
+/// The steps from a list to the part of it that `operation` gives, as offsets in a cons: 0 is the car, 8 the cdr.
+fn steps_of(operation: Operator) -> Vec<i64> {
+    match operation { .Car => [0], .Second => [8, 0], .Third => [8, 8, 0], .Caar => [0, 0], .Cddr => [8, 8], _ => [8] }
+}
+
+/// Goes from the list in rax to the part of it that `operation` gives. NIL has only itself as parts, so there it ends.
+@inline(never) fn emit_steps(mut f: Fn, t: Tree, args: List, operation: Operator) {
+    let done = f.a.new_label()
+    // After the first step it is a part of the argument.
+    let argument = argument_of(f, t, args, 0)
+    for step in steps_of(operation) {
+        compare_nil(mut f)
+        f.a.jump_if(.Equal, done)
+        compare_tag(mut f, TAG_CONS)
+        trap_type(mut f, .NotEqual, packed_want(A_LIST, argument, 0))
+        argument = 0
+        f.a.load(.Rax, x64.at(.Rax, step - TAG_CONS.to_i64()))
+    }
+    f.a.bind(done)
 }
 
 /// rax = the pushed value divided by rax: the remainder, or the modulus, for fixnums.
@@ -850,8 +1487,9 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
     let f = Fn { a: move a, entry: entry, function: n, place: t.functions[n].place, parameters: parameters.clone() }
     if parameters.any(|p| p.holder is .Binding(_)) && t.nodes[body].node is .Let { bindings, .. } { f.parameter_bindings = bindings.at }
     for _ in first..t.functions[n].variables.to { f.variables.push(0) }
-    for _ in t.functions[n].blocks.from..t.functions[n].blocks.to { f.blocks.push(f.a.new_label()) }
-    for _ in t.functions[n].tags.from..t.functions[n].tags.to { f.tags.push(f.a.new_label()) }
+    for _ in t.functions[n].blocks.from..t.functions[n].blocks.to { f.blocks.push(f.a.new_label()); f.blocks_all.push(false); f.blocks_bound.push(0) }
+    f.first_tag = t.functions[n].tags.from
+    for _ in t.functions[n].tags.from..t.functions[n].tags.to { f.tags.push(f.a.new_label()); f.tags_bound.push(0) }
     f.a.bind(f.entry)
     f.a.push(.Rbp)
     f.a.mov(.Rbp, .Rsp)
@@ -912,8 +1550,15 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         emit_box(mut f)
         f.a.store(variable_slot(f, t, first + j), .Rax)
     }
-    gen(mut f, t, body)?
-    // From here on nothing may touch the carry flag, which will say whether there is exactly one value.
+    for j in 0..k + (if has_rest { 1 } else { 0 }) {
+        let special = t.variables[first + j].special
+        if special == 0 { continue }
+        f.a.load(.Rax, variable_slot(f, t, first + j))
+        emit_bind(mut f, special)?
+    }
+    gen_as(mut f, t, body, true)?
+    end_bindings(mut f, 0)
+    // From here on nothing may touch the carry flag, which says whether there is exactly one value.
     if has_rest {
         // Moves the return address up over the arguments. r10 is twice their number.
         f.a.load(.R10, slot(1))
@@ -933,10 +1578,12 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         // How many there were, as a fixnum. The collector sees this value.
         if s.error == ERR_ARGUMENTS { f.a.lea(.Rax, x64.at_index(.Rcx, .Rcx, .One, 0)) }
         if s.want & 255 == AN_INDEX { f.a.store(field(CTX_LENGTH), .Rcx) }
-        f.a.call_mem(field(CTX_EXITS + s.error * 8))
+        f.a.call_mem(field(exit_cell(s.error)))
         f.records.add(Record { offset: f.a.len(), place: s.place, ready: s.ready })
         if s.error == ERR_TYPE { push_want(mut f.a, s.want) }
     }
+    emit_landings(mut f)
+    emit_protect_landings(mut f)
     for i in 0..f.rooms.len() {
         let room = f.rooms[i]
         f.a.bind(room.full)
@@ -966,48 +1613,24 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
     entry
 }
 
-/// Prepares to enter or resume Lisp code. The only place that sets the limit it checks.
-fn before_lisp(rt: Rt) needs { std.Unsafe } {
-    ctx_set(rt, CTX_ERROR, 0)
-    ctx_set(rt, CTX_HEAP_LIMIT, if rt.holding == 0 { rt.collect_at } else { rt.expander_limit })
-}
-
-fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    before_lisp(rt)
-    let v = execmem.call(rt.enter_at, entry, rt.ctx, 0)
-    while true {
-        let stopped = ctx_get(rt, CTX_ERROR)
-        if stopped == WANTS_ROOM {
-            if !make_room(mut rt) { return stop(mut rt, ERR_HEAP, rt.nil, ctx_get(rt, CTX_RESUME))? }
-            before_lisp(rt)
-            v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
-        } else if stopped == WANTS_ANSWER {
-            if answer(mut rt)? is .Error { code, datum } { return stop(mut rt, code, datum, ctx_get(rt, CTX_RESUME))? }
-            before_lisp(rt)
-            v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
-        } else if stopped == ERR_UNDEFINED && is_library_function(ctx_get(rt, CTX_DATUM)) {
-            let error = first_call(mut rt, ctx_get(rt, CTX_DATUM))?
-            if error != 0 { return stop(mut rt, error, rt.nil, load(ctx_get(rt, CTX_SAVED_RSP)))? }
-            before_lisp(rt)
-            v = execmem.call(rt.begin_at, 0, rt.ctx, 0)
-        } else { break }
-    }
-    let code = ctx_get(rt, CTX_ERROR)
-    if code != 0 {
-        let address = load(ctx_get(rt, CTX_SAVED_RSP))
-        if code == ERR_TYPE { rt.wanted = .Some(want_at(rt, address)) }
-        return stop(mut rt, code, ctx_get(rt, CTX_DATUM), address)?
-    }
-    Outcome.Value(v)
-}
-
 /// Lisp code stopped at `address` with an error, which is one of the program or a limit of arterial.
 fn stop(mut rt: Rt, code: u64, datum: u64, address: u64) -> Outcome needs { std.Unsafe } fails { Refused } {
     let limit = if code == ERR_BIGNUM { "integer result needs a bignum" }
         else if code == ERR_UNDEFINED && may_lack_function(datum) { "the function ${symbol_name(datum)} is not supported" }
+        else if (code == ERR_HEAP || code == ERR_STACK) && takes_storage(rt) { "no ${if code == ERR_HEAP { "memory" } else { "stack" }} is left, and a handler that would take this is not supported" }
         else { "" }
     if rt.positions.len() == 0 { rt.positions = known_positions(rt.source) }
-    rt.report = .Some(report(rt, code, datum, address, limit))
+    // A report that fails must not hide the condition that it was for.
+    let reporting = load(value_cell_of(rt.reporting))
+    if reporting != rt.nil { rt.unhandled = value_line(rt, reporting) }
+    if reporting != rt.nil && code != ERR_CONDITION && limit == "" {
+        let d = report(rt, code, datum, address, limit)
+        d.notes.push("while reporting ${rt.unhandled}")
+        rt.reports.push(d)
+        rt.detail = ""
+        return Outcome.Error { code: ERR_CONDITION, datum: rt.nil }
+    }
+    rt.reports.push(report(rt, code, datum, address, limit))
     rt.detail = ""
     if code == ERR_UNDEFINED || code == ERR_UNBOUND { let _ = rt.reported.insert(datum) }
     if limit != "" { fail refuse(limit) }
@@ -1036,132 +1659,8 @@ fn drop_units(mut rt: Rt, b: Begun, most: u64) {
     rt.uses.truncate(b.uses)
 }
 
-/// Compiles `x` as a throwaway function, runs it, and reclaims its code and what belongs to it.
-fn run_form(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let begun = begin_form(mut rt)
-    let entry = compile_function(mut rt, 0, Lowered { required: [], rest: 0, body: [x] })?
-    let out = call(mut rt, entry)?
-    end_form(mut rt, begun)
-    out
-}
-
-/// Calls the macro function in the first constant. Whatever asked for that may hold values, other than in `rt.held`,
-/// that the collector could not find or move, so nothing is collected.
-fn call_expander(mut rt: Rt) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    rt.holding += 1
-    defer { rt.holding -= 1 }
-    call(mut rt, rt.expand_at)?
-}
-
-/// Expands the macro call `form` once. The caller may hold no value that can move, except in `rt.held`.
-fn expand(mut rt: Rt, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let macro = car(form)
-    store(constant_at(rt, 0), macro_of(macro))
-    store(constant_at(rt, 1), form)
-    let before = ctx_get(rt, CTX_ALLOC)
-    rt.expander_limit = std.num.min(rt.heap_end, before + EXPANDER_BYTES - rt.expanders_used)
-    let outcome = call_expander(mut rt)?
-    rt.expanders_used += ctx_get(rt, CTX_ALLOC) - before
-    store(constant_at(rt, 0), rt.nil)
-    store(constant_at(rt, 1), rt.nil)
-    let .Value(expansion) = outcome else {
-        if flags(macro) & STANDARD == 0 && !(outcome is .Error { code, .. } && code == ERR_HEAP) { rt.expander_error = .Some(outcome) }
-        else { rt.report = .None }
-        let what = if outcome is .Error { code, .. } { error_name(code) } else { "" }
-        fail refuse("expanding ${symbol_name(macro)} signalled $what")
-    }
-    if !rt.stress || rt.holding > 0 { return expansion }
-    // Nothing is collected while an expander runs, but the compiler has to be ready for it.
-    rt.held.push(expansion)
-    let _ = collect(mut rt, false, 0)
-    rt.held.pop() ?? expansion
-}
-
-/// Evaluates one top-level form. PROGN and macro calls pass their top-level status on (CLHS 3.2.3.1).
-///
-/// An error in a macro function ends the form that contains the call.
-pub fn eval(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let begun = begin_form(mut rt)
-    let held = rt.held.len()
-    let base = rt.using_base
-    rt.using_base = rt.using.len()
-    defer {
-        rt.using.truncate(rt.using_base)
-        rt.using_base = base
-    }
-    let out = try { eval_nested(mut rt, x, 0)? } catch {
-        Refused { what } => {
-            let .Some(error) = rt.expander_error else { fail Refused { what: move what } }
-            rt.expander_error = .None
-            rt.held.truncate(held)
-            drop_units(mut rt, begun, 0)
-            return error
-        }
-    }
-    rt.code.keep(begun.code)
-    out
-}
-
-fn eval_nested(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let before = enter_form(mut rt, x)
-    let out = eval_entered(mut rt, x, nesting)?
-    rt.place = before
-    out
-}
-
-fn eval_entered(mut rt: Rt, x: u64, nesting: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    if nesting > MAX_NESTING { fail refuse("forms are nested more than $MAX_NESTING deep after macro expansion") }
-    if nesting == 0 { rt.expanders_used = 0 }
-    if !is_cons(x) || !is_symbol(car(x)) { return run_form(mut rt, x)? }
-    if macro_function(mut rt, car(x))? != 0 {
-        let macro = car(x)
-        let expansion = expand(mut rt, x)?
-        rt.place = made_by(rt, rt.place, macro)
-        // Every definition in the expansion uses the macro.
-        let start = rt.using.len()
-        note_use(mut rt, macro, USE_MACRO)
-        let out = eval_nested(mut rt, expansion, nesting + 1)?
-        rt.using.truncate(start)
-        return out
-    }
-    let head = operator_name(rt, car(x))
-    if head == "PROGN" {
-        let _ = elements(rt, cdr(x))? // refuses a dotted list before anything runs
-        let last = Outcome.Value(rt.nil)
-        let at = rt.held.len()
-        rt.held.push(cdr(x))
-        while is_cons(rt.held[at]) && last is .Value(_) {
-            let y = car(rt.held[at])
-            rt.held[at] = cdr(rt.held[at])
-            rt.expanders_used = 0
-            last = eval_nested(mut rt, y, nesting + 1)?
-        }
-        rt.held.truncate(at)
-        return last
-    }
-    if head != "DEFUN" && head != "DEFMACRO" { return run_form(mut rt, x)? }
-    let parts = elements(rt, cdr(x))?
-    if parts.len() < 2 { fail refuse("$head needs a name and a lambda list") }
-    let s = parts[0]
-    if !is_symbol(s) || s == rt.nil || s == rt.t { fail refuse("$head needs a symbol to define") }
-    if flags(s) & STANDARD != 0 && !rt.loading { fail refuse("${symbol_name(s)} is standard and cannot be redefined") }
-    let body = parts[2..parts.len()]
-    if head == "DEFUN" {
-        let lowered = lower_function(mut rt, parts[1], body, s)?
-        let entry = compile_function(mut rt, s, lowered)?
-        set_function(s, new_function(mut rt, entry)?)
-        set_macro(s, 0)
-    } else {
-        let lowered = lower_macro(mut rt, parts[1], body, s)?
-        let entry = compile_function(mut rt, s, lowered)?
-        set_macro(s, new_function(mut rt, entry)?)
-        set_function(s, rt.undefined)
-    }
-    Outcome.Value(s)
-}
-
 pub fn error_name(code: u64) -> str {
     let names: Vec<str> = ["", "TYPE-ERROR", "NEEDS-BIGNUM", "HEAP-EXHAUSTED", "PROGRAM-ERROR", "UNDEFINED-FUNCTION",
-        "UNBOUND-VARIABLE", "DIVISION-BY-ZERO", "STACK-EXHAUSTED", "PACKAGE-ERROR", "SIMPLE-ERROR"]
+        "UNBOUND-VARIABLE", "DIVISION-BY-ZERO", "STACK-EXHAUSTED", "PACKAGE-ERROR", "SIMPLE-ERROR", "PROGRAM-ERROR", "UNBOUND-SLOT", "CONDITION", "CONTROL-ERROR", "END-OF-FILE", "READER-ERROR"]
     names[code].clone()
 }

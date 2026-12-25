@@ -10,8 +10,10 @@ fn describe(rt: Rt, outcome: Outcome) -> str needs { std.Unsafe } {
             print(rt, v, mut b)
             b.to_str() ?? "?"
         }
+        .Exit => "?"
         .Error { code, datum } => {
-            if code == ERR_UNDEFINED || code == ERR_UNBOUND { "ERROR ${error_name(code)} ${symbol_name(datum)}" }
+            if code == ERR_CONDITION { "ERROR ${rt.unhandled}" }
+            else if code == ERR_UNDEFINED || code == ERR_UNBOUND { "ERROR ${error_name(code)} ${symbol_name(datum)}" }
             else { "ERROR ${error_name(code)}" }
         }
     }
@@ -37,11 +39,13 @@ fn Session.next(mut s: Session) -> Option<str> needs { Sys, execmem.Sys, std.Uns
 /// Reads the next top-level form.
 fn Session.next_form(mut s: Session) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     s.rt.notes.clear()
-    s.rt.report = .None
+    s.rt.reports.clear()
+    s.rt.unhandled = ""
+    s.rt.handling = 0
     collect_between_forms(mut s.rt)
     let x = try { read(mut s.rt, mut s.reader)? } catch {
         Refused { what } => {
-            s.rt.report = .Some(Diagnostic { code: "reader", condition: "", message: what.clone(), start: s.reader.at + 1 })
+            s.rt.reports.push(Diagnostic { code: "reader", condition: "", message: what.clone(), start: s.reader.at + 1 })
             fail Refused { what: move what }
         }
     }
@@ -56,11 +60,7 @@ fn Session.evaluate(mut s: Session, form: u64) -> str needs { Sys, execmem.Sys, 
     if outcome is .Error { .. } {
         s.failed = true
         let notes = note_failed(mut s.rt, s.reader.form_at)
-        if s.rt.report is .Some(found) {
-            let d = found.clone()
-            for n in notes { d.notes.push(n.clone()) }
-            s.rt.report = .Some(d)
-        }
+        for n in notes { s.rt.reports[0].notes.push(n.clone()) }
     }
     describe(s.rt, outcome)
 }
@@ -69,6 +69,13 @@ fn Session.evaluate(mut s: Session, form: u64) -> str needs { Sys, execmem.Sys, 
 fn refusal(rt: Rt, what: str) -> Diagnostic {
     let start = start_of(rt.place)
     Diagnostic { code: "", condition: "", message: what.clone(), start: start, end: end_of_datum(rt, start) }
+}
+
+/// Reports a refusal, unless that has been done where it was found.
+fn add_refusal(mut rt: Rt, what: str) {
+    if rt.reports.len() > 0 && !rt.reports[rt.reports.len() - 1].is_error() { return }
+    let d = refusal(rt, what)
+    rt.reports.push(d)
 }
 
 /// Writes a report to standard error, and to the file `out` if that isn't empty.
@@ -167,15 +174,19 @@ fn run(file: str, text: str, out: str, memory: Memory) -> u8 needs { Sys, execme
             if form is .Some(f) { Option<str>.Some(s.evaluate(f)?) } else { Option<str>.None }
         } catch {
             Refused { what } => {
-                if s.rt.report is .None { s.rt.report = .Some(refusal(s.rt, what)) }
-                if s.rt.report is .Some(d) { publish(s.rt, d, out) }
+                add_refusal(mut s.rt, what)
+                let note = refusal_note(s.rt)
+                if note != "" { s.rt.reports[s.rt.reports.len() - 1].notes.push(note) }
+                write_warnings(mut s.rt)
+                for d in s.rt.reports { publish(s.rt, d, out) }
                 // What was not read may define the names, so the text says nothing of them.
                 if out != "" { update_warnings(mut s.rt, mut said, out) }
                 report_followers(s.rt, said)
                 return 3
             }
         }
-        if s.rt.report is .Some(d) {
+        write_warnings(mut s.rt)
+        for d in s.rt.reports {
             if d.caused_by == 0 { publish(s.rt, d, out) } else {
                 if out != "" { append(out, as_json(s.rt, d)) }
                 said.followers.push(Follower { name: d.missing.clone(), cause: d.caused_by, line: position(s.rt.source, s.rt.positions, s.reader.form_at).line })
@@ -188,6 +199,11 @@ fn run(file: str, text: str, out: str, memory: Memory) -> u8 needs { Sys, execme
     report_followers(s.rt, said)
     for w in name_warnings(mut s.rt, 0) { std.sys.Stdio.eprintln(as_text(s.rt, w.report)) }
     if s.failed { 1 } else { 0 }
+}
+
+fn write_warnings(mut rt: Rt) needs { std.sys.Stdio } {
+    for w in rt.warnings { std.sys.Stdio.eprintln("WARNING: $w") }
+    rt.warnings = []
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {

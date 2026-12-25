@@ -1,0 +1,307 @@
+/// Hash tables (CLHS 18.1).
+///
+/// A table is two objects: the one that programs see, and a store, which is replaced when it is full. The store has
+/// the keys and values as its values, in the order they were added, and as raw bytes an index (see the package
+/// slotindex) from hashes to the numbers of these entries.
+///
+/// Fixnums, characters and symbols are always the same word. Everything else moves when the collector runs, so a
+/// hash made from an address is good only until then. A table remembers the collection after which it was indexed, if
+/// any of its hashes depends on an address, and `look_up` indexes it again if there has been another one.
+namespace arterial
+
+// The cells of a table, from the start of the object. All hold values.
+/// A `Test`, as a fixnum.
+const TABLE_TEST: u64 = 8
+/// How many entries there are, and how many places of the store were used so far, also by entries removed since.
+const TABLE_COUNT: u64 = 16
+const TABLE_USED: u64 = 24
+/// `Rt.collections` when the table was last indexed, or NIL if none of its hashes depends on an address.
+const TABLE_INDEXED: u64 = 32
+const TABLE_STORE: u64 = 40
+const TABLE_VALUES: u64 = 5
+
+/// The entries of a store, from its start: each is a key and a value. Unused ones are NIL. The key of one that was
+/// removed is `Rt.removed`, and its value is NIL, so that nothing stays alive because of it.
+const STORE_ENTRIES: u64 = 8
+
+const FEWEST_ENTRIES: u64 = 8
+/// The index of twice as many slots is the largest whose size fits in a header.
+const MOST_ENTRIES: u64 = 8388608
+/// What :SIZE can ask for at most. It is only a hint, which should not be able to use up the heap.
+const LARGEST_HINT: u64 = 65536
+/// How many parts of a key are hashed. A key may be circular.
+const HASHED_PARTS: u64 = 1024
+/// How deep tables may be keys of tables that are being compared.
+const DEEPEST_TABLES: u64 = 100
+
+@derive(Copy, Eq) enum Test { Eq, Eql, Equal, Equalp }
+const TESTS: [Test; 4] = [.Eq, .Eql, .Equal, .Equalp]
+const TEST_NAMES: [str; 4] = ["EQ", "EQL", "EQUAL", "EQUALP"]
+
+fn has_kind(v: u64, kind: u64) -> bool needs { std.Unsafe } { v & 15 == TAG_OBJECT && header_kind(load(v - TAG_OBJECT)) == kind }
+fn is_table(v: u64) -> bool needs { std.Unsafe } { has_kind(v, KIND_TABLE) }
+@inline fn table_cell(table: u64, cell: u64) -> u64 needs { std.Unsafe } { load(table - TAG_OBJECT + cell) }
+fn set_table_cell(table: u64, cell: u64, v: u64) needs { std.Unsafe } { set_cell(table - TAG_OBJECT + cell, v) }
+/// The number in a cell that holds a fixnum.
+@inline fn table_number(table: u64, cell: u64) -> u64 needs { std.Unsafe } { table_cell(table, cell) / 2 }
+fn test_of(table: u64) -> Test needs { std.Unsafe } { TESTS[table_number(table, TABLE_TEST)] }
+
+/// A store, by the address of its object.
+@derive(Copy) struct Store { at: u64 }
+fn store_of(table: u64) -> Store needs { std.Unsafe } { Store { at: table_cell(table, TABLE_STORE) - TAG_OBJECT } }
+fn Store.capacity(s: Store) -> u64 needs { std.Unsafe } { header_values(load(s.at)) / 2 }
+fn Store.slots(s: Store) -> u64 needs { std.Unsafe } { header_bytes(load(s.at)) / 8 }
+fn Store.key_at(s: Store, i: u64) -> u64 { s.at + STORE_ENTRIES + i * 16 }
+fn Store.value_at(s: Store, i: u64) -> u64 { s.at + STORE_ENTRIES + i * 16 + 8 }
+
+/// Where slot `i` of the index is.
+@inline fn Store.slot_at(s: Store, i: u64) -> u64 needs { std.Unsafe } { s.at + 8 + header_values(load(s.at)) * 8 + i * 8 }
+
+/// The header of a store with this capacity.
+fn store_header(capacity: u64) -> u64 { header(KIND_STORE, capacity * 2, slotindex.slots_for(capacity) * 8) }
+
+/// A hash, and whether an address went into it.
+@derive(Copy) struct Hash { bits: u64, has_address: bool }
+
+fn is_lasting(v: u64) -> bool { is_fixnum(v) || is_character(v) || is_symbol(v) }
+
+fn hash_word(h: Hash, v: u64) -> Hash { Hash { bits: slotindex.mix(h.bits, v), has_address: h.has_address || !is_lasting(v) } }
+
+/// What the test calls the same has the same hash.
+fn hash_of(rt: Rt, by: Test, key: u64) -> Hash needs { std.Unsafe } {
+    let h = Hash { bits: 0, has_address: false }
+    if by == Test.Eq || by == Test.Eql || (is_lasting(key) && !is_character(key)) { return hash_word(h, key) }
+    let folds = by == Test.Equalp
+    // What is left to hash after `v`. A key without parts needs no memory of the host's for it.
+    let left: Vec<u64> = []
+    let v = key
+    for _ in 0..HASHED_PARTS {
+        if is_cons(v) {
+            h.bits = slotindex.mix(h.bits, TAG_CONS)
+            left.push(cdr(v))
+            v = car(v)
+            continue
+        }
+        if is_string(v) {
+            let n = string_length(v)
+            h.bits = slotindex.mix(h.bits, n)
+            for i in 0..(n + 1) / 2 {
+                let word = load(v - TAG_OBJECT + 8 + i * 8)
+                h.bits = slotindex.mix(h.bits, if folds { upcase_word(word, 0, 0, 2) } else { word })
+            }
+        } else if folds && is_character(v) { h.bits = slotindex.mix(h.bits, upper_case(character_code(v).to_u64())) }
+        else if folds && has_slots(rt, v) {
+            h.bits = slotindex.mix(h.bits, structure_type(v))
+            let i = slot_count(rt, v)
+            while i > 0 { i -= 1; left.push(slot_of(v, i)) }
+        } else if folds && is_table(v) { h.bits = slotindex.mix(slotindex.mix(h.bits, table_cell(v, TABLE_TEST)), table_cell(v, TABLE_COUNT)) }
+        else { h = hash_word(h, v) }
+        v = left.pop() ?? { break }
+    }
+    h
+}
+
+/// Whether EQUALP looks into the slots of `v`.
+fn has_slots(rt: Rt, v: u64) -> bool needs { std.Unsafe } { is_structure(v) && !is_opaque(rt, v) }
+fn slot_count(rt: Rt, v: u64) -> u64 needs { std.Unsafe } { rt.structures[structure_type(v)].slots.len() }
+
+fn is_same_string(a: u64, b: u64, folds: bool) -> bool needs { std.Unsafe } {
+    if string_length(a) != string_length(b) { return false }
+    for i in 0..(string_length(a) + 1) / 2 {
+        let one = load(a - TAG_OBJECT + 8 + i * 8)
+        let other = load(b - TAG_OBJECT + 8 + i * 8)
+        if one != other && (!folds || upcase_word(one, 0, 0, 2) != upcase_word(other, 0, 0, 2)) { return false }
+    }
+    true
+}
+
+/// Whether the test calls `a` and `b` the same. `depth` counts the tables around them that are being compared.
+fn is_same(mut rt: Rt, by: Test, a: u64, b: u64, depth: u64) -> bool needs { std.Unsafe } fails { Refused } {
+    if a == b { return true }
+    // EQL is EQ, because there are no numbers but fixnums.
+    if by == Test.Eq || by == Test.Eql || is_fixnum(a) || is_symbol(a) { return false }
+    let folds = by == Test.Equalp
+    if is_string(a) { return is_string(b) && is_same_string(a, b, folds) }
+    let left: Vec<(u64, u64)> = [(a, b)]
+    while left.len() > 0 {
+        let (x, y) = left.pop() ?? (a, a)
+        if x == y { continue }
+        if is_cons(x) {
+            if !is_cons(y) { return false }
+            left.push((cdr(x), cdr(y)))
+            left.push((car(x), car(y)))
+        } else if is_string(x) {
+            if !is_string(y) || !is_same_string(x, y, folds) { return false }
+        } else if !folds { return false }
+        else if is_character(x) { if !is_character(y) || upper_case(character_code(x).to_u64()) != upper_case(character_code(y).to_u64()) { return false } }
+        else if has_slots(rt, x) {
+            if !is_structure(y) || structure_type(x) != structure_type(y) { return false }
+            let i = slot_count(rt, x)
+            while i > 0 { i -= 1; left.push((slot_of(x, i), slot_of(y, i))) }
+        } else if is_table(x) {
+            if !is_table(y) || table_cell(x, TABLE_TEST) != table_cell(y, TABLE_TEST) || table_cell(x, TABLE_COUNT) != table_cell(y, TABLE_COUNT) { return false }
+            if depth == DEEPEST_TABLES { fail refuse("comparing hash tables whose keys are hash tables, more than $DEEPEST_TABLES deep, is not supported") }
+            let entries = store_of(x)
+            for i in 0..table_number(x, TABLE_USED) {
+                let key = load(entries.key_at(i))
+                if key == rt.removed { continue }
+                let j = look_up(mut rt, y, key, depth + 1)? ?? return false
+                left.push((load(entries.value_at(i)), load(store_of(y).value_at(j))))
+            }
+        } else { return false }
+    }
+    true
+}
+
+/// The number of the entry with this key. This allocates nothing in the heap.
+fn look_up(mut rt: Rt, table: u64, key: u64, depth: u64) -> Option<u64> needs { std.Unsafe } fails { Refused } {
+    let indexed = table_cell(table, TABLE_INDEXED)
+    if indexed != rt.nil && indexed != rt.collections * 2 { index_entries(rt, table) }
+    let by = test_of(table)
+    let entries = store_of(table)
+    let search = slotindex.Search.new(short(hash_of(rt, by, key)))
+    while search.next(entries.slots(), { i => load(entries.slot_at(i)) }) is .Some(i) {
+        if is_same(mut rt, by, load(entries.key_at(i)), key, depth)? { return .Some(i) }
+    }
+    .None
+}
+
+fn short(h: Hash) -> u32 { (h.bits & 0xffff_ffff).to_u32() }
+
+/// Fills the index anew from the entries.
+fn index_entries(rt: Rt, table: u64) needs { std.Unsafe } {
+    let entries = store_of(table)
+    for i in 0..entries.slots() { store(entries.slot_at(i), 0) }
+    set_table_cell(table, TABLE_INDEXED, rt.nil)
+    for i in 0..table_number(table, TABLE_USED) { if load(entries.key_at(i)) != rt.removed { index_entry(rt, table, i) } }
+}
+
+fn index_entry(rt: Rt, table: u64, i: u64) needs { std.Unsafe } {
+    let entries = store_of(table)
+    let h = hash_of(rt, test_of(table), load(entries.key_at(i)))
+    let slot = slotindex.free_slot(entries.slots(), short(h), { i => load(entries.slot_at(i)) })
+    store(entries.slot_at(slot), slotindex.slot(short(h), i))
+    if h.has_address { set_table_cell(table, TABLE_INDEXED, rt.collections * 2) }
+}
+
+/// Answers a request about a table. Its arguments are always key, table and value; which count depends on the request.
+fn table_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    if r == Request.NewTable { return new_table(mut rt)? }
+    let key = argument(rt, 3, 0)
+    let table = argument(rt, 3, 1)
+    if r == Request.SameTables { return .Value(if is_same(mut rt, .Equalp, key, table, 0)? { rt.t } else { rt.nil }) }
+    if !is_table(table) { return type_error(mut rt, table, A_TABLE) }
+    match r {
+        .FindEntry => .Value(if look_up(mut rt, table, key, 0)? is .Some(i) { i * 2 } else { rt.nil })
+        .RemoveEntry => {
+            let i = look_up(mut rt, table, key, 0)? ?? return .Value(rt.nil)
+            set_cell(store_of(table).key_at(i), rt.removed)
+            set_cell(store_of(table).value_at(i), rt.nil)
+            set_table_cell(table, TABLE_COUNT, table_cell(table, TABLE_COUNT) - 2)
+            .Value(rt.t)
+        }
+        .ClearTable => {
+            let entries = store_of(table)
+            for i in 0..table_number(table, TABLE_USED) {
+                set_cell(entries.key_at(i), rt.nil)
+                set_cell(entries.value_at(i), rt.nil)
+            }
+            set_table_cell(table, TABLE_COUNT, 0)
+            set_table_cell(table, TABLE_USED, 0)
+            index_entries(rt, table)
+            .Value(table)
+        }
+        _ => put_entry(mut rt)?
+    }
+}
+
+/// Makes a table: the number of its test and how many entries are expected.
+fn new_table(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let capacity = FEWEST_ENTRIES
+    while capacity < std.num.min(argument(rt, 3, 1) / 2, LARGEST_HINT) { capacity *= 2 }
+    let table = header(KIND_TABLE, TABLE_VALUES, 0)
+    if !has_room(mut rt, object_size(table) + object_size(store_header(capacity))) { return heap_error(rt) }
+    let entries = alloc_object(mut rt, KIND_STORE, capacity * 2, slotindex.slots_for(capacity) * 8)?
+    let at = alloc_object(mut rt, KIND_TABLE, TABLE_VALUES, 0)? + TAG_OBJECT
+    set_table_cell(at, TABLE_TEST, argument(rt, 3, 0))
+    set_table_cell(at, TABLE_COUNT, 0)
+    set_table_cell(at, TABLE_USED, 0)
+    set_table_cell(at, TABLE_STORE, entries + TAG_OBJECT)
+    .Value(at)
+}
+
+/// Gives the key this value. Only a new key can need room, and what is there already may be anywhere afterwards.
+fn put_entry(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    while true {
+        let table = argument(rt, 3, 1)
+        let entries = store_of(table)
+        if look_up(mut rt, table, argument(rt, 3, 0), 0)? is .Some(i) {
+            set_cell(entries.value_at(i), argument(rt, 3, 2))
+            return .Value(argument(rt, 3, 2))
+        }
+        let used = table_number(table, TABLE_USED)
+        let capacity = entries.capacity()
+        if used < capacity {
+            set_cell(entries.key_at(used), argument(rt, 3, 0))
+            set_cell(entries.value_at(used), argument(rt, 3, 2))
+            set_table_cell(table, TABLE_USED, used * 2 + 2)
+            set_table_cell(table, TABLE_COUNT, table_cell(table, TABLE_COUNT) + 2)
+            index_entry(rt, table, used)
+            return .Value(argument(rt, 3, 2))
+        }
+        if table_number(table, TABLE_COUNT) <= capacity / 4 * 3 {
+            move_entries(rt, table, entries)
+            index_entries(rt, table)
+            continue
+        }
+        if capacity == MOST_ENTRIES { fail refuse("a hash table can have at most $MOST_ENTRIES entries") }
+        if !has_room(mut rt, object_size(store_header(capacity * 2))) { return heap_error(rt) }
+        let larger = alloc_object(mut rt, KIND_STORE, capacity * 4, slotindex.slots_for(capacity * 2) * 8)?
+        let same = argument(rt, 3, 1)
+        move_entries(rt, same, Store { at: larger })
+        set_table_cell(same, TABLE_STORE, larger + TAG_OBJECT)
+        index_entries(rt, same)
+    }
+    heap_error(rt)
+}
+
+/// Puts the entries that were not removed side by side into `to`, which may be the table's own store.
+fn move_entries(rt: Rt, table: u64, to: Store) needs { std.Unsafe } {
+    let from = store_of(table)
+    let used = table_number(table, TABLE_USED)
+    let n: u64 = 0
+    for i in 0..used {
+        let key = load(from.key_at(i))
+        if key == rt.removed { continue }
+        set_cell(to.key_at(n), key)
+        set_cell(to.value_at(n), load(from.value_at(i)))
+        n += 1
+    }
+    if to.at == from.at {
+        for i in n..used {
+            set_cell(to.key_at(i), rt.nil)
+            set_cell(to.value_at(i), rt.nil)
+        }
+    }
+    set_table_cell(table, TABLE_USED, n * 2)
+}
+
+/// Traps unless the table at `at` is sound. It may not have been indexed since the last collection.
+fn check_table(rt: Rt, at: u64) needs { std.Unsafe } {
+    let table = at + TAG_OBJECT
+    assert load(at) == header(KIND_TABLE, TABLE_VALUES, 0)
+    assert table_number(table, TABLE_TEST) < 4 && has_kind(table_cell(table, TABLE_STORE), KIND_STORE)
+    let entries = store_of(table)
+    let capacity = entries.capacity()
+    let used = table_number(table, TABLE_USED)
+    assert load(entries.at) == store_header(capacity) && used <= capacity
+    let live: u64 = 0
+    for i in 0..used {
+        if load(entries.key_at(i)) != rt.removed { live += 1 } else { assert load(entries.value_at(i)) == rt.nil }
+    }
+    for i in used..capacity { assert load(entries.key_at(i)) == rt.nil && load(entries.value_at(i)) == rt.nil }
+    assert live * 2 == table_cell(table, TABLE_COUNT)
+    let indexed: u64 = 0
+    for i in 0..entries.slots() { if load(entries.slot_at(i)) != 0 { indexed += 1 } }
+    assert indexed >= live && indexed <= used
+}

@@ -1,0 +1,124 @@
+/// EVAL (CLHS 3.8), and what runs while something else waits.
+namespace arterial
+
+/// What `program` prints, run in both ways, each of which must leave nothing behind but definitions.
+fn clean_result_of(program: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let both: Vec<str> = []
+    for memory in [Memory {}, STRESS] {
+        let s = Session.with(program, memory) catch { _ => { return "no session" } }
+        let base = (ctx_get(s.rt, CTX_CHAIN), ctx_get(s.rt, CTX_STACK_TOP))
+        let out = ""
+        while true {
+            let r = s.next() catch { Refused { what } => .Some("refused: $what") }
+            let .Some(text) = r else { break }
+            out = "$out$text\n"
+            assert base == (ctx_get(s.rt, CTX_CHAIN), ctx_get(s.rt, CTX_STACK_TOP))
+            assert s.rt.entries.len() == 0 && s.rt.work.len() == 0 && s.rt.held.len() == 0 && s.rt.using.len() == 0 && s.rt.using_base == 0
+            assert s.rt.nesting == 0 && s.rt.holding == 0 && !s.rt.crossing && s.rt.failing is .None
+            if text.starts_with("refused") { break }
+        }
+        both.push(out)
+    }
+    if both[0] == both[1] { "$program => ${both[0]}" } else { "${both[0]}, but in stress mode ${both[1]}" }
+}
+
+test "EVAL returns all values, and sees global names only" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("(list (eval 42) (eval \"a\") (eval nil) (eval ':k) (eval '(quote (1 2))) (eval (list 'funcall (lambda () 9))))", "(42 \"a\" NIL :K (1 2) 9)"),
+            ("(list (multiple-value-list (eval '(values 1 2 3))) (multiple-value-list (eval '(values))) (multiple-value-list (eval '(values nil))) (multiple-value-list (eval 5)) (list (eval '(values)) (eval '(values 1 2))))", "((1 2 3) NIL (NIL) (5) (NIL 1))"),
+            ("(multiple-value-list (eval '(progn (values 1 2) (defun f () 1)))) (multiple-value-list (eval '(progn (values 1 2) (progn)))) (multiple-value-list (eval '(progn 1 (values 3 4))))", "(F)\n(NIL)\n(3 4)"),
+            ("(let ((x 1)) (eval 'x))", "ERROR UNBOUND-VARIABLE X"),
+            ("(defvar *v* 1) (let ((*v* 2)) (eval '(setq *v* (+ *v* 1))) (list *v* (eval '*v*))) *v*", "*V*\n(3 3)\n1"),
+            ("(let ((x 1)) (declare (special x)) (eval '(list x)))", "(1)"),
+            ("(flet ((f () 1)) (eval '(f)))", "ERROR UNDEFINED-FUNCTION F"),
+            // Each part of a PROGN is evaluated before the next is compiled.
+            ("(eval '(progn (defmacro m (x) (list 'list x x)) (defun f () (m 4)) (f)))", "(4 4)"),
+            ("(eval '(progn 1 . 2))", "refused: dotted list in a form"),
+        ] { assert clean_result_of(program) == "$program => $want\n" }
+    } }
+}
+
+test "exits, handlers and cleanups work through EVAL and macro functions" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("(list 0 (multiple-value-list (catch 'x (list 1 (eval '(list 2 (eval '(list 3 (throw 'x (values 4 (list 5)))))))))))", "(0 (4 (5)))"),
+            ("(list 0 (block b (funcall (eval '(lambda (f) (list 1 (funcall f)))) (lambda () (return-from b '(2))))))", "(0 (2))"),
+            ("(defmacro thr () (throw 'x '(5))) (list 0 (catch 'x (eval '(list 1 (thr))))) (list 0 (catch 'x (eval '(thr))))", "THR\n(0 (5))\n(0 (5))"),
+            ("(defmacro thr () (eval '(eval '(throw 'x '(5))))) (defun f () (eval '(list 1 (let ((a (thr))) a)))) (list 0 (catch 'x (f))) (list 0 (catch 'x (f)))", "THR\nF\n(0 (5))\n(0 (5))"),
+            ("(defmacro catching (x) (list 'quote (catch 'y (eval x)))) (list (catching (throw 'y 1)) (catch 'y (eval '(catching (throw 'y 2)))))", "CATCHING\n(1 2)"),
+            // Cleanups run from the inside out, each once, with the bindings around them.
+            ("(defvar *v* 0) (defvar *l* nil) (defun note (x) (setq *l* (cons (list x *v*) *l*))) (list (catch 'x (unwind-protect (let ((*v* 1)) (unwind-protect (eval '(let ((*v* 2)) (unwind-protect (eval '(let ((*v* 3)) (throw 'x 9))) (note 'a)))) (note 'b))) (note 'c))) *v* *l*)",
+                "*V*\n*L*\nNOTE\n(9 0 ((C 0) (B 1) (A 2)))"),
+            ("(defvar *l* nil) (defmacro m () (unwind-protect (throw 'x 1) (eval '(setq *l* (cons 'm *l*))))) (list (catch 'x (unwind-protect (eval '(list (m))) (setq *l* (cons 'e *l*)))) *l*)", "*L*\nM\n(1 (E M))"),
+            ("(defvar *v* 0) (defmacro m () (car 1)) (defvar *l* nil) (let ((*v* 1)) (unwind-protect (eval '(let ((*v* 2)) (unwind-protect (eval '(list (m))) (setq *l* (cons *v* *l*))))) (setq *l* (cons *v* *l*)))) (list *v* *l*)",
+                "*V*\nM\n*L*\nERROR TYPE-ERROR\n(0 (1 2))"),
+            // What has been passed is no target any more, on either side of an EVAL.
+            ("(catch 'a (eval '(catch 'b (unwind-protect (throw 'a 1) (throw 'b 2)))))", "ERROR CONTROL-ERROR"),
+            ("(catch 'a (catch 'b (unwind-protect (eval '(throw 'a 1)) (eval '(throw 'b 2)))))", "ERROR CONTROL-ERROR"),
+            ("(list (catch 'a (unwind-protect (eval '(throw 'a 1)) (eval '(catch 'b (throw 'b 2))))))", "(1)"),
+            ("(eval '(throw 'nowhere 1)) (list 2)", "ERROR CONTROL-ERROR\n(2)"),
+            ("(handler-case (eval '(car 1)) (type-error (c) (list 'caught (type-error-datum c))))", "(CAUGHT 1)"),
+            ("(defmacro bad () (error \"x\")) (list (handler-case (eval '(list (bad))) (simple-error () 'caught)) (ignore-errors (eval '(bad)) 2) (handler-case (eval '(list (handler-case (eval '(bad)) (type-error () 1)))) (error () 3)))", "BAD\n(CAUGHT NIL 3)"),
+            ("(defvar *l* nil) (list (handler-bind ((error (lambda (c) (setq *l* (cons 'seen *l*))))) (handler-case (eval '(eval '(car 1))) (error () 2))) *l*)", "*L*\n(2 NIL)"),
+            // A refusal is for no handler.
+            ("(ignore-errors (eval '(sleep 1)))", "refused: SLEEP is not supported here"),
+            ("(ignore-errors (eval '(dotimes 5)))", "refused: expanding DOTIMES signalled PROGRAM-ERROR"),
+        ] { assert clean_result_of(program) == "$program => $want\n" }
+    } }
+}
+
+test "code that EVAL made lives as long as something can call it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert clean_result_of("(catch 'x (eval '(progn (defun f () '(1 2)) (throw 'x 3)))) (list 4 '(5)) (list (f) '(6))") == "(catch 'x (eval '(progn (defun f () '(1 2)) (throw 'x 3)))) (list 4 '(5)) (list (f) '(6)) => 3\n(4 (5))\n((1 2) (6))\n"
+        assert clean_result_of("(defmacro m () (eval '(defun g () '(1 2))) ''(3)) (list (m) (g)) (list '(7)) (g)") == "(defmacro m () (eval '(defun g () '(1 2))) ''(3)) (list (m) (g)) (list '(7)) (g) => M\n((3) (1 2))\n((7))\n(1 2)\n"
+        assert clean_result_of("(defvar *f* (eval '(lambda (x) (list x '(k))))) (list (eval '(list 7 '(8))) (funcall *f* 1))") == "(defvar *f* (eval '(lambda (x) (list x '(k))))) (list (eval '(list 7 '(8))) (funcall *f* 1)) => *F*\n((7 (8)) (1 (K)))\n"
+        // A form whose macro function defines something and is then left.
+        assert clean_result_of("(defmacro m () (eval '(defun h () '(1 2))) (throw 'x 1)) (catch 'x (eval '(list '(9) (m)))) (list '(7) '(8)) (h)") == "(defmacro m () (eval '(defun h () '(1 2))) (throw 'x 1)) (catch 'x (eval '(list '(9) (m)))) (list '(7) '(8)) (h) => M\n1\n((7) (8))\n(1 2)\n"
+        let s = Session.new("(defun f () (catch 'x (eval '(list '(1) (throw 'x 2))))) (defmacro m () (throw 'x 3)) (defun g () (catch 'x (eval '(list '(1) (m)))))
+(list (f) (g) (eval '(progn '(1) '(2) (list '(3))))) (dotimes (i 1000) (f) (g) (eval '(progn '(1) '(2) (list '(3)))) (ignore-errors (eval '(list '(4) (car 1)))))") catch { _ => { assert false; return } }
+        compile_whole_library(mut s.rt)
+        for _ in 0..4 { let _ = s.next() catch { _ => .None } }
+        let left = (s.rt.units.len(), s.rt.constants, s.rt.code.next(), s.rt.addresses.len(), s.rt.table.len(), s.rt.uses.len())
+        assert (s.next() catch { _ => .None }) == .Some("NIL")
+        // The form itself stays, because of the functions in it.
+        assert s.rt.units.len() <= left.0 + 4 && s.rt.constants <= left.1 + 16
+    } }
+}
+
+test "EVAL can call itself as deep as the stack allows, and macro functions as deep as forms can nest" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(defun f (n) (if (= n 0) 0 (+ 1 (eval (list 'f (- n 1)))))) (f 20000)") == "F\n20000\n"
+        assert result_with_stack("(defun f (n) (+ 1 (eval (list 'f (+ n 1))))) (f 1) (list 2)", 1048576) == "F\nERROR STACK-EXHAUSTED\n(2)\n"
+        assert clean_result_of("(defmacro m (n) (if (= n 0) ''(0) (list 'cons n (list 'quote (eval (list 'm (- n 1))))))) (length (m 50))") == "(defmacro m (n) (if (= n 0) ''(0) (list 'cons n (list 'quote (eval (list 'm (- n 1))))))) (length (m 50)) => M\n51\n"
+        assert result_of("(defmacro m (n) (eval (list 'm (+ n 1)))) (m 0)") == "M\nrefused: forms are nested more than 1000 deep after macro expansion"
+        assert result_of("(defmacro m () '(m)) (m)") == "M\nrefused: forms are nested more than 1000 deep after macro expansion"
+        // A throw through many entries takes time in proportion to their number.
+        assert result_of("(defun f (n) (if (= n 0) (throw 'x 'out) (list (eval (list 'f (- n 1)))))) (catch 'x (f 20000))") == "F\nOUT\n"
+    } }
+}
+
+test "a report shows what EVAL was given, with the line of the call, and the callers beyond" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("(defun f (x)\n(list 1\n(eval (list 'car x))))\n(f 5)\n(unwind-protect (eval '(car 7))\n(eval '(car 8)))\n(funcall #'eval '(car 9))") catch { _ => { assert false; return } }
+        for _ in 0..2 { let _ = s.next() catch { _ => .None } }
+        assert report_texts(s.rt) == "-:3:1: error[type-error/argument]: expected a list, got 5\n  3 | (eval (list 'car x))))\n    | ^^^^^^^^^^^^^^^^^^^^\n  in (EVAL (CAR 5)), called at 3:1\n  in (F 5), called at 4:1"
+        let _ = s.next() catch { _ => .None }
+        assert report_texts(s.rt) == "-:5:17: error[type-error/argument]: expected a list, got 7\n  5 | (unwind-protect (eval '(car 7))\n    |                 ^^^^^^^^^^^^^^^\n  in (EVAL (CAR 7)), called at 5:17\n-:6:1: error[type-error/argument]: expected a list, got 8\n  6 | (eval '(car 8)))\n    | ^^^^^^^^^^^^^^^\n  in (EVAL (CAR 8)), called at 6:1"
+        // What runs is not the form at its place, so that form's operator is not named.
+        let _ = s.next() catch { _ => .None }
+        assert report_texts(s.rt).contains(": expected a list, got 9\n")
+    } }
+}
+
+test "a refusal inside EVAL, a macro function or a PROGN has the line of its own form" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let cases: Vec<(str, u64)> = [("(list 1)\n(progn\n(sleep 1))", 3), ("(progn 1\n(eval '(sleep 1)))", 2), ("(defmacro m () (eval '(sleep 1)))\n(list 1\n(m))", 1), ("(list 1\n(eval (list\n'sleep 1)))", 2)]
+        for (program, line) in cases {
+            let s = Session.new(program) catch { _ => { assert false; return } }
+            let refused = false
+            while !refused { let _ = s.next() catch { Refused { .. } => { refused = true; .None } } }
+            assert "$program ${position(s.rt.source, [], start_of(s.rt.place) - 1).line}" == "$program $line"
+        }
+    } }
+}

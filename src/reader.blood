@@ -1,24 +1,41 @@
 /// Text to Lisp data. Syntax arterial lacks is refused, never misread as a symbol.
 namespace arterial
 
-///
 /// `internal` lets the prelude write arterial's own names, which start with `%` and keep their case.
 ///
 /// `form_at` is where the top-level form began.
 struct Reader {
     text: Vec<u8>, at: u64 = 0, quasi: bool = false, internal: bool = false, nesting: u64 = 0
     form_at: u64 = 0
+    /// The text is a string of the program, so its lists have no places in the file.
+    is_data: bool = false
+    /// What kind of mistake the text has, if the refusal is for one.
+    mistake: Mistake = .None
 }
+
+/// Not for what arterial lacks: `.End` if the text ends inside a datum, `.Syntax` for what no Lisp can read.
+@derive(Copy, Eq) enum Mistake { None, End, Syntax }
 
 /// Deepest nesting of forms accepted, well inside the 8 MiB stack that reading and compiling recurse on.
 const MAX_NESTING: u64 = 1000
+/// What a macro function counts for, with the host's frames that wait for it.
+const EXPANDER_NESTING: u64 = 8
 
 fn Reader.new(text: str) -> Reader { Reader { text: std.bytes.of_str(text) } }
 
-/// A refusal of the text here, which `located` completes.
-fn refuse_at(r: Reader, what: str) -> Refused {
-    if !what.starts_with("end of file") { return Refused { what: what.clone() } }
-    Refused { what: "$what: the form that began on line ${position(r.text, [], r.form_at).line} is not finished" }
+/// A refusal of the text here.
+fn refuse_at(r: Reader, what: str) -> Refused { Refused { what: what.clone() } }
+
+/// The same where the standard asks for a READER-ERROR.
+fn wrong_at(mut r: Reader, what: str) -> Refused {
+    r.mistake = .Syntax
+    refuse_at(r, what)
+}
+
+/// The same at the end of the text, for an END-OF-FILE.
+fn ended(mut r: Reader, inside: str) -> Refused {
+    r.mistake = .End
+    refuse_at(r, if r.is_data { "end of file $inside" } else { "end of file $inside: the form that began on line ${position(r.text, [], r.form_at).line} is not finished" })
 }
 
 fn skip_blank(mut r: Reader) {
@@ -50,7 +67,7 @@ fn read_datum(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Ref
 
 fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
     skip_blank(mut r)
-    if r.at >= r.text.len() { fail refuse_at(r, "end of file inside a form") }
+    if r.at >= r.text.len() { fail ended(mut r, "inside a form") }
     let c = r.text[r.at]
     if c == 40 {
         let start = r.at + 1
@@ -60,10 +77,10 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
         // Nothing in quoted data has a place: as code it can only be what a macro returned.
         if is_cons(x) && car(x) == rt.quote && !r.quasi { rt.notes.truncate(noted) }
         // The lists of a template are not those of the form it makes.
-        if !r.internal && !r.quasi { note(mut rt, x, start) }
+        if !r.internal && !r.is_data && !r.quasi { note(mut rt, x, start) }
         return x
     }
-    if c == 41 { fail refuse_at(r, "unmatched close parenthesis") }
+    if c == 41 { fail wrong_at(mut r, "unmatched close parenthesis") }
     if c == 39 {
         r.at += 1
         let noted = rt.notes.len()
@@ -84,11 +101,11 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
         let x = read_datum(mut rt, mut r)?
         r.quasi = false
         let form = expand_quasi(mut rt, x)?
-        if !r.internal { note(mut rt, form, start) }
+        if !r.internal && !r.is_data { note(mut rt, form, start) }
         return form
     }
     if c == 44 {
-        if !r.quasi { fail refuse_at(r, "comma outside a backquote") }
+        if !r.quasi { fail wrong_at(mut r, "comma outside a backquote") }
         r.at += 1
         // `,.` may reuse the list it splices; treating it as `,@` is allowed (CLHS 2.4.6).
         let splice = r.at < r.text.len() && (r.text[r.at] == 64 || r.text[r.at] == 46)
@@ -103,7 +120,7 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
 }
 
 fn wrap(mut rt: Rt, head: str, x: u64) -> u64 needs { std.Unsafe } fails { Refused } {
-    let h = standard_symbol(rt, head)
+    let h = standard_symbol(mut rt, head)?
     list_of(rt, [h, x])?
 }
 
@@ -112,17 +129,19 @@ fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     let tail = rt.nil
     while true {
         skip_blank(mut r)
-        if r.at >= r.text.len() { fail refuse_at(r, "end of file inside a list") }
+        if r.at >= r.text.len() { fail ended(mut r, "inside a list") }
         let c = r.text[r.at]
         if c == 41 { r.at += 1; break }
         let next = r.at + 1
+        if c == 46 && next == r.text.len() { fail ended(mut r, "inside a list") }
         if c == 46 && next < r.text.len() && is_delimiter(r.text[next]) {
-            if items.len() == 0 { fail refuse_at(r, "nothing before the dot") }
+            if items.len() == 0 { fail wrong_at(mut r, "nothing before the dot") }
             if r.quasi { fail refuse_at(r, "dotted backquote is not supported") }
             r.at += 1
             tail = read_datum(mut rt, mut r)?
             skip_blank(mut r)
-            if r.at >= r.text.len() || r.text[r.at] != 41 { fail refuse_at(r, "expected one datum after the dot") }
+            if r.at >= r.text.len() { fail ended(mut r, "inside a list") }
+            if r.text[r.at] != 41 { fail wrong_at(mut r, "expected one datum after the dot") }
             r.at += 1
             break
         }
@@ -168,7 +187,7 @@ fn read_token(mut r: Reader) -> Token fails { Refused } {
             t.escaped = true
         } else if c == 92 {
             r.at += 1
-            if r.at >= r.text.len() { fail refuse_at(r, "end of file after a backslash") }
+            if r.at >= r.text.len() { fail ended(mut r, "after a backslash") }
             t.escaped = true
             t.text.push_byte(plain_character(mut r)?)
         } else if multiple {
@@ -188,7 +207,7 @@ fn read_token(mut r: Reader) -> Token fails { Refused } {
         }
         r.at += 1
     }
-    if multiple { fail refuse_at(r, "end of file inside |...|") }
+    if multiple { fail ended(mut r, "inside |...|") }
     t
 }
 
@@ -201,7 +220,7 @@ fn plain_character(mut r: Reader) -> u8 fails { Refused } {
 
 /// Takes one character, of one to four bytes. The text of a program is always valid UTF-8.
 fn next_code(mut r: Reader, inside: str) -> u32 fails { Refused } {
-    if r.at >= r.text.len() { fail refuse_at(r, "end of file $inside") }
+    if r.at >= r.text.len() { fail ended(mut r, inside) }
     let first = r.text[r.at].to_u32()
     r.at += 1
     if first < 128 { return first }
@@ -241,7 +260,7 @@ fn read_character(mut r: Reader) -> u64 fails { Refused } {
     let name = std.bytes.Bytes.new()
     for c in codes { let _ = name.push_scalar(c) }
     let text = name.to_str() ?? "?"
-    character(named_character(text) ?? fail refuse_at(r, "no character is named $text"))
+    character(named_character(text) ?? fail wrong_at(mut r, "no character is named $text"))
 }
 
 /// CLHS 13.1.7, in any case. Besides the standard names: those of the control characters, and `U` with a code.
@@ -272,11 +291,14 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     if c == 34 { return read_string(mut rt, mut r)? }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 92 { return read_character(mut r)? }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 58 { return read_uninterned(mut rt, mut r)? }
+    if c == 35 && r.at + 1 >= r.text.len() { fail ended(mut r, "after #") }
+    // CLHS 2.4.8.20 to 2.4.8.22.
+    if c == 35 && r.at + 1 < r.text.len() && (r.text[r.at + 1] == 60 || r.text[r.at + 1] == 41 || is_whitespace(r.text[r.at + 1])) { fail wrong_at(mut r, "# cannot stand before this character") }
     if c == 35 { fail refuse_at(r, "this reader macro starting with # is not supported") }
     let is_internal = r.internal && c == 37
     let t = read_token(mut r)?
     let text = t.text.to_str() ?? fail refuse_at(r, "bad symbol")
-    if t.colons > 0 { return read_prefixed(mut rt, r, t, text)? }
+    if t.colons > 0 { return read_prefixed(mut rt, mut r, t, text)? }
     if is_internal { return internal(mut rt, text)? }
     if t.escaped { return intern(mut rt, text)? }
     match numeric_syntax(text) {
@@ -284,21 +306,21 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
         .Other => { fail refuse_at(r, "ratios and floats are not supported") }
         .None => {}
     }
-    if is_only_dots(text) { fail refuse_at(r, "a dot is not allowed here") }
+    if is_only_dots(text) { fail wrong_at(mut r, "a dot is not allowed here") }
     intern(mut rt, text)?
 }
 
 /// CLHS 2.3.5. What it leaves undefined is refused.
-fn read_prefixed(mut rt: Rt, r: Reader, t: Token, text: str) -> u64 needs { std.Unsafe } fails { Refused } {
+fn read_prefixed(mut rt: Rt, mut r: Reader, t: Token, text: str) -> u64 needs { std.Unsafe } fails { Refused } {
     if text == "" && !t.escaped { fail refuse_at(r, "a colon needs a name") }
     if t.apart || t.colons > (if t.leading_colon { 1 } else { 2 }) { fail refuse_at(r, "misplaced colon") }
     if t.leading_colon { return intern_keyword(mut rt, text)? }
     if !t.escaped && (numeric_syntax(text) != Numeric.None || is_only_dots(text)) { fail refuse_at(r, "$text cannot follow a package prefix") }
-    let p = find_package(rt, t.prefix) ?? fail refuse_at(r, "there is no package ${t.prefix}")
+    let p = find_package(rt, t.prefix) ?? fail wrong_at(mut r, "there is no package ${t.prefix}")
     if t.colons == 2 { return intern_in(mut rt, p, text) catch { Refused { what } => { fail refuse_at(r, what) } } }
-    let e = rt.packages[p].names.lookup_str(text) ?? 0
-    if e & EXPORTED == 0 { fail refuse_at(r, "$text is not an exported symbol of ${t.prefix}") }
-    entry_symbol(e)
+    let e = own_entry(rt, p, text) ?? 0
+    if e & EXPORTED == 0 { fail wrong_at(mut r, "$text is not an exported symbol of ${t.prefix}") }
+    if e == UNMADE { make_standard(mut rt, text)? } else { entry_symbol(e) }
 }
 
 /// The reader is at `#:`. Each time it is a new symbol, of no package.

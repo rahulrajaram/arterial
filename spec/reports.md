@@ -21,6 +21,7 @@ FILE:LINE:COLUMN: error[CODE]: message
 - **Source line.** The carets mark the form, up to the end of its first line. Of a long line, 120 bytes around the fault are shown. A fault at the end
   of the text has no source line.
 - **Frames**, innermost first. Each has the place of the form in its caller that called it. Built-in functions have no frame. The form at top level has none either.
+  A form that EVAL runs has the frame `(EVAL FORM)`. The place of what goes wrong in it is that of the call of EVAL.
 - **Wrong arguments** belong to the caller. The message has the number needed and the number given; the label names the parameters that are
   missing; if there are too many and the call is written as `(NAME ARG...)`, the place is the first argument that does not fit. A note shows the lambda list, and
   where the definition begins. A keyword that the function does not take is marked where it stands, with a similar name of a parameter if there is just one.
@@ -41,8 +42,11 @@ FILE:LINE:COLUMN: error[CODE]: message
 - **While a macro runs**, its frame is the last, called at the macro call. Its error ends the top-level form that contains the call, even if the call
   would never have run or stands inside a `defun`, which then defines nothing. The standard permits this: the compiler may signal errors from macro
   expansion (CLHS 3.2.5), and evaluation may share its strategy (CLHS 3.1). SBCL defines the function, and the error comes when it is called.
+- **An error in a cleanup**, after an error that ends the form, has a report of its own. The first error comes first, and the value line names it.
+- **A condition that the program signals** has the code `condition`, and its message is `NAME: REPORT`. An error while that report is made is reported
+  in its place, with the note `while reporting NAME`.
 - **A redefined function** that is still running keeps its old places.
-- **A refusal** has the word `refused` in place of `error[CODE]`. No handler sees it. Exit status 3, even after errors.
+- **A refusal** has the word `refused` in place of `error[CODE]`. No handler sees it; a note says so if the program has any there. Exit status 3, even after errors.
 - **After an error** in a top-level form the program goes on with the next form. The exit status at the end is 1, and 0 only if no form ended in an error.
 - **Warnings** come at the end of the run, on standard error: `warning[undefined-function]` and `warning[unbound-variable]` for each name that a form uses, that nothing has defined by then
   and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, and

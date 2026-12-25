@@ -124,6 +124,9 @@
                      do (if (or (member name specials) (assoc name *globals*))
                             (progn (push (cons name value) dynamic) (push (cons name :special) env))
                             (push (cons name value) env)))
+               ;; A free declaration: the initial values were not in its scope (3.3.4).
+               (loop for name in specials
+                     unless (member name names) do (push (cons name :special) env))
                (body forms)))
            ;; Evaluate the subforms once. A location saves the resulting
            ;; arguments, even if a later subform changes a variable.
@@ -180,9 +183,15 @@
           (symbol-package
            (let ((s (one a)))
              (list (if (null s) (namespace :cl) (cdr (assoc s *homes*))))))
+          (find-package (list (namespace (one a))))
           (package-name (list (namespace-name (one a))))
           (gensym (list (make-symbol "G")))
           (progn (body args))
+          (locally (bind '() '() args nil))
+          ;; These look only at dynamic bindings (10.2).
+          (symbol-value (let ((name (one a))) (list (cdr (or (assoc name dynamic) (assoc name *globals*))))))
+          (set (let ((name (one a)) (value (one b)))
+                 (list (setf (cdr (or (assoc name dynamic) (assoc name *globals*))) value))))
           (list (list (mapcar #'one args)))
           (cons (list (cons (one a) (one b))))
           (car (list (car (one a))))
@@ -322,6 +331,18 @@
              *v*)
            kind))))))
 
+(defun variables-case ()
+  (let* ((rule (assoc 'variables *rules*)) (n (random 1000)) (step (first (generate (fifth rule)))))
+    (labels ((numbered (x)
+               (cond ((eq x 'number) (incf n)) ((consp x) (cons (numbered (car x)) (numbered (cdr x)))) (t x))))
+      (model-case rule
+                  (numbered `((defvar *v* number)
+                              (defun look () (declare (special x y)) (list x y *v*))
+                              (progv '(x y) '(number number)
+                                (let ((x number) (y number)) (list ,step x y (look))))
+                              *v*))
+                  (if (consp step) (car step) 'atom)))))
+
 (defun multiple-values-case ()
   (let* ((rule (assoc 'multiple-values *rules*))
          (source (generate 'producer))
@@ -337,9 +358,11 @@
                  (values-list `(values-list (list ,@items)))))))
       (destructuring-bind (kind consumer) (first (generate (fifth rule)))
         (let ((inside `(progn ,(note 0) ,(apply #'produce source))))
-          (loop for i from 1 to (1+ (random 4))
-                do (setf inside (sublis `((note . ,(note i)) (destination . ,(fresh)))
-                                        (around 'passage inside))))
+          (loop for i from 1 to (1+ (random 4)) for passage = (generate 'passage)
+                do (unless (let ((*standard* nil)) (fits 'passage passage))
+                     (setf rule (substitute 'refused 'supported rule :end 4)))
+                   (setf inside (sublis `((note . ,(note i)) (destination . ,(fresh)) (inside . ,inside))
+                                        (first passage))))
           (let ((result
                   (sublis `((names . ,names) (bindings . ,(loop for v in names collect (list v -1)))
                             (report . (list ,@names)) (inside . ,inside)

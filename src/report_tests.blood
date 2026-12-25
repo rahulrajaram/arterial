@@ -46,12 +46,12 @@ test "a table gives back every record, whatever the distances" {
 
 test "a full stack is reported with its innermost frames and a count" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        let cases = [("(defun f (n)\n(list (f n)))\n(f 7)", "(F 7)"), ("(defun f (&rest r)\n(list (apply #'f r)))\n(f 7)", "(F)"), ("(defun f (&key a)\n(list (f :a a)))\n(f :a 7)", "(F)")]
+        let cases = [("(defun f (n)\n(list (f n)))\n(f 7)", "(F 7)"), ("(defun f (&rest r)\n(list (apply #'f r)))\n(f 7)", "(F)"), ("(defun f (a &rest r)\n(list (f a)))\n(f 7)", "(F)"), ("(defun f (&key a)\n(list (f :a a)))\n(f :a 7)", "(F)")]
         for case in cases {
             let s = Session.with(case.0, Memory {}) catch { _ => { assert false; return } }
             ctx_set(s.rt, CTX_STACK_LIMIT, ctx_get(s.rt, CTX_STACK_TOP) - 1048576)
             for _ in 0..2 { let _ = s.next() catch { _ => .None } }
-            let .Some(d) = s.rt.report else { assert false; continue }
+            let .Some(d) = newest_report(s.rt) else { assert false; continue }
             assert d.condition == "STACK-EXHAUSTED" && shown_place(s.rt, d.start) == "-:1:1"
             assert d.frames[0].call == case.1 && d.more > 1000
             let read: u64 = 0
@@ -64,10 +64,10 @@ test "a full stack is reported with its innermost frames and a count" {
 test "arguments are counted before the stack is checked, so a full stack never shows ones that were not given" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let s = Session.new("(defun f (a b) a) (f 1) (f 1 2)") catch { _ => { assert false; return } }
-        // Room for the frame of the form itself, but not for that of F.
-        ctx_set(s.rt, CTX_STACK_LIMIT, ctx_get(s.rt, CTX_STACK_TOP) - 24)
+        // Room for the record of the entry and the frame of the form itself, but not for that of F.
+        ctx_set(s.rt, CTX_STACK_LIMIT, ctx_get(s.rt, CTX_STACK_TOP) - 56)
         for want in ["F", "ERROR PROGRAM-ERROR", "ERROR STACK-EXHAUSTED"] { assert (s.next() catch { _ => .None }) == .Some(want.clone()) }
-        assert s.rt.report is .Some(d) && d.frames[0].call == "(F 1 2)"
+        assert newest_report(s.rt) is .Some(d) && d.frames[0].call == "(F 1 2)"
     } }
 }
 
@@ -75,9 +75,19 @@ test "a full heap is reported where the allocation was" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let s = Session.with("(defun f (n)\n(let ((l nil))\n(tagbody a\n(setq l\n(cons n l))\n(go a))))\n(f 7) (car 1)", Memory { bytes: 1048576 }) catch { _ => { assert false; return } }
         for _ in 0..2 { let _ = s.next() catch { _ => .None } }
-        assert s.rt.report is .Some(d) && as_text(s.rt, d) == "-:5:1: error[storage-condition/heap]: no memory is left\n  5 | (cons n l))\n    | ^^^^^^^^^^\n  in (F 7), called at 7:1"
+        assert newest_report(s.rt) is .Some(d) && as_text(s.rt, d) == "-:5:1: error[storage-condition/heap]: no memory is left\n  5 | (cons n l))\n    | ^^^^^^^^^^\n  in (F 7), called at 7:1"
         let _ = s.next() catch { _ => .None }
-        assert s.rt.report is .Some(e) && as_text(s.rt, e) == "-:7:12: error[type-error/argument]: argument 1 of CAR must be a list, got 1\n  7 | (f 7) (car 1)\n    |            ^"
+        assert newest_report(s.rt) is .Some(e) && as_text(s.rt, e) == "-:7:12: error[type-error/argument]: argument 1 of CAR must be a list, got 1\n  7 | (f 7) (car 1)\n    |            ^"
+    } }
+}
+
+test "no room to compile a library function is reported at the call that needed it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.with("(defun g (l)\n(reverse l))\n(let ((l nil))\n(dotimes (i 60000) (setq l (cons i l)))\n(g l))", Memory { bytes: 1048576 }) catch { _ => { assert false; return } }
+        for want in ["G", "ERROR HEAP-EXHAUSTED"] { assert (s.next() catch { _ => .None }) == .Some(want.clone()) }
+        let lines = report_texts(s.rt).lines()
+        assert lines[0] == "-:2:1: error[storage-condition/heap]: no memory is left"
+        assert lines[3].starts_with("  in (G (59999 59998") && lines[3].ends_with(", called at 5:1") && lines.len() == 4
     } }
 }
 

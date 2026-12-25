@@ -15,6 +15,8 @@ const EXPORTED: u64 = 1
 /// DEFPACKAGE named it in :SHADOW, so it may differ from what a used package exports.
 const SHADOWING: u64 = 2
 const ENTRY_BITS: u64 = 15
+/// Stands for the entry of a standard symbol that nothing has named so far. No symbol has this address.
+const UNMADE: u64 = 16 | EXPORTED
 
 /// The packages there are from the start: see `first_packages`. Number 0 stands for no package.
 const COMMON_LISP: u64 = 1
@@ -47,11 +49,17 @@ fn find_package(rt: Rt, name: str) -> Option<u64> {
 
 /// The entry of the symbol that `name` finds in package `p`. An inherited one has the bits of its own package.
 fn find_entry(rt: Rt, p: u64, name: str) -> Option<u64> {
-    if rt.packages[p].names.lookup_str(name) is .Some(e) { return .Some(e) }
+    if own_entry(rt, p, name) is .Some(e) { return .Some(e) }
     for u in rt.packages[p].uses {
-        if rt.packages[u].names.lookup_str(name) is .Some(e) && e & EXPORTED != 0 { return .Some(e) }
+        if own_entry(rt, u, name) is .Some(e) && e & EXPORTED != 0 { return .Some(e) }
     }
     .None
+}
+
+/// The entry of a symbol that is present in package `p`, or `UNMADE`.
+fn own_entry(rt: Rt, p: u64, name: str) -> Option<u64> {
+    if rt.packages[p].names.lookup_str(name) is .Some(e) { return .Some(e) }
+    if p == COMMON_LISP && is_among(STANDARD_NAMES, name) { .Some(UNMADE) } else { .None }
 }
 
 fn entries(names: Map<str, u64>) -> Vec<(str, u64)> {
@@ -73,7 +81,7 @@ fn add_symbol(mut rt: Rt, p: u64, name: str, marks: u64, entry: u64) -> u64 need
 
 /// The symbol that `name` finds in package `p`, made there if it finds none.
 fn intern_in(mut rt: Rt, p: u64, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
-    if find_entry(rt, p, name) is .Some(e) { return entry_symbol(e) }
+    if find_entry(rt, p, name) is .Some(e) { return if e == UNMADE { make_standard(mut rt, name)? } else { entry_symbol(e) } }
     if p == COMMON_LISP { fail refuse("COMMON-LISP has no symbol $name, and no new one can be made there") }
     add_symbol(mut rt, p, name, if p == KEYWORD_PACKAGE { KEYWORD } else if p == INTERNAL_PACKAGE { INTERNAL } else { 0 }, if p == KEYWORD_PACKAGE { EXPORTED } else { 0 })?
 }
@@ -84,14 +92,12 @@ fn intern(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
 fn intern_keyword(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } { intern_in(mut rt, KEYWORD_PACKAGE, name)? }
 
 /// The standard symbol `name`, whatever the program calls by that name.
-fn standard_symbol(rt: Rt, name: str) -> u64 {
-    let .Some(e) = rt.packages[COMMON_LISP].names.lookup_str(name) else { assert false; return 0 }
-    entry_symbol(e)
-}
+fn standard_symbol(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } { intern_in(mut rt, COMMON_LISP, name)? }
 
 fn print_symbol(rt: Rt, s: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
     let name = symbol_name(s)
     let home = home_of(s)
+    if rt.plain { out.push_str(name); return }
     if flags(s) & KEYWORD != 0 { out.push_str(":") }
     else if home == 0 || home == INTERNAL_PACKAGE { out.push_str("#:") }
     else if entry_symbol(find_entry(rt, rt.package, name) ?? 0) != s {
@@ -169,7 +175,8 @@ fn designated_package(rt: Rt, v: u64) -> u64 needs { std.Unsafe } fails { NoPack
 fn package_answer(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     try { .Value(package_request(mut rt, r)?) } catch {
         NoPackage { code, datum, what } => {
-            if code == ERR_TYPE { rt.wanted = .Some(Want { row: if r is .SymbolPackage { A_SYMBOL } else { A_NAME }, argument: 0 }) }
+            let row = if r is .SymbolPackage { A_SYMBOL } else if (r is .Intern || r is .FindStatus) && datum == argument(rt, 2, 0) { A_STRING } else { A_NAME }
+            if code == ERR_TYPE { rt.wanted = .Some(Want { row: row, argument: 0 }) }
             rt.detail = move what; .Error { code: code, datum: datum } }
         Refused { what } => { fail Refused { what: move what } }
     }
@@ -179,6 +186,18 @@ fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fail
     if r is .DefinePackage {
         let p = define_package(mut rt, argument(rt, 2, 0), argument(rt, 2, 1))?
         return rt.packages[p].object
+    }
+    if r is .CurrentPackage { return rt.packages[rt.package].object }
+    if r is .Intern || r is .FindStatus {
+        let x = argument(rt, 2, 0)
+        if !is_string(x) { fail NoPackage { code: ERR_TYPE, datum: x, what: "" } }
+        let name = designated_name(x) ?? "?"
+        let p = designated_package(rt, argument(rt, 2, 1))?
+        if r is .Intern { return intern_in(mut rt, p, name)? }
+        // How the package has the name now (CLHS FIND-SYMBOL), or NIL.
+        let how = if own_entry(rt, p, name) is .Some(e) { if e & EXPORTED != 0 { "EXTERNAL" } else { "INTERNAL" } }
+            else if find_entry(rt, p, name) is .Some(_) { "INHERITED" } else { return rt.nil }
+        return intern_keyword(mut rt, how)?
     }
     let x = argument(rt, 1, 0)
     if r is .SymbolPackage {
@@ -203,6 +222,10 @@ fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fail
     new_string(mut rt, codes)?
 }
 
+fn make_if_standard(mut rt: Rt, name: str) needs { std.Unsafe } fails { Refused } {
+    if own_entry(rt, COMMON_LISP, name) == .Some(UNMADE) { let _ = make_standard(mut rt, name)? }
+}
+
 /// A table being planned for a package: entries as in `Package.names`, but 0 stands for a symbol still to be made.
 struct Plan {
     entries: Map<str, u64> = Map.new()
@@ -212,7 +235,7 @@ struct Plan {
 /// The symbol that a used package exports as `name`.
 fn inherited(rt: Rt, uses: [u64], name: str) -> Option<u64> {
     for u in uses {
-        if rt.packages[u].names.lookup_str(name) is .Some(e) && e & EXPORTED != 0 { return .Some(e & ~ENTRY_BITS) }
+        if own_entry(rt, u, name) is .Some(e) && e & EXPORTED != 0 { return .Some(e & ~ENTRY_BITS) }
     }
     .None
 }
@@ -263,12 +286,17 @@ fn define_package(mut rt: Rt, name_given: u64, options_given: u64) -> u64 needs 
     let shadowed = names_in(options, "SHADOW")?
     let interned = names_in(options, "INTERN")?
     let exported = names_in(options, "EXPORT")?
+    // A plan has the entries themselves.
+    for n in shadowed { make_if_standard(mut rt, n)? }
+    for n in interned { make_if_standard(mut rt, n)? }
+    for n in exported { make_if_standard(mut rt, n)? }
     let imported: Vec<(str, u64, bool)> = []
     for (kind, values) in options {
         if !kind.ends_with("IMPORT-FROM") { continue }
         let from = designated_package(rt, values[0])?
         for i in 1..values.len() {
             let n = new_name(values[i])?
+            make_if_standard(mut rt, n)?
             let e = find_entry(rt, from, n) ?? fail conflict(values[0], "there is no symbol $n in ${rt.packages[from].name}")
             imported.push((n, e & ~ENTRY_BITS, kind != "IMPORT-FROM"))
         }

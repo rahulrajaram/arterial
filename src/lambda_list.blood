@@ -126,7 +126,9 @@ fn add_pattern(mut rt: Rt, x: u64, may_nest: bool, mut names: Vec<u64>) needs { 
 }
 
 /// Builds the LET* bindings for everything a machine-level parameter list cannot express.
-struct Binder { bindings: Vec<u64> = [], is_macro: bool = false, parameters: Vec<Parameter> = [] }
+///
+/// The checks of a DESTRUCTURING-BIND are helpers of their own, as no function was called with wrong arguments.
+struct Binder { bindings: Vec<u64> = [], is_macro: bool = false, is_destructuring: bool = false, parameters: Vec<Parameter> = [] }
 
 /// Says that the next binding is the value of a parameter, for backtraces.
 fn Binder.parameter(mut b: Binder, level: u64, kind: ParameterKind) {
@@ -137,6 +139,11 @@ fn Binder.bind(mut b: Binder, rt: Rt, variable: u64, form: u64) needs { std.Unsa
     b.bindings.push(list_of(rt, [variable, form])?)
 }
 
+/// A call to a helper that checks the list.
+fn Binder.check(b: Binder, mut rt: Rt, name: str, args: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
+    helper(mut rt, if b.is_destructuring { "%part-$name" } else { "%$name" }, args)?
+}
+
 /// Calls to the prelude's helpers and the standard operators.
 fn helper(mut rt: Rt, name: str, args: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
     let form: Vec<u64> = [internal(mut rt, name)?]
@@ -144,7 +151,7 @@ fn helper(mut rt: Rt, name: str, args: [u64]) -> u64 needs { std.Unsafe } fails 
     list_of(rt, form)?
 }
 fn standard(mut rt: Rt, name: str, args: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
-    let form: Vec<u64> = [standard_symbol(rt, name)]
+    let form: Vec<u64> = [standard_symbol(mut rt, name)?]
     for x in args { form.push(x) }
     list_of(rt, form)?
 }
@@ -167,9 +174,9 @@ fn bind_list(mut rt: Rt, mut b: Binder, l: LambdaList, required: Vec<u64>, args:
     let next = standard(mut rt, "CDR", [args])?
     let value = standard(mut rt, "CAR", [args])?
     // What a macro takes apart may end in something other than NIL.
-    let more = if b.is_macro { helper(mut rt, "%more", [args])? } else { args }
+    let more = if b.is_macro { b.check(mut rt, "more", [args])? } else { args }
     for x in required {
-        let form = helper(mut rt, "%required", [args])?
+        let form = b.check(mut rt, "required", [args])?
         b.parameter(level, .Positional)
         bind_pattern(mut rt, mut b, x, form, level)?
         b.bind(rt, args, next)?
@@ -189,7 +196,7 @@ fn bind_list(mut rt: Rt, mut b: Binder, l: LambdaList, required: Vec<u64>, args:
         let names: Vec<u64> = []
         for d in l.keys { names.push(d.key) }
         let allowed = wrap(mut rt, "QUOTE", list_of(rt, names)?)?
-        let check = helper(mut rt, "%check-keys", [args, allowed, if l.allow_other_keys { rt.t } else { rt.nil }])?
+        let check = b.check(mut rt, "check-keys", [args, allowed, if l.allow_other_keys { rt.t } else { rt.nil }])?
         b.bind(rt, ignore, check)?
         let cell = internal(mut rt, "%cell")?
         for d in l.keys {
@@ -211,26 +218,31 @@ fn bind_list(mut rt: Rt, mut b: Binder, l: LambdaList, required: Vec<u64>, args:
             }
         }
     } else if l.rest == 0 {
-        let check = helper(mut rt, "%no-more", [args])?
+        let check = b.check(mut rt, "no-more", [args])?
         b.bind(rt, ignore, check)?
     }
     for d in l.aux { b.bind(rt, d.pattern, d.init)? }
 }
 
 /// A function reduced to what the code generator handles: required parameters, one rest variable, a body.
-struct Lowered { required: Vec<u64>, rest: u64, body: Vec<u64>, parameters: Vec<Parameter> = [] }
+///
+/// The declarations at its head hold for the required parameters. If the others are bound in a LET*, `binds_more` is
+/// true, and that has the declarations too: those about nothing it binds must not reach the default values.
+struct Lowered { required: Vec<u64>, rest: u64, body: Vec<u64>, parameters: Vec<Parameter> = [], declarations: Vec<u64> = [], binds_more: bool = false }
 
 /// `block` names the implicit block, which covers the body but not the defaults (CLHS 5.3, DEFUN). A LAMBDA has
 /// none, and passes 0.
 fn lower_function(mut rt: Rt, params: u64, body: [u64], block: u64) -> Lowered needs { std.Unsafe } fails { Refused } {
     let names: Vec<u64> = []
     let l = parse_lambda_list(mut rt, params, .Function, mut names)?
-    let inner = if block == 0 { standard(mut rt, "PROGN", body)? } else { block_form(mut rt, block, body)? }
+    let Body { from, declarations } = split_body(rt, body)
+    let forms = body[from..body.len()]
+    let inner = if block == 0 { standard(mut rt, "PROGN", forms)? } else { block_form(mut rt, block, forms)? }
     let parameters: Vec<Parameter> = []
     for i in 0..l.required.len() { parameters.push(Parameter { kind: .Positional, holder: .Variable(i) }) }
     if l.optional.len() == 0 && !l.has_key && l.aux.len() == 0 {
         if l.rest != 0 { parameters.push(Parameter { kind: .Rest, holder: .Variable(l.required.len()) }) }
-        return Lowered { required: l.required.clone(), rest: l.rest, body: [inner], parameters: move parameters }
+        return Lowered { required: l.required.clone(), rest: l.rest, body: [inner], parameters: move parameters, declarations: move declarations }
     }
     let args = internal(mut rt, "%args0")?
     let b = Binder { parameters: move parameters }
@@ -239,15 +251,16 @@ fn lower_function(mut rt: Rt, params: u64, body: [u64], block: u64) -> Lowered n
     let takes_more = l.optional.len() > 0 || l.has_key || l.rest != 0
     if takes_more { bind_list(mut rt, mut b, l, none, args, 0)? }
     else { for d in l.aux { b.bind(rt, d.pattern, d.init)? } }
-    let form = standard(mut rt, "LET*", [list_of(rt, b.bindings)?, inner])?
-    Lowered { required: l.required.clone(), rest: if takes_more { args } else { 0 }, body: [form], parameters: b.parameters.clone() }
+    let form = let_form(mut rt, b, declarations, inner)?
+    Lowered { binds_more: true, declarations: move declarations, required: l.required.clone(), rest: if takes_more { args } else { 0 }, body: [form], parameters: b.parameters.clone() }
 }
 
 /// A macro function takes the whole form as its one argument.
 fn lower_macro(mut rt: Rt, params: u64, body: [u64], block: u64) -> Lowered needs { std.Unsafe } fails { Refused } {
     let names: Vec<u64> = []
     let l = parse_lambda_list(mut rt, params, .Macro, mut names)?
-    let inner = block_form(mut rt, block, body)?
+    let Body { from, declarations } = split_body(rt, body)
+    let inner = block_form(mut rt, block, body[from..body.len()])?
     let form = internal(mut rt, "%form")?
     let args = internal(mut rt, "%args0")?
     let b = Binder { is_macro: true }
@@ -255,14 +268,31 @@ fn lower_macro(mut rt: Rt, params: u64, body: [u64], block: u64) -> Lowered need
     let rest = standard(mut rt, "CDR", [form])?
     b.bind(rt, args, rest)?
     bind_list(mut rt, mut b, l, l.required, args, 0)?
-    let whole = standard(mut rt, "LET*", [list_of(rt, b.bindings)?, inner])?
+    let whole = let_form(mut rt, b, declarations, inner)?
     Lowered { required: [form], rest: 0, body: [whole], parameters: b.parameters.clone() }
 }
 
-/// The body of a definition in its block. One string before other forms is documentation (CLHS 3.4.11).
+/// The LET* that does what `(destructuring-bind lambda-list expression declaration* form*)` says (CLHS 3.4.5).
+/// `parts` are what follows the operator.
+fn destructuring_form(mut rt: Rt, parts: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
+    let Body { from, declarations } = split_body(rt, parts[2..parts.len()])
+    let b = Binder { is_macro: true, is_destructuring: true }
+    if is_symbol(parts[0]) && parts[0] != rt.nil { fail bad_lambda_list("DESTRUCTURING-BIND needs a list") }
+    bind_pattern(mut rt, mut b, parts[0], parts[1], 0)?
+    let inner = standard(mut rt, "PROGN", parts[2 + from..parts.len()])?
+    let_form(mut rt, b, declarations, inner)?
+}
+
+fn let_form(mut rt: Rt, b: Binder, declarations: Vec<u64>, inner: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let args: Vec<u64> = [list_of(rt, b.bindings)?]
+    for d in declarations { args.push(d) }
+    args.push(inner)
+    standard(mut rt, "LET*", args)?
+}
+
+/// The body of a definition in its block.
 fn block_form(mut rt: Rt, name: u64, body: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
-    let form: Vec<u64> = [standard_symbol(rt, "BLOCK"), name]
-    let from: u64 = if body.len() > 1 && is_string(body[0]) { 1 } else { 0 }
-    for i in from..body.len() { form.push(body[i]) }
+    let form: Vec<u64> = [standard_symbol(mut rt, "BLOCK")?, name]
+    for x in body { form.push(x) }
     list_of(rt, form)?
 }
