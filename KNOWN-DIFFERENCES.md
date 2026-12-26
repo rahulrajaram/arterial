@@ -35,6 +35,10 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   The control characters 128 to 159 are written by number, as `#\U+0085`.
 - **A symbol of decimal digits has bars under any `*print-base*`,** so `|19|` has them in base 2. SBCL writes `19` there.
 - **`*print-level*` counts a structure without slots as an object with components,** so at the limit it is `#`. SBCL writes it in full.
+- **A function that `compile` found an error in signals it on every call.** The second and third value of `compile` are true then, as in SBCL. But SBCL
+  replaces only the wrong form, so a call that never gets there still works: `(funcall (compile nil '(lambda (x) (if x 1 (let)))) t)` is 1 there and a
+  `program-error` here. An error that a macro signals is signaled again as it was; SBCL makes it a `program-error`. A call with the wrong number of
+  arguments, or a constant of the wrong type, is not found before it runs. The standard leaves all of this open.
 - **`eval` compiles each part of a form just before it runs it.** What the compiler can't do ends the program where the
   form is evaluated, and no handler sees it. SBCL evaluates simple calls without its compiler.
 - **A malformed form ends the whole top-level form that contains it,** before any of that runs, with a `program-error`:

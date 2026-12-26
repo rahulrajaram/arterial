@@ -1,0 +1,66 @@
+namespace arterial
+
+/// Programs, and what they print.
+const COMPILED: [(str, str); 17] = [
+    ("(funcall (compile nil '(lambda (x y) (cons y x))) 1 2)", "(2 . 1)"), ("(funcall (compile nil '(lambda (x y) (cons x y))) 1 2)", "(1 . 2)"),
+    ("(multiple-value-list (compile 'f '(lambda (x) (list x x)))) (f 3)", "(F NIL NIL) (3 3)"), ("(defun f (x) x) (compile 'f) (f 1)", "F F 1"),
+    ("(defun f (x) x) (compile 'f '(lambda (x) (- x))) (f 1) (compile 'f #'list) (f 1)", "F F -1 F (1)"),
+    // Without a name the function itself comes back, and nothing is defined.
+    ("(defun f (x) x) (functionp (compile nil '(lambda (x) (- x)))) (f 1) (eq (compile nil #'car) #'car) (eq (compile nil #'car) #'cdr)", "F T 1 T NIL"),
+    // No local name is seen, but a function already made keeps its variables.
+    ("(let ((y 3)) (handler-case (funcall (compile nil '(lambda () y))) (unbound-variable (c) (list y (cell-error-name c)))))", "(3 Y)"),
+    ("(let ((y 3)) (funcall (compile nil (lambda () y))))", "3"), ("(defvar *y* 4) (let ((*y* 3)) (funcall (compile nil '(lambda () *y*))))", "*Y* 3"),
+    ("(macrolet ((m () 1)) (handler-case (funcall (compile nil '(lambda () (m)))) (undefined-function (c) (cell-error-name c))))", "M"),
+    // A literal is the object itself.
+    ("(let ((x (list 1 2)) (y (list 1 2))) (funcall (compile nil `(lambda () (list (eq ',x ',y) (eq ',x ',x) (eq ',x x)))) x))", "ERROR PROGRAM-ERROR"),
+    ("(let ((x (list 1 2)) (y (list 1 2))) (let ((f (compile nil `(lambda (z) (list (eq ',x z) (eq ',y z)))))) (funcall f x)))", "(T NIL)"),
+    ("(let ((n 0)) (dotimes (i 5 n) (setq n (+ n (funcall (compile nil `(lambda (x) (* x ,i))) 10)))))", "100"),
+    // The arguments are evaluated from left to right, and only once.
+    ("(let ((i 0) a b) (list (funcall (compile (progn (setq a (incf i)) nil) (progn (setq b (incf i)) '(lambda () 'z)))) i a b))", "(Z 2 1 2)"),
+    ("(defmacro m (x) (list 'quote x)) (multiple-value-list (compile 'm)) (m a)", "M (M NIL NIL) A"),
+    ("(mapcar #'compiled-function-p (list #'car (lambda () 1) (compile nil '(lambda ())) 'car nil 5))", "(T T T NIL NIL NIL)"),
+    ("(list (typep #'car 'compiled-function) (typep 'car 'compiled-function) (typecase 1 (compiled-function 1) (t 2)))", "(T NIL 2)"),
+]
+
+/// What the compiler finds, as the second and third value.
+const FOUND: [(str, str); 15] = [
+    ("x", "(NIL NIL)"), ("(car 5)", "(NIL NIL)"), ("(error \"a\")", "(NIL NIL)"), ("(warn \"a\")", "(NIL NIL)"),
+    ("nosuch", "(T T)"), ("(nosuch x)", "(T NIL)"), ("(let)", "(T T)"), ("(if)", "(T T)"), ("(go nowhere)", "(T T)"),
+    ("(bad-macro)", "(T T)"), ("(warning-macro)", "(T T)"), ("(style-macro)", "(T NIL)"), ("(good-macro)", "(NIL NIL)"), ("(let ((nosuch 1)) nosuch)", "(NIL NIL)"),
+    ("(flet ((nosuch () 1)) (nosuch))", "(NIL NIL)"),
+]
+
+test "COMPILE makes a function of a lambda expression, gives it a name, and sees no local names (CLHS COMPILE)" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, value) in COMPILED { assert "$form ${result_of(form).trim().replace("\n", " ")}" == "$form $value" }
+    } }
+}
+
+test "COMPILE tells what the compiler found by its values, and only a call signals it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let macros = "(defmacro bad-macro () (error \"a\")) (defmacro warning-macro () (warn \"a\") 1) (defmacro style-macro () (warn 'style-warning) 1) (defmacro good-macro () 1)"
+        for (body, found) in FOUND { assert "$body ${all_lines("$macros (cdr (multiple-value-list (compile nil '(lambda (x) $body))))", STRESS)}" == "$body  BAD-MACRO WARNING-MACRO STYLE-MACRO GOOD-MACRO $found" }
+        for (body, error) in [("(let)", "PROGRAM-ERROR"), ("(bad-macro)", "SIMPLE-ERROR"), ("nosuch", "UNBOUND-VARIABLE"), ("(nosuch x)", "UNDEFINED-FUNCTION"), ("(car x)", "TYPE-ERROR")] {
+            let program = "(let ((f (compile nil '(lambda (x) $body)))) (list (functionp f) (handler-case (funcall f 5) (error (c) (type-of c)))))"
+            assert "$body ${all_lines("(defmacro bad-macro () (error \"a\")) $program", STRESS)}" == "$body  BAD-MACRO (T $error)"
+        }
+        // One wrong form makes the whole function wrong (KNOWN-DIFFERENCES.md).
+        assert result_of("(handler-case (funcall (compile nil '(lambda (x) (if x 1 (let)))) t) (program-error () 'wrong))") == "WRONG\n"
+        assert result_of("(cdr (multiple-value-list (compile nil '(lambda (x) (car 1 2)))))") == "(NIL NIL)\n"
+        // One that is defined in time is found by the call.
+        assert result_of("(let ((f (compile nil '(lambda () (later))))) (eval '(defun later () 7)) (funcall f))") == "7\n"
+    } }
+}
+
+test "what COMPILE cannot take is an error, and what it lacks is refused" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, error) in [("(compile)", "PROGRAM-ERROR"), ("(compile nil '(lambda ()) 3)", "PROGRAM-ERROR"), ("(compile nil 5)", "TYPE-ERROR"), ("(compile nil 'car)", "TYPE-ERROR"), ("(compile nil nil)", "TYPE-ERROR"), ("(compile nil '(car 1))", "TYPE-ERROR"),
+            ("(compile 5)", "TYPE-ERROR"), ("(compile 5 '(lambda () 1))", "TYPE-ERROR"), ("(compile nil)", "UNDEFINED-FUNCTION"), ("(compile 'nosuch)", "UNDEFINED-FUNCTION"), ("(compile 'car '(lambda (x) 1))", "PROGRAM-ERROR"), ("(compiled-function-p)", "PROGRAM-ERROR")] {
+            assert "$form ${result_of("(handler-case $form (error (c) (type-of c)))")}" == "$form $error\n"
+        }
+        assert result_of("(handler-case (compile nil '(car 1)) (type-error (c) (type-error-datum c)))") == "(CAR 1)\n"
+        for form in ["(progn (defmacro m () 1) (compile 'm '(lambda (form environment) 2)))", "(compile '(setf f))", "(compile 'if)", "(compile 'when)", "(compile nil '(lambda () (prog1 1 2)))"] {
+            assert "$form ${result_of("(handler-case $form (error () 'caught))").starts_with("refused")}" == "$form true"
+        }
+    } }
+}
