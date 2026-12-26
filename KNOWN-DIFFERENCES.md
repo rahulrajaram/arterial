@@ -25,6 +25,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   The standard leaves this undefined; SBCL lets the second exit win.
 - **An error that nothing handles still ends its top-level form if a cleanup fails or tries to leave the form.** Every
   error is reported, and the form's result is the first. SBCL enters its debugger.
+- **An error that nobody handles ends its form, also if its report fails or leaves.** If the report function exits with
+  `throw`, `return-from` or a restart, the message says "its report failed". SBCL lets that exit happen, and the program goes on.
 - **`~` at the end of a line in a format control skips the whitespace that follows only up to the next newline.** So
   says CLHS 22.3.9.3; SBCL also skips empty lines.
 - **A reader of a condition slot signals a `type-error` for any other object.** In SBCL it is a generic function, and the
