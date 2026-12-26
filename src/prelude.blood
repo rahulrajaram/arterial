@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 446] = [
+const LIBRARY: [Definition; 456] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1025,12 +1025,12 @@ const LIBRARY: [Definition; 446] = [
     // Structures: see structures.blood. The variables of the constructor are named so that no program can read
     // them, because CLHS keeps the names of the slots out of the scope of the forms.
     Definition { name: "DEFSTRUCT", text: r#"(defmacro defstruct (name &rest slots)
-  (let ((options nil) (names nil) (read-only nil) (specs nil) (functions nil) (definitions nil) (values nil)
+  (let ((options nil) (names nil) (read-only nil) (specs nil) (types nil) (typed nil) (functions nil) (definitions nil) (values nil)
         (type nil) (prefix nil) (copier nil) (predicate nil) (i 0))
     (when (consp name) (setq options (%structure-options (cdr name))) (setq name (car name)))
     (if (stringp (car slots)) (setq slots (cdr slots)))
     (dolist (slot slots)
-      (let ((rest nil) (form nil))
+      (let ((rest nil) (form nil) (type t))
         (when (consp slot)
           (when (cdr slot) (setq form (car (cdr slot))) (setq rest (cdr (cdr slot))))
           (setq slot (car slot)))
@@ -1038,15 +1038,18 @@ const LIBRARY: [Definition; 446] = [
           (when rest
             (unless (consp (cdr rest)) (%refuse "malformed slot in DEFSTRUCT:" slot))
             (cond ((eq (car rest) :read-only) (if (car (cdr rest)) (setq read-only (cons slot read-only))))
-                  ((eq (car rest) :type))
+                  ((eq (car rest) :type) (setq type (car (cdr rest))) (unless (eq type t) (setq typed t)))
                   (t (%refuse "this slot option of DEFSTRUCT is not supported:" (car rest))))
             (setq rest (cdr (cdr rest)))
             (go next)))
         (setq names (cons slot names))
+        (setq types (cons type types))
         (setq specs (cons (list slot (%symbol-from 0 (list "slot " slot)) form) specs))))
     (setq names (%reverse names))
     (setq specs (%reverse specs))
-    (setq type (%define-structure name (cons names (%reverse read-only))))
+    (let ((known (if (symbolp name) (%structure-number name nil) nil)))
+      (setq type (%define-structure name (cons names (%reverse read-only))))
+      (if (or typed %slot-types) (%note-slot-types name type names (%reverse types) known)))
     (setq prefix (%structure-option options :conc-name (list name "-") nil))
     (setq copier (%structure-option options :copier (%symbol-from nil (list "COPY-" name)) (%symbol-from nil (list "COPY-" name))))
     (setq predicate (%structure-option options :predicate (%symbol-from nil (list name "-P")) (%symbol-from nil (list name "-P"))))
@@ -1105,15 +1108,16 @@ const LIBRARY: [Definition; 446] = [
     (dolist (o options) (if (eq (car o) :constructor) (setq out (cons o out))))
     (if out out '((:constructor)))))"# },
     Definition { name: "%keyword-constructor", text: r#"(defun %keyword-constructor (name type specs)
-  (let ((parameters nil) (variables nil))
+  (let ((parameters nil) (variables nil) (i 0))
     (dolist (s specs)
       (setq parameters (cons (list (list (%symbol-from t (list (car s))) (car (cdr s))) (car (cdr (cdr s)))) parameters))
-      (setq variables (cons (car (cdr s)) variables)))
+      (setq variables (cons (if %slot-types (%checked-slot (car (cdr s)) type i) (car (cdr s))) variables))
+      (setq i (1+ i)))
     `(defun ,name (&key ,@(%reverse parameters)) (%make-structure ,type ,@(%reverse variables)))))"# },
     // A constructor with a lambda list of its own (CLHS 3.4.6). Its variables are the slots themselves. A slot's
     // own form is outside their scope, so one that names such a variable is refused.
     Definition { name: "%positional-constructor", text: r#"(defun %positional-constructor (name lambda-list type specs)
-  (let ((parameters nil) (bound nil) (used nil) (section nil) (rest lambda-list) (values nil))
+  (let ((parameters nil) (bound nil) (used nil) (section nil) (rest lambda-list) (values nil) (unset nil) (others nil) (i 0))
     (if (%circle lambda-list) (%refuse "circular lambda list in" 'defstruct))
     (tagbody next
       (when (consp rest)
@@ -1123,6 +1127,7 @@ const LIBRARY: [Definition; 446] = [
               (let* ((variable (if (consp x) (if (consp (car x)) (car (cdr (car x))) (car x)) x))
                      (spec (%slot-spec variable specs)))
                 (setq bound (cons variable bound))
+                (setq unset (if (and (eq section '&aux) (not (and (consp x) (cdr x)))) (cons variable unset) (%without variable unset)))
                 (if (and (consp x) (cdr x) (cdr (cdr x)))
                     (let ((supplied (car (cdr (cdr x)))))
                       (if (%slot-spec supplied specs) (%refuse "a constructor of DEFSTRUCT uses a slot for whether an argument was given:" supplied))
@@ -1135,13 +1140,69 @@ const LIBRARY: [Definition; 446] = [
         (go next)))
     (if rest (%refuse "malformed lambda list in DEFSTRUCT:" lambda-list))
     (dolist (s specs)
-      (if (%memq (car s) bound)
-          (setq values (cons (car s) values))
-          (progn (setq used (cons (car (cdr (cdr s))) used)) (setq values (cons (car (cdr (cdr s))) values)))))
+      (cond ((%memq (car s) unset) (setq values (cons (car s) values)))
+            ((%memq (car s) bound) (setq values (cons (if %slot-types (%checked-slot (car s) type i) (car s)) values)))
+            (t (setq used (cons (car (cdr (cdr s))) used))
+               (setq others (cons (cdr s) others))
+               (setq values (cons (if %slot-types (%checked-slot (car (cdr s)) type i) (car (cdr s))) values))))
+      (setq i (1+ i)))
     (dolist (form used)
       (if (and bound (%names-any form bound))
           (%refuse "the initial value of a slot names a variable of a constructor, which it cannot see, or calls a macro that might:" form)))
+    (when others
+      (unless (eq section '&aux) (setq parameters (cons '&aux parameters)))
+      (dolist (x (%reverse others)) (setq parameters (cons x parameters))))
     `(defun ,name ,(%reverse parameters) (%make-structure ,type ,@(%reverse values)))))"# },
+    Definition { name: "%without", text: r#"(defun %without (x list)
+  (let ((out nil)) (dolist (y list out) (unless (eq x y) (setq out (cons y out))))))"# },
+    // The types of slots. `%slot-types` holds (NUMBER NAME SLOT...) for each structure that declares some, where a SLOT is NIL if anything fits, or else
+    // (NAME WRITTEN FIXED OPEN TEST). WRITTEN is the type as the program has it. In FIXED each name of DEFTYPE is replaced by what it stands for now.
+    // OPEN is true if a type in it was not defined yet. TEST is a form that tests `%key`. `known` tells whether the structure was there before.
+    Definition { name: "%note-slot-types", text: r#"(defun %note-slot-types (name number names types known)
+  (let ((old (%slot-types-of number)) (slots nil) (typed nil))
+    (dolist (type types)
+      (let ((fixed (%fixed-type type)))
+        (setq slots (cons (unless (eq fixed t) (setq typed t) (list (car names) type fixed (%is-open-type fixed) (%type-test fixed t))) slots))
+        (setq names (cdr names))))
+    (setq slots (%reverse slots))
+    (cond (known (%check-same-types name (cdr (cdr old)) slots))
+          (typed (setq %slot-types (cons (%list* number name slots) %slot-types))))))"# },
+    Definition { name: "%slot-types-of", text: r#"(defun %slot-types-of (number) (dolist (x %slot-types nil) (if (eql (car x) number) (return x))))"# },
+    // Code that is compiled already has the old tests in it. A type that was open then is still looked up whenever a slot is filled.
+    Definition { name: "%check-same-types", text: r#"(defun %check-same-types (name old new)
+  (dolist (slot new)
+    (let ((before (car old)))
+      (unless (and (equal (car (cdr before)) (car (cdr slot))) (or (car (cdr (cdr (cdr before)))) (equal (car (cdr (cdr before))) (car (cdr (cdr slot))))))
+        (%refuse "defining a structure again with another type for a slot is not supported:" (list name (car (if slot slot before)))))
+      (setq old (cdr old)))))"# },
+    Definition { name: "%fixed-type", text: r#"(defun %fixed-type (type)
+  (let ((known (%known-type type)))
+    (cond ((not (consp known)) known)
+          ((%memq (car known) '(or and not))
+           (let ((out nil)) (dolist (x (cdr known) (cons (car known) (%reverse out))) (setq out (cons (%fixed-type x) out)))))
+          ((eq (car known) 'function) 'function)
+          (t known))))"# },
+    Definition { name: "%is-open-type", text: r#"(defun %is-open-type (type)
+  (cond ((consp type) (if (%memq (car type) '(or and not)) (dolist (x (cdr type) nil) (if (%is-open-type x) (return t)))))
+        ((not (symbolp type)) nil)
+        ((or (%condition-number type) (%structure-number type nil)) nil)
+        (t (not (eq (symbol-package type) (symbol-package 'car))))))"# },
+    // A form that gives the value of `form` if it fits slot `i`, and signals an error otherwise.
+    Definition { name: "%checked-slot", text: r#"(defun %checked-slot (form number i)
+  (let ((slot (cdr (cdr (%slot-types-of number)))))
+    (dotimes (n i) (setq slot (cdr slot)))
+    (if (car slot)
+        `(let ((%key ,form)) (if ,(car (cdr (cdr (cdr (cdr (car slot)))))) %key (%wrong-slot %key ,number ,i)))
+        form)))"# },
+    Definition { name: "%checked", text: r#"(defmacro %checked (form number i) (%checked-slot form number i))"# },
+    Definition { name: "%wrong-slot", text: r#"(defun %wrong-slot (value number i)
+  (let* ((all (cdr (%slot-types-of number))) (slot (cdr all)))
+    (dotimes (n i) (setq slot (cdr slot)))
+    (setq slot (car slot))
+    (error 'simple-type-error :datum value :expected-type (car (cdr slot))
+           :format-control "slot ~S of ~S takes ~S, not ~S" :format-arguments (list (car slot) (car all) (car (cdr slot)) value))))"# },
+
+
     // The slot that this variable of a constructor is for, or NIL.
     Definition { name: "%slot-spec", text: r#"(defun %slot-spec (variable specs)
   (let ((out nil))
@@ -1183,7 +1244,7 @@ const LIBRARY: [Definition; 446] = [
     (%reverse out)))"# },
     // A form that tells whether the value of %KEY is of this type (CLHS 4.2.3). Integers are the only numbers
     // so far, so NUMBER, REAL and RATIONAL have the same objects as INTEGER, and no object is a float, a ratio or a complex number.
-    Definition { name: "%type-test", text: r#"(defun %type-test (type)
+    Definition { name: "%type-test", text: r#"(defun %type-test (type &optional open)
   (cond ((eq type t) t)
         ((null type) nil)
         ((symbolp type)
@@ -1194,6 +1255,9 @@ const LIBRARY: [Definition; 446] = [
                ((eq type 'atom) '(atom %key))
                ((eq type 'string) '(stringp %key))
                ((%memq type '(integer number real rational)) '(integerp %key))
+               ((eq type 'fixnum) '(%fixnump %key))
+               ((eq type 'boolean) '(or (null %key) (eq %key t)))
+               ((eq type 'unsigned-byte) '(and (integerp %key) (<= 0 %key)))
                ((eq type 'character) '(%characterp %key))
                ((eq type 'keyword) '(%keywordp %key))
                ((eq type 'function) '(%functionp %key))
@@ -1202,20 +1266,29 @@ const LIBRARY: [Definition; 446] = [
                ((eq type 'restart) '(%structure-p %key 2))
                ((%condition-number type) (list '%is-condition '%key (%condition-number type)))
                ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
-               ((%memq type '(fixnum bignum bit unsigned-byte signed-byte float short-float single-float double-float long-float ratio complex boolean vector simple-vector array simple-array simple-string sequence)) (list 'typep '%key (list 'quote type)))
+               ((%memq type '(bignum bit signed-byte float short-float single-float double-float long-float ratio complex boolean vector simple-vector array simple-array simple-string sequence)) (list 'typep '%key (list 'quote type)))
                ((%defined-type type) (list 'typep '%key (list 'quote type)))
+               ((and open (%is-open-type type)) (list 'typep '%key (list 'quote type)))
                (t (%refuse "this type is not supported here, or not defined yet:" type))))
         ((not (consp type)) (%refuse "malformed type:" type))
         ((%defined-type (car type)) (list 'typep '%key (list 'quote type)))
         ((or (eq (car type) 'or) (eq (car type) 'and))
-         (let ((tests nil)) (dolist (x (cdr type) (cons (car type) (%reverse tests))) (setq tests (cons (%type-test x) tests)))))
+         (let ((tests nil)) (dolist (x (cdr type) (cons (car type) (%reverse tests))) (setq tests (cons (%type-test x open) tests)))))
         ((eq (car type) 'member)
          (let ((tests nil)) (dolist (x (cdr type) (cons 'or tests)) (setq tests (cons (list 'eql '%key (list 'quote x)) tests)))))
+        ((%integers-between type))
         ((%memq (car type) '(integer real rational float short-float single-float double-float long-float complex signed-byte unsigned-byte mod cons satisfies)) (list 'typep '%key (list 'quote type)))
         ((or (not (consp (cdr type))) (cdr (cdr type))) (%refuse "this type is not supported here:" type))
-        ((eq (car type) 'not) (list 'not (%type-test (car (cdr type)))))
+        ((eq (car type) 'not) (list 'not (%type-test (car (cdr type)) open)))
         ((eq (car type) 'eql) (list 'eql '%key (list 'quote (car (cdr type)))))
         (t (%refuse "this type is not supported here:" type))))"# },
+    // The test for (INTEGER LOW HIGH), or NIL if that is another type or has other limits than integers and *.
+    Definition { name: "%integers-between", text: r#"(defun %integers-between (type)
+  (when (and (eq (car type) 'integer) (consp (cdr type)))
+    (let* ((low (car (cdr type))) (rest (cdr (cdr type))) (high (if (consp rest) (car rest) '*)))
+      (when (and (or (eq low '*) (integerp low)) (or (eq high '*) (integerp high)) (if (consp rest) (null (cdr rest)) (null rest)))
+        (list 'and (if (and (%fixnump low) (%fixnump high)) '(%fixnump %key) '(integerp %key))
+              (if (eq low '*) t (list '<= low '%key)) (if (eq high '*) t (list '<= '%key high)))))))"# },
     // The same as %TYPE-TEST, for a type that is known only when the program runs.
     Definition { name: "DEFTYPE", text: r#"(defmacro deftype (name lambda-list &body body)
   (%check-type-name name)
