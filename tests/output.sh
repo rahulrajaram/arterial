@@ -236,5 +236,33 @@ count=$((count + 1))
 echo '(defun f (n) (let ((l nil)) (dotimes (i n) (setq l (cons "aé€𝄞" l))) (format t "~{~A~}" l))) (princ (with-output-to-string (*standard-output*) (f 30001)))' >l.lisp
 run l.lisp; for ((i = 0; i < 30001; i++)); do printf 'aé€𝄞'; done >want.out
 count=$((count + 1)); cmp want.out out || { bad=$((bad + 1)); echo "FAIL a long text"; }
+
+# Standard input: from a file, from a pipe that gives it in pieces, and none. A piece can end inside a character, a name, a form or a word.
+cat >i.lisp <<'L'
+(print (list (read-char) (peek-char) (read-line) (read) (read) (read-line) (read-char *terminal-io*) (unread-char #\é) (read-line)))
+(print (list (read) (read-char) (interactive-stream-p *query-io*) (read-delimited-list #\]) (read-preserving-whitespace) (read-char)))
+(print (list (read nil nil :end) (read-line nil nil :end) (read-char t nil :end) (peek-char nil nil nil :end) (read-char-no-hang nil nil :end) (listen)))
+(print (list (handler-case (read) (end-of-file (c) (eq (stream-error-stream c) *standard-input*))) (streamp *standard-input*)))
+L
+printf 'ab c\n(1 (2)\n "a b") foo\nrest of it\néa line\na\\ b ;c\n1 |] | ] x y ' >i.txt
+want='\n(#\\a #\\b "b c" (1 (2) "a b") FOO "rest of it" #\\\303\251 NIL "\303\251a line") \n(|A B| #\\; NIL (C 1 |] |) X #\\ ) \n(Y :END :END :END :END NIL) \n(T T) '
+run i.lisp <i.txt; check "standard input from a file" 0 "$want" ''
+run i.lisp < <(for piece in 'ab' ' c\n(1 (2' ')\n "a ' 'b") fo' 'o\nrest of' ' it\n\303' '\251a line\na\\' ' ' 'b ;' 'c\n1 |' '] |' ' ] x' ' y '; do printf "$piece"; sleep 0.05; done); check "standard input in pieces" 0 "$want" ''
+echo '(print (list (handler-case (read-char) (stream-error () :error))))' >i.lisp
+run i.lisp </; check "standard input that cannot be read" 0 '\n(:ERROR) ' ''
+run i.lisp </dev/null; check "no standard input" 0 '\n(:ERROR) ' ''
+printf '\377a' >i.txt; run i.lisp <i.txt; [ $code = 3 ] || { bad=$((bad + 1)); echo "FAIL standard input that is not UTF-8: $code"; }; count=$((count + 1))
+# What waits is seen before the program waits.
+echo '(princ "name? ") (princ (read-line))' >i.lisp
+count=$((count + 1)); python3 - "$program" <<'P' || bad=$((bad + 1))
+import subprocess as sp,sys,select
+p=sp.Popen([sys.argv[1],'i.lisp'],stdin=sp.PIPE,stdout=sp.PIPE); asked=b''
+while asked!=b'name? ' and select.select([p.stdout],[],[],10)[0]:
+    c=p.stdout.read1(9)
+    if not c: break
+    asked+=c
+out,_=p.communicate(b'x\n')
+if (asked,out)!=(b'name? ',b'x'): print('FAIL a question before its answer:',asked,out); sys.exit(1)
+P
 echo "output: $count checks, $bad wrong"
 [ $bad = 0 ]

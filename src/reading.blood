@@ -5,6 +5,9 @@ namespace arterial
 /// the position after it, as a cons; or only the position, if END comes first and that is no error. If the character CLOSING, unless
 /// it is NIL, stands where an object could begin, the object is STRING itself.
 ///
+/// While EOF-ERROR-P is `%unfinished`, more text may follow, as standard input gives it in pieces. Then the reader gets only what comes before the last white
+/// character and that, so again nothing is cut in two, and the answer is -1 if there is no whole object.
+///
 /// If a variable has a value that is not obeyed, returns that variable. After a mistake `%stopped-at` is the position where the reader stopped.
 ///
 /// While the reader works, nothing is collected. If it finds no room, it starts again after a collection: until it is
@@ -27,17 +30,25 @@ fn read_from(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } 
     if !has_room(mut rt, 16) { return heap_error(rt) }
     // The result may be an error, which takes none.
     give_back_room(mut rt)
+    let may_grow = argument(rt, READ_ARGUMENTS, 4) == intern_in(mut rt, INTERNAL_PACKAGE, "%unfinished")?
+    let limit = end / 2
+    if may_grow {
+        while limit > start / 2 && !is_space_code(string_code(argument(rt, READ_ARGUMENTS, 0), limit - 1)) { limit -= 1 }
+        if limit == start / 2 { return .Value(NOT_WHOLE) }
+    }
     let part: u64 = FIRST_PART
     let is_second = false
     while true {
         let object = argument(rt, READ_ARGUMENTS, 0)
-        let to = std.num.min(start / 2 + part, end / 2)
-        while to < end / 2 && !is_space_code(string_code(object, to - 1)) { to += 1 }
-        let is_all = to == end / 2
+        let to = std.num.min(start / 2 + part, limit)
+        while to < limit && !is_space_code(string_code(object, to - 1)) { to += 1 }
+        let is_all = to == limit
+        let is_last = is_all && !may_grow
         let text = std.bytes.Bytes.new()
         for i in start / 2..to { let _ = text.push_scalar(string_code(object, i)) }
         let r = Reader.new(text.to_str() ?? "?")
         r.is_data = true
+        r.may_grow = may_grow
         let closing = argument(rt, READ_ARGUMENTS, 5)
         if closing != rt.nil {
             let c = std.bytes.Bytes.new()
@@ -49,11 +60,11 @@ fn read_from(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } 
         let is_cut = false
         let outcome: Option<Outcome> = try {
             let o = read_object(mut rt, mut r)?
-            if !is_all && r.at >= r.text.len() { is_cut = true }
+            if !is_last && r.is_at_end { is_cut = true }
             .Some(o)
         } catch {
             Refused { what, .. } => {
-                if what == NO_ROOM { .None } else if !is_all { is_cut = true; .None } else if r.mistake != Mistake.None {
+                if what == NO_ROOM { .None } else if !is_all || may_grow && r.mistake == Mistake.End { is_cut = true; .None } else if r.mistake != Mistake.None {
                     rt.detail = move what
                     // What is wrong has been read, too, so a program that goes on after a mistake comes to an end.
                     r.at = if r.mistake == Mistake.End { r.text.len() } else { std.num.min(std.num.max(r.at, r.fault.to), r.text.len()) }
@@ -67,6 +78,7 @@ fn read_from(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } 
                 } else { fail refuse("${if is_from_stream(rt) { "READ" } else { "READ-FROM-STRING" }}: $what") }
             }
         }
+        if is_cut && is_all { return .Value(NOT_WHOLE) }
         if is_cut { part *= 2; continue }
         if outcome is .Some(o) { return o }
         ctx_set(rt, CTX_NEEDED, 16)
@@ -79,6 +91,8 @@ fn read_from(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } 
 
 const READ_ARGUMENTS: u64 = 6
 const FIRST_PART: u64 = 256
+/// The fixnum -1.
+const NOT_WHOLE: u64 = 0xffff_ffff_ffff_fffe
 
 fn is_space_code(c: u32) -> bool { c == 32 || c == 9 || c == 10 || c == 12 || c == 13 }
 
@@ -88,7 +102,10 @@ fn is_from_stream(rt: Rt) -> bool needs { std.Unsafe } { load(value_cell_of(rt.r
 fn read_object(mut rt: Rt, mut r: Reader) -> Outcome needs { std.Unsafe } fails { Refused } {
     let start = argument(rt, READ_ARGUMENTS, 1)
     let x = read(mut rt, mut r)?
+    // What ends an object is no part of it, so one that goes up to the end might go on.
+    r.is_at_end = r.at >= r.text.len() && !r.is_closed
     if x is .None {
+        if r.is_at_end && r.may_grow { return .Value(NOT_WHOLE) }
         if argument(rt, READ_ARGUMENTS, 4) != rt.nil { fail ended(mut r, "before an object", 0) }
         return .Value(start + characters(r) * 2)
     }

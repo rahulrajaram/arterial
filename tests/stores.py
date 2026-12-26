@@ -32,6 +32,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('heap','Rt.new','symbol_space.*','an object being made'),
  ('object','write_bytes','.*','characters'),
  ('requests','.*',r'out .*|w\.at','characters of a string being made'),
+ ('input','has_input','.*','bytes for the system, outside the heap'),
  ('output','put_byte|has_room_to_write','.*','bytes for the system, outside the heap'),
  ('signals','signal_stub',r'x64\.at\(\.R8, CTX_WAITING.*','the context'),
  ('signals','handle_signals','own.*|data.*','an action for the system, outside the heap'),

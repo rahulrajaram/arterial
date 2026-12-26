@@ -1,0 +1,62 @@
+/// What a program reads from standard input.
+namespace arterial
+
+const STANDARD_INPUT: u64 = 0
+/// The stream that reads from standard input and writes to standard output: *TERMINAL-IO*.
+const TERMINAL: u64 = 3
+const POLL_IN: u64 = 1
+
+/// (%read-in WHAT). For 0 it waits for the next text and returns it, NIL at the end, or T if standard input cannot be read. For 1 it says whether
+/// that would not have to wait, and for 2 whether standard input is a terminal.
+///
+/// All that waits for the output has been sent before, so its buffer is free. A program that asks its user something is seen to ask.
+fn read_in(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let what = argument(rt, 1, 0) / 2
+    if what == 2 { return .Value(if rt.asks_user { rt.t } else { rt.nil }) }
+    if what == 1 { return .Value(if has_input(rt, 0) { rt.t } else { rt.nil }) }
+    // What has been read cannot be read again, so there must be room for it before.
+    if !has_room_for_string(mut rt, OUTPUT_BUFFER + 4)? { return heap_error(rt) }
+    let buffer = rt.ctx + PAGE
+    let codes: Vec<u32> = []
+    while codes.len() == 0 {
+        let n = try { Sys.read(STANDARD_INPUT.to_i32(), buffer, OUTPUT_BUFFER)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR || code == std.os.EAGAIN && has_input(rt, -1) { continue }
+                return .Value(rt.t)
+            }
+        }
+        if n <= 0 {
+            if rt.input_rest.len() > 0 { fail refuse("standard input is not UTF-8") }
+            return .Value(rt.nil)
+        }
+        let bytes: Vec<u8> = []
+        for b in rt.input_rest { bytes.push(b) }
+        rt.input_rest.clear()
+        for i in 0..n.to_u64() { bytes.push(std.ffi.MutPtr.from_raw<u8>(buffer + i).read()) }
+        let whole = whole_characters(bytes)
+        let text = std.bytes.Bytes.new()
+        for i in 0..bytes.len() { if i < whole { text.push_byte(bytes[i]) } else { rt.input_rest.push(bytes[i]) } }
+        for c in (text.to_str() ?? fail refuse("standard input is not UTF-8")).chars() { codes.push(c.to_u64().to_u32()) }
+    }
+    .Value(new_string(mut rt, codes)?)
+}
+
+/// How many bytes come before a character at the end that has only begun.
+fn whole_characters(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    for back in 1..4 {
+        if back > n { break }
+        let b = bytes[n - back]
+        if b & 192 == 128 { continue }
+        let size: u64 = if b >= 240 { 4 } else if b >= 224 { 3 } else if b >= 192 { 2 } else { 1 }
+        return if size > back { n - back } else { n }
+    }
+    n
+}
+
+/// Whether reading would not have to wait: there is text, or the end. Waits for that at most so many `milliseconds`; -1 is for ever.
+fn has_input(rt: Rt, milliseconds: i32) -> bool needs { Sys, std.Unsafe } {
+    let request = rt.ctx + PAGE + OUTPUT_BUFFER
+    store(request, STANDARD_INPUT | POLL_IN << 32)
+    try { Sys.poll(request, 1, milliseconds)? > 0 } catch { std.os.Errno { code } => milliseconds < 0 && code == std.os.EINTR }
+}
