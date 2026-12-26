@@ -271,10 +271,19 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
                  ((typep (type-error-datum c) (type-error-expected-type c)) :is-typep)
                  (t (printable-p c)))))))"))
 (defvar *helper-forms* '())
+(defvar *printable-in-standard-syntax* nil "PRINTABLE-P for a test inside WITH-STANDARD-IO-SYNTAX, which would ask that everything can be read back. The suite's own doesn't ask that either.")
 (defun use-helpers ()
   (let ((*package* (find-package :cl-test)))
     (dolist (text *helpers*)
-      (let ((form (read-from-string text))) (push form *helper-forms*) (setf (gethash (second form) *functions*) (list (cons 0 form)))))))
+      (let ((form (read-from-string text))) (push form *helper-forms*) (setf (gethash (second form) *functions*) (list (cons 0 form)))))
+    (setf *printable-in-standard-syntax* (read-from-string "(defun printable-p (x) (let ((*print-readably* nil)) (if (stringp (prin1-to-string x)) t nil)))"))
+    (push *printable-in-standard-syntax* *helper-forms*)
+    ;; The one function of the framework that tests call, as the suite defines it.
+    (let ((form (read-from-string "(defun my-aref (a &rest args) (apply #'aref a args))"))) (setf (gethash (second form) *functions*) (list (cons 0 form))))))
+(defun with-fitting-helpers (form definitions)
+  (if (block found (map-symbols (lambda (s operator) (declare (ignore operator)) (when (eq s 'with-standard-io-syntax) (return-from found t))) form))
+      (substitute-if *printable-in-standard-syntax* (lambda (d) (and (eq (car d) 'defun) (eq (second d) (second *printable-in-standard-syntax*)))) definitions)
+      definitions))
 
 ;;; Judging. OUTPUT holds a line for each definition and one for the test itself.
 (defun one-value (form)
@@ -368,7 +377,7 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
   "Writes and runs the programs of ENTRIES, a list of (id . entry), and returns their (id verdict name line)."
   (progn
     (let* ((tests (loop for (id . entry) in entries
-                        collect (let* ((own (needed (slot-of "FORM" entry)))
+                        collect (let* ((own (with-fitting-helpers (slot-of "FORM" entry) (needed (slot-of "FORM" entry))))
                                        (definitions (append (packages-of (cons (slot-of "FORM" entry) own) (cons (slot-of "NAME" entry) (slot-of "VALS" entry))) own)))
                                   (list id (slot-of "NAME" entry) (intersection own *helper-forms*) (length definitions) (slot-of "VALS" entry)
                                         (write-program id (one-value (slot-of "FORM" entry)) definitions)))))
