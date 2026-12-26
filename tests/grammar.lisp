@@ -568,12 +568,12 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
            (defines-lisps-name-p (car x)) (defines-lisps-name-p (cdr x)))))
 ;; A name given twice is undefined, and an error in some of these places.
 (defun names-twice-p (x)
-  "True if a form in X binds a variable or has a tag twice."
+  "True if a form in X binds a variable, a function or a macro, or has a tag, twice."
   (and (consp x)
        (or (let ((names (mapcar (lambda (y) (if (consp y) (car y) y))
                                 (case (car x)
                                   (tagbody (remove-if #'consp (flat (cdr x))))
-                                  ((let lambda) (and (consp (cdr x)) (flat (cadr x))))
+                                  ((let lambda macrolet flet labels multiple-value-bind) (and (consp (cdr x)) (flat (cadr x))))
                                   ((defun defmacro) (and (consp (cdr x)) (consp (cddr x)) (flat (caddr x))))))))
              (/= (length names) (length (remove-duplicates names))))
            (names-twice-p (car x)) (names-twice-p (cdr x)))))
@@ -594,7 +594,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
       (values (let ((*print-pretty* nil))
                 (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))" whole))
               ;; An exit without its target and a new definition of NIL are errors by arterial's choice, so what has them may be either.
-              (cond (accepted "F")
+              (cond ((and accepted (not (names-twice-p whole))) "F")
                     ((and standard (not (intersection '(go return return-from) (leaves whole)))
                           (not (defines-lisps-name-p whole)) (not (names-twice-p whole)))
                      "refused")
