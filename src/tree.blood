@@ -140,8 +140,9 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
 /// A variable belongs to the function that binds it.
 /// If FLET or LABELS made it, `function` is the number of the function it holds. `special` is the symbol that it
-/// binds, or 0; then only the code that makes the binding uses the variable.
-@derive(Copy) struct Variable { owner: u64, captured: bool = false, assigned: bool = false, function: u64 = NO_BODY, special: u64 = 0 }
+/// binds, or 0; then only the code that makes the binding uses the variable. For a function of `%flet-next`, `form` is where `rt.held` has what a call without
+/// arguments stands for, `next` is the variable %NEXT-METHOD that belongs to it, and `is_needed` says whether anything needs the function itself.
+@derive(Copy) struct Variable { owner: u64, captured: bool = false, assigned: bool = false, function: u64 = NO_BODY, special: u64 = 0, form: u64 = NO_BODY, next: u64 = 0, is_needed: bool = false }
 /// The number under which `Tree.variable_names` has a name that is special here.
 const SPECIAL_HERE: u64 = 0xffff_ffff_ffff_fffe
 /// The same for a variable of LOOP that has no value yet.
@@ -669,6 +670,12 @@ fn not_a_function(rt: Rt, head: u64) -> Refused needs { std.Unsafe } {
 }
 
 @inline(never) fn read_local_call(mut rt: Rt, mut t: Tree, variable: u64, args: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let form = t.variables[variable].form
+    if form != NO_BODY && args == rt.nil {
+        // Between here and the method there may be another form of a method, whose variables have the same names.
+        if find_name(t.variable_names, internal(mut rt, "%next-method")?) is .Some(n) && n.number == t.variables[variable].next { return read_form(mut rt, mut t, rt.held[form])? }
+    }
+    t.variables[variable].is_needed = true
     let parts = hold(mut rt, args)?
     let all = read_all(mut rt, mut t, parts)?
     // A function can call itself without having the object at hand.
@@ -760,19 +767,48 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
 
 /// FLET and LABELS. Each function is the value of a variable that has no name of its own: only calls and
 /// `#'` can find it.
-@inline(never) fn read_local_functions(mut rt: Rt, mut t: Tree, args: Parts, is_labels: bool, is_lisps: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_local_functions(mut rt: Rt, mut t: Tree, args: Parts, is_labels: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len == 0 { fail malformed("FLET and LABELS need a list of functions") }
     let scope = t.function_names.len()
-    let all = read_definitions(mut rt, mut t, part(rt, args, 0), is_labels, is_lisps)?
+    let all = read_definitions(mut rt, mut t, part(rt, args, 0), is_labels)?
     let body = read_locally(mut rt, mut t, rest_of(args, 1))?
     t.leave_functions(mut rt, scope)
     t.add(if is_labels { .Labels { functions: all, body: body } } else { .Let { bindings: all, body: body } })
 }
 
+/// (%flet-next ((NAME FORM)...) (DEFINITION...) FORM...): FLET for CALL-NEXT-METHOD and NEXT-METHOD-P. Where one is called without arguments, the FORM beside its name
+/// is read instead. The functions are read after the body, and made only if something there needs them.
+@inline(never) fn read_next_method(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let scope = t.function_names.len()
+    let forms = hold(mut rt, part(rt, args, 0))?
+    let definitions = hold(mut rt, part(rt, args, 1))?
+    let names = local_names(mut rt, mut t, definitions, true)?
+    let .Some(next) = find_name(t.variable_names, internal(mut rt, "%next-method")?) else { fail malformed("%FLET-NEXT stands in no method") }
+    for i in 0..names.len() {
+        let form = rt.held.len()
+        rt.held.push(car(cdr(part(rt, forms, i))))
+        t.variables[names[i].number].form = form
+        t.variables[names[i].number].next = next.number
+        t.function_names.push(names[i])
+    }
+    let body = read_locally(mut rt, mut t, rest_of(args, 2))?
+    t.leave_functions(mut rt, scope)
+    let start = t.waiting.len()
+    for i in 0..names.len() {
+        if !t.variables[names[i].number].is_needed { continue }
+        let function = read_local_function(mut rt, mut t, part(rt, definitions, i), names[i], false)?
+        t.waiting.push(names[i].number)
+        t.waiting.push(t.add(.Closure(function)))
+    }
+    if t.waiting.len() == start { return body }
+    let all = t.take(start)
+    t.add(.Let { bindings: all, body: body })
+}
+
 /// Reads the functions of FLET or LABELS, whose names are known from then on. What it needs is gone when the body is read, which can be 1000s of forms deep.
-@inline(never) fn read_definitions(mut rt: Rt, mut t: Tree, list: u64, is_labels: bool, is_lisps: bool) -> List needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn read_definitions(mut rt: Rt, mut t: Tree, list: u64, is_labels: bool) -> List needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let definitions = hold(mut rt, list)?
-    let names = local_names(mut rt, mut t, definitions, is_lisps)?
+    let names = local_names(mut rt, mut t, definitions, false)?
     if is_labels { for n in names { t.function_names.push(n) } }
     let start = t.waiting.len()
     for i in 0..definitions.len {
@@ -864,6 +900,7 @@ fn check_local_name(rt: Rt, s: u64, kind: str, part: u64) needs { std.Unsafe } f
     if find_name(t.function_names, x) is .Some(n) {
         if n.number == MACRO_HERE { fail malformed("#'${shown(rt, x)} names no function where ${shown(rt, x)} is a macro of MACROLET") }
         t.use_variable(n.number)
+        t.variables[n.number].is_needed = true
         return t.add(.Variable(n.number))
     }
     if is_setter && (flags(block_name(rt, x)) & STANDARD != 0 || is_accessor(rt, block_name(rt, x))) { fail refuse("the function ${shown(rt, x)} is not supported") }
@@ -977,7 +1014,8 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         else if name == "EVAL-WHEN" { read_body(mut rt, mut t, rest_of(args, first_evaluated(rt, rt.held[args.at..args.at + args.len])?))? }
         else if name == "MACROLET" { read_macrolet(mut rt, mut t, args)? }
         else if name == "SYMBOL-MACROLET" { read_symbol_macrolet(mut rt, mut t, args)? }
-        else { read_local_functions(mut rt, mut t, args, name == "LABELS", name == "%flet-next")? })
+        else if name == "%flet-next" { read_next_method(mut rt, mut t, args)? }
+        else { read_local_functions(mut rt, mut t, args, name == "LABELS")? })
 }
 
 @inline(never) fn read_control(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
@@ -1268,6 +1306,7 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%function-of" { return .Some(.Ask(.FunctionOf)) }
     if name == "%is-fbound" { return .Some(.Ask(.IsFbound)) }
     if name == "%new-generic" { return .Some(.Ask(.NewGeneric)) }
+    if name == "%enter-by" { return .Some(.Ask(.EnterBy)) }
     if name == "%generic-state" { return .Some(.Ask(.GenericState)) }
     if name == "%set-accessor" { return .Some(.Ask(.SetAccessor)) }
     if name == "%set-function" { return .Some(.Ask(.SetFunction)) }
