@@ -145,8 +145,15 @@ timeout 60 "$program" long.lisp 2>err | wc -c >out; code=${PIPESTATUS[0]}; check
 echo '(let ((c (list 1))) (setf (car c) c) (princ "before") (prin1-to-string c))' >trap.lisp
 : >out; (ulimit -v 3350000; exec timeout 20 "$program" trap.lisp >out 2>err); code=$?
 grep -q 'blood trap: arena_out_of_memory' err && : >err; check "a failure of the host" 101 'before' ''
-# until_waiting PID: waits until it runs in a loop, by its processor time.
-until_waiting() { for ((n = 0; n < 400; n++)); do [ "$(cut -d' ' -f14 "/proc/$1/stat" 2>/dev/null || echo 99)" -lt 5 ] || return; sleep 0.02; done; }
+# until_waiting PID: waits until the program runs in a loop there, by its processor time. What the shell or Python used before it became the program does not count.
+until_waiting() {
+  local n name now first= self=${program##*/}
+  for ((n = 0; n < 400; n++)); do
+    read -r name 2>/dev/null <"/proc/$1/comm" || return
+    if [ "$name" = "${self:0:15}" ]; then now=$(cut -d' ' -f14 "/proc/$1/stat" 2>/dev/null) || return; first=${first:-$now}; [ $((now - first)) -lt 5 ] || return; fi
+    sleep 0.02
+  done
+}
 echo '(let ((x 1)) (princ "before") (princ "é") (tagbody again (setq x (- x)) (go again)))' >loop.lisp
 for signal in HUP INT QUIT ILL TRAP ABRT BUS FPE USR1 SEGV USR2 PIPE ALRM TERM STKFLT XCPU XFSZ VTALRM PROF IO PWR SYS; do
   # A shell lets a program in the background ignore INT and QUIT, and Python ignores PIPE and XFSZ.
