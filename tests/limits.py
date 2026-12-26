@@ -12,6 +12,7 @@ DOWN='(defun down (n) (if (= n 0) 0 (+ 1 (down (- n 1))))) '
 UP='(defun up (n s) (dotimes (i n) (setq s (format nil "~a~a" s s))) s) '
 FILL='(defun fill-it (n) (let ((h (make-hash-table))) (dotimes (i n) (setf (gethash i h) i)) (hash-table-count h))) '
 AGAIN="(dotimes (i %d) (eval (list 'defun 'f (list 'x) (list '+ 'x i)))) :end"
+COMPILES="(dotimes (i %d) (compile nil '(lambda (x) (+ x 1)))) :end"
 MACRO="(defmacro m (n) (if (= n 0) 1 (list 'progn (list 'm (- n 1))))) (m %d)"
 COUNT='(defun count-them (&rest r) (length r)) '
 PACKAGES='\n'.join(f'(defpackage "Q{i}")' for i in range(4092))
@@ -23,6 +24,7 @@ LIMITS=[
 ('500,000 symbols',"(consp '("+names(499000)+'))','T',"(consp '("+names(500000)+'))','a program can use at most 500000 symbols'),
 ('not even those from `gensym`','(dotimes (i 499000) (gensym)) :end',':END','(dotimes (i 500000) (gensym)) :end','a program can use at most 500000 symbols'),
 ('between 2 and 3 million definitions',AGAIN%2000000,':END',AGAIN%3000000,'code memory exhausted'),
+('or 1 to 2 million calls of `compile`',COMPILES%1000000,':END',COMPILES%2000000,'code memory exhausted'),
 ('Integers of 1,048,576 bits','(let ((x (expt 2 1048574))) (< 0 (+ (- x 1) x)))','T','(let ((x (expt 2 1048574))) (+ x x))','an integer can have at most 1048576 bits'),
 ('about 315,650 digits','(= (ash -1 1048575) (* -2 (ash 1 1048574)) (* -2 (expt 2 1048574)))','T','(ash 1 1048575)','an integer can have at most 1048576 bits'),
 ('multiplying two half as long','(let ((x (expt 2 524287))) (= (* x x) (expt 2 1048574)))','T','(let ((x (expt 2 524288))) (* x x))','an integer can have at most 1048576 bits'),
@@ -90,6 +92,7 @@ EVERYDAY=[
 ('names with characters outside ASCII',"(list 'é)",'only printable ASCII text is supported'),
 ('`&environment` in the lambda list of a macro','(defmacro ev (&environment e x) x)','this lambda list is not supported: &ENVIRONMENT'),
 ('`&environment` in the lambda list of a macro','(macrolet ((ev (x &environment e) x)) (ev 1))','this lambda list is not supported: &ENVIRONMENT'),
+('`compile` with the name of a macro and a new definition for it',"(progn (defmacro m () 1) (compile 'm '(lambda (form environment) 2)))",'COMPILE cannot replace a macro yet'),
 ('`~f`','(format nil "~f" 1)','FORMAT does not support this directive'),('`~t`','(format nil "~t")','FORMAT does not support this directive'),
 ('`~<`','(format nil "~<a~>")','FORMAT does not support this directive'),('`~r` without a base','(format nil "~r" 1)','only with a base'),
 ('`*print-base*`','(let ((*print-base* 2)) 1)','binding the standard variable'),('`*standard-input*`','(let ((*standard-input* 1)) 1)','binding the standard variable'),
@@ -125,6 +128,7 @@ WORKS=[
 ('`#.` before a variable ✓',"(typep 5 '(integer 0 #.most-positive-fixnum))",'T'),
 ('Your own special variables','(defvar *v* 1) (defun g () *v*) (let ((*v* 2)) (g))','2'),
 ('`multiple-value-bind`',"(list (eval '(+ 1 2)) (funcall #'car '(1)) (apply #'+ '(1 2)) (multiple-value-bind (a b) (values 1 2) (list b a)))",'(3 1 3 (2 1))'),
+('`compile` of a lambda expression or a name',"(progn (compile 'f '(lambda (x) (* x 2))) (list (funcall (compile nil '(lambda (x) (+ x 1))) 1) (f 4) (compile 'f)))",'(2 8 F)'),
 ('`fboundp`, `fdefinition`',"(list (fboundp 'no-such) (funcall (fdefinition 'car) '(1)))",'(NIL 1)'),
 ('comments in `#\\|...\\|#`, also in each other',"'(1 #| 2 #| 3 |# 4 |# . 5 #| 6 |#)",'(1 . 5)'),
 ('`#+`, `#-`, `#x`','(list #+arterial 1 #-arterial 2 #xff)','(1 255)'),
@@ -165,7 +169,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defstruct','typep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array'}
+above={'defun','defstruct','typep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','compile'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)

@@ -44,6 +44,7 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - `defstruct` with the options `:constructor`, `:copier`, `:predicate` and `:conc-name`; a slot takes only what its `:type` allows. `typecase` and `etypecase`.
 - `first`, `rest`, `equal`, `mapcar`, `reduce`, and `error`.
 - `eval`, with exits, handlers and all values through it. Macro functions can do anything other functions can.
+- `compile` of a lambda expression, or of a name with or without a new definition, but not a new one for a macro.
 - `read-from-string`, for the syntax that a file can have. A mistake in the text is a `reader-error` or an `end-of-file`.
 - `#+` and `#-` with `*features*`, which holds `:arterial`, `:common-lisp`, `:x86-64`, `:linux` and `:unix` at first. It has no `:ansi-cl`, as much of
   the standard is missing. Comments in `#|...|#`, which nest. Integers in other bases: `#b`, `#o`, `#x` and `#36r`.
