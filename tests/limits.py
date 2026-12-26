@@ -60,8 +60,6 @@ REFUSED=[
 ('`defgeneric`','(defgeneric g (x))','DEFGENERIC is not supported'),
 ('`open`','(open "x")','OPEN is not supported'),
 ('`compile-file`','(compile-file "x")','COMPILE-FILE is not supported'),
-('`rplaca` and `rplacd` are missing','(rplaca (list 1) 2)','RPLACA is not supported'),
-('`rplaca` and `rplacd` are missing','(rplacd (list 1) 2)','RPLACD is not supported'),
 ("A structure can't be redefined with other slots",'(defstruct s a) (defstruct s a b)','structure'),
 ]
 
@@ -100,7 +98,7 @@ WORKS=[
 ('`defun` and `defmacro` anywhere','(let ((n 0)) (defun bump () (setq n (1+ n))) (defun now () n)) (defun g () (defmacro m () 5)) (when t (defun h () 7)) (g) (bump) (list (now) (m) (h) (eval-when (:execute) 8))','(1 5 7 8)'),
 ('Output to the terminal: `print`, `princ`, `write-line`, `(format t "a")` ✓','(list (print 1) (princ 2) (write-line "b") (format t "a"))','(1 2 "b" NIL)'),
 ('`*standard-output*`, `*error-output*`, `*trace-output*` ✓','(with-output-to-string (*standard-output*) (let ((*trace-output* *standard-output*) (*error-output* *standard-output*)) (princ 1 *error-output*) (princ 2 *trace-output*)))','"12"'),
-('by `setf`, `push` and the like, and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
+('by `setf`, `rplaca`, `rplacd`, `push` and the like, and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
 ('`defvar` and `defparameter` anywhere','(progn (defun f () 1) (defmacro m () 2)) (let ((x 3)) (defvar *a* x) (defparameter *b* x)) (list (f) (m) *a* *b*)','(1 2 3 3)'),
 ('slots of structures, `getf` and `gethash`',"(defstruct s a) (let ((l (list 1 2)) (p nil) (h (make-hash-table)) (s (make-s :a 5))) (push 0 (cadr l)) (setf (getf p :a) 2 (gethash 1 h) 3) (incf (car l)) (decf (s-a s)) (pushnew 7 p) (list (pop p) l p (gethash 1 h) (s-a s)))",'(7 (2 (0 . 2)) (:A 2) 3 4)'),
 ('`loop` with or without clauses, and its other clauses',"(list (loop for x in '(1 2) for y on '(3 4) collect (cons x y)) (loop for x across \"ab\" for i from 1 below 9 always x) (loop repeat 2 for i downfrom 5 with k = 2 while i do (list i) unless nil sum (* i k) end) (loop (return 5)))",'(((1 3 4) (2 4)) T 18 5)'),

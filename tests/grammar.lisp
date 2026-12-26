@@ -274,7 +274,7 @@
          (accepted (let ((*standard* nil)) (fits (fifth rule) items))))
     ;; Operators with rules about names are judged only on their own, below; skip a default that has one.
     ;; Arterial refuses a repeated variable. The same name in a default is fine, but looks alike here, so skip both.
-    (unless (or (find-if (lambda (x) (member x '(go return return-from setq tagbody let dolist dotimes flet labels
+    (unless (or (find-if (lambda (x) (member x '(go return return-from setq psetq tagbody let dolist dotimes flet labels
                                                  multiple-value-setq multiple-value-bind))) (leaves items))
                 (> (count 'quote (leaves items)) 1) ; could be a pattern that binds QUOTE twice
                 (and accepted (not (distinct-p (unflat items)))) (malformed-dot-p items)
@@ -526,7 +526,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
             (return (and (member nil blocks) (all args)))
             (tagbody (tagged args blocks variables))
             (go (member (car args) tags))
-            (setq
+            ((setq psetq)
              (loop for (v form) on args by #'cddr
                    always (and (member v variables) (scoped-p form blocks tags variables))))
             (setf (loop for (place form) on args by #'cddr
