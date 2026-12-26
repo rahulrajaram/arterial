@@ -103,7 +103,7 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Area | Refused | What works |
 | --- | --- | --- |
 | Definitions | `defstruct` and `define-condition` inside another form, such as `let`, `when` or a function; `defun` of a `(setf name)` | `defun` and `defmacro` anywhere, so functions can share a variable of a `let` around them; `flet`, `labels`, `macrolet`; closures; `defvar` and `defparameter` anywhere |
-| Other definitions | `deftype` with parameters, and `typecase` or `check-type` with a type that only the same form defines; `defsetf`, `define-modify-macro`, `define-symbol-macro`, `symbol-macrolet`; a `:reader` name that another condition type or a function has | `defstruct` without `:include`, `define-condition`, `deftype` without parameters, `defpackage`; `eval-when` |
+| Other definitions | `deftype` with parameters, and `typecase` or `check-type` with a type that only the same form defines; `defsetf`, `define-modify-macro`, `define-symbol-macro`, `symbol-macrolet`; `&environment` in the lambda list of a macro; a `:reader` name that another condition type or a function has | `defstruct` without `:include`, `define-condition`, `deftype` without parameters, `defpackage`; `eval-when` |
 | Changing places | `setf` of parts of strings; `rotatef`, `psetf`, `psetq` | `setf`, `push`, `pushnew`, `pop`, `incf` and `decf` of variables, parts of lists, slots of structures, `getf` and `gethash` |
 | Loops | `do`, `do*`, `prog`; in `loop` a list of variables to bind once, types, `being`, `and` between variables, and `loop-finish`; using a variable of `for`, unless it counts, in a form that comes before the first round | `dotimes`, `dolist`, `tagbody`; `loop` with or without clauses, and its other clauses |
 | Lists | `acons`, `pairlis`, `union`, `list-length`, `tree-equal`, `rassoc` | `append`, `reverse`, `nreverse`, `nconc`, `last`, `butlast`, `mapcar`, `mapc`, `mapcan`, `maplist`, `member`, `assoc`, `assoc-if`, `getf` |
@@ -116,6 +116,6 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Binding the printer's and reader's variables | `*print-base*`, `*standard-input*` and the others of the standard | Your own special variables; `*standard-output*`, `*error-output*`, `*trace-output*` ✓; `*package*` ✓ |
 | Values and functions | `prog1`, `prog2`, `the`, `documentation`, `compile` | `eval`, `funcall`, `apply`, `multiple-value-bind`, `complement`, `constantly`, `fboundp`, `fdefinition` |
 | Files and tools | `load`, `require`, `compile-file`, `use-package`, `trace`, `time`, `sleep`, `get-universal-time` | |
-| Reader | `#.` before anything but a variable, a literal or a quoted object; `#p` | `#'`, `#\a`, `#+`, `#-`, `#x`; backquote, also in another one; `#.` before a variable ✓ |
+| Reader | `#.` before anything but a variable, a literal or a quoted object; `#p`; block comments, `#\| \|#`; names with characters outside ASCII | `#'`, `#\a`, `#+`, `#-`, `#x`; backquote, also in another one; `#.` before a variable ✓ |
 
 No threads. Strings and vectors can be changed only by `fill`, `replace` and `sort` ✓. Lists can be, by `setf`, `push` and the like, and by `nreverse`, `nconc`, `mapcan` and `sort` ✓; `rplaca` and `rplacd` are missing ✓. A structure can't be redefined with other slots ✓.

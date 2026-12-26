@@ -24,13 +24,13 @@ struct LambdaList {
     aux: Vec<Defaulted> = []
 }
 
-/// A macro may have lists that arterial cannot read yet, so for some faults the kind of list decides whether they are errors.
+/// `unread_lambda_list` is for a list that may be right, but that arterial cannot read yet.
 fn bad_lambda_list(what: str) -> Refused { malformed("malformed lambda list: $what") }
-fn unread_lambda_list(what: str) -> Refused { refuse("malformed lambda list: $what") }
+fn unread_lambda_list(what: str) -> Refused { refuse("this lambda list is not supported: $what") }
 
 /// What stands after `marker` in a macro's list may be a list of variables too, which is refused for now.
-fn check_no_pattern(rt: Rt, x: u64, is_macro: bool) needs { std.Unsafe } fails { Refused } {
-    if is_macro && (is_cons(x) || x == rt.nil) { fail refuse("cannot bind this as a variable") }
+fn check_no_pattern(rt: Rt, x: u64, marker: str, is_macro: bool) needs { std.Unsafe } fails { Refused } {
+    if is_macro && (is_cons(x) || x == rt.nil) { fail unread_lambda_list("$marker has a list of variables") }
 }
 
 /// Parses `list`, adding every variable to `names`, which must stay distinct.
@@ -54,16 +54,16 @@ fn parse_lambda_list(mut rt: Rt, list: u64, kind: LambdaKind, mut names: Vec<u64
             if is_macro && first && marker == "&WHOLE" {
                 if !is_cons(at) { fail bad_lambda_list("&WHOLE needs a variable") }
                 out.whole = car(at)
-                check_no_pattern(rt, out.whole, is_macro)?
-                add_name(rt, out.whole, mut names)?
+                check_no_pattern(rt, out.whole, marker, is_macro)?
+                add_name(rt, out.whole, is_macro, mut names)?
                 at = cdr(at)
             } else if marker == "&OPTIONAL" && section < 1 {
                 section = 1
             } else if is_rest && section < 2 {
                 if !is_cons(at) { fail bad_lambda_list("$marker needs a variable") }
                 out.rest = car(at)
-                check_no_pattern(rt, out.rest, is_macro)?
-                add_name(rt, out.rest, mut names)?
+                check_no_pattern(rt, out.rest, marker, is_macro)?
+                add_name(rt, out.rest, is_macro, mut names)?
                 at = cdr(at)
                 section = 2
             } else if marker == "&KEY" && section < 3 {
@@ -74,38 +74,40 @@ fn parse_lambda_list(mut rt: Rt, list: u64, kind: LambdaKind, mut names: Vec<u64
                 out.allow_other_keys = true
             } else if marker == "&AUX" && section < 5 {
                 section = 5
-            } else { fail if is_macro { unread_lambda_list("$marker is not allowed here") } else { bad_lambda_list("$marker is not allowed here") } }
+            } else if is_macro && marker == "&ENVIRONMENT" { fail unread_lambda_list("$marker") } else { fail bad_lambda_list("$marker is not allowed here") }
             first = false
             continue
         }
         first = false
         if section == 0 {
-            add_pattern(mut rt, x, is_macro, mut names)?
+            add_pattern(mut rt, x, is_macro, is_macro, mut names)?
             out.required.push(x)
         } else if section == 1 {
             let d = parse_defaulted(rt, x, false)?
-            add_pattern(mut rt, d.pattern, is_macro && is_cons(x), mut names)?
-            if d.supplied != 0 { add_name(rt, d.supplied, mut names)? }
+            add_pattern(mut rt, d.pattern, is_macro && is_cons(x), is_macro, mut names)?
+            if d.supplied != 0 { add_name(rt, d.supplied, is_macro, mut names)? }
             out.optional.push(d)
         } else if section == 3 {
             let d = parse_defaulted(rt, x, true)?
             if d.key == 0 {
-                add_name(rt, d.pattern, mut names)?
+                add_name(rt, d.pattern, is_macro, mut names)?
                 d.key = intern_keyword(mut rt, symbol_name(d.pattern))?
-            } else { add_pattern(mut rt, d.pattern, is_macro, mut names)? }
-            if d.supplied != 0 { add_name(rt, d.supplied, mut names)? }
+            } else { add_pattern(mut rt, d.pattern, is_macro, is_macro, mut names)? }
+            if d.supplied != 0 { add_name(rt, d.supplied, is_macro, mut names)? }
             out.keys.push(d)
         } else if section == 5 {
             let d = parse_defaulted(rt, x, false)?
             if d.supplied != 0 { fail bad_lambda_list("&AUX takes a variable and a value") }
-            add_name(rt, d.pattern, mut names)?
+            // As in LET*, a value may be bound to a name again (CLHS 3.4.1.5), which arterial lacks.
+            if names.contains(d.pattern) { fail unread_lambda_list("${shown(rt, d.pattern)} appears twice") }
+            add_name(rt, d.pattern, is_macro, mut names)?
             out.aux.push(d)
         } else { fail bad_lambda_list("a variable follows the &REST variable or &ALLOW-OTHER-KEYS") }
     }
     if at != rt.nil {
         if !is_macro || section > 1 { fail bad_lambda_list("dotted") }
         out.rest = at
-        add_name(rt, at, mut names)?
+        add_name(rt, at, is_macro, mut names)?
     }
     out
 }
@@ -126,14 +128,14 @@ fn parse_defaulted(rt: Rt, x: u64, is_key: bool) -> Defaulted needs { std.Unsafe
     d
 }
 
-fn add_name(rt: Rt, s: u64, mut names: Vec<u64>) needs { std.Unsafe } fails { Refused } {
+fn add_name(rt: Rt, s: u64, is_macro: bool, mut names: Vec<u64>) needs { std.Unsafe } fails { Refused } {
     check_binding_name(rt, s)?
-    if names.contains(s) { fail unread_lambda_list("${shown(rt, s)} appears twice") }
+    if names.contains(s) { fail if is_macro { unread_lambda_list("${shown(rt, s)} appears twice") } else { bad_lambda_list("${shown(rt, s)} appears twice") } }
     names.push(s)
 }
 
 /// A nested pattern is parsed again when it is bound; here only its names are checked.
-fn add_pattern(mut rt: Rt, x: u64, may_nest: bool, mut names: Vec<u64>) needs { std.Unsafe } fails { Refused } {
+fn add_pattern(mut rt: Rt, x: u64, may_nest: bool, is_macro: bool, mut names: Vec<u64>) needs { std.Unsafe } fails { Refused } {
     if may_nest && (is_cons(x) || x == rt.nil) {
         // A pattern can contain itself.
         if rt.nesting >= MAX_NESTING { fail refuse("patterns are nested more than $MAX_NESTING deep") }
@@ -142,7 +144,7 @@ fn add_pattern(mut rt: Rt, x: u64, may_nest: bool, mut names: Vec<u64>) needs { 
         rt.nesting -= 1
         return
     }
-    add_name(rt, x, mut names)?
+    add_name(rt, x, is_macro, mut names)?
 }
 
 /// Builds the LET* bindings for everything a machine-level parameter list cannot express.
