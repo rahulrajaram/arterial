@@ -24,7 +24,7 @@ top-level form, by `finish-output` and `force-output`, for each line on a termin
 | 64 MiB of stack: about 2 million nested calls of a small function ✓ | error `STACK-EXHAUSTED` | Fixed size. A call in tail position takes stack, too: write long loops with `dotimes`, `dolist` or `tagbody`. We mean to turn a function's calls of itself in tail position into loops later; other calls will keep taking stack, so that error reports stay complete. |
 | 500,000 symbols ✓, a few of them arterial's own | refused | Symbols are never freed, not even those from `gensym`, and every collection visits each. Use strings or integers as keys for data. |
 | 256 MiB of compiled code: between 2 and 3 million definitions of one small function ✓, or 1 to 2 million calls of `compile` ✓ | refused | Replaced definitions, and functions from `compile` or `eval` that nothing uses any more, are not given back yet. We mean to change that. Restart a program that defines or compiles without end. |
-| Integers of 1,048,576 bits, about 315,650 digits ✓ | refused | Printing one that long takes about a second, and multiplying two half as long a tenth of one. |
+| Integers of 1,048,575 bits and a sign, about 315,650 digits ✓ | refused | Printing one that long takes about a second, and multiplying two half as long a tenth of one. |
 | 67,108,863 characters in a string ✓ | refused | A string's length has to fit its header. Each character takes 4 bytes. |
 | 64 MiB of text for one printed object ✓ | refused | Ends the printing of circular objects. With `--print-values` the value of each form is printed, too: end a form with something short. |
 | 8,388,608 entries in a hash table ✓ | refused | Split the table. |
