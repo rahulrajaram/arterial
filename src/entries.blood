@@ -158,8 +158,7 @@ fn drive(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe
                 add_refusal(mut rt, what)
                 rt.failing = .None
             }
-            // A macro that defines something: see `expand`. Whatever else a call refuses is no error of the form.
-            if fault == Malformation.StandardName { fail Refused { what: move what, is_error: is_error, fault: fault, part: part } }
+            // Whatever a call refuses is no error of the form.
             fail Refused { what: move what }
         }
     }
@@ -232,7 +231,7 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
                     add_work(mut rt, x, .One, place, 0)
                     is_working = true
                 } else { v = raise(mut rt, ERR_STACK, rt.nil, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))? }
-            } else if answer(mut rt)? is .Error { code, datum } {
+            } else if answer_or_blame(mut rt)? is .Error { code, datum } {
                 v = raise(mut rt, code, datum, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))?
             } else { v = enter(rt, rt.resume_at, 0) }
         } else if stopped == WANTS_CROSSING {
@@ -246,6 +245,24 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
         }
     }
     .Exit
+}
+
+/// Answers a request. If it finds that the program is wrong, that is a PROGRAM-ERROR of the call.
+fn answer_or_blame(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    try { answer(mut rt)? } catch {
+        Refused { what, is_error, fault, part } => {
+            // What PRINC sets, for the case that it did not come to its end.
+            rt.plain = false
+            if !is_error && load(value_cell_of(rt.formatting)) != rt.nil {
+                rt.detail = move what
+                return .Error { code: ERR_SIMPLE, datum: rt.nil }
+            }
+            if !is_error { fail Refused { what: move what } }
+            rt.detail = what.clone()
+            rt.wrong = .Some(Refused { what: move what, is_error: true, fault: fault, part: part })
+            .Error { code: ERR_ARGUMENTS, datum: rt.nil }
+        }
+    }
 }
 
 /// Enters or resumes Lisp code by the stub at `stub`. The only place that sets the limit which that code checks.
@@ -351,7 +368,10 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
     let head = if is_cons(x) && is_symbol(car(x)) { car(x) } else { return .Some(compile_part(mut rt, x)?) }
     let macro = visible_macro(mut rt, head)?
     if macro != 0 {
+        let was_inner = rt.is_inner
+        rt.is_inner = false
         let expansion = expand(mut rt, x, macro, 0)?
+        rt.is_inner = was_inner
         let place = made_by(rt, rt.place, head)
         rt.is_doubtful = rt.is_doubtful || !is_sure(head)
         rt.is_rewritten = rt.is_rewritten || flags(head) & STANDARD == 0
@@ -416,7 +436,10 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
     if macro != 0 {
         let at = rt.held.len()
         rt.held.push(x)
+        let was_inner = rt.is_inner
+        rt.is_inner = false
         let expansion = expand(mut rt, form, macro, 0)?
+        rt.is_inner = was_inner
         // The collector may have moved them.
         let again = elements(rt, cdr(rt.held[at]))?
         rt.held.truncate(at)
@@ -564,8 +587,7 @@ fn set_definition(rt: Rt, head: str, s: u64, function: u64) needs { std.Unsafe }
 fn check_definition(rt: Rt, head: str, parts: [u64]) needs { std.Unsafe } fails { Refused } {
     if parts.len() < 2 { fail malformed("$head needs a name and a lambda list") }
     let s = parts[0]
-    if !is_symbol(s) && !(head == "DEFUN" && names_function(rt, s)) { fail malformed("$head needs a symbol to define") }
-    if !is_symbol(s) { fail refuse("$head needs a symbol to define") }
+    if !is_symbol(s) { fail Refused { what: "$head needs a symbol to define", is_error: head != "DEFUN" || !names_function(rt, s) } }
     if is_lisps_name(rt, s) && !rt.loading { fail is_reserved(rt, s, "be redefined", 1) }
 }
 
@@ -577,6 +599,13 @@ fn check_definition(rt: Rt, head: str, parts: [u64]) needs { std.Unsafe } fails 
 /// Whether a malformed form that `macro` makes is the fault of the program: it is a macro of the program, or one that
 /// has been checked.
 fn is_sure(macro: u64) -> bool needs { std.Unsafe } { flags(macro) & STANDARD == 0 || flags(macro) & HAS_GRAMMAR != 0 }
+
+/// Whether `macro` has no grammar, but the parameters that the standard gives it, so that no call with too few or too many arguments is right.
+fn has_its_parameters(macro: u64) -> bool needs { std.Unsafe } {
+    let name = symbol_name(macro)
+    for other in ["DEFSTRUCT", "DEFINE-CONDITION", "DEFTYPE", "HANDLER-BIND", "HANDLER-CASE", "RESTART-BIND", "RESTART-CASE", "WITH-SIMPLE-RESTART", "DEFCONSTANT", "IN-PACKAGE"] { if name == other { return true } }
+    false
+}
 
 /// Puts back what `expand` has changed. The handlers are in `rt.held[last]`.
 fn end_expansion(mut rt: Rt, is_standard: bool, last: u64, nesting: u64) needs { std.Unsafe } {
@@ -656,6 +685,7 @@ fn expand(mut rt: Rt, form: u64, function: u64, nesting: u64) -> u64 needs { Sys
     if is_standard { set_cell(handlers, rt.nil) }
     let reports = rt.reports.len()
     let before = rt.failing.clone()
+    rt.wrong = .None
     let _ = open(mut rt, false, false)
     rt.entries[rt.entries.len() - 1].keeps_errors = is_standard
     let outcome = drive(mut rt, rt.expand_at) catch {
@@ -673,9 +703,11 @@ fn expand(mut rt: Rt, form: u64, function: u64, nesting: u64) -> u64 needs { Sys
             let said = rt.reports[rt.reports.len() - 1].message.clone()
             rt.failing = move before
             rt.reports.truncate(reports)
+            // It has said that the call is wrong, whatever else it may lack.
+            if last == ERR_ARGUMENTS && rt.wrong.take() is .Some(wrong) { fail wrong }
             // Its own checks say what is wrong. Anything else means that it met an argument of the wrong kind.
             if is_sure(macro) && last == ERR_SIMPLE { fail malformed(said) }
-            if is_sure(macro) && (what == "PROGRAM-ERROR" || last == ERR_TYPE) { fail malformed("this is not how ${shown(rt, macro)} is called") }
+            if is_sure(macro) && (what == "PROGRAM-ERROR" || last == ERR_TYPE) || has_its_parameters(macro) && last == ERR_ARGUMENTS { fail malformed("this is not how ${shown(rt, macro)} is called") }
             fail refuse("expanding ${shown(rt, macro)} signalled $what")
         }
         // The compiler gives up, and `go` goes on with the exit.
