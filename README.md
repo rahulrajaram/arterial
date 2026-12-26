@@ -106,6 +106,7 @@ changed; write `v[i].x = 1` to change the element.
 | `src/conditionals.blood` | `#+` and `#-`, reading over what they leave out, and comments in `#|...|#` |
 | `src/functions.blood` | The function of a symbol as a value |
 | `src/reading.blood` | `read-from-string` |
+| `src/read_structure.blood` | `#S(...)` in the reader |
 | `src/lambda_list.blood` | Lambda lists, and the core forms they turn into |
 | `src/standard.blood` | The names Common Lisp defines |
 | `src/tree.blood` | Lisp data to a tree, with macros expanded and names resolved |
