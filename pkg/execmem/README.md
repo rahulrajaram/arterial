@@ -19,6 +19,7 @@ provide { std.Unsafe } { provide { execmem.Sys } {
   processor discard the old instructions first.
 - **Data beside the code.** `Region.with_data` also reserves writable memory that ends where the code starts, and
   `next` tells where the next code will go. So code can reach its data relative to itself.
+- **Code made earlier.** `install_from` copies code from an address and fills in its distances to what lies around it.
 - `install` fails with `Error.Full` when there is no room, and leaves the region as it was.
 
 Running generated code is unsafe: `call` trusts the address and the code. Installing and calling are

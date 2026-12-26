@@ -54,7 +54,7 @@ g.lisp:4:14: warning[undefined-function]: there is no function NOWHERE
   4 | (defun h () (nowhere))
     |              ^^^^^^^\n'
 
-usage='usage: arterial [--print-values] [--diagnostics OUT] FILE, or arterial --explain CODE\n'
+usage='usage: arterial [--print-values] [--diagnostics OUT] FILE, or arterial --explain CODE, or arterial --precompile OUT\n'
 run; check "no file" 2 '' "$usage"
 run --print-values; check "an option alone" 2 '' "$usage"
 run --values r.lisp; check "an unknown option" 2 '' "$usage"

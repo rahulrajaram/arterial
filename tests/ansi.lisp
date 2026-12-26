@@ -51,7 +51,7 @@
       (when (and (consp f) (symbolp (car f)))
         (multiple-value-bind (a b)
             (cond ((or (definition-p f) (eq (car f) 'defstruct)) (names-defined-by f))
-                  ((named f '("PROGN" "LET" "LET*" "FLET" "LABELS" "MACROLET" "LOCALLY")) (names-defined-inside (cdr f))))
+                  ((named f '("PROGN" "MULTIPLE-VALUE-LIST" "LET" "LET*" "FLET" "LABELS" "MACROLET" "LOCALLY")) (names-defined-inside (cdr f))))
           (setf all (append a all) functions (append b functions)))))
     (values all functions)))
 (defun definition-p (form)
@@ -68,6 +68,14 @@
           ((named form '("LET" "LET*" "FLET" "LABELS" "MACROLET" "LOCALLY"))
            ;; What is defined inside belongs to its surroundings.
            (multiple-value-bind (names functions) (names-defined-inside (cdr form)) (note-names names functions form nil)))
+          ;; (DECLAIM (SPECIAL ...)) is all that some variables have.
+          ((eq (car form) 'declaim)
+           (dolist (d (cdr form))
+             (when (and (consp d) (eq (car d) 'special)) (dolist (name (cdr d)) (note-names (list name) '() `(declaim (special ,name)) nil)))))
+          ((and (named form '("DEFPARAMETER" "DEFVAR")) (consp (cddr form)) (some #'identity (multiple-value-list (names-defined-inside (list (third form))))))
+           ;; A variable that keeps what a definition returned. Whoever needs what is defined needs this form.
+           (multiple-value-bind (names functions) (names-defined-inside (list (third form)))
+             (note-names (cons (second form) names) functions form nil)))
           ((definition-p form)
            (multiple-value-bind (names functions) (names-defined-by form)
              (note-names names functions form (member (car form) '(defun defmacro defvar defparameter defconstant)))))
@@ -94,6 +102,11 @@
       ;; The accessors of the slots that it includes.
       (when made (dolist (slot (sb-kernel:dd-slots made)) (add (sb-kernel:dsd-accessor-name slot)))))
     (values (list name) names)))
+(defun structures-in (form)
+  "The DEFSTRUCTs at top level in FORM, also those under a condition."
+  (when (and (consp form) (symbolp (car form)))
+    (cond ((named form '("DEFSTRUCT" "DEFSTRUCT*" "DEFSTRUCT-WITH-TESTS")) (list form))
+          ((named form '("PROGN" "EVAL-WHEN" "WHEN" "UNLESS" "IGNORE-ERRORS" "REPORT-AND-IGNORE-ERRORS")) (loop for f in (cdr form) append (structures-in f))))))
 (defun read-as-another-lisp (in) (let ((*features* (remove :sbcl *features*))) (read in nil in)))
 (defun load (file &rest options)
   (declare (ignore options))
@@ -105,9 +118,9 @@
             do (handler-case (handler-bind ((warning #'muffle-warning)) (eval form))
                  (error (e) (push (list (file-namestring path) form e) *broken*)))
                (note form)
-               (when (and (consp form) (symbolp (car form)) (named form '("DEFSTRUCT" "DEFSTRUCT*" "DEFSTRUCT-WITH-TESTS")))
-                 (multiple-value-bind (names functions) (names-of-structure form)
-                   (note-names names functions (cons 'defstruct (cdr form)) nil)))
+               (dolist (structure (structures-in form))
+                 (multiple-value-bind (names functions) (names-of-structure structure)
+                   (note-names names functions (cons 'defstruct (cdr structure)) nil)))
                (note-tests (enough-namestring (truename path) (truename *suite*))))))
   t)
 (defvar *seen* nil "The part of the suite's list of tests whose files are known.")
@@ -142,7 +155,12 @@
 (defun map-symbols (f x &optional operator)
   "Calls F on each symbol in X, and whether it stands where a function's name can: first in a list, or in #' or a quote."
   (loop (cond ((sb-impl::comma-p x) (setf x (sb-impl::comma-expr x)))
+              ;; A macro or #. of the suite may have put the function itself there.
+              ((and (functionp x) (symbolp (sb-kernel:%fun-name x))) (setf x (sb-kernel:%fun-name x) operator t))
               ((atom x) (when (and x (symbolp x)) (funcall f x operator)) (return))
+              ;; (SETF NAME) is the name of a function.
+              ((and (eq (car x) 'setf) (consp (cdr x)) (null (cddr x)) (symbolp (second x)))
+               (map-symbols f (second x) t) (return))
               ((and (member (car x) '(function quote)) (consp (cdr x)) (symbolp (second x)))
                (map-symbols f (second x) t) (return))
               ((and (member (car x) '(let let* do do* prog prog*)) (consp (cdr x)) (consp (second x)))

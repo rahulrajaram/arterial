@@ -15,7 +15,13 @@ Sizes, pauses, speed and missing parts are in [LIMITS.md](LIMITS.md).
 You need Blood 0.0.22 on Linux x86-64.
 
     blood build arterial.main -o arterial --lto full
-    ./arterial --print-values tests/programs/basics.lisp
+    ./arterial --precompile arterial-ready
+    ./arterial-ready --print-values tests/programs/basics.lisp
+
+`--precompile OUT` writes a copy of the program with the library ready-made behind it, which takes a fraction of a second. Without it arterial compiles
+each function of its library from text when a program first needs it, with the same answers but several times the instructions for a first `format`,
+`loop` or `defstruct`. The copy belongs to that program: make it again after each build. `strip` takes the ready-made library away, and one that
+is damaged is refused.
 
 Without `--lto full` it builds in about a third of the time and gives the same answers, but runs up to a third
 more instructions, and collecting garbage takes about three times as long: Blood 0.0.22 then leaves calls of very small functions in place. `tests/quick.sh` builds that way.
@@ -75,6 +81,7 @@ threads and compiled files. `spec/symbols.tsv` lists every standard name.
     tests/classes.sh          # the standard classes and what each is below, from spec/classes.tsv; no SBCL needed
     tests/values.sh           # which forms pass on multiple values, from spec/values.tsv; no SBCL needed
     tests/output.sh           # what the program writes, where, and its exit status
+    tests/image.py            # every program of these checks gives the same with and without the ready-made library; needs Python
     tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
     tests/stores.py           # every store into an object goes through one function; reads the sources, needs Python
     tests/messages.py         # that error messages are true and their advice works, over many calls; needs Python
@@ -107,6 +114,7 @@ changed; write `v[i].x = 1` to change the element.
 | --- | --- |
 | `src/reader.blood` | Text to Lisp data |
 | `src/conditionals.blood` | `#+` and `#-`, reading over what they leave out, and comments in `#|...|#` |
+| `src/image.blood` | The library ready-made: what `--precompile` writes, and installing a definition from it |
 | `src/functions.blood` | The function of a symbol as a value |
 | `src/reading.blood` | `read-from-string` |
 | `src/read_structure.blood` | `#S(...)` in the reader |

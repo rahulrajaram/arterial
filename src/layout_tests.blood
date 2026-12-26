@@ -123,7 +123,7 @@ test "the symbol space can be walked object by object, and holds every symbol wi
     } }
 }
 
-test "code reads movable constants from the table and records every symbol address" {
+test "code reads movable constants from the table" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let program = "(defun f () '(1 (a) :k)) (defmacro m (x) `(quote (,x b))) (defun g (x) (cons '(2) (m x))) (eq (f) (f)) (cons (f) (g 1))"
         let s = Session.new(program) catch { _ => { assert false; return } }
@@ -136,38 +136,77 @@ test "code reads movable constants from the table and records every symbol addre
         assert s.rt.constants == before + 3
         // The fixed ones are for calls of macro functions and for an error, and hold something only meanwhile.
         for i in 0..s.rt.constants { assert if i < FIXED_CONSTANTS { load(constant_at(s.rt, i)) == s.rt.nil } else { is_cons(load(constant_at(s.rt, i))) || is_string(load(constant_at(s.rt, i))) || is_double(load(constant_at(s.rt, i))) || is_ratio(load(constant_at(s.rt, i))) || is_big(load(constant_at(s.rt, i))) || is_function(load(constant_at(s.rt, i))) } }
-
-        // Up to here there are objects. Bytes of two instructions together can look like an address further up.
-        let used_end = ctx_get(s.rt, CTX_ALLOC)
-        assert s.rt.heap < used_end
-        let from = ctx_get(s.rt, CTX_RAISE)
-        let to = install(mut s.rt, [0xc3u8]) catch { _ => 0 }
-        let symbols: u64 = 0
-        for i in 0..(to - from) / 8 {
-            let low = load(from + i * 8)
-            let high = load(from + i * 8 + 8)
-            for k in 0..8u64 {
-                let word = if k == 0 { low } else { low >> k * 8 | high << 64 - k * 8 }
-                assert word < s.rt.heap || word >= used_end
-                if word >= s.rt.symbol_space && word < s.rt.symbol_space + s.rt.symbol_bytes_used {
-                    assert is_symbol(word) && s.rt.addresses.contains(from + i * 8 + k)
-                    symbols += 1
-                }
-            }
-        }
-        assert symbols > 0 && symbols == s.rt.addresses.len()
     } }
 }
 
-test "dropped code gives its constants and addresses back, also after an error" {
+/// Where the code from `from` to `to` contains a word that is an address in the memory of the session, at any byte: each with the word. Only used memory counts,
+/// because the bytes of two instructions together can look like an address further up.
+fn addresses_in(rt: Rt, from: u64, to: u64) -> Vec<(u64, u64)> needs { std.Unsafe } {
+    let out: Vec<(u64, u64)> = []
+    let ranges = [
+        (rt.symbol_space, rt.symbol_space + rt.symbol_bytes_used), (constant_at(rt, 0), constant_at(rt, rt.constants)), (ctx_get(rt, CTX_RAISE), rt.code.next())
+        (rt.heap, ctx_get(rt, CTX_ALLOC)), (rt.ctx, rt.ctx + PARENTS + (MAX_STRUCTURES + 2) * 8), (rt.stack_end - STACK_BYTES, rt.stack_end)
+    ]
+    let at = from
+    while at + 8 <= to {
+        let word = load_u32(at) | load_u32(at + 4) << 32
+        for (low, high) in ranges { if word >= low && word < high { out.push((at, word)) } }
+        at += 1
+    }
+    out
+}
+
+test "no code of the library contains an address, and it reaches its symbols relative to itself" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.new("") catch { _ => { assert false; return } }
+        compile_whole_library(mut s.rt)
+        let from = ctx_get(s.rt, CTX_RAISE)
+        let to = s.rt.code.next()
+        assert to - from > 500000
+        assert addresses_in(s.rt, from, to) == []
+        let symbols: u64 = 0
+        for at in from..to - 7 { if loaded_symbol(s.rt, at) is .Some(_) { symbols += 1 } }
+        assert symbols > 4000
+        // An address of each kind would be found, wherever it stands.
+        let one = new_symbol(mut s.rt, "ONE", 0) catch { _ => 0 }
+        for word in [one, s.rt.nil, constant_at(s.rt, 1), from, s.rt.enter_at, s.rt.heap + TAG_CONS, s.rt.ctx, s.rt.stack_end - 8] {
+            for before in 0..9u64 {
+                let a = x64.Asm.new()
+                for _ in 0..before { a.breakpoint() }
+                let at = a.mov_imm64(.Rcx, word)
+                a.ret()
+                let code = install(mut s.rt, a.finish()) catch { _ => 0 }
+                assert addresses_in(s.rt, code, s.rt.code.next()) == [(code + at, word)]
+            }
+        }
+    } }
+}
+
+test "the same text gives the same code wherever the memory of the session lies" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let one = Session.new("") catch { _ => { assert false; return } }
+        let other = Session.new("") catch { _ => { assert false; return } }
+        compile_whole_library(mut one.rt)
+        compile_whole_library(mut other.rt)
+        assert one.rt.symbol_space != other.rt.symbol_space && one.rt.heap != other.rt.heap
+        let from = ctx_get(one.rt, CTX_RAISE)
+        let there = ctx_get(other.rt, CTX_RAISE)
+        let size = one.rt.code.next() - from
+        assert size > 500000 && other.rt.code.next() - there == size
+        let differing: u64 = 0
+        for i in 0..size / 8 { if load(from + i * 8) != load(there + i * 8) { differing += 1 } }
+        assert differing == 0
+    } }
+}
+
+test "dropped code gives its constants back, also after an error" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let s = Session.new("'(1) (car (cdr '(1 2))) (car (cons (car 5) '(1))) (progn '(2) (dotimes (i 3 '(3)) '(4)))") catch { _ => { assert false; return } }
         compile_whole_library(mut s.rt)
         let constants = s.rt.constants
-        let addresses = s.rt.addresses.len()
         for want in ["(1)", "2", "ERROR TYPE-ERROR", "(3)"] {
             assert (s.next() catch { _ => .None }) == .Some(want.clone())
-            assert s.rt.constants == constants && s.rt.addresses.len() == addresses
+            assert s.rt.constants == constants
         }
     } }
 }
@@ -238,12 +277,11 @@ test "100,000 redefinitions leave only their own code, constants and records" {
         let s = Session.new("${repeat("(defun f (x) '(1))", 100000)} (f 1)") catch { _ => { assert false; return } }
         let units = s.rt.units.len()
         let constants = s.rt.constants
-        let addresses = s.rt.addresses.len()
         let code = s.rt.code.next()
         let table = s.rt.table.len()
         for _ in 0..100000 { assert (s.next() catch { _ => .None }) == .Some("F") }
         assert s.rt.code.next() - code == 100000 * 48 && s.rt.table.len() - table <= 100000 * 12
-        assert s.rt.constants == constants + 100000 && s.rt.units.len() == units + 100000 && s.rt.addresses.len() == addresses
+        assert s.rt.constants == constants + 100000 && s.rt.units.len() == units + 100000
         assert (s.next() catch { _ => .None }) == .Some("(1)")
     } }
 }
