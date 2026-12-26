@@ -45,7 +45,12 @@ check() { # one table row
 }
 redefine() {
   ask redefine "$1" "(defun $1 () 1)" "ERROR PROGRAM-ERROR"
-  case $1 in NIL|T) return ;; esac # constants that arterial has: DEFVAR and DEFCONSTANT do not change them
+  case $1 in NIL|T) return ;; esac # `(defconstant t 1)` is no form that shows more than the others
+  if grep -qxF -- "$1" "$tmp/constants"; then # one that arterial has: no Lisp may change it
+    ask redefine "$1" "(defvar $1)" "ERROR PROGRAM-ERROR"
+    ask redefine "$1" "(defconstant $1 1)" "ERROR SIMPLE-ERROR"
+    return
+  fi
   ask redefine "$1" "(defvar $1)" refused
   ask redefine "$1" "(defconstant $1 1)" refused
 }
@@ -62,6 +67,7 @@ no_values() { # names of no variable. None may be refused, so one program can as
 export -f ask check redefine by_name no_values
 : >"$tmp/fail"; : >"$tmp/bad"
 grep -v '^#' spec/symbols.tsv | tail -n +2 >"$tmp/rows"
+awk -F '\t' '$2 == "constant" && $4 != "refused" { print $1 }' "$tmp/rows" >"$tmp/constants"
 split -n l/8 "$tmp/rows" "$tmp/part."
 for p in "$tmp"/part.*; do while IFS= read -r row; do check "$row"; done <"$p" & done; wait
 cut -f1 "$tmp/rows" | sort -u >"$tmp/names"; awk -v n="${EVERY:-1}" 'NR % n == 0' "$tmp/names" >"$tmp/some"; split -n l/8 "$tmp/some" "$tmp/name."
