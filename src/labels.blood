@@ -1,0 +1,102 @@
+/// *PRINT-CIRCLE*: `#n=` and `#n#` for the objects that are met twice while one object is printed.
+namespace arterial
+
+@derive(Copy, Eq) enum Labelling { Off, Counting, Showing }
+
+/// The object is printed twice. While `.Counting`, the text is thrown away, and `marks` learns which objects come again. While `.Showing`, those get a
+/// number when they are met first. Either way an object that has been met is not entered again, so this ends also for one that contains itself.
+struct Labels {
+    step: Labelling = .Off
+    /// 1 for an object met once, 2 for one met again, and `NUMBERED` plus its number for one that has a label.
+    marks: Map<u64, u64> = Map.new()
+    last: u64 = 0
+}
+
+const NUMBERED: u64 = 1 << 32
+
+/// Whether the reader could not know that two of them are the same: not for numbers, characters and symbols of a package.
+fn may_have_label(x: u64) -> bool needs { std.Unsafe } {
+    if is_cons(x) { return true }
+    if is_symbol(x) { let home = home_of(x); return flags(x) & KEYWORD == 0 && (home == 0 || home == INTERNAL_PACKAGE) }
+    !(is_fixnum(x) || is_big(x) || is_float(x) || is_character(x))
+}
+
+/// `x` comes next. Writes its label, if it needs one, and tells whether the object is to be printed too.
+fn Labels.meet(mut l: Labels, x: u64, mut out: std.bytes.Bytes) -> bool needs { std.Unsafe } {
+    if !may_have_label(x) { return true }
+    let mark = l.marks.get(x) ?? 0
+    if l.step == .Counting {
+        l.marks.insert(x, if mark == 0 { 1 } else { 2 })
+        return mark == 0
+    }
+    if mark >= NUMBERED { out.push_str("#${mark - NUMBERED}#"); return false }
+    if mark == 2 {
+        l.last += 1
+        l.marks.insert(x, NUMBERED + l.last)
+        out.push_str("#${l.last}=")
+    }
+    true
+}
+
+/// Whether the rest of a list has to stand after a dot, because there is a label or will be one.
+fn Labels.is_shared(l: Labels, rest: u64) -> bool needs { std.Unsafe } {
+    let mark = if may_have_label(rest) { l.marks.get(rest) ?? 0 } else { 0 }
+    if l.step == .Counting { mark > 0 } else { mark > 1 }
+}
+
+/// The rest of a list has been met, while counting.
+fn Labels.note(mut l: Labels, rest: u64) needs { std.Unsafe } { if l.step == .Counting { l.marks.insert(rest, 1) } }
+
+/// `#n=` and `#n#` (CLHS 2.4.8.15, 2.4.8.16). The reader is at the `#`, and `at` is where the second character of the notation is.
+@inline(never) fn read_label(mut rt: Rt, mut r: Reader, at: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let from = r.at
+    let is_definition = r.text[at] == 61
+    if at == from + 1 { fail wrong_at(mut r, if is_definition { "#= needs a number after the #" } else { "## needs a number after the first #" }) }
+    // Zeros in front mean nothing.
+    let first = from + 1
+    while first + 1 < at && r.text[first] == 48 { first += 1 }
+    if at - first > 18 { fail refuse_at(r, "a label with so large a number is not supported") }
+    let n: u64 = 0
+    for i in first..at { n = n * 10 + digit_value(r.text[i]) }
+    // The form that makes a template has other conses than the template.
+    if r.quasi > 0 { fail refuse_at(r, "a label inside a backquote is not supported") }
+    if !is_definition {
+        if !r.labels.contains(n) { fail wrong_at(mut r, "there is no #$n= before this") }
+        let x = r.labels.get(n) ?? rt.nil
+        r.at = at + 1
+        // Its cdr says that it has been used.
+        if is_placeholder(mut rt, x)? { set_cell(x - TAG_CONS + 8, rt.t) }
+        return x
+    }
+    if r.labels.contains(n) { fail wrong_at(mut r, "there is a #$n= before this already") }
+    r.at = at + 1
+    let placeholder = cons(rt, internal(mut rt, "%label")?, rt.nil)?
+    r.labels.insert(n, placeholder)
+    let x = read_datum(mut rt, mut r)?
+    if x == placeholder { r.at = from; fail wrong_at(mut r, "#$n= has only itself as its object") }
+    if cdr(placeholder) != rt.nil { put_for(x, placeholder) }
+    r.labels.insert(n, x)
+    x
+}
+
+/// Whether the reader will put another object here.
+fn is_placeholder(mut rt: Rt, x: u64) -> bool needs { std.Unsafe } fails { Refused } { is_cons(x) && car(x) == internal(mut rt, "%label")? }
+
+/// Puts `x` wherever the placeholder is in it.
+fn put_for(x: u64, placeholder: u64) needs { std.Unsafe } {
+    let open: Vec<u64> = [x]
+    let seen: Set<u64> = Set.new()
+    while open.len() > 0 {
+        let at = open.pop() ?? x
+        if !seen.insert(at) { continue }
+        if is_cons(at) {
+            if car(at) == placeholder { set_cell(at - TAG_CONS, x) } else if is_cons(car(at)) || is_row(car(at)) { open.push(car(at)) }
+            if cdr(at) == placeholder { set_cell(at - TAG_CONS + 8, x) } else if is_cons(cdr(at)) || is_row(cdr(at)) { open.push(cdr(at)) }
+        } else if is_vector(at) {
+            for i in 0..vector_length(at) {
+                let e = vector_element(at, i)
+                if e == placeholder { set_cell(at - TAG_OBJECT + 8 + i * 8, x) } else if is_cons(e) || is_row(e) { open.push(e) }
+            }
+        }
+    }
+}
