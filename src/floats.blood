@@ -1,0 +1,318 @@
+/// Floats. A single is a value: its bits above a low byte that nothing else has. A double is an object with its bits.
+///
+/// Every result is the exact one, rounded once to the nearest float. No infinity and no NaN ever becomes a value: too large a
+/// result is an error, and so is a zero divisor. A result too small for its format is rounded like any other.
+namespace arterial
+
+@inline fn is_single(v: u64) -> bool { v & 255 == SINGLE_FLOAT }
+fn is_double(v: u64) -> bool needs { std.Unsafe } { has_kind(v, KIND_DOUBLE) }
+fn is_float(v: u64) -> bool needs { std.Unsafe } { is_single(v) || is_double(v) }
+fn is_number(v: u64) -> bool needs { std.Unsafe } { is_integer(v) || is_float(v) }
+
+/// The bits of a double.
+fn double_bits(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_OBJECT + 8) }
+
+/// Any number, apart from the heap. An integer is its words, as in integers.blood.
+enum Number { Whole(Vec<u64>), Single(f32), Double(f64) }
+
+fn number_of(v: u64) -> Number needs { std.Unsafe } {
+    if is_single(v) { .Single(std.f32.from_bits((v >> 32).to_u32())) } else if is_double(v) { .Double(std.f64.from_bits(double_bits(v))) } else { .Whole(words_of(v)) }
+}
+
+/// The float itself, as a double, which every single is too.
+fn wide(n: Number) -> Option<f64> { match n { .Whole(_) => .None, .Single(x) => .Some(x.to_f64()), .Double(x) => .Some(x) } }
+
+fn single(x: f32) -> u64 { x.to_bits().to_u64() << 32 | SINGLE_FLOAT }
+
+/// The double as an object. Nothing is collected: the caller has made room.
+fn double_object(mut rt: Rt, x: f64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let at = alloc_object(mut rt, KIND_DOUBLE, 0, 8)?
+    store(at + 8, x.to_bits())
+    at + TAG_OBJECT
+}
+
+/// Whether the exponent is the one of infinities, which only a result that is too large has.
+fn is_beyond(bits: u64, is_double: bool) -> bool { if is_double { bits >> 52 & 2047 == 2047 } else { bits >> 23 & 255 == 255 } }
+
+/// A number as the answer to a request or a calculation. The arguments may move. `.None` is one that is too large for its format.
+fn number_answer(mut rt: Rt, n: Option<Number>) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    match n {
+        .None => .Error { code: ERR_OVERFLOW, datum: rt.nil }
+        .Some(.Whole(words)) => new_integer(mut rt, words)?
+        .Some(.Single(x)) => if is_beyond(x.to_bits().to_u64(), false) { .Error { code: ERR_OVERFLOW, datum: rt.nil } } else { .Value(single(x)) }
+        .Some(.Double(x)) => {
+            if is_beyond(x.to_bits(), true) { return .Error { code: ERR_OVERFLOW, datum: rt.nil } }
+            if !has_room(mut rt, object_size(header(KIND_DOUBLE, 0, 8))) { return heap_error(rt) }
+            .Value(double_object(mut rt, x)?)
+        }
+    }
+}
+
+/// The float of this format nearest to a number, or `.None` if that is too large.
+fn nearest(n: Number, is_double: bool) -> Option<Number> {
+    match n {
+        .Double(x) => {
+            if is_double { return .Some(.Double(x)) }
+            let y = x.to_f32()
+            if is_beyond(y.to_bits().to_u64(), false) { .None } else { .Some(.Single(y)) }
+        }
+        .Single(x) => .Some(if is_double { .Double(x.to_f64()) } else { .Single(x) })
+        .Whole(words) => {
+            let one = [1u64]
+            let x = zeros(floattext.ratio_room(words.len(), 1))
+            let y = zeros(floattext.ratio_room(words.len(), 1))
+            if is_double { match floattext.ratio_f64(words, one, mut x, mut y) { .Float(f) => .Some(.Double(f)), _ => .None } }
+            else { match floattext.ratio_f32(words, one, mut x, mut y) { .Float(f) => .Some(.Single(f)), _ => .None } }
+        }
+    }
+}
+
+/// A float without its sign is `size * 2^power`.
+@derive(Copy) struct Exact { size: u64, power: i64 }
+fn exact(x: f64) -> Exact {
+    let bits = x.to_bits()
+    let field = (bits >> 52 & 2047).to_i64()
+    let fraction = bits & 0xf_ffff_ffff_ffff
+    if field == 0 { Exact { size: fraction, power: -1074 } } else { Exact { size: fraction | 1u64 << 52, power: field - 1075 } }
+}
+
+fn shifted_left(size: u64, bits: u64) -> Vec<u64> {
+    let out = zeros(bignum.shift_left_room(1, bits))
+    out.truncate(bignum.shift_left([size], bits, mut out))
+    out
+}
+
+fn one_word(w: u64) -> Vec<u64> { let out: Vec<u64> = [w]; out }
+
+fn negated(words: [u64]) -> Vec<u64> fails { Refused } { combined([0u64], words, .Subtract)? }
+
+/// How an integer compares with a float, exactly (CLHS 12.1.4.1).
+fn compare_whole(words: [u64], x: f64) -> Ordering fails { Refused } {
+    let e = exact(x)
+    let below = if e.power < 0 { (0 - e.power).to_u64() } else { 0 }
+    let whole = if e.power >= 0 { shifted_left(e.size, e.power.to_u64()) } else { one_word(if below >= 64 { 0 } else { e.size >> below }) }
+    let has_fraction = if below == 0 { false } else if below >= 64 { e.size != 0 } else { e.size & ((1u64 << below) - 1) != 0 }
+    if x < 0.0 { whole = negated(whole)? }
+    match bignum.compare(words, whole) {
+        .Equal => if !has_fraction { .Equal } else if x < 0.0 { .Greater } else { .Less }
+        other => other
+    }
+}
+
+fn reversed(o: Ordering) -> Ordering { match o { .Less => .Greater, .Equal => .Equal, .Greater => .Less } }
+
+fn compare_numbers(a: Number, b: Number) -> Ordering fails { Refused } {
+    if a is .Whole(x) {
+        if b is .Whole(y) { return bignum.compare(x, y) }
+        return compare_whole(x, wide(b) ?? 0.0)?
+    }
+    let x = wide(a) ?? 0.0
+    if b is .Whole(y) { return reversed(compare_whole(y, x)?) }
+    let y = wide(b) ?? 0.0
+    if x < y { .Less } else if x == y { .Equal } else { .Greater }
+}
+
+/// Both numbers in the format of the larger one (CLHS 12.1.4.4), or `.None` if one is too large for it. One of them is a float.
+fn in_one_format(a: Number, b: Number) -> Option<(Number, Number)> {
+    let is_double = a is .Double(_) || b is .Double(_)
+    .Some((nearest(a, is_double)?, nearest(b, is_double)?))
+}
+
+@derive(Copy, Eq) enum FloatOperation { Add, Subtract, Multiply, Divide }
+
+/// a OP b, where at least one is a float. The caller has seen to it that no divisor is zero.
+fn float_result(a: Number, b: Number, op: FloatOperation) -> Option<Number> {
+    match in_one_format(a, b)? {
+        (.Single(x), .Single(y)) => .Some(.Single(match op { .Add => x + y, .Subtract => x - y, .Multiply => x * y, .Divide => x / y }))
+        (.Double(x), .Double(y)) => .Some(.Double(match op { .Add => x + y, .Subtract => x - y, .Multiply => x * y, .Divide => x / y }))
+        _ => .None
+    }
+}
+
+/// a OP b for any two numbers. An intermediate float that is too large ends the calculation, though a later step might bring it back.
+fn sum_step(a: Number, b: Number, c: Calculation) -> Option<Number> fails { Refused } {
+    if a is .Whole(x) && b is .Whole(y) { return .Some(.Whole(combined(x, y, c)?)) }
+    let out = float_result(a, b, match c { .Multiply => .Multiply, .Subtract => .Subtract, _ => .Add }) ?? return .None
+    let is_large = match out { .Whole(_) => false, .Single(x) => is_beyond(x.to_bits().to_u64(), false), .Double(x) => is_beyond(x.to_bits(), true) }
+    if is_large { .None } else { .Some(out) }
+}
+
+/// 2^power, for a power from -1074 to 1023.
+fn two_to(power: i64) -> f64 { std.f64.from_bits(if power < -1022 { 1u64 << (power + 1074).to_u64() } else { (power + 1023).to_u64() << 52 }) }
+
+/// What CLHS 12.2 says of FLOOR and the others: the quotient without its fraction, or what is left. A number that is no float becomes one
+/// first. The quotient is exact, however large, and so is what is left, but for the one addition that `Modulo` may need.
+fn float_division(a: Number, b: Number, c: Calculation) -> Option<Number> fails { Refused } {
+    let is_double = a is .Double(_) || b is .Double(_)
+    let (one, other) = in_one_format(a, b) ?? return .None
+    let x = wide(one) ?? 0.0
+    let y = wide(other) ?? 0.0
+    let (m, n) = (exact(x), exact(y))
+    let power = std.num.min(m.power, n.power)
+    let left = shifted_left(m.size, (m.power - power).to_u64())
+    let right = shifted_left(n.size, (n.power - power).to_u64())
+    if c is .Quotient {
+        let q = divided(left, right, .Quotient)
+        return .Some(.Whole(if (x < 0.0) != (y < 0.0) { negated(q)? } else { q }))
+    }
+    // Less than the divisor and no more than x, so it has at most as many digits as one of them.
+    let rest = divided(left, right, .Remainder)
+    assert rest.len() == 1 && rest[0] < 1u64 << 53
+    let r = rest[0].to_f64() * two_to(power)
+    if r == 0.0 { r = if x == 0.0 { x } else { 0.0 } } else if x < 0.0 { r = 0.0 - r }
+    let exact_rest: Number = if is_double { .Double(r) } else { .Single(r.to_f32()) }
+    if c is .Modulo && r != 0.0 && (r < 0.0) != (y < 0.0) { return float_result(exact_rest, other, .Add) }
+    .Some(exact_rest)
+}
+
+fn is_zero(n: Number) -> bool { match n { .Whole(w) => w.len() == 1 && w[0] == 0, .Single(x) => x == 0.0, .Double(x) => x == 0.0 } }
+
+/// `calculated` for numbers of which at least one is a float. No argument is read after something was allocated.
+@inline(never) fn float_calculated(mut rt: Rt, c: Calculation, n: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let first = argument(rt, n, 0)
+    let value = number_of(first)
+    let result: Option<Number> = match c {
+        .LowBit => { assert false; .None }
+        .Order => return .Value(match compare_numbers(value, number_of(argument(rt, n, 1)))? { .Less => MINUS_ONE, .Equal => 0, .Greater => 2 })
+        // One of the arguments as it is, which CLHS MAX allows; the first of two that are equal.
+        .Maximum | .Minimum => {
+            let second = argument(rt, n, 1)
+            let o = compare_numbers(value, number_of(second))?
+            return .Value(if (if c is .Maximum { o is .Less } else { o is .Greater }) { second } else { first })
+        }
+        .Chain(condition) => {
+            for i in 1..n {
+                let next = number_of(argument(rt, n, i))
+                if !fulfils(compare_numbers(value, next)?, condition) { return .Value(rt.nil) }
+                value = move next
+            }
+            return .Value(rt.t)
+        }
+        .Quotient | .Remainder | .Modulo => {
+            let by = number_of(argument(rt, n, 1))
+            if is_zero(by) { return .Error { code: ERR_DIVISION, datum: rt.nil } }
+            float_division(value, by, c)?
+        }
+        .Increment => sum_step(value, .Whole([1u64]), .Add)?
+        .Decrement => sum_step(value, .Whole([1u64]), .Subtract)?
+        .Subtract if n == 1 => match value { .Single(x) => .Some(.Single(std.f32.from_bits(x.to_bits() ^ 0x8000_0000))), .Double(x) => .Some(.Double(std.f64.from_bits(x.to_bits() ^ 1u64 << 63))), .Whole(_) => .None }
+        _ => {
+            for i in 1..n { value = sum_step(value, number_of(argument(rt, n, i)), c)? ?? return .Error { code: ERR_OVERFLOW, datum: rt.nil } }
+            .Some(move value)
+        }
+    }
+    number_answer(mut rt, result)?
+}
+
+/// (%to-float NUMBER IS-DOUBLE), and (%divide NUMBER NUMBER), of which one is a float. The library has looked at the types.
+fn float_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let a = number_of(argument(rt, 2, 0))
+    if r is .ToFloat { let is_double = argument(rt, 2, 1) != rt.nil; return number_answer(mut rt, nearest(a, is_double))? }
+    let b = number_of(argument(rt, 2, 1))
+    if is_zero(b) { return .Error { code: ERR_DIVISION, datum: rt.nil } }
+    number_answer(mut rt, float_result(a, b, .Divide))?
+}
+
+// ---- reading and printing
+
+/// Whether *READ-DEFAULT-FLOAT-FORMAT* stands for doubles, or `.None` if its value is no format.
+fn default_is_double(rt: Rt) -> Option<bool> needs { std.Unsafe } {
+    if rt.float_format == 0 { return .Some(false) }
+    let v = load(value_cell_of(rt.float_format))
+    if !is_symbol(v) { return .None }
+    let name = operator_name(rt, v)
+    if name == "SINGLE-FLOAT" || name == "SHORT-FLOAT" { .Some(false) } else if name == "DOUBLE-FLOAT" || name == "LONG-FLOAT" { .Some(true) } else { .None }
+}
+
+/// The float that a token of the reader's syntax for floats gives (CLHS 2.3.2.2). Its letters are capitals.
+fn read_float(mut rt: Rt, mut r: Reader, text: [u8]) -> u64 needs { std.Unsafe } fails { Refused } {
+    let negative = text[0] == 45
+    let from: u64 = if is_sign(text[0]) { 1 } else { 0 }
+    let end = from
+    while end < text.len() && (is_digit(text[end]) || text[end] == 46) { end += 1 }
+    let marker: u8 = if end < text.len() { text[end] } else { 69 }
+    let exponent: i64 = 0
+    if end < text.len() {
+        let at = end + 1
+        let is_below = text[at] == 45
+        if is_sign(text[at]) { at += 1 }
+        // No text is long enough for its digits to make up for more.
+        for c in text[at..text.len()] { exponent = std.num.min(exponent * 10 + (c - 48).to_i64(), 1_000_000_000_000) }
+        if is_below { exponent = 0 - exponent }
+    }
+    let is_double = if marker == 68 || marker == 76 { true } else if marker == 70 || marker == 83 { false }
+        else { default_is_double(rt) ?? fail refuse_at(r, "the value of *READ-DEFAULT-FLOAT-FORMAT* is no format of floats") }
+    let digits = text[from..end]
+    if is_double {
+        match floattext.read_f64(negative, digits, exponent) catch { _ => fail refuse_at(r, "malformed float") } {
+            .Float(x) => return double_object(mut rt, x)?
+            .TooLarge => { fail wrong_token(mut r, "this number is too large for a double float", "", "") }
+            .TooSmall => { fail wrong_token(mut r, "this number is too small for a double float, but not zero", "", "") }
+        }
+    }
+    match floattext.read_f32(negative, digits, exponent) catch { _ => fail refuse_at(r, "malformed float") } {
+        .Float(x) => single(x)
+        .TooLarge => { fail wrong_token(mut r, "this number is too large for a single float", "", "") }
+        .TooSmall => { fail wrong_token(mut r, "this number is too small for a single float, but not zero", "", "") }
+    }
+}
+
+/// CLHS 22.1.3.1.3, with the fewest digits that read back as the same float.
+fn print_float(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    let is_wide = !is_single(v)
+    let bits = if is_wide { double_bits(v) } else { v >> 32 }
+    let digits: Vec<u8> = []
+    for _ in 0..17 { digits.push(48) }
+    let negative = bits >> (if is_wide { 63 } else { 31 }) != 0
+    let size = if is_wide { bits << 1 >> 1 } else { bits & 0x7fff_ffff }
+    let (n, point): (u64, i64) = if size == 0 { (1, 1) } else if is_wide { floattext.shortest_f64(std.f64.from_bits(size), mut digits) } else { floattext.shortest_f32(std.f32.from_bits(size.to_u32()), mut digits) }
+    let is_default = default_is_double(rt) is .Some(d) && d == is_wide
+    let own = if is_wide { "d" } else { "f" }
+    if negative { out.push_str("-") }
+    // From 10^-3 on and below 10^7 without an exponent.
+    if point >= -2 && point <= 7 {
+        if point <= 0 { out.push_str("0."); for _ in 0..(0 - point).to_u64() { out.push_str("0") } }
+        for i in 0..n { if i > 0 && i.to_i64() == point { out.push_str(".") }; out.push_byte(digits[i]) }
+        if point >= n.to_i64() { for _ in 0..point.to_u64() - n { out.push_str("0") }; out.push_str(".0") }
+        if !is_default { out.push_str(own); out.push_str("0") }
+        return
+    }
+    out.push_byte(digits[0])
+    out.push_str(".")
+    if n == 1 { out.push_str("0") }
+    for i in 1..n { out.push_byte(digits[i]) }
+    out.push_str(if is_default { "e" } else { own })
+    out.push_i64(point - 1)
+}
+
+// ---- equality and hashing
+
+/// Whether two numbers that are not the same word are EQL.
+fn is_same_number(a: u64, b: u64) -> bool needs { std.Unsafe } {
+    if is_double(a) { is_double(b) && double_bits(a) == double_bits(b) } else { is_same_integer(a, b) }
+}
+
+/// For EQL and EQUAL, and for EQUALP if the caller has turned a number into what stands for all that are = to it.
+fn hash_number(h: Hash, v: u64) -> Hash needs { std.Unsafe } {
+    if is_double(v) { return Hash { bits: slotindex.mix(h.bits, double_bits(v)), has_address: h.has_address } }
+    if is_big(v) { hash_integer(h, v) } else { hash_word(h, v) }
+}
+
+/// For EQUALP: numbers that are = have the same hash. A float that is an integer has that of the integer.
+fn hash_value(h: Hash, v: u64) -> Hash needs { std.Unsafe } {
+    let x = wide(number_of(v)) ?? return hash_number(h, v)
+    let e = exact(x)
+    let below = if e.power < 0 { (0 - e.power).to_u64() } else { 0 }
+    let is_whole = e.size == 0 || below == 0 || below < 64 && e.size & ((1u64 << below) - 1) == 0
+    if !is_whole { return Hash { bits: slotindex.mix(h.bits, x.to_bits()), has_address: h.has_address } }
+    let words = if below > 0 { one_word(if below < 64 { e.size >> below } else { 0 }) } else { shifted_left(e.size, e.power.to_u64()) }
+    if x < 0.0 { words = negated(words) catch { _ => words } }
+    let bits = h.bits
+    if words.len() == 1 && fits_fixnum(words[0]) { bits = slotindex.mix(bits, words[0] << 1) } else { for w in words { bits = slotindex.mix(bits, w) } }
+    Hash { bits: bits, has_address: h.has_address }
+}
+
+/// Traps unless a double is one that arterial makes.
+fn check_double(at: u64) needs { std.Unsafe } {
+    assert header_values(load(at)) == 0 && header_bytes(load(at)) == 8 && !is_beyond(load(at + 8), true)
+}
