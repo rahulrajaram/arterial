@@ -51,3 +51,5 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **Floats are printed with the fewest digits that read back as the same float, also the smallest ones:** `5.0d-324`, where SBCL writes `4.9406564584124654d-324`.
   If two such numbers are equally near, the one with the even last digit is written: `433429.12`, in SBCL `433429.13`.
 - **`max` and `min` return the argument itself, never converted, and the first of those that are equal:** `(max 1 1.0)` is `1`. The standard leaves both open.
+- **`shadowing-import` gives a symbol without a home package one,** the package it is imported into, as `import` does: the standard says it is like `import`. In SBCL the symbol stays without a home.
+- **Continuing a name conflict between packages keeps the symbol that was there** and makes it a shadowing symbol. That is the only way offered; SBCL lets the user choose either symbol.
