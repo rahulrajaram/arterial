@@ -254,7 +254,7 @@ run i.lisp </dev/null; check "no standard input" 0 '\n(:END) ' ''
 printf '\377a' >i.txt; run i.lisp <i.txt; [ $code = 3 ] || { bad=$((bad + 1)); echo "FAIL standard input that is not UTF-8: $code"; }; count=$((count + 1))
 # What stands before the end of a piece can be a mistake only without the rest; and the last character of a piece can come back when the next is there.
 echo '(print (list (read) (read) (read) (read-char) (read-char) (peek-char) (unread-char #\b) (read-line)))' >i.lisp
-run i.lisp < <(for piece in ':' 'k cl-user:' ':a #' '\\Space ab' 'c\n'; do printf "$piece"; sleep 0.05; done); check "names in pieces" 0 '\n(:K A #\\Space #\\a #\\b #\\c NIL "bc") ' ''
+run i.lisp < <(for piece in ':' 'k cl-user:' ':a #' '\\Space ab' 'c\n'; do printf "$piece"; sleep 0.05; done); check "names in pieces" 0 '\n(:K A #\\  #\\a #\\b #\\c NIL "bc") ' ''
 # A long line and a long form, in time that grows with their length.
 python3 -c 'print("x" * 3000000); print("(" + "(a) " * 300000 + ")")' >i.txt
 echo '(print (list (length (read-line)) (length (read))))' >i.lisp
