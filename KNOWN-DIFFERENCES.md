@@ -16,8 +16,9 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   must be of that type and names no error. SBCL signals a `type-error`.
 - **A declaration that can mean nothing is refused.** That is one with a list that is no type, an `optimize` quality
   other than the five standard ones, or a standard name as a special variable. The standard leaves these undefined.
-- **`decode-float` and `integer-decode-float` give a negative zero the sign 1.** The standard asks for -1 only below zero, and `(< -0.0 0)` is false.
-  SBCL gives -1. `float-sign` tells the two zeros apart in both.
+- **`(float-sign 2d0 3.0)` is `3.0`, a single float.** The standard asks for the absolute value of the second argument. SBCL gives a double.
+- **`integer-decode-float` gives zero the smallest exponent of its format.** The standard allows any integer. SBCL gives 0.
+- **`(/ 0 -0.0)` is a `division-by-zero`,** as with any other zero for the divisor. SBCL signals `floating-point-invalid-operation`.
 - **`continue` after a symbol that `defpackage` was to import and that is missing makes it in the new package.** SBCL makes it in the other one.
   The standard says that no symbol is made in any package but the one being defined.
 - **`defconstant` with another value is an error without a way to continue.** The report names both values. SBCL
