@@ -40,7 +40,6 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **What `~{` takes must be a list, and a parameter must be a number where one is needed,** also if nothing is done with it, as in `(format nil "~0{~a~}" 5)`. SBCL goes on.
 - **`~f`, `~e`, `~g` and `~$` round the exact value of the number once, and from the middle between two away from zero.** So `(format nil "~,2e" 637.5)` is `6.38e+2`, and 9.96 with one digit is
   `1.0e+1`. SBCL sometimes rounds twice or takes the last digit away, and it writes `6.37e+2` and `10.0e+0`. A ratio is not made a float first if the number of digits is given. An integer never is.
-- **`~f` with only a width always writes a digit behind the point,** unless there is a character for what does not fit and only that digit is too much: `(format nil "~2f" 1.0)` is `1.0`. SBCL writes `1.`
 - **`~g` without a number of digits takes as many as its page says,** so `(format nil "~g" 1e10)` is `1.0000000e+10`. SBCL writes `10000000000.` with four spaces.
 - **The exponent of zero is zero in `~e`,** whatever the scale factor. If a scale factor does not fit the number of digits, there are as many
   more digits as it needs, as the page says: `(format nil "~,2,,4e" 1234567.0)` is `1235.e+3`. SBCL writes `1230.0e+3`.
