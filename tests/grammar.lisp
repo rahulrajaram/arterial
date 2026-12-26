@@ -634,10 +634,10 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
          (n (if negative (- n) n))
          (digits (format nil "~a~a" (cond (negative "-") ((chance 4) "+") (t ""))
                          (let ((s (write-to-string (abs n) :base radix :radix nil))) (if (chance 2) (string-downcase s) s))))
-         (digits (cond (wrong (format nil "~a~a" digits (if (< radix 36) (char-downcase (code-char (if (< radix 10) (+ 48 radix) (+ 55 radix)))) "."))) (ratio (format nil "~a/~a" digits 1)) (t digits)))
+         (digits (cond (wrong (format nil "~a~a" digits (if (< radix 36) (char-downcase (code-char (if (< radix 10) (+ 48 radix) (+ 55 radix)))) "+"))) (ratio (format nil "~a/~a" digits 1)) (t digits)))
          (mark (or (case radix (2 (pick '("#b" "#B" nil))) (8 (pick '("#o" "#O" nil))) (16 (pick '("#x" "#X" nil)))) (format nil "#~d~a" radix (pick '("r" "R"))))))
     (values (format nil "~a~a" mark digits)
-            (if (or wrong ratio) "refused" (format nil "~d" n))
+            (cond (wrong "ERROR READER-ERROR") (ratio "refused") (t (format nil "~d" n)))
             (cond (wrong 'no-number) (ratio 'ratio) ((not (<= (- limit) n (1- limit))) 'bignum) (t 'fixnum)))))
 
 (destructuring-bind (directory seed count) (cdr sb-ext:*posix-argv*)

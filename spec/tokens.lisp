@@ -36,4 +36,5 @@
 (token keyword "2.3.5" required keyword (seq ":" (+ any)))
 (token qualified-number "2.3.5" undefined refused (seq (+ any) ":" (? ":") (or number (+ "."))))
 (token qualified "2.3.5" required reader-error (seq (+ any) ":" (? ":") (+ any))) ; no package has the name
-(token other-colons "2.3.5" undefined refused (+ (or any ":")))
+(token leading-colons "2.3.5" undefined refused (seq ":" ":" (+ any)))
+(token other-colons "2.3.5" undefined reader-error (+ (or any ":")))
