@@ -35,7 +35,7 @@ const PACKAGE_SHIFT: u64 = 25
 const NOT_FUNCTIONS: str = r#"
 AND BLOCK CATCH COND DECF DEFMACRO DEFUN DESTRUCTURING-BIND EVAL-WHEN FLET FUNCTION GO IF INCF LABELS LAMBDA LET LET* LOAD-TIME-VALUE LOCALLY
 MACROLET MULTIPLE-VALUE-BIND MULTIPLE-VALUE-CALL MULTIPLE-VALUE-LIST MULTIPLE-VALUE-PROG1
-MULTIPLE-VALUE-SETQ NTH-VALUE OR POP PROGN PROGV PUSH PUSHNEW QUOTE RETURN RETURN-FROM SETF SETQ
+MULTIPLE-VALUE-SETQ NTH-VALUE OR POP PROGN PROGV PSETF PUSH PUSHNEW QUOTE REMF RETURN RETURN-FROM ROTATEF SETF SETQ SHIFTF
 SYMBOL-MACROLET
 TAGBODY THE THROW UNLESS UNWIND-PROTECT WHEN
 "#
@@ -61,6 +61,54 @@ fn is_among(names: [str], name: str) -> bool {
     low < names.len() && names[low] == name
 }
 
+/// A constant of the standard whose value is a float (CLHS 12.2), by its bits. A short float is a single one, and a long float a double.
+/// EPSILON is the least number that added to 1 gives another one, NEGATIVE-EPSILON the same for subtracting, rounded to even.
+///
+/// `sign` is where POSITIVE begins in a name that has a twin with NEGATIVE.
+struct FloatLimit { name: str, sign: u64 = 0, single: u64, double: u64 }
+const FLOAT_LIMITS: [FloatLimit; 5] = [
+    FloatLimit { name: "MOST-POSITIVE-", sign: 5, single: 0x7f7f_ffff, double: 0x7fef_ffff_ffff_ffff }
+    FloatLimit { name: "LEAST-POSITIVE-", sign: 6, single: 1, double: 1 }
+    FloatLimit { name: "LEAST-POSITIVE-NORMALIZED-", sign: 6, single: 0x0080_0000, double: 0x0010_0000_0000_0000 }
+    FloatLimit { name: "-EPSILON", single: 0x3380_0001, double: 0x3ca0_0000_0000_0001 }
+    FloatLimit { name: "-NEGATIVE-EPSILON", single: 0x3300_0001, double: 0x3c90_0000_0000_0001 }
+]
+/// The constants for the operations of BOOLE, in the order of their values, from 1: see BOOLE in the library.
+const BOOLE_NAMES: [str; 16] = [
+    "BOOLE-CLR", "BOOLE-SET", "BOOLE-1", "BOOLE-2", "BOOLE-C1", "BOOLE-C2", "BOOLE-AND", "BOOLE-IOR", "BOOLE-XOR", "BOOLE-EQV", "BOOLE-NAND", "BOOLE-NOR", "BOOLE-ANDC1",
+    "BOOLE-ANDC2", "BOOLE-ORC1", "BOOLE-ORC2"
+]
+const PI_BITS: u64 = 0x4009_21fb_5444_2d18
+
+/// The value of a constant that says how large something can be, of one for BOOLE, or of PI, or 0 if `name` is another one. A double lies where nothing moves,
+/// as the streams do.
+fn limit_named(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
+    if name == "PI" { return fixed_double(mut rt, PI_BITS)? }
+    // The least number that is too many.
+    if name == "CHAR-CODE-LIMIT" { return 0x11_0000 * 2 }
+    for i in 0..BOOLE_NAMES.len() { if name == BOOLE_NAMES[i] { return (i + 1) * 2 } }
+    if name == "MULTIPLE-VALUES-LIMIT" { return (MAX_VALUES + 1) * 2 }
+    if name == "LAMBDA-PARAMETERS-LIMIT" || name == "CALL-ARGUMENTS-LIMIT" { return (MAX_PARAMETERS + 1) * 2 }
+    for (format, is_double) in [("SHORT-FLOAT", false), ("SINGLE-FLOAT", false), ("DOUBLE-FLOAT", true), ("LONG-FLOAT", true)] {
+        for limit in FLOAT_LIMITS {
+            let bits = if is_double { limit.double } else { limit.single }
+            if name == "$format${limit.name}" || name == "${limit.name}$format" { return if is_double { fixed_double(mut rt, bits)? } else { single(std.f32.from_bits(bits.to_u32())) } }
+            if limit.sign > 0 && name == "${limit.name[0..limit.sign]}NEGATIVE${limit.name[limit.sign + 8..limit.name.len()]}$format" { return if is_double { fixed_double(mut rt, bits | 1 << 63)? } else { single(std.f32.from_bits((bits | 1 << 31).to_u32())) } }
+        }
+    }
+    0
+}
+
+fn fixed_double(mut rt: Rt, bits: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let h = header(KIND_DOUBLE, 0, 8)
+    if rt.symbol_bytes_used + object_size(h) > SYMBOL_BYTES { fail refuse("the names of the symbols take too much memory") }
+    let at = rt.symbol_space + rt.symbol_bytes_used
+    rt.symbol_bytes_used += object_size(h)
+    store(at, h)
+    store(at + 8, bits)
+    at + TAG_OBJECT
+}
+
 /// Makes the standard symbol `name`. A program has only those that it, or the library where it uses it, names.
 fn make_standard(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
     let marks = STANDARD | library_mark(name)
@@ -68,7 +116,7 @@ fn make_standard(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refu
     for other in ["MAPHASH", "MAPCAR", "REDUCE", "EVERY", "SOME", "NOTANY", "NOTEVERY"] { if name == other { marks |= CALLS_ARGUMENT } }
     for other in ["REDUCE", "ASSOC", "COUNT", "FIND", "SEARCH", "MEMBER", "ADJOIN"] { if name == other { marks |= CALLS_KEYWORDS } }
     for other in ["FIND-PACKAGE", "SYMBOL-VALUE", "BOUNDP", "SET", "MAKUNBOUND", "EVAL", "COMPILE", "FBOUNDP", "FMAKUNBOUND", "SYMBOL-FUNCTION", "FDEFINITION"] { if name == other { marks |= ASKS_BY_NAME } }
-    for other in ["DOLIST", "DOTIMES", "CASE", "ECASE", "DEFVAR", "DEFPARAMETER", "DEFINE-SYMBOL-MACRO", "HANDLER-CASE", "HANDLER-BIND", "IGNORE-ERRORS", "RESTART-CASE", "RESTART-BIND", "WITH-SIMPLE-RESTART", "WITH-CONDITION-RESTARTS", "WITH-OUTPUT-TO-STRING", "TYPECASE", "ETYPECASE", "CHECK-TYPE", "ASSERT"] { if name == other { marks |= HAS_GRAMMAR } }
+    for other in ["DOLIST", "DOTIMES", "CASE", "ECASE", "DEFVAR", "DEFPARAMETER", "DEFINE-SYMBOL-MACRO", "HANDLER-CASE", "HANDLER-BIND", "IGNORE-ERRORS", "RESTART-CASE", "RESTART-BIND", "WITH-SIMPLE-RESTART", "FORMATTER", "WITH-CONDITION-RESTARTS", "WITH-OUTPUT-TO-STRING", "TYPECASE", "ETYPECASE", "CHECK-TYPE", "ASSERT", "PROG1", "PROG2", "PSETQ", "DO", "DO*", "PROG", "PROG*"] { if name == other { marks |= HAS_GRAMMAR } }
     let s = add_symbol(mut rt, COMMON_LISP, name, marks, EXPORTED)?
     add_operator(mut rt, s, name)
     let output = if name == "*STANDARD-OUTPUT*" || name == "*TRACE-OUTPUT*" { STANDARD_OUTPUT } else if name == "*ERROR-OUTPUT*" { ERROR_OUTPUT } else { 0 }
@@ -80,6 +128,12 @@ fn make_standard(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refu
     if name == "MOST-POSITIVE-FIXNUM" || name == "MOST-NEGATIVE-FIXNUM" {
         set_flags(s, flags(s) | SPECIAL | CONSTANT)
         set_cell(value_cell_of(s), if name == "MOST-POSITIVE-FIXNUM" { 0x7fff_ffff_ffff_fffe } else { 0x8000_0000_0000_0000 })
+    } else {
+        let limit = limit_named(mut rt, name)?
+        if limit != 0 {
+            set_flags(s, flags(s) | SPECIAL | CONSTANT)
+            set_cell(value_cell_of(s), limit)
+        }
     }
     if name == "*READ-DEFAULT-FLOAT-FORMAT*" {
         set_flags(s, flags(s) | SPECIAL)
@@ -87,6 +141,12 @@ fn make_standard(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refu
         set_cell(value_cell_of(s), format)
         rt.float_format = s
     }
+    if name == "*DEBUGGER-HOOK*" {
+        set_flags(s, flags(s) | SPECIAL)
+        set_cell(value_cell_of(s), rt.nil)
+        rt.debugger_hook = s
+    }
+    if name.starts_with("*PRINT-") || name.starts_with("*READ") { begin_setting(mut rt, s, name)? }
     if name == "*FEATURES*" {
         let features = first_features(mut rt)?
         set_flags(s, flags(s) | SPECIAL)
@@ -238,28 +298,11 @@ const STANDARD_NAMES: [str; 976] = [
     "WRITE-CHAR", "WRITE-LINE", "WRITE-SEQUENCE", "WRITE-STRING", "WRITE-TO-STRING", "Y-OR-N-P", "YES-OR-NO-P", "ZEROP"
 ]
 
-const STANDARD_VARIABLES: [str; 105] = [
+const STANDARD_VARIABLES: [str; 32] = [
     "*", "**", "***", "*BREAK-ON-SIGNALS*", "*COMPILE-FILE-PATHNAME*", "*COMPILE-FILE-TRUENAME*", "*COMPILE-PRINT*",
-    "*COMPILE-VERBOSE*", "*DEBUG-IO*", "*DEBUGGER-HOOK*", "*DEFAULT-PATHNAME-DEFAULTS*",
-    "*GENSYM-COUNTER*", "*LOAD-PATHNAME*", "*LOAD-PRINT*", "*LOAD-TRUENAME*", "*LOAD-VERBOSE*",
-    "*MODULES*", "*PRINT-ARRAY*", "*PRINT-BASE*", "*PRINT-CASE*", "*PRINT-CIRCLE*", "*PRINT-ESCAPE*",
-    "*PRINT-GENSYM*", "*PRINT-LENGTH*", "*PRINT-LEVEL*", "*PRINT-LINES*", "*PRINT-MISER-WIDTH*",
-    "*PRINT-PPRINT-DISPATCH*", "*PRINT-PRETTY*", "*PRINT-RADIX*", "*PRINT-READABLY*", "*PRINT-RIGHT-MARGIN*",
-    "*QUERY-IO*", "*RANDOM-STATE*", "*READ-BASE*", "*READ-EVAL*", "*READ-SUPPRESS*",
-    "*READTABLE*", "*STANDARD-INPUT*", "*TERMINAL-IO*", "+", "++", "+++", "-",
-    "/", "//", "///", "ARRAY-DIMENSION-LIMIT", "ARRAY-RANK-LIMIT", "ARRAY-TOTAL-SIZE-LIMIT", "BOOLE-1", "BOOLE-2",
-    "BOOLE-AND", "BOOLE-ANDC1", "BOOLE-ANDC2", "BOOLE-C1", "BOOLE-C2", "BOOLE-CLR", "BOOLE-EQV", "BOOLE-IOR",
-    "BOOLE-NAND", "BOOLE-NOR", "BOOLE-ORC1", "BOOLE-ORC2", "BOOLE-SET", "BOOLE-XOR", "CALL-ARGUMENTS-LIMIT",
-    "CHAR-CODE-LIMIT", "DOUBLE-FLOAT-EPSILON", "DOUBLE-FLOAT-NEGATIVE-EPSILON", "INTERNAL-TIME-UNITS-PER-SECOND",
-    "LAMBDA-LIST-KEYWORDS", "LAMBDA-PARAMETERS-LIMIT", "LEAST-NEGATIVE-DOUBLE-FLOAT", "LEAST-NEGATIVE-LONG-FLOAT",
-    "LEAST-NEGATIVE-NORMALIZED-DOUBLE-FLOAT", "LEAST-NEGATIVE-NORMALIZED-LONG-FLOAT",
-    "LEAST-NEGATIVE-NORMALIZED-SHORT-FLOAT", "LEAST-NEGATIVE-NORMALIZED-SINGLE-FLOAT", "LEAST-NEGATIVE-SHORT-FLOAT",
-    "LEAST-NEGATIVE-SINGLE-FLOAT", "LEAST-POSITIVE-DOUBLE-FLOAT", "LEAST-POSITIVE-LONG-FLOAT",
-    "LEAST-POSITIVE-NORMALIZED-DOUBLE-FLOAT", "LEAST-POSITIVE-NORMALIZED-LONG-FLOAT",
-    "LEAST-POSITIVE-NORMALIZED-SHORT-FLOAT", "LEAST-POSITIVE-NORMALIZED-SINGLE-FLOAT", "LEAST-POSITIVE-SHORT-FLOAT",
-    "LEAST-POSITIVE-SINGLE-FLOAT", "LONG-FLOAT-EPSILON", "LONG-FLOAT-NEGATIVE-EPSILON", "MOST-NEGATIVE-DOUBLE-FLOAT",
-    "MOST-NEGATIVE-LONG-FLOAT", "MOST-NEGATIVE-SHORT-FLOAT", "MOST-NEGATIVE-SINGLE-FLOAT",
-    "MOST-POSITIVE-DOUBLE-FLOAT", "MOST-POSITIVE-LONG-FLOAT", "MOST-POSITIVE-SHORT-FLOAT",
-    "MOST-POSITIVE-SINGLE-FLOAT", "MULTIPLE-VALUES-LIMIT", "PI", "SHORT-FLOAT-EPSILON", "SHORT-FLOAT-NEGATIVE-EPSILON",
-    "SINGLE-FLOAT-EPSILON", "SINGLE-FLOAT-NEGATIVE-EPSILON"
+    "*COMPILE-VERBOSE*", "*DEBUG-IO*", "*DEFAULT-PATHNAME-DEFAULTS*", "*GENSYM-COUNTER*", "*LOAD-PATHNAME*",
+    "*LOAD-PRINT*", "*LOAD-TRUENAME*", "*LOAD-VERBOSE*", "*MODULES*", "*QUERY-IO*",
+    "*RANDOM-STATE*", "*STANDARD-INPUT*", "*TERMINAL-IO*", "+", "++", "+++", "-", "/", "//", "///",
+    "ARRAY-DIMENSION-LIMIT", "ARRAY-RANK-LIMIT", "ARRAY-TOTAL-SIZE-LIMIT", "INTERNAL-TIME-UNITS-PER-SECOND",
+    "LAMBDA-LIST-KEYWORDS"
 ]

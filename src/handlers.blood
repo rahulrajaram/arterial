@@ -21,7 +21,7 @@ fn takes_storage(rt: Rt) -> bool needs { std.Unsafe } {
 
 @derive(Copy) struct Found { code: u64, datum: u64 }
 
-/// Lisp code stopped at `address` with an error, and its values end at `rsp`. If there are handlers for errors, this
+/// Lisp code stopped at `address` with an error, and its values end at `rsp`. If there are handlers for errors, or *DEBUGGER-HOOK* is set, this
 /// prepares a call of `%error-found`, as if the code at `address` made it. Otherwise it returns the error to
 /// report, which is another one if there is no room for that. For a TYPE-ERROR, what was needed goes along above the code.
 ///
@@ -32,7 +32,8 @@ fn error_found(mut rt: Rt, code: u64, datum: u64, address: u64, rsp: u64) -> Opt
     // ERROR has offered its own to the handlers before it stops.
     let is_signalled = declined || code == ERR_CONDITION || code == ERR_SIMPLE && is_string(datum)
     let is_limit = code == ERR_BIGNUM || lacks_arithmetic(rt, code, datum) || lacks_filled(rt, code, datum) || code == ERR_HEAP || code == ERR_STACK || code == ERR_UNDEFINED && may_lack_function(datum) || code == ERR_UNBOUND && lacks_variable(datum)
-    if load(value_cell_of(rt.handlers)) == rt.nil || is_signalled || is_limit { return .Some(Found { code: code, datum: datum }) }
+    let is_watched = load(value_cell_of(rt.handlers)) != rt.nil || rt.debugger_hook != 0 && load(value_cell_of(rt.debugger_hook)) != rt.nil
+    if !is_watched || is_signalled || is_limit { return .Some(Found { code: code, datum: datum }) }
     if rsp < ctx_get(rt, CTX_STACK_LIMIT) + LIBRARY_STACK { return .Some(Found { code: ERR_STACK, datum: rt.nil }) }
     // What else is in rax when an error is raised need not be a value.
     let has_datum = code != ERR_VALUES && code != ERR_DIVISION && code != ERR_OVERFLOW
@@ -60,6 +61,18 @@ fn handler_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } 
         if !has_room_for_string(mut rt, codes.len())? { return heap_error(rt) }
         return .Value(new_string(mut rt, codes)?)
     }
+    if r is .ExpectedType {
+        // (%expected-type CODE), with the code that `%error-found` gets: what a check needed as a type, or NIL if it says no type.
+        let w = unpacked_want(argument(rt, 1, 0) / 512)
+        if (w.row == A_STRUCTURE || w.row == A_CONDITION) && w.detail > LAST_OWN_TYPE { return .Value(rt.structures[w.detail].name) }
+        // No type has more than ten parts.
+        if !has_room(mut rt, 256) { return heap_error(rt) }
+        let words = wanted_type(rt, w).replace("(", "( ").replace(")", " )").split(" ")
+        let at: u64 = 0
+        let type_ = if words[0] == "" { rt.nil } else { type_from(mut rt, words, mut at)? }
+        give_back_room(mut rt)
+        return .Value(type_)
+    }
     // (%unhandled CODE DATUM DETAIL ADDRESS RBP): no handler took this error. It is reported from where it was.
     let detail = argument(rt, 5, 2)
     rt.detail = if detail == rt.nil { "" } else { designated_name(detail) ?? "?" }
@@ -71,6 +84,20 @@ fn handler_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } 
     ctx_set(rt, CTX_RESUME, argument(rt, 5, 3) / 2)
     ctx_set(rt, CTX_SAVED_RBP, argument(rt, 5, 4))
     .Error { code: code, datum: datum }
+}
+
+/// The form that begins at the word `at`, which is a parenthesis, a number or a name of Lisp's own.
+fn type_from(mut rt: Rt, words: Vec<str>, mut at: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let word = words[at].clone()
+    at += 1
+    if word != "(" {
+        let n = word.parse_u64() catch { _ => return standard_symbol(mut rt, word)? }
+        return n * 2
+    }
+    let parts: Vec<u64> = []
+    while words[at] != ")" { parts.push(type_from(mut rt, words, mut at)?) }
+    at += 1
+    list_of(rt, parts)?
 }
 
 /// (%handling FORM) is FORM, which has handlers around it.
