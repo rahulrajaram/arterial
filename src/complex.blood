@@ -1,0 +1,229 @@
+/// Complex numbers (CLHS 12.1.5).
+///
+/// A complex number is an object with three values: its real part, its imaginary part, and a 0 that fills it up. Either both parts are
+/// rational and the imaginary one is not 0, or both are floats of one format. `complex_of` alone makes them, so that this always holds.
+/// Products and quotients of floats are worked out exactly and rounded once, like all results with floats.
+namespace arterial
+
+const REAL_PART: u64 = 8
+const IMAGINARY_PART: u64 = 16
+
+fn is_complex(v: u64) -> bool needs { std.Unsafe } { v & 15 == TAG_OBJECT && load(v - TAG_OBJECT) == header(KIND_NUMBER, 3, 0) }
+fn complex_part(v: u64, cell: u64) -> u64 needs { std.Unsafe } { assert is_complex(v); load(v - TAG_OBJECT + cell) }
+
+/// Any number by its two parts, apart from the heap. A real one has 0 for the second.
+struct Cartesian { real: Number, imaginary: Number, is_real: bool = false }
+
+fn pair_of(v: u64) -> Cartesian needs { std.Unsafe } {
+    if !is_complex(v) { return Cartesian { real: number_of(v), imaginary: .Whole([0u64]), is_real: true } }
+    Cartesian { real: number_of(complex_part(v, REAL_PART)), imaginary: number_of(complex_part(v, IMAGINARY_PART)) }
+}
+
+fn is_rational_number(n: Number) -> bool { wide(n) is .None }
+
+/// The number with these parts in its one form (CLHS 12.1.5.3), or `.None` if a part is too large for the format of the other.
+fn complex_of(real: Number, imaginary: Number) -> Option<Cartesian> {
+    if is_rational_number(real) && is_rational_number(imaginary) { return .Some(Cartesian { real: same_number(real), imaginary: same_number(imaginary), is_real: is_zero(imaginary) }) }
+    let is_double = real is .Double(_) || imaginary is .Double(_)
+    let pair = Cartesian { real: nearest(real, is_double)?, imaginary: nearest(imaginary, is_double)? }
+    if is_infinite(pair.real) || is_infinite(pair.imaginary) { .None } else { .Some(move pair) }
+}
+
+fn same_number(n: Number) -> Number {
+    match n { .Whole(w) => .Whole(copied(w)), .Ratio(f) => .Ratio(Fraction { top: copied(f.top), bottom: copied(f.bottom) }), .Single(x) => .Single(x), .Double(x) => .Double(x) }
+}
+
+fn is_infinite(n: Number) -> bool { match n { .Whole(_) | .Ratio(_) => false, .Single(x) => is_beyond(x.to_bits().to_u64(), false), .Double(x) => is_beyond(x.to_bits(), true) } }
+
+// ---- arithmetic
+
+/// `size * 2^power` for any integer `size`: a float, or what comes of adding and multiplying floats exactly.
+struct Scaled { size: Vec<u64>, power: i64 }
+
+fn scaled(n: Number) -> Scaled {
+    let x = wide(n) ?? { assert false; 0.0 }
+    let e = exact(x)
+    Scaled { size: if x < 0.0 { opposite([e.size]) } else { one_word(e.size) }, power: e.power }
+}
+
+fn is_nothing(words: [u64]) -> bool { words.len() == 1 && words[0] == 0 }
+
+fn lengthened(words: [u64], bits: i64) -> Vec<u64> {
+    if bits <= 0 || is_nothing(words) { return copied(words) }
+    let out = zeros(bignum.shift_left_room(words.len(), bits.to_u64()))
+    out.truncate(bignum.shift_left(words, bits.to_u64(), mut out))
+    out
+}
+
+/// `a * b OP c * d`, exactly.
+fn scaled_sum(a: Scaled, b: Scaled, c: Scaled, d: Scaled, op: Calculation) -> Scaled {
+    let (left, right) = (a.power + b.power, c.power + d.power)
+    let power = std.num.min(left, right)
+    Scaled { size: exactly(lengthened(product(a.size, b.size), left - power), lengthened(product(c.size, d.size), right - power), op), power: power }
+}
+
+/// `n / by`, rounded once. `by` is above 0.
+fn rounded_part(n: Scaled, by: Scaled, zero: f64, is_double: bool) -> Option<Number> {
+    if is_nothing(n.size) { return nearest(.Double(zero), is_double) }
+    nearest_ratio(lengthened(n.size, n.power - by.power), lengthened(by.size, by.power - n.power), is_double)
+}
+
+/// The zero that `a * b OP c * d` is with floats, if it is one: only that has the right sign.
+fn zero_of(a: Number, b: Number, c: Number, d: Number, op: Calculation) -> f64 {
+    let (left, right) = ((wide(a) ?? 0.0) * (wide(b) ?? 0.0), (wide(c) ?? 0.0) * (wide(d) ?? 0.0))
+    let sum = if op is .Subtract { left - right } else { left + right }
+    if sum == 0.0 { sum } else { 0.0 }
+}
+
+/// Both parts as floats of one format (CLHS 12.1.4.4).
+fn with_floats(n: Cartesian, is_double: bool) -> Option<Cartesian> { .Some(Cartesian { real: nearest(n.real, is_double)?, imaginary: nearest(n.imaginary, is_double)? }) }
+
+fn is_exact_pair(a: Cartesian, b: Cartesian) -> bool { is_rational_number(a.real) && is_rational_number(b.real) }
+
+fn is_double_pair(a: Cartesian, b: Cartesian) -> bool { a.real is .Double(_) || b.real is .Double(_) }
+
+fn rational_product_sum(a: Number, b: Number, c: Number, d: Number, op: Calculation) -> Number { rational_sum(rational_sum(a, b, .Multiply), rational_sum(c, d, .Multiply), op) }
+
+fn complex_product(a: Cartesian, b: Cartesian) -> Option<Cartesian> fails { Refused } {
+    // A real one has no imaginary part that could change the sign of a zero.
+    if a.is_real { return complex_of(sum_step(a.real, b.real, .Multiply)? ?? return .None, sum_step(a.real, b.imaginary, .Multiply)? ?? return .None) }
+    if b.is_real { return complex_of(sum_step(a.real, b.real, .Multiply)? ?? return .None, sum_step(a.imaginary, b.real, .Multiply)? ?? return .None) }
+    if is_exact_pair(a, b) { return complex_of(rational_product_sum(a.real, b.real, a.imaginary, b.imaginary, .Subtract), rational_product_sum(a.real, b.imaginary, a.imaginary, b.real, .Add)) }
+    let is_double = is_double_pair(a, b)
+    let x = with_floats(a, is_double) ?? return .None
+    let y = with_floats(b, is_double) ?? return .None
+    let (p, q, r, s) = (scaled(x.real), scaled(x.imaginary), scaled(y.real), scaled(y.imaginary))
+    let one = Scaled { size: one_word(1), power: 0 }
+    complex_of(rounded_part(scaled_sum(p, r, q, s, .Subtract), one, zero_of(x.real, y.real, x.imaginary, y.imaginary, .Subtract), is_double) ?? return .None,
+        rounded_part(scaled_sum(p, s, q, r, .Add), one, zero_of(x.real, y.imaginary, x.imaginary, y.real, .Add), is_double) ?? return .None)
+}
+
+/// `a / b`, where `b` is not 0.
+fn complex_quotient(a: Cartesian, b: Cartesian) -> Option<Cartesian> {
+    if b.is_real { return complex_of(quotient_of(a.real, b.real)?, quotient_of(a.imaginary, b.real)?) }
+    if is_exact_pair(a, b) {
+        let size = rational_product_sum(b.real, b.real, b.imaginary, b.imaginary, .Add)
+        return complex_of(rational_quotient(rational_product_sum(a.real, b.real, a.imaginary, b.imaginary, .Add), size), rational_quotient(rational_product_sum(a.imaginary, b.real, a.real, b.imaginary, .Subtract), size))
+    }
+    let is_double = is_double_pair(a, b)
+    let x = with_floats(a, is_double)?
+    let y = with_floats(b, is_double)?
+    let (p, q, r, s) = (scaled(x.real), scaled(x.imaginary), scaled(y.real), scaled(y.imaginary))
+    let size = scaled_sum(r, r, s, s, .Add)
+    complex_of(rounded_part(scaled_sum(p, r, q, s, .Add), size, zero_of(x.real, y.real, x.imaginary, y.imaginary, .Add), is_double)?,
+        rounded_part(scaled_sum(q, r, p, s, .Subtract), size, zero_of(x.imaginary, y.real, x.real, y.imaginary, .Subtract), is_double)?)
+}
+
+/// `a / b` for two real numbers, of which the second is not 0.
+fn quotient_of(a: Number, b: Number) -> Option<Number> { if is_rational_number(a) && is_rational_number(b) { .Some(rational_quotient(a, b)) } else { float_result(a, b, .Divide) } }
+
+fn is_equal_pair(a: Cartesian, b: Cartesian) -> bool fails { Refused } { compare_numbers(a.real, b.real)? is .Equal && compare_numbers(a.imaginary, b.imaginary)? is .Equal }
+
+fn pair_step(a: Cartesian, b: Cartesian, c: Calculation) -> Option<Cartesian> fails { Refused } {
+    if c is .Multiply { return complex_product(a, b)? }
+    complex_of(sum_step(a.real, b.real, c)? ?? return .None, sum_step(a.imaginary, b.imaginary, c)? ?? return .None)
+}
+
+fn whole_pair(n: u64) -> Cartesian { Cartesian { real: .Whole([n]), imaginary: .Whole([0u64]), is_real: true } }
+
+/// `calculated` for numbers of which at least one is complex. The caller has seen to it that the calculation takes them.
+@inline(never) fn complex_calculated(mut rt: Rt, c: Calculation, n: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let value = pair_of(argument(rt, n, 0))
+    let result: Option<Cartesian> = match c {
+        .Equality => return .Value(if is_equal_pair(value, pair_of(argument(rt, n, 1)))? { 0 } else { 2 })
+        .Chain(_) => {
+            for i in 1..n { if !is_equal_pair(value, pair_of(argument(rt, n, i)))? { return .Value(rt.nil) } }
+            return .Value(rt.t)
+        }
+        .Increment => pair_step(value, whole_pair(1), .Add)?
+        .Decrement => pair_step(value, whole_pair(1), .Subtract)?
+        .Subtract if n == 1 => .Some(Cartesian { real: opposite_number(value.real), imaginary: opposite_number(value.imaginary) })
+        .Add | .Subtract | .Multiply => {
+            for i in 1..n { value = pair_step(value, pair_of(argument(rt, n, i)), c)? ?? return .Error { code: ERR_OVERFLOW, datum: rt.nil } }
+            .Some(move value)
+        }
+        _ => { assert false; .None }
+    }
+    pair_answer(mut rt, result)?
+}
+
+/// Unlike 0 less the number, this keeps the difference between the two zeros.
+fn opposite_number(n: Number) -> Number {
+    match n {
+        .Whole(w) => .Whole(opposite(w))
+        .Ratio(f) => .Ratio(Fraction { top: opposite(f.top), bottom: copied(f.bottom) })
+        .Single(x) => .Single(std.f32.from_bits(x.to_bits() ^ 0x8000_0000))
+        .Double(x) => .Double(std.f64.from_bits(x.to_bits() ^ 1u64 << 63))
+    }
+}
+
+// ---- objects
+
+fn is_too_long(n: Number) -> bool { match n { .Whole(w) => w.len() > MAX_WORDS, .Ratio(f) => std.num.max(f.top.len(), f.bottom.len()) > MAX_WORDS, _ => false } }
+
+fn room_of(n: Number) -> u64 {
+    match n {
+        .Whole(w) => integer_room(w)
+        .Ratio(f) => integer_room(f.top) + integer_room(f.bottom) + object_size(header(KIND_NUMBER, 2, 0))
+        .Single(_) => 0
+        .Double(_) => object_size(header(KIND_NUMBER, 0, 8))
+    }
+}
+
+/// Exactly what `pair_object` takes: who asks for more has a later collection than the heap is laid out for.
+fn room_of_pair(p: Cartesian) -> u64 { if p.is_real { room_of(p.real) } else { room_of(p.real) + room_of(p.imaginary) + object_size(header(KIND_NUMBER, 3, 0)) } }
+
+/// A number as an object. Nothing is collected: the caller has made room.
+fn number_object(mut rt: Rt, n: Number) -> u64 needs { std.Unsafe } fails { Refused } {
+    match n { .Whole(w) => integer_of(mut rt, w)?, .Ratio(f) => ratio_object(mut rt, f)?, .Single(x) => single(x), .Double(x) => double_object(mut rt, x)? }
+}
+
+/// What `complex_of` gave, as an object. Nothing is collected.
+fn pair_object(mut rt: Rt, p: Cartesian) -> u64 needs { std.Unsafe } fails { Refused } {
+    if p.is_real { return number_object(mut rt, p.real)? }
+    let real = number_object(mut rt, p.real)?
+    let imaginary = number_object(mut rt, p.imaginary)?
+    let at = alloc_object(mut rt, KIND_NUMBER, 3, 0)?
+    store(at + REAL_PART, real)
+    store(at + IMAGINARY_PART, imaginary)
+    store(at + 24, 0)
+    at + TAG_OBJECT
+}
+
+/// The answer to a request. Its arguments may move.
+fn pair_answer(mut rt: Rt, p: Option<Cartesian>) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let pair = p ?? return .Error { code: ERR_OVERFLOW, datum: rt.nil }
+    if is_too_long(pair.real) || is_too_long(pair.imaginary) { fail too_large() }
+    if !has_room(mut rt, room_of_pair(pair)) { return heap_error(rt) }
+    .Value(pair_object(mut rt, pair)?)
+}
+
+/// (%complex REAL REAL), or (%divide NUMBER NUMBER) if one of them is complex. The library has looked at the types.
+fn complex_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let a = argument(rt, 2, 0)
+    let b = argument(rt, 2, 1)
+    if r is .Complex { return pair_answer(mut rt, complex_of(number_of(a), number_of(b)))? }
+    let by = pair_of(b)
+    if is_zero(by.real) && is_zero(by.imaginary) { return .Error { code: ERR_DIVISION, datum: rt.nil } }
+    pair_answer(mut rt, complex_quotient(pair_of(a), by))?
+}
+
+/// (%complex-part COMPLEX WHICH): the real part for 0, and the imaginary one for 1.
+fn part_of_complex(rt: Rt) -> u64 needs { std.Unsafe } { complex_part(argument(rt, 2, 0), if argument(rt, 2, 1) == 0 { REAL_PART } else { IMAGINARY_PART }) }
+
+/// CLHS 22.1.3.1.4.
+fn print_complex(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    out.push_str("#C(")
+    print_atom(rt, complex_part(v, REAL_PART), mut out)
+    out.push_str(" ")
+    print_atom(rt, complex_part(v, IMAGINARY_PART), mut out)
+    out.push_str(")")
+}
+
+/// Traps unless the complex number at `at` is one that arterial makes.
+fn check_complex(at: u64) needs { std.Unsafe } {
+    let real = load(at + REAL_PART)
+    let imaginary = load(at + IMAGINARY_PART)
+    assert load(at) == header(KIND_NUMBER, 3, 0) && load(at + 24) == 0
+    assert is_rational(real) && is_rational(imaginary) && imaginary != 0 || is_single(real) && is_single(imaginary) || is_double(real) && is_double(imaginary)
+}

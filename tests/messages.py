@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 here=os.path.dirname(os.path.abspath(__file__)); program=os.path.abspath(sys.argv[1] if len(sys.argv)>1 else here+'/../arterial')
 
 # Each value with the types that it has. A number is also of the ranges that it is in, see `fits`.
-VALUES={'5':'INTEGER','-1':'INTEGER','0':'INTEGER','2':'INTEGER','nil':'NULL LIST SEQUENCE SYMBOL','\'a':'SYMBOL','"abc"':'STRING SEQUENCE','\'(1 2)':'LIST SEQUENCE',
+VALUES={'5':'INTEGER','#c(1 2)':'NUMBER','-1':'INTEGER','0':'INTEGER','2':'INTEGER','nil':'NULL LIST SEQUENCE SYMBOL','\'a':'SYMBOL','"abc"':'STRING SEQUENCE','\'(1 2)':'LIST SEQUENCE',
   '\'(a 1)':'LIST SEQUENCE','\'(1 . 2)':'LIST SEQUENCE','\'((a . 1))':'LIST SEQUENCE','#\\a':'CHARACTER','#\'car':'FUNCTION','#\'+':'FUNCTION',
   '(make-hash-table)':'HASH-TABLE','*package*':'PACKAGE',':k':'SYMBOL','\'string':'SYMBOL','\'list':'SYMBOL','(make-condition \'error)':'CONDITION','(make-condition \'warning)':'CONDITION WARNING'}
 FEW=['5','-1','0','nil','\'a','"abc"','\'(1 2)','#\\a','#\'car','\'string','\'list']
@@ -57,7 +57,7 @@ def fits(value,type_):
     number=int(value) if has==['INTEGER'] else None
     if m:=re.fullmatch(r'\((?:INTEGER|REAL) (\d+)(?: (\d+))?\)',type_): return number is not None and int(m[1])<=number and (not m[2] or number<=int(m[2]))
     if m:=re.fullmatch(r'\(MOD (\d+)\)',type_): return number is not None and 0<=number<int(m[1])
-    return type_ in has or type_=='NUMBER' and number is not None or type_=='LIST' and 'NULL' in has
+    return type_ in has or type_ in('NUMBER','REAL') and number is not None or type_=='LIST' and 'NULL' in has
 
 def run(forms):
     """What became of each form, one a line: its first diagnostic, 'ok' or 'refused'."""
