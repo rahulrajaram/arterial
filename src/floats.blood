@@ -16,7 +16,9 @@ fn double_bits(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_OBJECT + 8) }
 /// Any number, apart from the heap. An integer is its words, as in integers.blood.
 enum Number { Whole(Vec<u64>), Ratio(Fraction), Single(f32), Double(f64) }
 
+/// A real number apart from the heap. For the others see `pair_of`.
 fn number_of(v: u64) -> Number needs { std.Unsafe } {
+    assert !is_complex(v)
     if is_single(v) { .Single(std.f32.from_bits((v >> 32).to_u32())) } else if is_double(v) { .Double(std.f64.from_bits(double_bits(v))) } else if is_ratio(v) { .Ratio(fraction_of(v)) } else { .Whole(words_of(v)) }
 }
 
@@ -207,10 +209,12 @@ fn is_zero(n: Number) -> bool { match n { .Whole(w) => w.len() == 1 && w[0] == 0
 
 /// `calculated` for numbers of which at least one is no integer. No argument is read after something was allocated.
 @inline(never) fn general_calculated(mut rt: Rt, c: Calculation, n: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    for i in 0..n { if is_complex(argument(rt, n, i)) { return complex_calculated(mut rt, c, n)? } }
     let first = argument(rt, n, 0)
     let value = number_of(first)
     let result: Option<Number> = match c {
         .LowBit | .Bits(_) | .Same => { assert false; .None }
+        .Equality => return .Value(if compare_numbers(value, number_of(argument(rt, n, 1)))? is .Equal { 0 } else { 2 })
         .Order => return .Value(match compare_numbers(value, number_of(argument(rt, n, 1)))? { .Less => MINUS_ONE, .Equal => 0, .Greater => 2 })
         // One of the arguments as it is, which CLHS MAX allows; the first of two that are equal.
         .Maximum | .Minimum => {
@@ -242,8 +246,9 @@ fn is_zero(n: Number) -> bool { match n { .Whole(w) => w.len() == 1 && w[0] == 0
     number_answer(mut rt, result)?
 }
 
-/// (%to-float NUMBER IS-DOUBLE), and (%divide NUMBER NUMBER). The library has looked at the types.
+/// (%to-float REAL IS-DOUBLE), and (%divide NUMBER NUMBER). The library has looked at the types.
 fn float_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    if r is .Divide && (is_complex(argument(rt, 2, 0)) || is_complex(argument(rt, 2, 1))) { return complex_request(mut rt, r)? }
     let a = number_of(argument(rt, 2, 0))
     if r is .ToFloat { let is_double = argument(rt, 2, 1) != rt.nil; return number_answer(mut rt, nearest(a, is_double))? }
     let b = number_of(argument(rt, 2, 1))
@@ -329,20 +334,33 @@ fn print_float(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
 /// Whether two numbers that are not the same word are EQL.
 fn is_same_number(a: u64, b: u64) -> bool needs { std.Unsafe } {
     if is_double(a) { return is_double(b) && double_bits(a) == double_bits(b) }
-    if !is_ratio(a) { return is_same_integer(a, b) }
-    is_ratio(b) && [RATIO_TOP, RATIO_BOTTOM].all(|p| ratio_part(a, p) == ratio_part(b, p) || is_same_integer(ratio_part(a, p), ratio_part(b, p)))
+    if is_ratio(a) { return is_ratio(b) && [RATIO_TOP, RATIO_BOTTOM].all(|p| ratio_part(a, p) == ratio_part(b, p) || is_same_integer(ratio_part(a, p), ratio_part(b, p))) }
+    if is_complex(a) {
+        if !is_complex(b) { return false }
+        for p in [REAL_PART, IMAGINARY_PART] {
+            let (x, y) = (complex_part(a, p), complex_part(b, p))
+            if x != y && !is_same_number(x, y) { return false }
+        }
+        return true
+    }
+    is_same_integer(a, b)
 }
 
 /// For EQL and EQUAL, and for EQUALP if the caller has turned a number into what stands for all that are = to it.
 fn hash_number(h: Hash, v: u64) -> Hash needs { std.Unsafe } {
     if is_double(v) { return Hash { bits: slotindex.mix(h.bits, double_bits(v)), has_address: h.has_address } }
     if is_ratio(v) { return hash_integer(hash_integer(h, ratio_part(v, RATIO_TOP)), ratio_part(v, RATIO_BOTTOM)) }
+    if is_complex(v) { return hash_number(hash_number(h, complex_part(v, REAL_PART)), complex_part(v, IMAGINARY_PART)) }
     if is_big(v) { hash_integer(h, v) } else { hash_word(h, v) }
 }
 
 /// For EQUALP: numbers that are = have the same hash. A float that is an integer has that of the integer, and a ratio that is a double has
-/// that of the double.
+/// that of the double. A complex number whose imaginary part is a zero has that of its real part.
 fn hash_value(h: Hash, v: u64) -> Hash needs { std.Unsafe } {
+    if is_complex(v) {
+        let real = hash_value(h, complex_part(v, REAL_PART))
+        return if is_zero(number_of(complex_part(v, IMAGINARY_PART))) { real } else { hash_value(real, complex_part(v, IMAGINARY_PART)) }
+    }
     let n = number_of(v)
     if n is .Ratio(_) {
         let near = nearest(n, true) ?? return hash_number(h, v)
