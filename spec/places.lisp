@@ -47,12 +47,17 @@
       (list predicate comparison)))
 
 ;; Argument grammars for the generated subset (5.3, 12.2).
+;; CLHS 5.1.2.9: for any other compound form that begins with a symbol F, SETF calls (SETF F), "regardless of whether f or (setf f) is defined as a function
+;; locally, globally, or not at all", after it has evaluated what stands behind F. So a form of a special operator is a place as good as one of a function
+;; without a setter, and only running it is an error. `stored-special` is such a form, but THE is a place of its own (5.1.2.4). PUSH and the others also read the
+;; place, with the values in it, which has to be right then: `read-special`. A literal is no place, nor is a list that doesn't begin with a symbol.
 (define target-place (or lexical (list (or car cdr) form) (list own-symbol (* form)) (list nth form form)))
-(operator setf "5.3" supported (* target-place form))
-(operator push "14.2" supported (seq form target-place))
-(operator pop "14.2" supported target-place)
-(operator incf "12.2" supported (seq target-place (? form)))
-(operator decf "12.2" supported (seq target-place (? form)))
+(define changed-place (or target-place read-special))
+(operator setf "5.3" supported (* (or target-place stored-special) form))
+(operator push "14.2" supported (seq form changed-place))
+(operator pop "14.2" supported changed-place)
+(operator incf "12.2" supported (seq changed-place (? form)))
+(operator decf "12.2" supported (seq changed-place (? form)))
 ;; The functions that are places above, as a mutation can put a place where a form belongs.
 ;; A wrong number of arguments is an error only when it runs.
 (operator car "14.2" supported (* form))
