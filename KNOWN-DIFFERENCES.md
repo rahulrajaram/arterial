@@ -89,6 +89,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **Keywords are checked in each call of a generic function if it or any of its methods has `&key`,** as CLHS 7.6.5 says. SBCL looks only at the generic function's own lambda list, and lets an unknown
   keyword pass where a `:before` or `:after` method applies.
 - **`defgeneric` for a name with an ordinary function or a macro is a `program-error`, `defmethod` for it another `error`,** as their pages say.
+- **A class does not stand for a condition in `error`, `signal`, `warn` and `cerror`.** It is a `type-error`, because the standard lets a symbol, a string, a function or a condition do so. SBCL makes a condition of the class. As a type a class is taken everywhere.
+- **`coerce` to a type such as `(cons integer)` checks the elements of what it made.** SBCL gives a list that is not of the type.
 - **The initform of a shared slot runs when `defclass` does,** or, if it is inherited, as soon as all superclasses are defined. SBCL waits in some cases until the class is used.
 - **A `defclass` form that is an error leaves no class,** and the old one as it was if there is one. In SBCL a class can stay whose superclasses have no order.
 - **`make-instance` looks at the value of `:allow-other-keys` in each call.** SBCL remembers an earlier answer for the same keywords, though the value was `nil` then.

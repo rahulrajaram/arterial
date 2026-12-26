@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 913] = [
+const LIBRARY: [Definition; 916] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -590,9 +590,9 @@ const LIBRARY: [Definition; 913] = [
         ((not (%is-condition datum (%condition-number 'condition))) (%wrong-type datum 22 0))
         (arguments (let ((%expected 'null)) (%slot arguments 0 0)))
         (t datum)))"# },
-    // A name of DEFTYPE or a list can stand for a condition type. The host refuses the names of the types that it lacks.
+    // A name of DEFTYPE or a list can stand for a condition type, the name of a class only for that class. The host refuses the names of the types that it lacks.
     Definition { name: "%no-condition-type", text: r#"(defun %no-condition-type (type row)
-  (if (or (consp type) (%defined-type type)) (%refuse "a condition type is supported only by its own name, not as" type))
+  (if (or (consp type) (and (%defined-type type) (not (find-class type nil)))) (%refuse "a condition type is supported only by its own name, not as" type))
   (cond ((= row 22) (%wrong-type type 22 1)) ((= row 23) (%wrong-type type 23 1)) (t (%wrong-type type 28 1))))"# },
     // Handlers: see handlers.blood. Each runs with only those active that are outside its cluster (CLHS 9.1.4).
     Definition { name: "%signal", text: r#"(defun %signal (condition)
@@ -4147,16 +4147,36 @@ const LIBRARY: [Definition; 913] = [
   (let ((s (%make-string (length list) #\Space))) (%fill-from s list 0)))"# },
     Definition { name: "COERCE", text: r#"(defun coerce (object type)
   (setq type (%known-type type))
-  (cond ((typep object type) object)
-        ((eq type 'list) (%elements object 0 nil))
-        ((%memq type '(float short-float single-float double-float long-float)) (if (numberp object) (%to-float object (if (%memq type '(double-float long-float)) t nil)) (%wrong-type object 1 0)))
-        ((%memq type '(array simple-array)) (let ((%expected type)) (%slot object 0 0))) ; neither is a subtype of LIST or of VECTOR: a TYPE-ERROR
-        ((%memq type '(vector simple-vector)) (let ((l (%elements object 0 nil))) (%vector-of l (length l))))
-        ((or (eq type 'string) (eq type 'simple-string)) (%string-of (%elements object 0 nil)))
-        ((eq type 'character) (let ((s (%name object))) (if (= (length s) 1) (char s 0) (%slot object 0 0))))
-        ((%never-coerced object (if (consp type) (car type) type))
+  (let ((head (if (consp type) (car type) type)))
+    (cond ((typep object type) object)
+          ((eq type 'list) (%elements object 0 nil))
+          ((%memq head '(float short-float single-float double-float long-float))
+           (unless (numberp object) (%wrong-type object 1 0))
+           (%checked-coercion object (%to-float object (if (%memq head '(double-float long-float)) t nil)) type))
+          ((%memq type '(array simple-array)) (let ((%expected type)) (%slot object 0 0))) ; neither is a subtype of LIST or of VECTOR: a TYPE-ERROR
+          ((eq type 'character) (let ((s (%name object))) (if (= (length s) 1) (char s 0) (%slot object 0 0))))
+          ((and (%memq type '(function compiled-function)) (or (symbolp object) (consp object))) (%function-for object type))
+          ((or (%memq head '(null cons vector simple-vector string simple-string base-string simple-base-string)) (%vector-of-array type))
+           (multiple-value-bind (kind size) (%sequence-kind "COERCE" type)
+             (let ((l (%elements object 0 nil)))
+               (if size (%check-size (length l) size type))
+               (%checked-coercion object (%as-kind kind l) type))))
+          ((%never-coerced object head) (%wrong-type object 0 (%own-text "COERCE cannot make an object of the type ~S from" type)))
+          (t (%refuse "COERCE does not support this type for the object:" type)))))"# },
+    // NEW, which was made of OBJECT, if it is of the type.
+    Definition { name: "%checked-coercion", text: r#"(defun %checked-coercion (object new type)
+  (if (typep new type) new (%wrong-type object 0 (%own-text "COERCE cannot make an object of the type ~S from" type))))"# },
+    // CLHS COERCE: the function with this name, unless it is one of a macro or a special operator, or that of a lambda expression.
+    Definition { name: "%function-for", text: r#"(defun %function-for (object type)
+  (cond ((and (consp object) (eq (car object) 'lambda)) (%eval (list 'function object)))
+        ((and (consp object) (not (and (eq (car object) 'setf) (consp (cdr object)) (symbolp (car (cdr object))) (null (cdr (cdr object))))))
          (%wrong-type object 0 (%own-text "COERCE cannot make an object of the type ~S from" type)))
-        (t (%refuse "COERCE does not support this type for the object:" type))))"# },
+        ((and (symbolp object)
+              (or (macro-function object)
+                  (%memq object '(block catch eval-when flet function go if labels let let* load-time-value locally macrolet multiple-value-call multiple-value-prog1 progn progv quote
+                                  return-from setq symbol-macrolet tagbody the throw unwind-protect))))
+         (error 'undefined-function :name object))
+        (t (fdefinition object))))"# },
     // Whether nothing of this type can be made from the object, which is not of the type itself. False also means that arterial lacks a way.
     Definition { name: "%never-coerced", text: r#"(defun %never-coerced (object type)
   (cond ((%memq type '(float short-float single-float double-float long-float complex)) (not (numberp object)))
@@ -4358,7 +4378,7 @@ const LIBRARY: [Definition; 913] = [
     Definition { name: "%loop-type", text: r#"(defun %loop-type (more)
   (cond ((null more) (list t))
         ((%loop-is (car more) '("OF-TYPE"))
-         (unless (and (cdr more) (or (symbolp (second more)) (consp (second more)))) (%malformed "LOOP needs a type after" (car more)))
+         (unless (and (cdr more) (or (symbolp (second more)) (consp (second more)) (%is-class (second more)))) (%malformed "LOOP needs a type after" (car more)))
          (cdr more))
         ((%memq (car more) '(fixnum float t nil)) more)
         (t (cons t more))))"# },
@@ -4868,19 +4888,28 @@ const LIBRARY: [Definition; 913] = [
     // What a function makes that is told the type of its result: LIST, STRING or VECTOR, and the length if the type has one, or T for one that is not 0.
     Definition { name: "%sequence-kind", text: r#"(defun %sequence-kind (name type)
   (cond ((%memq type '(list string vector)) (values type nil))
-        ((eq type 'simple-string) (values 'string nil))
+        ((%memq type '(simple-string base-string simple-base-string)) (values 'string nil))
         ((eq type 'simple-vector) (values 'vector nil))
         (t (let* ((known (%known-type type)) (head (if (consp known) (car known) known)) (more (if (consp known) (cdr known) nil)))
              (cond ((and (atom known) (not (eq known type))) (%sequence-kind name known))
                    ((eq known 'null) (values 'list 0))
                    ((eq head 'cons) (values 'list t))
-                   ((and more (%memq head '(string simple-string))) (values 'string (%size-of (car more) type)))
+                   ((and more (%memq head '(string simple-string base-string simple-base-string))) (values 'string (%size-of (car more) type)))
                    ((and more (eq head 'simple-vector)) (values 'vector (%size-of (car more) type)))
+                   ((%vector-of-array known) (%sequence-kind name (%vector-of-array known)))
                    ((and more (eq head 'vector))
                     (values (let ((element (if (eq (car more) '*) t (%upgraded (car more)))))
                               (cond ((eq element t) 'vector) ((eq element 'character) 'string) (t (%refuse (%join (list " does not support this type:" name)) type))))
                             (%size-of (car (cdr more)) type)))
                    (t (%no-sequence-type (%join (list " does not support this type:" name)) known)))))))"# },
+    // For a type of arrays with one dimension, the same as a type of vectors, else NIL.
+    Definition { name: "%vector-of-array", text: r#"(defun %vector-of-array (type)
+  (if (and (consp type) (%memq (car type) '(array simple-array)) (consp (cdr type)) (consp (cdr (cdr type))))
+    (let ((sizes (car (cdr (cdr type)))))
+      (cond ((eql sizes 1) (list 'vector (car (cdr type)) '*))
+            ((and (consp sizes) (null (cdr sizes))) (list 'vector (car (cdr type)) (car sizes)))
+            (t nil)))
+    nil))"# },
     Definition { name: "%size-of", text: r#"(defun %size-of (size type) (cond ((or (null size) (eq size '*)) nil) ((and (integerp size) (<= 0 size)) size) (t (%no-sequence-type "this is no length in a type:" type))))"# },
     Definition { name: "%check-size", text: r#"(defun %check-size (n size type)
   (if (and size (not (if (eq size t) (< 0 n) (= n size)))) (%wrong-type n 0 (%own-text "a sequence of the type ~S cannot have this length:" type)))
