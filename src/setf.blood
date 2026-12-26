@@ -29,6 +29,17 @@ fn expand_place(mut rt: Rt, t: Tree, args: Parts, i: u64) needs { Sys, execmem.S
             continue
         }
         if find_name(t.function_names, car(place)) is .Some(_) { return }
+        if operator_name(rt, car(place)) == "THE" && place_arguments(rt, place) == 2 {
+            // Its second argument is a place itself (CLHS 5.1.2.4).
+            let at = rt.held.len()
+            rt.held.push(car(cdr(cdr(place))))
+            deeper(mut rt, t)?
+            expand_place(mut rt, t, Parts { at: at, len: 1 }, 0)?
+            let whole = part(rt, args, i)
+            rt.held[args.at + i] = list_of(rt, [car(whole), car(cdr(whole)), rt.held[at]])?
+            rt.held.truncate(at)
+            return
+        }
         if operator_name(rt, car(place)) == "GETF" && is_cons(cdr(place)) && is_cons(car(cdr(place))) {
             // Its first argument is a place itself.
             let at = rt.held.len()
@@ -80,7 +91,9 @@ fn expand_place(mut rt: Rt, t: Tree, args: Parts, i: u64) needs { Sys, execmem.S
 fn check_inner_variable(rt: Rt, t: Tree, name: str, place: u64) needs { std.Unsafe } fails { Refused } {
     let at = place
     while is_cons(at) {
-        if !is_symbol(car(at)) || operator_name(rt, car(at)) != "GETF" || !is_cons(cdr(at)) { return }
+        if !is_symbol(car(at)) || !is_cons(cdr(at)) { return }
+        let name = operator_name(rt, car(at))
+        if name == "THE" && is_cons(cdr(cdr(at))) { at = cdr(at) } else if name != "GETF" { return }
         at = car(cdr(at))
     }
     check_assigned(rt, t, name, at)?
@@ -126,7 +139,10 @@ fn BoundPlace.simplify(mut p: BoundPlace, mut rt: Rt, place: u64, is_still: bool
     if !is_cons(place) { return place }
     let parts = elements(rt, place)?
     // The first argument of GETF is a place itself.
-    let is_property = is_symbol(parts[0]) && operator_name(rt, parts[0]) == "GETF" && parts.len() > 1
+    let name = if is_symbol(parts[0]) { operator_name(rt, parts[0]) } else { "" }
+    // The type in THE is no form.
+    if name == "THE" && parts.len() == 3 { return list_of(rt, [parts[0], parts[1], p.simplify(mut rt, parts[2], is_still)?])? }
+    let is_property = name == "GETF" && parts.len() > 1
     let out: Vec<u64> = [parts[0]]
     if is_property { out.push(p.simplify(mut rt, parts[1], is_still)?) }
     for i in out.len()..parts.len() { out.push(p.once(mut rt, parts[i], is_still)?) }
@@ -137,6 +153,11 @@ fn BoundPlace.simplify(mut p: BoundPlace, mut rt: Rt, place: u64, is_still: bool
 fn BoundPlace.around(p: BoundPlace, mut rt: Rt, form: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     if p.bindings.len() == 0 { return form }
     standard(mut rt, "LET*", [list_of(rt, p.bindings)?, form])?
+}
+
+/// The form that stores into any place.
+fn any_store_form(mut rt: Rt, t: Tree, place: u64, value: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if is_cons(place) { store_form(mut rt, t, place, value)? } else { standard(mut rt, "SETQ", [place, value])? }
 }
 
 /// The form that stores the value of `value` into a place that is no variable, and returns it. All subforms are
@@ -150,6 +171,12 @@ fn store_form(mut rt: Rt, t: Tree, place: u64, value: u64) -> u64 needs { std.Un
     let name = operator_name(rt, head)
     let n = parts.len() - 1
     if (rt.typed_readers.get(head) ?? (false, 0, false)).2 { return missing_setter_form(mut rt, place, value)? }
+    if name == "THE" {
+        if n != 2 { fail malformed("THE needs 2 arguments") }
+        // The value is checked before it is stored.
+        let checked = standard(mut rt, "THE", [parts[1], value])?
+        return any_store_form(mut rt, t, parts[2], checked)?
+    }
     let (type_, i) = rt.readers.get(head) ?? (0, 0)
     if type_ != 0 {
         if is_read_only(rt, head) { return missing_setter_form(mut rt, place, value)? }
@@ -217,7 +244,7 @@ fn property_form(mut rt: Rt, t: Tree, parts: [u64], value: u64) -> u64 needs { s
     if parts.len() == 4 { let _ = p.once(mut rt, parts[3], false)? }
     let v = p.once(mut rt, value, false)?
     let changed = helper(mut rt, "%put-property", [list, indicator, v])?
-    let store = if is_cons(list) { store_form(mut rt, t, list, changed)? } else { standard(mut rt, "SETQ", [list, changed])? }
+    let store = any_store_form(mut rt, t, list, changed)?
     let both = standard(mut rt, "PROGN", [store, v])?
     p.around(mut rt, both)?
 }
@@ -233,10 +260,82 @@ fn property_form(mut rt: Rt, t: Tree, parts: [u64], value: u64) -> u64 needs { s
     let place = part(rt, args, i)
     check_inner_variable(rt, t, "SETF", place)?
     let value = part(rt, args, i + 1)
-    if is_cons(place) { store_form(mut rt, t, place, value)? } else { standard(mut rt, "SETQ", [place, value])? }
+    any_store_form(mut rt, t, place, value)?
 }
 
-/// PUSH, PUSHNEW, POP, INCF, DECF and REMF.
+/// PSETF, ROTATEF and SHIFTF.
+@inline(never) fn read_exchange(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    rt.place_variables = 0
+    let form = exchange_form(mut rt, t, name, args)?
+    read_form(mut rt, mut t, form)?
+}
+/// Whether argument `i` of the `n` is a place and not a value.
+fn is_place_at(name: str, i: u64, n: u64) -> bool {
+    if name == "PSETF" { i % 2 == 0 } else { name == "ROTATEF" || i + 1 < n }
+}
+
+/// The subforms are evaluated from left to right, then all places are read (not for PSETF), then the new value of SHIFTF is
+/// evaluated, and only then is anything stored, from left to right too.
+@inline(never) fn exchange_form(mut rt: Rt, t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let is_pairs = name == "PSETF"
+    if is_pairs && args.len % 2 != 0 { fail malformed("odd number of arguments to PSETF") }
+    if name == "SHIFTF" && args.len < 2 { fail malformed("SHIFTF needs a place and a new value") }
+    // The macros are expanded first, as that can move everything.
+    for i in 0..args.len { if is_place_at(name, i, args.len) { resolve_place(mut rt, t, args, i)? } }
+    // A store into a variable could change what a subform of another place says.
+    let is_still_all = true
+    for i in 0..args.len {
+        let x = part(rt, args, i)
+        if !is_place_at(name, i, args.len) { if !is_still(rt, t, x) { is_still_all = false }; continue }
+        check_inner_variable(rt, t, name, x)?
+        if !is_cons(x) || !is_symbol(car(x)) { is_still_all = false; continue }
+        let head = operator_name(rt, car(x))
+        if head == "THE" || head == "GETF" { is_still_all = false }
+        for y in elements(rt, cdr(x))? { if !is_still(rt, t, y) { is_still_all = false } }
+    }
+    let p = BoundPlace {}
+    let places: Vec<u64> = []
+    let values: Vec<u64> = []
+    for i in 0..args.len {
+        let x = part(rt, args, i)
+        if is_place_at(name, i, args.len) { places.push(p.simplify(mut rt, x, is_still_all)?) } else if is_pairs { values.push(p.once(mut rt, x, false)?) }
+    }
+    if !is_pairs {
+        for x in places { values.push(p.once(mut rt, x, false)?) }
+        if name == "SHIFTF" { values.push(p.once(mut rt, part(rt, args, args.len - 1), false)?) }
+    }
+    // Place `i` gets value `i` of a PSETF, and otherwise the next one, which for the last of a ROTATEF is the first.
+    let body: Vec<u64> = []
+    for i in 0..places.len() { body.push(any_store_form(mut rt, t, places[i], values[if is_pairs { i } else { (i + 1) % values.len() }])?) }
+    body.push(if name == "SHIFTF" { values[0] } else { rt.nil })
+    let all = standard(mut rt, "PROGN", body)?
+    p.around(mut rt, all)?
+}
+
+/// REMF. `%without-property` gives NIL, or a cons whose cdr is the list to store.
+@inline(never) fn read_removal(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    rt.place_variables = 0
+    let form = removal_form(mut rt, t, args)?
+    read_form(mut rt, mut t, form)?
+}
+@inline(never) fn removal_form(mut rt: Rt, t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if args.len != 2 { fail malformed("REMF needs a place and an indicator") }
+    resolve_place(mut rt, t, args, 0)?
+    let place = part(rt, args, 0)
+    check_inner_variable(rt, t, "REMF", place)?
+    let p = BoundPlace {}
+    let simple = p.simplify(mut rt, place, false)?
+    let indicator = p.once(mut rt, part(rt, args, 1), false)?
+    let looked = helper(mut rt, "%without-property", [simple, indicator])?
+    let found = p.once(mut rt, looked, false)?
+    let rest = standard(mut rt, "CDR", [found])?
+    let store = any_store_form(mut rt, t, simple, rest)?
+    let both = standard(mut rt, "PROGN", [store, rt.t])?
+    let form = standard(mut rt, "IF", [found, both, rt.nil])?
+    p.around(mut rt, form)?
+}
+
+/// PUSH, PUSHNEW, POP, INCF and DECF.
 @inline(never) fn read_modification(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     rt.place_variables = 0
     let form = modification_form(mut rt, t, name, args)?
@@ -245,7 +344,7 @@ fn property_form(mut rt: Rt, t: Tree, parts: [u64], value: u64) -> u64 needs { s
 @inline(never) fn modification_form(mut rt: Rt, t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let has_item = name == "PUSH" || name == "PUSHNEW"
     let at = if has_item { 1 } else { 0 }
-    if args.len <= at || name == "REMF" && args.len != 2 || name != "PUSHNEW" && args.len > (if name == "POP" { 1 } else { 2 }) { fail malformed("wrong number of arguments to $name") }
+    if args.len <= at || name != "PUSHNEW" && args.len > (if name == "POP" { 1 } else { 2 }) { fail malformed("wrong number of arguments to $name") }
     resolve_place(mut rt, t, args, at)?
     let place = part(rt, args, at)
     check_inner_variable(rt, t, name, place)?
@@ -259,15 +358,6 @@ fn property_form(mut rt: Rt, t: Tree, parts: [u64], value: u64) -> u64 needs { s
     // What follows the place: the amount, or keywords and their values.
     let rest: Vec<u64> = []
     for i in at + 1..args.len { rest.push(p.once(mut rt, part(rt, args, i), is_still_all)?) }
-    if name == "REMF" {
-        let taken = helper(mut rt, "%less-property", [simple, rest[0]])?
-        let found = p.once(mut rt, taken, false)?
-        let left = standard(mut rt, "CDR", [found])?
-        let store = if is_cons(simple) { store_form(mut rt, t, simple, left)? } else { standard(mut rt, "SETQ", [simple, left])? }
-        let was_there = standard(mut rt, "CAR", [found])?
-        let both = standard(mut rt, "PROGN", [store, was_there])?
-        return p.around(mut rt, both)?
-    }
     let old = if name == "POP" { p.once(mut rt, simple, false)? } else { simple }
     let new = if name == "PUSH" { standard(mut rt, "CONS", [item, old])? }
         else if name == "POP" { standard(mut rt, "CDR", [old])? }
@@ -277,7 +367,7 @@ fn property_form(mut rt: Rt, t: Tree, parts: [u64], value: u64) -> u64 needs { s
             standard(mut rt, "ADJOIN", given)?
          }
         else { standard(mut rt, if name == "INCF" { "+" } else { "-" }, [old, if rest.len() == 1 { rest[0] } else { 2 }])? }
-    let form = if is_cons(simple) { store_form(mut rt, t, simple, new)? } else { standard(mut rt, "SETQ", [simple, new])? }
+    let form = any_store_form(mut rt, t, simple, new)?
     if name == "POP" {
         let first = standard(mut rt, "CAR", [old])?
         form = standard(mut rt, "PROGN", [form, first])?

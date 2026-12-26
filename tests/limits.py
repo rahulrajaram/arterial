@@ -63,8 +63,6 @@ REFUSED=[
 ('`defgeneric`','(defgeneric g (x))','DEFGENERIC is not supported'),
 ('`open`','(open "x")','OPEN is not supported'),
 ('`compile-file`','(compile-file "x")','COMPILE-FILE is not supported'),
-('`rplaca` and `rplacd` are missing','(rplaca (list 1) 2)','RPLACA is not supported'),
-('`rplaca` and `rplacd` are missing','(rplacd (list 1) 2)','RPLACD is not supported'),
 ("A structure can't be redefined with other slots",'(defstruct s a) (defstruct s a b)','structure'),
 ]
 
@@ -90,7 +88,10 @@ EVERYDAY=[
 ('`&environment` in the lambda list of a macro','(macrolet ((ev (x &environment e) x)) (ev 1))','this lambda list is not supported: &ENVIRONMENT'),
 ('`~f`','(format nil "~f" 1)','FORMAT does not support this directive'),('`~t`','(format nil "~t")','FORMAT does not support this directive'),
 ('`~<`','(format nil "~<a~>")','FORMAT does not support this directive'),('`~r` without a base','(format nil "~r" 1)','only with a base'),
-('`*print-base*`','(let ((*print-base* 2)) 1)','binding the standard variable'),('`*standard-input*`','(let ((*standard-input* 1)) 1)','binding the standard variable'),
+('`*print-circle*`',"(let ((*print-circle* t)) (prin1-to-string '(1)))",'do not support this value of this variable: (*PRINT-CIRCLE* '),
+('`*print-pretty*`',"(let ((*print-pretty* t)) (prin1-to-string '(1)))",'do not support this value of this variable: (*PRINT-PRETTY* '),
+('`*read-suppress*`','(let ((*read-suppress* t)) (read-from-string "10"))','do not support this value of this variable: (*READ-SUPPRESS* '),
+('`*standard-input*`','(let ((*standard-input* 1)) 1)','binding the standard variable'),
 *[('`%s`'%m,m+' 1','reader macro starting with #') for m in ('#p',)],
 ]
 # What the third column says works, one program for each row that has it.
@@ -99,7 +100,7 @@ WORKS=[
 ('`defun` and `defmacro` anywhere','(let ((n 0)) (defun bump () (setq n (1+ n))) (defun now () n)) (defun g () (defmacro m () 5)) (when t (defun h () 7)) (g) (bump) (list (now) (m) (h) (eval-when (:execute) 8))','(1 5 7 8)'),
 ('Output to the terminal: `print`, `princ`, `write-line`, `(format t "a")` ✓','(list (print 1) (princ 2) (write-line "b") (format t "a"))','(1 2 "b" NIL)'),
 ('`*standard-output*`, `*error-output*`, `*trace-output*` ✓','(with-output-to-string (*standard-output*) (let ((*trace-output* *standard-output*) (*error-output* *standard-output*)) (princ 1 *error-output*) (princ 2 *trace-output*)))','"12"'),
-('by `setf`, `push` and the like, and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
+('by `setf`, `rplaca`, `rplacd`, `push` and the like, and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
 ('`defvar` and `defparameter` anywhere','(progn (defun f () 1) (defmacro m () 2)) (let ((x 3)) (defvar *a* x) (defparameter *b* x)) (list (f) (m) *a* *b*)','(1 2 3 3)'),
 ('slots of structures, `getf`, `get`, `symbol-plist` and `gethash`; `remf`',"(defstruct s a) (let ((l (list 1 2)) (p nil) (h (make-hash-table)) (s (make-s :a 5))) (push 0 (cadr l)) (setf (getf p :a) 2 (gethash 1 h) 3) (incf (car l)) (decf (s-a s)) (pushnew 7 p) (setf (get 'u 'x) 1 (symbol-plist 'v) (symbol-plist 'u)) (list (pop p) l p (gethash 1 h) (s-a s) (remf (symbol-plist 'v) 'x) (get 'u 'x)))",'(7 (2 (0 . 2)) (:A 2) 3 4 T 1)'),
 ('`loop` with or without clauses, and its other clauses',"(list (loop for x in '(1 2) for y on '(3 4) collect (cons x y)) (loop for x across \"ab\" for i from 1 below 9 always x) (loop repeat 2 for i downfrom 5 with k = 2 while i do (list i) unless nil sum (* i k) end) (loop (return 5)))",'(((1 3 4) (2 4)) T 18 5)'),
@@ -119,6 +120,9 @@ WORKS=[
 ('`every`, `coerce`',"(coerce '(1 2) 'vector)",'#(1 2)'),
 ('`format nil`, `with-output-to-string`','(list (format nil "~a" 1) (with-output-to-string (s) (princ 1 s)))','("1" "1")'),
 ('~? ~{ ~[ ~(','(format nil "~a ~s ~d ~x ~b ~o ~c ~p~*~?~{~a~}~[a~]~(A~)~&~%" 1 "a" 1 255 2 8 #\\a 2 0 "~a" (list 1) (list 1 2) 0)',''),
+('`formatter`, and a function wherever a format control may be ✓','(format nil "~A ~?" (format nil (formatter "~A") 1) (formatter "~A") (list 2))','"1 2"'),
+('`with-standard-io-syntax`',"(let ((*print-base* 2)) (with-standard-io-syntax (prin1-to-string 5)))",'"5"'),
+('binding or setting any of them ✓: only what would come out differently is refused; `*print-readably*`, `*print-escape*`, `*print-base*`, `*print-case*`, `*print-length*`, `*print-level*`, `*read-base*` and the others',"(let ((*print-base* 2) (*print-pretty* t) (*read-base* 16) (*print-case* :downcase)) (list (prin1-to-string 'a) (prin1-to-string 5) (read-from-string \"a\") (let ((*print-readably* t)) (prin1-to-string #\\a)) (let ((*print-escape* nil) (*print-pretty* nil) (*print-length* 1)) (write-to-string '(\"a\" 2)))))",'("a" "101" 10 "#\\\\a" "(a ...)")'),
 ('`*package*` ✓','(let ((*package* (find-package "KEYWORD"))) (list (package-name *package*) (intern "A")))','("KEYWORD" :A)'),
 ('`#.` before a variable ✓',"(typep 5 '(integer 0 #.most-positive-fixnum))",'T'),
 ("`do-symbols`, `with-package-iterator` and the rest of the standard's chapter 11",'(let ((p (make-package "P"))) (export (intern "A" p) p) (use-package p) (list (do-symbols (s p) (return (symbol-name s))) (with-package-iterator (next p :external) (nth-value 2 (next))) (length (package-used-by-list p))))','("A" :EXTERNAL 1)'),

@@ -5,6 +5,9 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **Type declarations are not checked.** SBCL treats `(declare (type fixnum x))` as an assertion and signals an
   error when a value of another type is bound to `x`. arterial accepts the declaration and ignores it. Operations
   still check their arguments, so a wrong type is reported where it matters, not where it was declared.
+- **`the` always checks the values that its type names.** One of another type is a `type-error` with that value, also when `the` is a place, before anything is
+  stored. A value that is missing counts as `nil`, except after `&optional`. The standard leaves a wrong value undefined; SBCL signals the same error, but lets some
+  go when it doesn't know how many values there are: with `(defun two () (values 'a 1))`, `(multiple-value-list (the character (two)))` is `(a 1)` there. A type that `typep` doesn't know here is refused, except that one like `(function (t) t)` asks only for a function.
 - **The `:type` of a structure's slot is checked, and stays what it was at the `defstruct`.** What a constructor or `setf` puts into the slot has that type,
   or there is a `type-error` and the slot keeps its value; a constant that cannot fit is also a warning. The standard leaves the check to the implementation. If a name of `deftype` in it is defined again,
   the slot keeps the old type, except inside `(cons ...)` or if the name was not defined yet at the `defstruct`: then each use looks it up; in SBCL a `setf` that is compiled later takes the new one. The error names the type as the program wrote it.
@@ -30,6 +33,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   combining vowel sign do not end a word. In SBCL they do.
 - **`prin1` of a character outside ASCII writes the character itself,** as in `#\é`. SBCL writes its Unicode name.
   The control characters 128 to 159 are written by number, as `#\U+0085`.
+- **A symbol of decimal digits has bars under any `*print-base*`,** so `|19|` has them in base 2. SBCL writes `19` there.
+- **`*print-level*` counts a structure without slots as an object with components,** so at the limit it is `#`. SBCL writes it in full.
 - **`eval` compiles each part of a form just before it runs it.** What the compiler can't do ends the program where the
   form is evaluated, and no handler sees it. SBCL evaluates simple calls without its compiler.
 - **A malformed form ends the whole top-level form that contains it,** before any of that runs, with a `program-error`:
@@ -42,6 +47,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **`go` without its tag and `return-from` without its block are malformed too.** The standard leaves both undefined.
 - **Macro calls are expanded also in code that can never run.** The standard leaves open when, and how often, a macro
   function is called. SBCL can leave such a call out, and expands in another order.
+- **`rotatef` and `shiftf` evaluate the subforms of all places before they read the first place,** as SBCL does. The notes of CLHS SHIFTF
+  can be read so that each place is read right after its own subforms. It matters only if a subform changes an earlier place.
 - **`(setf (symbol-function 'name) ...)` turns a macro into a function,** as the notes of CLHS SYMBOL-FUNCTION allow. In SBCL the name stays a macro.
 - **A comma outside a backquote is no error in a text that `#+` or `#-` leaves out,** and neither is a character after `#` that no Lisp defines. The
   text may be meant for another Lisp.
