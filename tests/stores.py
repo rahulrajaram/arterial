@@ -38,6 +38,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('compile','emit_put_entry',r'object_cell\(\.R8, TABLE_(INDEXED|USED)\)|.*object_cell\(\.R8, TABLE_COUNT\), 2\)','a number in a table, never an address'),
  ('integers','integer_of','at.*','an object being made'),
  ('vectors','new_vector|vector_from','at.*','an object being made'),
+ ('filled','filled_request','at.*','an object being made'),
  ('vectors','new_filled_string','at .*','characters of a string being made'),
 ]
 def target(s):

@@ -18,7 +18,7 @@ You need Blood 0.0.22 on Linux x86-64.
     ./arterial --print-values tests/programs/basics.lisp
 
 Without `--lto full` it builds in about a third of the time and gives the same answers, but runs up to a third
-more instructions: Blood 0.0.22 then leaves calls of very small functions in place. `tests/quick.sh` builds that way.
+more instructions, and collecting garbage takes about three times as long: Blood 0.0.22 then leaves calls of very small functions in place. `tests/quick.sh` builds that way.
 
 arterial evaluates each form in the file and prints what the program writes. With `--print-values` before the
 file it also prints the value or the error of each form on a line of its own; all tests use that. An error ends only
@@ -41,12 +41,12 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
 - Packages: `defpackage`, `in-package`, `find-package` and names with `:` and `::`. `*package*` is not a variable yet.
-- `defstruct` with the options `:constructor`, `:copier`, `:predicate` and `:conc-name`; the types of slots are accepted but not checked. `typecase` and `etypecase`.
+- `defstruct` with the options `:constructor`, `:copier`, `:predicate` and `:conc-name`; a slot takes only what its `:type` allows. `typecase` and `etypecase`.
 - `first`, `rest`, `equal`, `mapcar`, `reduce`, and `error`.
 - `eval`, with exits, handlers and all values through it. Macro functions can do anything other functions can.
 - `read-from-string`, for the syntax that a file can have. A mistake in the text is a `reader-error` or an `end-of-file`.
 - `#+` and `#-` with `*features*`, which holds `:arterial`, `:common-lisp`, `:x86-64`, `:linux` and `:unix` at first. It has no `:ansi-cl`, as much of
-  the standard is missing. Integers in other bases: `#b`, `#o`, `#x` and `#36r`.
+  the standard is missing. Comments in `#|...|#`, which nest. Integers in other bases: `#b`, `#o`, `#x` and `#36r`.
 - `fboundp`, `fmakunbound`, and `symbol-function` and `fdefinition`, also with `setf`; not for macros, special operators and names like `(setf car)`.
 - functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`, and closures; `flet` and `labels`;
   `return-from` and `go` out of closures, `catch`, `throw` and `unwind-protect`. Cleanups also run after an error that ends a top-level form
@@ -103,7 +103,7 @@ changed; write `v[i].x = 1` to change the element.
 | Path | Contents |
 | --- | --- |
 | `src/reader.blood` | Text to Lisp data |
-| `src/conditionals.blood` | `#+` and `#-`, and reading over what they leave out |
+| `src/conditionals.blood` | `#+` and `#-`, reading over what they leave out, and comments in `#|...|#` |
 | `src/functions.blood` | The function of a symbol as a value |
 | `src/reading.blood` | `read-from-string` |
 | `src/lambda_list.blood` | Lambda lists, and the core forms they turn into |

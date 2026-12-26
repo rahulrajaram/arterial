@@ -27,6 +27,7 @@ LIMITS=[
 ('about 315,650 digits','(= (ash -1 1048575) (* -2 (ash 1 1048574)) (* -2 (expt 2 1048574)))','T','(ash 1 1048575)','an integer can have at most 1048576 bits'),
 ('multiplying two half as long','(let ((x (expt 2 524287))) (= (* x x) (expt 2 1048574)))','T','(let ((x (expt 2 524288))) (* x x))','an integer can have at most 1048576 bits'),
 ('67,108,863 characters',UP+'(length (format nil "~a~a" (up 25 "x") (subseq (up 25 "x") 1)))','67108863',UP+'(length (up 26 "x"))','a string can have at most 67108863 characters'),
+('64 MiB of text for one printed object','(defvar *s* (make-string 67108859)) (length (prin1-to-string (list *s*)))','67108863',"(prin1-to-string (list (make-string 67108863)))",'takes more than 67108864 bytes'),
 ('8,388,608 entries',FILL+'(fill-it 8388608)','8388608',FILL+'(fill-it 8388609)','a hash table can have at most 8388608 entries'),
 ('1,000 nested parentheses',f"(consp '{deep(998)})",'T',f"(consp '{deep(999)})",'forms are nested more than 1000 deep'),
 ('again after macros are expanded',MACRO%499,'1',MACRO%500,'forms are nested more than 1000 deep after macro expansion'),
@@ -47,15 +48,15 @@ REFUSED=[
 ('floats, ratios','(/ 1 3)','a quotient that is no integer is not supported'),
 ('of integers beyond 63 bits','(logand 4611686018427387904 7)','this operation on an integer beyond the fixnums is not supported'),
 ('with other than one dimension',"(make-array '(2 2))",'only arrays with one dimension are supported'),
-('`:adjustable` or `:fill-pointer`','(make-array 3 :fill-pointer 0)','MAKE-ARRAY does not support'),
-('`setf` of an element','(let ((v (vector 1))) (setf (aref v 0) 2))','SETF of a (AREF ...) place'),
+('`:adjustable` alone','(make-array 3 :adjustable t)','MAKE-ARRAY supports :ADJUSTABLE only with :FILL-POINTER'),
+('as the destination of `format`',"(format (make-array 3 :element-type 'character :fill-pointer 0) \"a\")",'FORMAT to a string is not supported'),
+('first argument of a function that signals',"(error (make-array 3 :element-type 'character :fill-pointer 0))",'this operation on an array with a fill pointer is not supported'),
 ('Classes','(defclass a () ())','DEFCLASS is not supported'),
 ('`defgeneric`','(defgeneric g (x))','DEFGENERIC is not supported'),
 ('`open`','(open "x")','OPEN is not supported'),
 ('`compile-file`','(compile-file "x")','COMPILE-FILE is not supported'),
 ('`rplaca` and `rplacd` are missing','(rplaca (list 1) 2)','RPLACA is not supported'),
 ('`rplaca` and `rplacd` are missing','(rplacd (list 1) 2)','RPLACD is not supported'),
-('can be changed only by `fill`, `replace` and `sort`','(let ((s "a")) (setf (char s 0) #\\b))','not supported'),
 ("A structure can't be redefined with other slots",'(defstruct s a) (defstruct s a b)','structure'),
 ]
 
@@ -68,10 +69,12 @@ EVERYDAY=[
 ('`when` or a function','(defun f () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
 ('`defun` of a `(setf name)`','(defun (setf f) (v x) v)','DEFUN needs a symbol'),
 ('without `:include`','(defstruct a) (defstruct (b (:include a)))','this option of DEFSTRUCT is not supported'),
+('such as `pathname` or `(vector t)`','(defstruct p (x 1 :type pathname))','not supported here, or not defined yet: PATHNAME'),
+('such as `pathname` or `(vector t)`','(defstruct p (x 1 :type (vector t)))','this type is not supported here: (VECTOR T)'),
 ('`deftype` with parameters',"(deftype n (x) (list 'integer 0 x))",'DEFTYPE with parameters is not supported'),
 ('that only the same form defines',"(let ((x 1)) (deftype n () 'integer) (typecase x (n 1)))",'not supported here, or not defined yet: N'),
 ('that only the same form defines',"(let ((x 1)) (deftype n () 'integer) (check-type x n))",'not supported here, or not defined yet: N'),
-('`setf` of parts of strings','(let ((s (string-upcase "a"))) (setf (char s 0) #\\b))','SETF of a (CHAR ...) place'),
+('`setf` of a part of a string','(let ((s (string-upcase "ab"))) (setf (subseq s 0 1) "b"))','SETF of a (SUBSEQ ...) place'),
 ('that another condition type or a function has',READERS,'MSG cannot be a reader of B, as it is one of A already'),
 ('that another condition type or a function has','(defun msg (x) (list x)) '+READERS,'MSG cannot be a reader of A, as it is a function already'),
 ('a list of variables to bind once',"(loop with (a b) = '(1 2) return a)",'LOOP does not support this variable in WITH: (A B)'),
@@ -81,7 +84,6 @@ EVERYDAY=[
 ('that comes before the first round','(loop for x in nil for y in (list x) collect y)','uses its variable X before the first round'),
 ('`loop-finish`','(loop (loop-finish))','LOOP-FINISH is not supported'),
 ('`#.` before anything but a variable, a literal or a quoted object','(list #.(+ 1 2))','#. before a form other than a variable'),
-('block comments, `#\\| \\|#`','#| a |# (list 1)','reader macro starting with #'),
 ('names with characters outside ASCII',"(list 'é)",'only printable ASCII text is supported'),
 ('`&environment` in the lambda list of a macro','(defmacro ev (&environment e x) x)','this lambda list is not supported: &ENVIRONMENT'),
 ('`&environment` in the lambda list of a macro','(macrolet ((ev (x &environment e) x)) (ev 1))','this lambda list is not supported: &ENVIRONMENT'),
@@ -105,7 +107,8 @@ WORKS=[
 ('`mod`, `rem`, `min`, `max`','(list (+ 1 2) (- 1 2) (* 2 3) (mod -7 2) (rem -7 2) (min 1 2) (max 1 2))','(3 -1 6 1 -1 1 2)'),
 ('`floor`, `truncate`, `round`, `abs`, `expt`, `gcd`, `lcm`, `logand`, `ash`; `/` if nothing is left over','(list (floor 7 2) (truncate -7 2) (round 7 2) (abs -1) (expt 2 3) (gcd 12 18) (lcm 4 6) (logand 6 3) (ash 1 4) (/ 6 3))','(3 -3 4 1 8 6 12 2 16 2)'),
 ('`make-array`, `vector`, `aref`, `svref`, `elt`, `fill`, `replace`, `make-string`, `#(1 2)`',"(list (make-array 1 :initial-element 0) (aref (vector 1 2) 1) (svref #(1 2) 0) (elt #(1 2) 1) (fill (vector 1) 3) (replace (vector 1 2) #(5)) (make-string 1 :initial-element #\\a))",'(#(0) 2 1 2 #(3) #(5 2) "a")'),
-('Strings and vectors can be changed only by `fill`, `replace` and `sort`','(let ((s (make-string 2)) (v (vector 1 2 1))) (fill s #\\a) (replace s "b") (replace v #(3)) (sort s #\'char<) (sort v #\'<) (list s v))','("ab" #(1 2 3))'),
+('Strings and vectors can be changed by `setf` of `aref`, `svref`, `char` and `elt`',"(let ((s (make-string 2 :initial-element #\\a)) (v (vector 1 2 1))) (setf (aref v 0) 5 (svref v 1) 6 (elt v 2) 7 (char s 1) #\\b) (list s v))",'("ab" #(5 6 7))'),
+('and by `fill`, `replace` and `sort`','(let ((s (make-string 2)) (v (vector 1 2 1))) (fill s #\\a) (replace s "b") (replace v #(3)) (sort s #\'char<) (sort v #\'<) (list s v))','("ab" #(1 2 3))'),
 ('`nconc`, `last`, `butlast`, `mapcar`, `mapc`, `mapcan`, `maplist`, `member`, `assoc`, `assoc-if`',"(list (nconc (list 1) (list 2)) (last '(1 2)) (butlast '(1 2)) (mapc #'1+ '(1)) (mapcan #'list '(1 2)) (maplist #'car '(1 2)) (assoc-if #'oddp '((2 . 1) (1 . 2))))",'((1 2) (2) (1) (1) (1 2) (1 2) (1 . 2))'),
 ('`sort`, `position`, `find-if`, `remove-if-not`, `remove-duplicates`, `substitute`, `map`',"(list (sort (list 3 1 2) #'<) (position 2 '(1 2)) (find-if #'evenp '(1 2)) (remove-if-not #'evenp '(1 2)) (remove-duplicates '(1 2 1)) (substitute 3 1 '(1 2)) (map 'vector #'1+ '(1)))",'((1 2 3) 1 2 (2) (2 1) (3 2) #(2))'),
 ('and by `nreverse`, `nconc`, `mapcan` and `sort`',"(let* ((a (list 1)) (b (list 2)) (c (list 2 1))) (nconc a b) (sort c #'<) (mapcan #'identity (list b (list 3))) (list a b c))",'((1 2 3) (2 3) (2))'),
@@ -119,6 +122,7 @@ WORKS=[
 ('Your own special variables','(defvar *v* 1) (defun g () *v*) (let ((*v* 2)) (g))','2'),
 ('`multiple-value-bind`',"(list (eval '(+ 1 2)) (funcall #'car '(1)) (apply #'+ '(1 2)) (multiple-value-bind (a b) (values 1 2) (list b a)))",'(3 1 3 (2 1))'),
 ('`fboundp`, `fdefinition`',"(list (fboundp 'no-such) (funcall (fdefinition 'car) '(1)))",'(NIL 1)'),
+('comments in `#\\|...\\|#`, also in each other',"'(1 #| 2 #| 3 |# 4 |# . 5 #| 6 |#)",'(1 . 5)'),
 ('`#+`, `#-`, `#x`','(list #+arterial 1 #-arterial 2 #xff)','(1 255)'),
 ('`macrolet`',"(let ((l (list 1 2))) (macrolet ((head (x) `(car ,x))) (setf (head l) 5) (list (head l) l)))",'(5 (5 2))'),
 ('backquote, also in another one',"(let ((x 'y)) (eval `(let ((y 5)) `(1 ,,x ,',x . ,y))))",'(1 5 Y . 5)'),
@@ -144,6 +148,12 @@ def refused(r,message): return r[0]==3 and message in r[2]
 for what,at,want,beyond,end in LIMITS:
     r=run(at); check(what,r[:2]==(0,want),r)
     r=run(beyond); check(what,r[:2]==(1,'ERROR '+end) if re.fullmatch('[A-Z-]+',end) else refused(r,end),r)
+# The same limit of a string, met by what makes one of something else, and names that are longer than all names together may be.
+ROW='67,108,863 characters'
+r=run('(length (prin1-to-string (make-string 67108862)))'); check(ROW,refused(r,'a string can have at most 67108863 characters'),r)
+r=run('(let ((s (make-string 33554432))) (length (symbol-name (gensym (format nil "~a~a" s (subseq s 1))))))'); check(ROW,refused(r,'a string can have at most 67108863 characters'),r)
+# The longest string has 4 bytes too few, so the number that GENSYM adds needs four digits.
+r=run('(dotimes (i 1000) (gensym)) (let ((s (make-string 33554431 :initial-element (code-char 128512)))) (gensym (format nil "~a~a~a" s s (code-char 128512))))'); check(ROW,refused(r,'the names of the symbols take too much memory'),r)
 for what,source,message in REFUSED:
     r=run(source); check(what,refused(r,message),r)
 for what,source,message in EVERYDAY:
@@ -151,7 +161,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defstruct','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array'}
+above={'defun','defstruct','typep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)

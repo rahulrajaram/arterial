@@ -1,0 +1,91 @@
+/// Arrays with a fill pointer: an object with two cells, for the storage and for how many elements count. The storage is
+/// an ordinary string or simple vector that no program sees, so growing is a new storage for the same object.
+///
+/// In the library, STRINGP and SIMPLE-VECTOR-P mean the ordinary ones only, because what follows them often reads the
+/// bytes. `%textp` and VECTORP mean all. In a program STRINGP means all: see `read_test`.
+namespace arterial
+
+fn is_filled_string(v: u64) -> bool needs { std.Unsafe } { has_kind(v, KIND_FILLED_STRING) }
+fn is_filled_vector(v: u64) -> bool needs { std.Unsafe } { has_kind(v, KIND_FILLED_VECTOR) }
+fn is_filled(v: u64) -> bool needs { std.Unsafe } { is_filled_string(v) || is_filled_vector(v) }
+fn storage_of(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_OBJECT + FILLED_STORAGE) }
+fn filled_count(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_OBJECT + FILLED_COUNT) / 2 }
+
+/// Any string, how many of its characters count, and one of them.
+fn is_text(v: u64) -> bool needs { std.Unsafe } { is_string(v) || is_filled_string(v) }
+fn text_length(v: u64) -> u64 needs { std.Unsafe } { if is_string(v) { string_length(v) } else { filled_count(v) } }
+fn text_code(v: u64, i: u64) -> u32 needs { std.Unsafe } { string_code(if is_string(v) { v } else { storage_of(v) }, i) }
+/// Where the characters begin.
+fn text_start(v: u64) -> u64 needs { std.Unsafe } { (if is_string(v) { v } else { storage_of(v) }) - TAG_OBJECT + 8 }
+/// Two characters at once of a text with `n`, which begins at `at`. After an odd last one comes zero, also where the storage has another character.
+@inline fn text_word(at: u64, i: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let word = load(at + i * 8)
+    if i * 2 + 1 == n { word & 0xffff_ffff } else { word }
+}
+
+/// Any vector that is no string, how many elements count, and one of them.
+fn is_row(v: u64) -> bool needs { std.Unsafe } { is_vector(v) || is_filled_vector(v) }
+fn row_length(v: u64) -> u64 needs { std.Unsafe } { if is_vector(v) { vector_length(v) } else { filled_count(v) } }
+fn row_element(v: u64, i: u64) -> u64 needs { std.Unsafe } { vector_element(if is_vector(v) { v } else { storage_of(v) }, i) }
+
+/// Whether a TYPE-ERROR is about an array with a fill pointer that is what was needed, so that only its use there is missing
+/// here. That is a limit of arterial and no error of the program.
+fn lacks_filled(rt: Rt, code: u64, datum: u64) -> bool needs { std.Unsafe } {
+    if code != ERR_TYPE || !is_filled(datum) { return false }
+    let w = rt.wanted ?? return true
+    if w.row == A_SEQUENCE || w.row == AN_ARRAY { return true }
+    is_filled_string(datum) && (w.row == A_STRING || w.row == A_NAME || w.row == A_NAME_OR_COUNT || w.row == A_CONDITION_OR_ITS_PARTS || w.row == A_WARNING_OR_ITS_PARTS)
+}
+
+/// (%new-filled STORAGE N): an array with N elements that count, in this string or simple vector, which nothing else has.
+/// (%copy-filled ARRAY): these elements as an ordinary array. (%grow ARRAY N): gives the array room for N more.
+///
+/// Making room can move everything, so the arguments are read again after it.
+fn filled_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    if r is .NewFilled {
+        if !has_room(mut rt, object_size(header(KIND_FILLED_STRING, 2, 0))) { return heap_error(rt) }
+        let storage = argument(rt, 2, 0)
+        let at = alloc_object(mut rt, if is_string(storage) { KIND_FILLED_STRING } else { KIND_FILLED_VECTOR }, 2, 0)?
+        store(at + FILLED_STORAGE, storage)
+        store(at + FILLED_COUNT, argument(rt, 2, 1))
+        return .Value(at + TAG_OBJECT)
+    }
+    let grows = r is .Grow
+    let n: u64 = if grows { 2 } else { 1 }
+    let array = argument(rt, n, 0)
+    let kept = if grows { array_length(storage_of(array)) } else { filled_count(array) }
+    let length = kept
+    if grows {
+        let more = count_argument(rt, 2, 1)
+        if more > MAX_FIELD { fail refuse("an array can have at most ${MAX_FIELD - 1} elements") }
+        length += more
+    }
+    let new = if is_filled_string(array) {
+        if !has_room_for_string(mut rt, length)? { return heap_error(rt) }
+        let at = alloc_string(mut rt, length)?
+        let from = storage_of(argument(rt, n, 0)) - TAG_OBJECT + 8
+        for i in 0..(length + 1) / 2 {
+            let word = if i < (kept + 1) / 2 { load(from + i * 8) } else { 0 }
+            store(at + i * 8, if i * 2 + 1 == kept { word & 0xffff_ffff } else { word })
+        }
+        at - 8 + TAG_OBJECT
+    } else {
+        if length >= MAX_FIELD { fail refuse("a vector can have at most ${MAX_FIELD - 1} elements") }
+        if !has_room(mut rt, object_size(header(KIND_VECTOR, length, 0))) { return heap_error(rt) }
+        let at = alloc_object(mut rt, KIND_VECTOR, length, 0)?
+        let from = storage_of(argument(rt, n, 0)) - TAG_OBJECT + 8
+        for i in 0..length { store(at + 8 + i * 8, if i < kept { load(from + i * 8) } else { rt.nil }) }
+        at + TAG_OBJECT
+    }
+    if !grows { return .Value(new) }
+    set_cell(argument(rt, n, 0) - TAG_OBJECT + FILLED_STORAGE, new)
+    .Value(argument(rt, n, 0))
+}
+
+/// Traps unless the array with a fill pointer at `at` has a storage of its kind that is long enough.
+fn check_filled(at: u64) needs { std.Unsafe } {
+    let v = at + TAG_OBJECT
+    assert header_values(load(at)) == 2 && header_bytes(load(at)) == 0
+    assert if is_filled_string(v) { is_string(storage_of(v)) } else { is_vector(storage_of(v)) }
+    assert is_fixnum(load(at + FILLED_COUNT)) && filled_count(v) <= array_length(storage_of(v))
+}
