@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 607] = [
+const LIBRARY: [Definition; 649] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1949,6 +1949,7 @@ const LIBRARY: [Definition; 607] = [
         (t (%type-fact a b))))"# },
     Definition { name: "%is-object", text: r#"(defun %is-object (object name)
   (cond ((%memq name '(function compiled-function)) (%functionp object))
+        ((%memq name '(generic-function standard-generic-function)) (%is-generic object))
         ((%memq name '(package hash-table restart)) (typep object name))
         ((eq name 'structure-object) (and (%structure-name object) (not (%is-condition object (%condition-number 'condition)))))
         ((eq name 'stream) (%structure-p object 1))
@@ -2057,7 +2058,7 @@ const LIBRARY: [Definition; 607] = [
         ((integerp object) 'integer)
         ((floatp object) (if (%doublep object) 'double-float 'single-float))
         ((%characterp object) 'character)
-        ((%functionp object) 'function)
+        ((%functionp object) (if (%is-generic object) 'standard-generic-function 'function))
         ((packagep object) 'package)
         ((hash-table-p object) 'hash-table)
         ((%structure-name object))
@@ -2125,7 +2126,7 @@ const LIBRARY: [Definition; 607] = [
                    ((integerp object) 'integer)
                    ((floatp object) 'float)
                    ((%characterp object) 'character)
-                   ((%functionp object) 'function)
+                   ((%functionp object) (if (%is-generic object) 'standard-generic-function 'function))
                    ((packagep object) 'package)
                    ((hash-table-p object) 'hash-table)
                    (t (%refuse "CLASS-OF is not supported for" object)))))
@@ -2149,6 +2150,399 @@ const LIBRARY: [Definition; 607] = [
     Definition { name: "%type-of-class", text: r#"(defun %type-of-class (class)
   (let ((name (class-name class)))
     (if (eq (find-class name nil) class) name (%refuse "the class of a type that is defined no more is not supported as a type here:" class))))"# },
+    // A generic function is a function object whose one captured value is its state: see `make_generic` in functions.blood. The state is the vector
+    // #(NAME LAMBDA-LIST SHAPE ORDER METHODS KEYED CACHE OWN FUNCTION DOCUMENTATION). ORDER has the positions of the required arguments as
+    // :ARGUMENT-PRECEDENCE-ORDER gives them, or is NIL. OWN are the methods that DEFGENERIC defined. SHAPE is NIL as long as there is no lambda list.
+    // A method is an object of the type 3 whose own vector is #(GENERIC-FUNCTION QUALIFIERS SPECIALIZERS SHAPE FUNCTION DOCUMENTATION).
+    // A specializer is a class or a list (EQL OBJECT).
+    // A shape is (REQUIRED OPTIONAL TAKES-MORE HAS-KEY KEYS ALLOWS-OTHER-KEYS), the first two as numbers.
+    Definition { name: "%shape", text: r#"(defun %shape (lambda-list is-generic)
+  (let ((required 0) (optional 0) (rest nil) (key nil) (keys nil) (allow nil) (section 0) (names nil) (at lambda-list))
+    (flet ((bad () (%malformed "malformed lambda list:" lambda-list))
+           (name (x) (setq names (cons x names))))
+      (if (%circle lambda-list) (bad))
+      (tagbody next
+        (when (consp at)
+          (let* ((x (car at)) (mark (cond ((eq x '&optional) 1) ((eq x '&rest) 2) ((eq x '&key) 3) ((eq x '&allow-other-keys) 4) ((eq x '&aux) 5))))
+            (setq at (cdr at))
+            (cond (mark
+                   (if (or (<= mark section) (and (= mark 4) (not (= section 3))) (and is-generic (= mark 5))) (bad))
+                   (setq section mark)
+                   (cond ((= mark 2) (unless (consp at) (bad)) (setq rest t) (name (car at)) (setq at (cdr at)))
+                         ((= mark 3) (setq rest t) (setq key t))
+                         ((= mark 4) (setq allow t))))
+                  ((= section 0) (setq required (1+ required)) (name x))
+                  ((= section 1) (setq optional (1+ optional))
+                   (if (and is-generic (consp x)) (if (cdr x) (bad) (name (car x))) (name x)))
+                  ((= section 3)
+                   (if (and is-generic (consp x) (cdr x)) (bad))
+                   (let ((x (if (consp x) (car x) x)))
+                     (cond ((consp x)
+                            (unless (and (consp (cdr x)) (null (cdr (cdr x))) (symbolp (car x))) (bad))
+                            (setq keys (cons (car x) keys)) (name (car (cdr x))))
+                           ((symbolp x) (setq keys (cons (intern (symbol-name x) "KEYWORD") keys)) (name x))
+                           (t (bad)))))
+                  ((= section 5))
+                  (t (bad))))
+          (go next)))
+      (if at (bad))
+      (when is-generic
+        (tagbody next
+          (when names
+            (let ((x (car names)))
+              (if (or (not (symbolp x)) (null x) (eq x t) (%keywordp x) (%memq x (cdr names))) (bad)))
+            (setq names (cdr names))
+            (go next))))
+      (list required optional rest key (%reverse keys) allow))))"# },
+    // Whether a method of the shape B can belong to a generic function of the shape A (CLHS 7.6.4).
+    Definition { name: "%congruent", text: r#"(defun %congruent (a b)
+  (and (= (car a) (car b))
+       (= (nth 1 a) (nth 1 b))
+       (eq (nth 2 a) (nth 2 b))
+       (or (null (nth 3 a)) (nth 5 b) (null (nth 3 b))
+           (dolist (key (nth 4 a) t) (unless (%memq key (nth 4 b)) (return nil))))))"# },
+    // The functions of Lisp that are generic, as far as arterial has them. None can get methods of a program yet.
+    Definition { name: "%lisps-generic", text: r#"(defun %lisps-generic ()
+  '(add-method compute-applicable-methods find-method function-keywords method-qualifiers no-applicable-method no-next-method remove-method))"# },
+    Definition { name: "%is-generic", text: r#"(defun %is-generic (object)
+  (cond ((not (%functionp object)) nil)
+        ((%generic-state object nil) t)
+        (t (dolist (name (%lisps-generic) nil) (if (eq object (%function-of name t)) (return t))))))"# },
+    Definition { name: "%state-of", text: r#"(defun %state-of (generic)
+  (cond ((and (%functionp generic) (%generic-state generic nil)))
+        ((%is-generic generic) (%refuse "this function of Lisp has no methods here:" generic))
+        (t (let ((%expected 'standard-generic-function)) (%slot generic 0 0)))))"# },
+    Definition { name: "%method-parts", text: r#"(defun %method-parts (method)
+  (if (and (%structure-p method 3) (eq (class-of method) (%system-class 'standard-method)))
+      (%slot method 3 1)
+      (let ((%expected 'standard-method)) (%slot method 0 0))))"# },
+    // The state of the generic function NAME, or NIL if NAME has no function.
+    Definition { name: "%state-named", text: r#"(defun %state-named (name is-definition)
+  (if (%memq name (%lisps-generic)) (%refuse "methods of a program for a function of Lisp are not supported:" name))
+  (let ((state (%generic-state name t)))
+    (cond ((not (eq state t)) state)
+          (is-definition (%malformed "this name has a function or macro that is not generic:" name))
+          (t (error "~S has a function or macro that is not generic" name)))))"# },
+    Definition { name: "%new-state", text: r#"(defun %new-state (name)
+  (let ((state (vector name nil nil nil nil nil nil nil nil nil)))
+    (setf (svref state 8) (%new-generic (lambda (&rest arguments) (%dispatch state arguments))))
+    (%set-function name t (svref state 8))
+    state))"# },
+    // For each required argument NIL if no method looks at it, else a list: T, and the EQL specializers there.
+    Definition { name: "%methods-changed", text: r#"(defun %methods-changed (state)
+  (let ((keyed nil) (i 0))
+    (tagbody next
+      (when (and (svref state 2) (< i (car (svref state 2))))
+        (let ((here nil) (looks nil))
+          (dolist (method (svref state 4))
+            (let ((specializer (nth i (svref (%slot method 3 1) 2))))
+              (cond ((consp specializer) (setq looks t) (setq here (cons specializer here)))
+                    ((not (eq specializer (%system-class t))) (setq looks t)))))
+          (setq keyed (cons (if looks (cons t here) nil) keyed)))
+        (setq i (1+ i))
+        (go next)))
+    (setf (svref state 5) (%reverse keyed))
+    (setf (svref state 6) nil)
+    state))"# },
+    Definition { name: "%no-wrong-count", text: r#"(defun %no-wrong-count (state arguments)
+  (let ((shape (svref state 2)) (n (length arguments)))
+    (if (and shape (or (< n (car shape)) (and (null (nth 2 shape)) (< (+ (car shape) (nth 1 shape)) n))))
+        (%malformed (if (< n (car shape)) "too few arguments for a generic function:" "too many arguments for a generic function:") (cons (svref state 0) arguments)))))"# },
+    Definition { name: "%dispatch", text: r#"(defun %dispatch (state arguments)
+  (%no-wrong-count state arguments)
+  (let ((entry (%cached (svref state 5) (svref state 6) arguments)))
+    (unless entry
+      (let ((methods (%applicable state arguments)))
+        (unless methods (return-from %dispatch (apply #'no-applicable-method (svref state 8) arguments)))
+        (setq entry (cons (%dispatch-key (svref state 5) arguments) (cons (%method-chain state methods) (%keys-accepted state methods))))
+        (setf (svref state 6) (cons entry (if (nthcdr 63 (svref state 6)) nil (svref state 6))))))
+    (let ((chain (car (cdr entry))) (accepted (cdr (cdr entry))))
+      (if accepted
+          (let ((bad (%has-bad-key (nthcdr (+ (car (svref state 2)) (nth 1 (svref state 2))) arguments) (cdr accepted) (car accepted))))
+            (if bad (%malformed "no keyword of the methods for these arguments, or no value for it:" bad))))
+      (%call-method (car chain) arguments (cdr chain)))))"# },
+    // The entry of CACHE for ARGUMENTS, or NIL: what the methods look at is the same.
+    Definition { name: "%cached", text: r#"(defun %cached (keyed cache arguments)
+  (when cache
+    (let ((key (%dispatch-key keyed arguments)))
+      (dolist (entry cache nil)
+        (if (%same-parts (car entry) key) (return entry))))))"# },
+    Definition { name: "%same-parts", text: r#"(defun %same-parts (a b)
+  (tagbody next
+    (when (and a b)
+      (unless (eq (car a) (car b)) (return-from %same-parts nil))
+      (setq a (cdr a))
+      (setq b (cdr b))
+      (go next)))
+  (and (null a) (null b)))"# },
+    Definition { name: "%dispatch-key", text: r#"(defun %dispatch-key (keyed arguments)
+  (let ((out nil))
+    (dolist (k keyed out)
+      (when k
+        (setq out (cons (or (dolist (s (cdr k) nil) (if (eql (car (cdr s)) (car arguments)) (return s))) (class-of (car arguments))) out)))
+      (setq arguments (cdr arguments)))))"# },
+    // The methods for ARGUMENTS, the most specific one first (CLHS 7.6.6.1).
+    Definition { name: "%applicable", text: r#"(defun %applicable (state arguments)
+  (let ((out nil))
+    (dolist (method (svref state 4) out)
+      (if (%method-applies (svref (%slot method 3 1) 2) arguments) (setq out (%put-method method out arguments (svref state 3)))))))"# },
+    Definition { name: "%method-applies", text: r#"(defun %method-applies (specializers arguments)
+  (dolist (s specializers t)
+    (unless (if (consp s) (eql (car arguments) (car (cdr s))) (%is-of-class (car arguments) s)) (return nil))
+    (setq arguments (cdr arguments))))"# },
+    Definition { name: "%put-method", text: r#"(defun %put-method (method list arguments order)
+  (let ((before nil))
+    (tagbody next
+      (when (and list (not (%is-before method (car list) arguments order)))
+        (setq before (cons (car list) before))
+        (setq list (cdr list))
+        (go next)))
+    (setq list (cons method list))
+    (dolist (m before list) (setq list (cons m list)))))"# },
+    Definition { name: "%is-before", text: r#"(defun %is-before (a b arguments order)
+  (let ((a (svref (%slot a 3 1) 2)) (b (svref (%slot b 3 1) 2)) (i 0))
+    (tagbody next
+      (when (and a (< i (length a)))
+        (let* ((at (if order (nth i order) i)) (p (nth at a)) (q (nth at b)))
+          (cond ((%same-specializer p q))
+                ((consp p) (return-from %is-before t))
+                ((consp q) (return-from %is-before nil))
+                (t (dolist (class (%classes-of-class (class-of (nth at arguments))))
+                     (if (eq class p) (return-from %is-before t))
+                     (if (eq class q) (return-from %is-before nil))))))
+        (setq i (1+ i))
+        (go next)))
+    nil))"# },
+    Definition { name: "%same-specializer", text: r#"(defun %same-specializer (a b)
+  (or (eq a b) (and (consp a) (consp b) (eql (car (cdr a)) (car (cdr b))))))"# },
+    // Standard method combination (CLHS 7.6.6.2). What is to be called, the first one first; each gets the rest of the list and can go on there.
+    // A function in it stands for the methods :BEFORE and :AFTER with the primary ones between them.
+    Definition { name: "%method-chain", text: r#"(defun %method-chain (state methods)
+  (let ((around nil) (before nil) (primary nil) (after nil))
+    (dolist (method methods)
+      (let ((q (svref (%slot method 3 1) 1)))
+        (cond ((null q) (setq primary (cons method primary)))
+              ((eq (car q) :around) (setq around (cons method around)))
+              ((eq (car q) :before) (setq before (cons method before)))
+              ((eq (car q) :after) (setq after (cons method after)))
+              (t (error "the qualifiers ~S of a method of ~S mean nothing in standard method combination" q (svref state 0))))))
+    (setq primary (%reverse primary))
+    (setq before (%reverse before))
+    (unless primary (error "~S has methods for these arguments, but no primary one" (svref state 0)))
+    (if (or before after)
+        (setq primary
+              (let ((chain primary))
+                (list (lambda (arguments)
+                        (dolist (m before) (%call-method m arguments t))
+                        (multiple-value-prog1 (%call-method (car chain) arguments (cdr chain))
+                          (dolist (m after) (%call-method m arguments t))))))))
+    (dolist (m around primary) (setq primary (cons m primary)))))"# },
+    // NIL if keywords are not looked at, else whether all are allowed, and those that are (CLHS 7.6.5).
+    Definition { name: "%keys-accepted", text: r#"(defun %keys-accepted (state methods)
+  (let ((shape (svref state 2)))
+    (when (or (nth 3 shape) (dolist (m (svref state 4) nil) (if (nth 3 (svref (%slot m 3 1) 3)) (return t))))
+      (let ((allow (nth 5 shape)) (keys (nth 4 shape)))
+        (dolist (m methods (cons allow keys))
+          (let ((s (svref (%slot m 3 1) 3)))
+            (if (nth 5 s) (setq allow t))
+            (dolist (key (nth 4 s)) (setq keys (cons key keys)))))))))"# },
+    Definition { name: "%call-method", text: r#"(defun %call-method (method arguments next)
+  (if (%functionp method) (funcall method arguments) (funcall (svref (%slot method 3 1) 4) arguments next method)))"# },
+    // CALL-NEXT-METHOD in METHOD. NEXT is T in a method that is :BEFORE or :AFTER.
+    Definition { name: "%call-next", text: r#"(defun %call-next (method next arguments others)
+  (if (eq next t) (error "CALL-NEXT-METHOD in a method that is :BEFORE or :AFTER"))
+  (let ((generic (svref (%slot method 3 1) 0)))
+    (when (and others generic)
+      (let ((state (%state-of generic)))
+        (%no-wrong-count state others)
+        (unless (%same-parts (%applicable state arguments) (%applicable state others))
+          (error "CALL-NEXT-METHOD with arguments that have other methods: ~S" others))))
+    (let ((arguments (or others arguments)))
+      (if next
+          (%call-method (car next) arguments (cdr next))
+          (apply #'no-next-method generic method arguments)))))"# },
+    Definition { name: "NO-APPLICABLE-METHOD", text: r#"(defun no-applicable-method (generic-function &rest function-arguments)
+  (error "there is no applicable method of ~S for the arguments ~S" generic-function function-arguments))"# },
+    Definition { name: "NO-NEXT-METHOD", text: r#"(defun no-next-method (generic-function method &rest args)
+  (error "there is no next method after ~S of ~S for the arguments ~S" method generic-function args))"# },
+    Definition { name: "ADD-METHOD", text: r#"(defun add-method (generic-function method)
+  (let* ((state (%state-of generic-function)) (parts (%method-parts method)) (shape (svref parts 3)))
+    (if (and (svref parts 0) (not (eq (svref parts 0) generic-function))) (error "~S belongs to another generic function, ~S" method (svref parts 0)))
+    (unless (svref state 2)
+      (setf (svref state 2) (list (car shape) (nth 1 shape) (nth 2 shape) (nth 3 shape) nil nil)))
+    (unless (%congruent (svref state 2) shape) (error "the lambda list of a method does not fit the generic function ~S" (svref state 0)))
+    (let ((old (%method-like state (svref parts 1) (svref parts 2))))
+      (if (and old (not (eq old method))) (remove-method generic-function old))
+      (unless (eq old method) (setf (svref state 4) (cons method (svref state 4)))))
+    (setf (svref parts 0) generic-function)
+    (%methods-changed state)
+    generic-function))"# },
+    Definition { name: "REMOVE-METHOD", text: r#"(defun remove-method (generic-function method)
+  (let ((state (%state-of generic-function)) (parts (%method-parts method)))
+    (when (eq (svref parts 0) generic-function)
+      (setf (svref parts 0) nil)
+      (setf (svref state 4) (remove method (svref state 4)))
+      (setf (svref state 7) (remove method (svref state 7)))
+      (%methods-changed state))
+    generic-function))"# },
+    // The method that agrees with these (CLHS 7.6.3), or NIL.
+    Definition { name: "%method-like", text: r#"(defun %method-like (state qualifiers specializers)
+  (dolist (m (svref state 4) nil)
+    (let ((parts (%slot m 3 1)) (rest specializers))
+      (if (and (equal (svref parts 1) qualifiers)
+               (dolist (s (svref parts 2) t)
+                 (unless (%same-specializer s (car rest)) (return nil))
+                 (setq rest (cdr rest))))
+          (return m)))))"# },
+    Definition { name: "FIND-METHOD", text: r#"(defun find-method (generic-function method-qualifiers specializers &optional (errorp t))
+  (let ((state (%state-of generic-function)))
+    (dolist (s specializers)
+      (unless (or (%structure-p s 3) (and (consp s) (eq (car s) 'eql) (consp (cdr s)) (null (cdr (cdr s)))))
+        (let ((%expected '(or class (cons (eql eql) cons)))) (%slot s 0 0))))
+    (if (and (svref state 2) (not (= (length specializers) (car (svref state 2)))))
+        (error "~S takes ~S required arguments, and these are other specializers: ~S" generic-function (car (svref state 2)) specializers))
+    (or (%method-like state method-qualifiers specializers)
+        (if errorp (error "~S has no method with the qualifiers ~S and the specializers ~S" generic-function method-qualifiers specializers)))))"# },
+    Definition { name: "COMPUTE-APPLICABLE-METHODS", text: r#"(defun compute-applicable-methods (generic-function function-arguments)
+  (let ((state (%state-of generic-function)))
+    (%no-wrong-count state function-arguments)
+    (%applicable state function-arguments)))"# },
+    Definition { name: "METHOD-QUALIFIERS", text: r#"(defun method-qualifiers (method) (copy-list (svref (%method-parts method) 1)))"# },
+    Definition { name: "FUNCTION-KEYWORDS", text: r#"(defun function-keywords (method)
+  (let ((shape (svref (%method-parts method) 3))) (values (copy-list (nth 4 shape)) (nth 5 shape))))"# },
+    // DEFMETHOD. The function of a method takes the list of the arguments, what comes after the method, and the method.
+    Definition { name: "DEFMETHOD", text: r#"(defmacro defmethod (function-name &rest rest)
+  (%check-function-name function-name)
+  (%method-form function-name rest nil))"# },
+    Definition { name: "%check-function-name", text: r#"(defun %check-function-name (name)
+  (unless (or (and name (symbolp name)) (and (consp name) (eq (car name) 'setf) (consp (cdr name)) (symbolp (car (cdr name))) (null (cdr (cdr name)))))
+    (%malformed "this is no name of a function:" name)))"# },
+    Definition { name: "%method-form", text: r#"(defun %method-form (name rest is-own)
+  (let ((qualifiers nil) (declarations nil) (documentation nil) (specializers nil) (variables nil) (has-key nil))
+    (tagbody next
+      (when (and (consp rest) (not (listp (car rest))))
+        (setq qualifiers (cons (car rest) qualifiers))
+        (setq rest (cdr rest))
+        (go next)))
+    (unless (consp rest) (%malformed "a method needs a lambda list:" name))
+    (let* ((lambda-list (car rest)) (body (cdr rest)) (shape (%shape lambda-list nil)) (at lambda-list) (n (car shape)))
+      (tagbody next
+        (when (< 0 n)
+          (let ((x (car at)))
+            (setq variables (cons (if (consp x) (car x) x) variables))
+            (setq specializers (cons (%specializer-form x) specializers)))
+          (setq at (cdr at))
+          (setq n (1- n))
+          (go next)))
+      ;; The generic function has looked at the keywords already.
+      (setq has-key (and (nth 3 shape) (not (nth 5 shape))))
+      (tagbody next
+        (when at
+          (when (and has-key (eq (car at) '&aux)) (setq variables (cons '&allow-other-keys variables)) (setq has-key nil))
+          (setq variables (cons (car at) variables))
+          (setq at (cdr at))
+          (go next)))
+      (if has-key (setq variables (cons '&allow-other-keys variables)))
+      (tagbody next
+        (when (and (consp body) (or (and (consp (car body)) (eq (car (car body)) 'declare)) (and (%textp (car body)) (cdr body) (not documentation))))
+          (if (%textp (car body)) (setq documentation (car body)) (setq declarations (cons (car body) declarations)))
+          (setq body (cdr body))
+          (go next)))
+      `(%define-method ',name ',(%reverse qualifiers) (list ,@(%reverse specializers)) ',shape
+         (lambda (%arguments %next %method)
+           (apply (lambda ,(%reverse variables)
+                    ,@(%reverse declarations)
+                    (%flet-next ((call-next-method (&rest %others) (%call-next %method %next %arguments %others))
+                                 (next-method-p () (consp %next)))
+                      (block ,(if (consp name) (car (cdr name)) name) ,@body)))
+                  %arguments))
+         ',documentation ,is-own))))"# },
+    Definition { name: "%specializer-form", text: r#"(defun %specializer-form (x)
+  (cond ((or (not (consp x)) (null (cdr x))) '(find-class t))
+        ((or (not (consp (cdr x))) (cdr (cdr x))) (%malformed "malformed parameter of a method:" x))
+        (t (let ((s (car (cdr x))))
+             (cond ((or (symbolp s) (%structure-p s 3)) (if (symbolp s) `(find-class ',s) (list 'quote s)))
+                   ((and (consp s) (eq (car s) 'eql) (consp (cdr s)) (null (cdr (cdr s)))) `(list 'eql ,(car (cdr s))))
+                   (t (%malformed "a parameter of a method is specialized by the name of a class or by (EQL FORM):" x)))))))"# },
+    Definition { name: "%define-method", text: r#"(defun %define-method (name qualifiers specializers shape function documentation is-own)
+  (if (cdr qualifiers) (error "standard method combination allows one qualifier, and a method of ~S has ~S" name qualifiers))
+  (let* ((state (or (%state-named name nil) (%new-state name)))
+         (method (%make-structure 3 (%layout-of (%system-class 'standard-method)) (vector nil qualifiers specializers shape function documentation))))
+    (add-method (svref state 8) method)
+    (if is-own (setf (svref state 7) (cons method (svref state 7))))
+    method))"# },
+    // What is wrong with the options is found when the form runs, so that a handler around it can see it.
+    Definition { name: "DEFGENERIC", text: r#"(defmacro defgeneric (function-name lambda-list &rest options)
+  (%check-function-name function-name)
+  (let ((methods nil) (others nil))
+    (dolist (option options)
+      (if (and (consp option) (eq (car option) :method))
+          (setq methods (cons (%method-form function-name (cdr option) t) methods))
+          (setq others (cons option others))))
+    `(let ((%generic (%open-generic ',function-name ',lambda-list ',(%reverse others))))
+       ,@(%reverse methods)
+       %generic)))"# },
+    // The positions that NAMES have in LAMBDA-LIST, whose first N names each must stand there once.
+    Definition { name: "%positions", text: r#"(defun %positions (names lambda-list n)
+  (let ((out nil))
+    (if (%circle names) (%malformed "malformed list of names:" names))
+    (dolist (name names)
+      (let ((at (position name lambda-list :end n)))
+        (if (or (null at) (%memq at out)) (%malformed "no required parameter, or one that stands there twice:" name))
+        (setq out (cons at out))))
+    (unless (= (length out) n) (%malformed "each required parameter must have its place in the order, unlike here:" names))
+    (%reverse out)))"# },
+    Definition { name: "%open-generic", text: r#"(defun %open-generic (name lambda-list options)
+  (let ((shape (%shape lambda-list t)) (seen nil) (order nil) (documentation nil))
+    (dolist (option options)
+      (unless (consp option) (%malformed "malformed option of DEFGENERIC:" option))
+      (let ((key (car option)) (value (if (consp (cdr option)) (car (cdr option)) nil)))
+        (cond ((eq key 'declare)
+               (dolist (d (cdr option))
+                 (if (or (not (consp d)) (%memq (car d) '(special ftype function inline notinline declaration)))
+                     (%malformed "a generic function can only have declarations of OPTIMIZE:" d))
+                 (unless (eq (car d) 'optimize) (warn "DEFGENERIC does not know the declaration ~S" d))))
+              ((%memq key seen) (%malformed "this option of DEFGENERIC stands there twice:" key))
+              (t (setq seen (cons key seen))
+                 (cond ((eq key :argument-precedence-order) (setq order (%positions (cdr option) lambda-list (car shape))))
+                       ((not (%memq key '(:documentation :method-combination :generic-function-class :method-class))) (%malformed "there is no such option of DEFGENERIC:" key))
+                       ((or (not (consp (cdr option))) (and (cdr (cdr option)) (not (eq key :method-combination)))) (%malformed "malformed option of DEFGENERIC:" option))
+                       ((eq key :documentation) (if (%textp value) (setq documentation value) (%malformed "the documentation of a generic function must be a string:" value)))
+                       ((eq key :method-combination)
+                        (unless (eq value 'standard) (%refuse "this method combination is not supported:" value))
+                        (if (cdr (cdr option)) (%malformed "standard method combination takes no arguments:" option)))
+                       ((eq key :generic-function-class) (unless (eq value 'standard-generic-function) (%refuse "this class of generic functions is not supported:" value)))
+                       ((not (eq value 'standard-method)) (%refuse "this class of methods is not supported:" value)))))))
+    (let ((state (or (%state-named name t) (%new-state name))))
+      (dolist (m (svref state 4)) (unless (or (%memq m (svref state 7)) (%congruent shape (svref (%slot m 3 1) 3))) (%does-not-fit name lambda-list)))
+      (dolist (m (svref state 7)) (remove-method (svref state 8) m))
+      (setf (svref state 1) lambda-list)
+      (setf (svref state 2) shape)
+      (setf (svref state 3) order)
+      (setf (svref state 9) documentation)
+      (%methods-changed state)
+      (svref state 8))))"# },
+    Definition { name: "%does-not-fit", text: r#"(defun %does-not-fit (name lambda-list)
+  (error "~S has methods whose lambda lists do not fit ~S" name lambda-list))"# },
+    Definition { name: "ENSURE-GENERIC-FUNCTION", text: r#"(defun ensure-generic-function (function-name &key (argument-precedence-order nil has-order) declare (documentation nil has-documentation) environment
+    (generic-function-class 'standard-generic-function) (lambda-list nil has-list) (method-class 'standard-method) method-combination)
+  declare
+  (%check-function-name function-name)
+  (if environment (%refuse "ENSURE-GENERIC-FUNCTION with an environment is not supported:" environment))
+  (if method-combination (%refuse "this method combination is not supported:" method-combination))
+  (unless (or (eq generic-function-class 'standard-generic-function) (eq generic-function-class (find-class 'standard-generic-function)))
+    (%refuse "this class of generic functions is not supported:" generic-function-class))
+  (unless (or (eq method-class 'standard-method) (eq method-class (find-class 'standard-method))) (%refuse "this class of methods is not supported:" method-class))
+  (let* ((old (%state-named function-name nil)) (shape (if has-list (%shape lambda-list t) (if old (svref old 2)))) (names (if has-list lambda-list (if old (svref old 1))))
+         (order (if (and has-order argument-precedence-order) (if shape (%positions argument-precedence-order names (car shape)) (error "an order of arguments needs a lambda list")))))
+    (if (and has-list old) (dolist (m (svref old 4)) (unless (%congruent shape (svref (%slot m 3 1) 3)) (%does-not-fit function-name lambda-list))))
+    (let ((state (or old (%new-state function-name))))
+      (setf (svref state 1) names)
+      (setf (svref state 2) shape)
+      (if (or has-order has-list) (setf (svref state 3) order))
+      (if has-documentation (setf (svref state 9) documentation))
+      (%methods-changed state)
+      (svref state 8))))"# },
     // Keys are not evaluated (CLHS CASE). NIL alone stands for no keys; T and OTHERWISE alone may only be last in CASE, and are keys like others in ECASE and CCASE.
     Definition { name: "CASE", text: r#"(defmacro case (key &rest clauses)
   `(let ((%key ,key)) (cond ,@(%case-clauses clauses t))))"# },

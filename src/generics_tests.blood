@@ -1,0 +1,111 @@
+/// Generic functions and methods: CLHS 7.6 and the pages of its dictionary. Each case has one beside it with another right answer, or that must be an error.
+namespace arterial
+
+fn generic_result(form: str, memory: Memory) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let lines = result_with("(defvar *l* nil) (defun note (x) (setq *l* (cons x *l*)) x) (defstruct a x) (defstruct (b (:include a))) (define-condition c0 (error) ()) (define-condition c1 (c0) ()) $form", memory).split("\n")
+    lines[lines.len() - 2].clone()
+}
+
+test "the most specific method runs, and CALL-NEXT-METHOD goes on with the original arguments" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, want) in [
+            // NIL is a symbol before it is a list, and an EQL specializer comes before each class (7.6.6.1.2).
+            ("(defgeneric f (x)) (defmethod f ((x list)) :list) (defmethod f ((x symbol)) :symbol) (list (f nil) (f '(1)))", "(:SYMBOL :LIST)"),
+            ("(defmethod f ((x integer)) :int) (defmethod f ((x (eql 5))) :five) (defmethod f ((x (eql (expt 2 70)))) :big) (list (f 4) (f 5) (f 6) (f (expt 2 70)) (f (1+ (expt 2 70))) (f 5))", "(:INT :FIVE :INT :BIG :INT :FIVE)"),
+            ("(defmethod f ((x a)) :a) (defmethod f ((x b)) (list :b (call-next-method))) (defmethod f ((x structure-object)) :s) (defmethod f ((x c0)) :c0) (list (f (make-a)) (f (make-b)) (f (make-condition 'c1)))", "(:A (:B :A) :C0)"),
+            // A parameter that was set changes nothing, arguments that are given do.
+            ("(defmethod f ((x t)) (list :t x)) (defmethod f ((x integer)) (setq x 99) (call-next-method)) (defmethod f ((x symbol)) (setq x 99) (call-next-method 'b)) (list (f 1) (f 'a))", "((:T 1) (:T B))"),
+            ("(defmethod f ((x t) &optional (y :none)) (list x y)) (defmethod f ((x integer) &optional y) (list y (call-next-method x) (call-next-method))) (f 1 2)", "(2 (1 :NONE) (1 2))"),
+            // The arguments from left to right, or in the order that DEFGENERIC gives.
+            ("(defgeneric f (x y)) (defmethod f ((x integer) (y t)) :x) (defmethod f ((x t) (y integer)) :y) (list (f 1 1) (f 'a 1))", "(:X :Y)"),
+            ("(defgeneric f (x y) (:argument-precedence-order y x)) (defmethod f ((x integer) (y t)) :x) (defmethod f ((x t) (y integer)) :y) (list (f 1 1) (f 1 'a))", "(:Y :X)"),
+            // 7.6.6.2, with the values of the primary method and the order of the others.
+            ("(defmethod f ((x t)) (note :p) (values 1 2)) (defmethod f :before ((x t)) (note :b-t)) (defmethod f :before ((x integer)) (note :b-int)) (defmethod f :after ((x t)) (note :a-t) (values 7 8 9)) (defmethod f :after ((x integer)) (note :a-int)) (list (multiple-value-list (f 0)) (reverse *l*))",
+                "((1 2) (:B-INT :B-T :P :A-T :A-INT))"),
+            ("(defmethod f ((x t)) (note :p) x) (defmethod f :before ((x t)) (note :b)) (defmethod f :around ((x integer)) (note :in) (list (next-method-p) (call-next-method) (note :out))) (defmethod f :around ((x symbol)) (note :instead)) (list (f 1) (f 'a) (f \"s\") (reverse *l*))",
+                "((T 1 :OUT) :INSTEAD \"s\" (:IN :B :P :OUT :INSTEAD :B :P))"),
+            ("(defmethod f ((x t)) (next-method-p)) (defmethod f ((x integer)) (list (next-method-p) (call-next-method))) (list (f 1) (f 'a))", "((T NIL) NIL)"),
+            // They are functions, valid after the method has returned.
+            ("(defmethod f ((x t)) (list :t x)) (defmethod f ((x integer)) (list #'call-next-method #'next-method-p)) (let ((l (f 1))) (list (funcall (car l)) (funcall (car l) 2) (funcall (cadr l))))", "((:T 1) (:T 2) T)"),
+            // The block has the name of the function, also where that is a list.
+            ("(defmethod (setf f) (new (x integer)) (return-from f (list new x))) (defmethod f ((x integer)) (dolist (y '(1 2)) (return-from f y))) (list (setf (f 1) 2) (f 1))", "((2 1) 1)"),
+            // A method is defined where its form runs, and sees the variables there. An EQL form is evaluated once.
+            ("(let ((n 0)) (defmethod f ((x (eql (setq n (1+ n))))) (setq n (+ n 10)))) (list (f 1) (f 1) (handler-case (f 2) (error () :no)))", "(11 21 :NO)"),
+            // Definition again replaces; calls that are compiled already see it.
+            ("(defmethod f ((x integer)) 1) (defun g () (f 1)) (let ((a (g))) (defmethod f ((x integer)) 2) (let ((b (g))) (defmethod f ((x (eql 1))) 3) (list a b (g) (f 2))))", "(1 2 3 2)")
+        ] { assert "$form ${generic_result(form, Memory {})}" == "$form $want" }
+    } }
+}
+
+test "keywords and the number of arguments are checked for all the methods together (CLHS 7.6.4 and 7.6.5)" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let given = "(defgeneric g (x &key)) (defmethod g ((x integer) &key a) (list :i a (if (next-method-p) (call-next-method)))) (defmethod g ((x number) &key b) (list :n b)) (defmethod g ((x symbol) &key &allow-other-keys) :any) (defmethod g ((x string) &rest r) r) (defgeneric h (x &rest r)) (defmethod h ((x integer) &key a) a) (defmethod h ((x symbol) &rest r) r) (defgeneric o (x &optional y)) (defmethod o (x &optional (y 7 p)) (list x y p)) (defmacro try (x) `(handler-case ,x (program-error () :program) (error () :other))) "
+        for (form, want) in [
+            ("(try (defmethod k (x &key a) a))", "#<STANDARD-METHOD>"), ("(progn (defgeneric k (x &key a)) (try (defmethod k (x &key) 1)))", ":OTHER"), ("(progn (defgeneric k (x &key a)) (try (defmethod k (x &key a b) 1)))", "#<STANDARD-METHOD>"),
+            ("(progn (defgeneric k (x &key a)) (try (defmethod k (x &rest r) 1)))", "#<STANDARD-METHOD>"), ("(g 1 :a 2 :b 3)", "(:I 2 (:N 3))"), ("(try (g 1 :c 2))", ":PROGRAM"), ("(try (g 1.5 :a 2))", ":PROGRAM"), ("(g 1.5 :a 2 :allow-other-keys t)", "(:N NIL)"), ("(try (g 1 :a))", ":PROGRAM"),
+            ("(g 'a :zed 1)", ":ANY"), ("(try (g 'a :zed))", ":PROGRAM"), ("(g \"s\")", "NIL"), ("(try (g \"s\" :a 1))", ":PROGRAM"),
+            // A method of H that is not for a symbol has &KEY, so keywords are looked at. SBCL lets this pass.
+            ("(h 1 :a 2)", "2"), ("(try (h 1 :b 2))", ":PROGRAM"), ("(try (h 'a :b 2))", ":PROGRAM"),
+            ("(list (o 1) (o 1 2))", "((1 7 NIL) (1 2 T))"), ("(try (o))", ":PROGRAM"), ("(try (o 1 2 3))", ":PROGRAM"), ("(try (g (make-a)))", ":OTHER")
+        ] { assert "$form ${generic_result("$given$form", Memory {})}" == "$form $want" }
+    } }
+}
+
+test "what cannot be a generic function or a method is an error, and leaves what was there" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // The last DEFGENERIC with a method takes away the first one's methods before it finds that its own does not fit, as the page has the steps.
+        let given = "(defgeneric f (x y) (:method ((x integer) y) 1)) (defmethod f ((x t) y) 2) (defun plain () 1) (defmacro m () 1) (defmacro try (x) `(handler-case (progn ,x :done) (program-error () :program) (error () :other))) "
+        for (form, want) in [
+            ("(defgeneric f (a b) (:method ((a integer) b) 3))", ":DONE"), ("(defgeneric f (x))", ":OTHER"), ("(defgeneric f (x y &optional z))", ":OTHER"), ("(defgeneric f (x y &rest z))", ":OTHER"), ("(defgeneric f (x y) (:method (x) 1))", ":OTHER"),
+            ("(defgeneric plain ())", ":PROGRAM"), ("(defgeneric m ())", ":PROGRAM"), ("(defgeneric car (x))", ":PROGRAM"), ("(defmethod plain () 1)", ":OTHER"), ("(defmethod m () 1)", ":OTHER"), ("(ensure-generic-function 'plain)", ":OTHER"),
+            ("(defgeneric n (x) (:argument-precedence-order))", ":PROGRAM"), ("(defgeneric n (x y) (:argument-precedence-order x x))", ":PROGRAM"), ("(defgeneric n (x) (:argument-precedence-order z))", ":PROGRAM"),
+            ("(defgeneric n (x) (:documentation \"a\") (:documentation \"b\"))", ":PROGRAM"), ("(defgeneric n (x) (:documentation a))", ":PROGRAM"), ("(defgeneric n (x) (:nosuch 1))", ":PROGRAM"), ("(defgeneric n (x) (declare (special x)))", ":PROGRAM"),
+            ("(defgeneric n (x) (declare (optimize speed)) (declare (optimize space)) (:documentation \"a\"))", ":DONE"),
+            ("(defgeneric n (x &aux y))", ":PROGRAM"), ("(defgeneric n (x &optional (y 1)))", ":PROGRAM"), ("(defgeneric n (x &key (y 1)))", ":PROGRAM"), ("(defgeneric n (x x))", ":PROGRAM"), ("(defgeneric n (x &rest))", ":PROGRAM"), ("(defgeneric n (x &optional (y) &key z ((:k v))))", ":DONE"),
+            ("(defmethod f (x) 1)", ":OTHER"), ("(defmethod f (x y &key) 1)", ":OTHER"), ("(defmethod f :before :after (x y) 1)", ":OTHER"), ("(defmethod f ((x nosuch) y) 1)", ":OTHER"), ("(defmethod f :before (x y) 1)", ":DONE"),
+            ("(let ((m (defmethod n (x) 1))) (add-method #'n m))", ":DONE"), ("(add-method #'f (defmethod n (x y) 1))", ":OTHER"), ("(let ((m (defmethod n (x) 1))) (remove-method #'n m) (add-method #'f m))", ":OTHER"),
+            ("(find-method #'f nil (list (find-class t)))", ":OTHER"), ("(find-method #'f '(:around) (list (find-class t) (find-class t)))", ":OTHER"), ("(find-method #'f '(:around) (list (find-class t) (find-class t)) nil)", ":DONE")
+        ] { assert "$form ${generic_result("$given(list (try $form) (f 1 1) (f 'a 1))", Memory {})}" == "$form ($want ${if form.contains("a integer") { "3" } else if form.contains(":method (x)") { "2" } else { "1" }} 2)" }
+        for (form, want) in [
+            // No method, no primary method, no next method, one that is not allowed there, and one that would not be next for the new arguments.
+            ("(defgeneric f (x)) (f 1)", "ERROR SIMPLE-ERROR"), ("(defmethod f :before (x) 1) (f 1)", "ERROR SIMPLE-ERROR"), ("(defmethod f (x) (call-next-method)) (f 1)", "ERROR SIMPLE-ERROR"), ("(defmethod f :nosuch (x) 1) (f 1)", "ERROR SIMPLE-ERROR"),
+            ("(defmethod f (x) 1) (defmethod f :after (x) (call-next-method)) (f 1)", "ERROR SIMPLE-ERROR"), ("(defmethod f (x) x) (defmethod f ((x integer)) (call-next-method 'a)) (f 1)", "ERROR SIMPLE-ERROR"),
+            ("(add-method 5 6)", "ERROR TYPE-ERROR"), ("(defmethod f (x) x) (add-method #'f 6)", "ERROR TYPE-ERROR"), ("(add-method #'plain 6)", "ERROR UNDEFINED-FUNCTION PLAIN"), ("(method-qualifiers (find-class t))", "ERROR TYPE-ERROR")
+        ] { assert "$form ${generic_result(form, Memory {})}" == "$form $want" }
+        for form in ["(defgeneric f (x) (:method-combination list))", "(defgeneric f (x) (:method-class nosuch))", "(defmethod add-method ((x integer) y) 1)", "(defmethod print-object ((x integer) s) 1)", "(flet ((call-next-method () 1)) 1)", "(call-next-method)", "(add-method #'add-method 1)"] {
+            assert "$form ${result_of(form)}".starts_with("$form refused: ")
+        }
+    } }
+}
+
+test "methods are objects that can be found, taken away and put back" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, want) in [
+            ("(defmethod f ((x t)) :t) (let* ((m (defmethod f ((x integer)) :i)) (a (f 1))) (list a (eq (remove-method #'f m) #'f) (f 1) (eq (add-method #'f m) #'f) (f 1) (eq m (find-method #'f nil (list (find-class 'integer))))))", "(:I T :T T :I T)"),
+            // One of another function is not removed, and that is no error.
+            ("(defmethod f (x) :f) (let ((m (defmethod g (x) :g))) (list (eq (remove-method #'f m) #'f) (f 1) (g 1)))", "(T :F :G)"),
+            ("(defmethod f :around ((x (eql 5))) 1) (list (method-qualifiers (find-method #'f '(:around) '((eql 5)))) (find-method #'f '(:around) '((eql 6)) nil) (find-method #'f nil '((eql 5)) nil))", "((:AROUND) NIL NIL)"),
+            ("(defmethod f ((x t)) 1) (defmethod f :after ((x integer)) 2) (list (mapcar #'method-qualifiers (compute-applicable-methods #'f '(1))) (length (compute-applicable-methods #'f '(a))))", "(((:AFTER) NIL) 1)"),
+            ("(list (multiple-value-list (function-keywords (defmethod f (x &key b ((:cee c) 1) ((d e))) 1))) (multiple-value-list (function-keywords (defmethod g (x &key &allow-other-keys) 1))) (multiple-value-list (function-keywords (defmethod h (x &rest r) 1))))", "(((:B :CEE D) NIL) (NIL T) (NIL NIL))"),
+            // DEFGENERIC takes away what DEFGENERIC defined, and no other.
+            ("(defgeneric f (x) (:method ((x integer)) :i) (:method ((x t)) :t)) (defmethod f ((x symbol)) :s) (let ((a (list (f 1) (f 'a)))) (defgeneric f (x) (:method ((x t)) :new)) (list a (f 1) (f 'a)))", "((:I :S) :NEW :S)"),
+            ("(let ((g (ensure-generic-function 'f :lambda-list '(x y) :argument-precedence-order '(y x)))) (defmethod f ((x integer) y) :x) (defmethod f (x (y integer)) :y) (list (eq g #'f) (eq g (ensure-generic-function 'f)) (f 1 1)))", "(T T :Y)"),
+            ("(defgeneric f (x)) (defun g (x) x) (list (mapcar (lambda (x) (list (functionp x) (typep x 'generic-function) (type-of x) (class-name (class-of x)))) (list #'f #'g #'add-method)) (type-of (defmethod f (x) x)) (list #'f (defmethod (setf f) (n x) x) #'(setf f)))",
+                "(((T T STANDARD-GENERIC-FUNCTION STANDARD-GENERIC-FUNCTION) (T NIL FUNCTION FUNCTION) (T T STANDARD-GENERIC-FUNCTION STANDARD-GENERIC-FUNCTION)) STANDARD-METHOD (#<STANDARD-GENERIC-FUNCTION F> #<STANDARD-METHOD> #<STANDARD-GENERIC-FUNCTION (SETF F)>))"),
+            // A name that has a generic function becomes an ordinary one by DEFUN, and the object stays what it was.
+            ("(defmethod f (x) :g) (let ((g #'f)) (defun f (x) :plain) (list (f 1) (funcall g 1)))", "(:PLAIN :G)")
+        ] { assert "$form ${generic_result(form, Memory {})}" == "$form $want" }
+    } }
+}
+
+test "generic functions, their methods and what they remember live through collections" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, want) in [
+            ("(defgeneric f (x &key)) (defmethod f ((x t) &key k) (list x k)) (defmethod f :before ((x integer) &key) (note x)) (defmethod f ((x (eql 5)) &key k) (list :five k (call-next-method))) (defmethod f :around ((x a) &key) (list :a (call-next-method))) (list (f 5 :k (list 1)) (f 6) (f 5) (f (make-b)) *l*)",
+                "((:FIVE (1) (5 (1))) (6 NIL) (:FIVE NIL (5 NIL)) (:A (#S(B :X NIL) NIL)) (5 6 5))")
+        ] { assert "$form ${generic_result(form, STRESS)}" == "$form $want" }
+        // Defined again while a call of it runs, and reachable only from a closure.
+        assert generic_result("(defmethod f ((x integer)) (defmethod f ((x integer)) :new) (list x (f x))) (list (f 1) (f 1))", STRESS) == "((1 :NEW) :NEW)"
+        assert generic_result("(defmethod f ((x integer)) x) (let ((g (let ((h #'f)) (lambda (x) (funcall h x))))) (fmakunbound 'f) (list (funcall g 1) (fboundp 'f)))", STRESS) == "(1 NIL)"
+    } }
+}

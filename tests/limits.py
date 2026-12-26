@@ -54,7 +54,9 @@ REFUSED=[
 ('as the destination of `format`',"(format (make-array 3 :element-type 'character :fill-pointer 0) \"a\")",'FORMAT to a string is not supported'),
 ('first argument of a function that signals',"(error (make-array 3 :element-type 'character :fill-pointer 0))",'this operation on an array with a fill pointer is not supported'),
 ('Classes','(defclass a () ())','DEFCLASS is not supported'),
-('`defgeneric`','(defgeneric g (x))','DEFGENERIC is not supported'),
+('a method combination other than `standard`','(defgeneric g (x) (:method-combination list))','this method combination is not supported'),
+('functions of Lisp such as `print-object`','(defmethod print-object ((x integer) s) x)','methods for PRINT-OBJECT are not supported'),
+('a class of its own for the function','(defgeneric g (x) (:generic-function-class foo))','this class of generic functions is not supported'),
 ('`open`','(open "x")','OPEN is not supported'),
 ('`compile-file`','(compile-file "x")','COMPILE-FILE is not supported'),
 ('`rplaca` and `rplacd` are missing','(rplaca (list 1) 2)','RPLACA is not supported'),
@@ -156,7 +158,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defstruct','typep','find-class','subtypep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array'}
+above={'defun','defgeneric','defmethod','defstruct','typep','find-class','subtypep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)

@@ -31,14 +31,28 @@ fn check_setter(rt: Rt, f: u64, cannot: str) needs { std.Unsafe } fails { Refuse
     if is_accessor(rt, f) { fail refuse("a function (SETF ${shown(rt, f)}) is not supported where ${shown(rt, f)} is an accessor of a structure") }
 }
 
+/// Makes a generic function of `function`, a closure with one captured value, and returns it. Its zero word becomes 8 raw bytes, which no other
+/// function has, so that its size stays the same and the header alone tells what it is. The captured value is its state: see `%shape` in prelude.blood.
+fn make_generic(function: u64) -> u64 needs { std.Unsafe } {
+    let at = function - TAG_FUNCTION
+    assert load(at) == header(KIND_FUNCTION, 2, 0)
+    store(at, header(KIND_FUNCTION, 2, 8))
+    function
+}
+
+fn is_generic(function: u64) -> bool needs { std.Unsafe } { is_function(function) && load(function - TAG_FUNCTION) == header(KIND_FUNCTION, 2, 8) }
+fn generic_state(function: u64) -> u64 needs { std.Unsafe } { load(function - TAG_FUNCTION + FUNCTION_CAPTURES) }
+
 /// Each request has a name, and whether it may also be a list (SETF NAME), as for FDEFINITION. `%set-function` has the function as a third argument.
 fn function_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     let n: u64 = if r is .SetFunction { 3 } else { 2 }
     let s = argument(rt, n, 0)
+    // The state of a generic function, or NIL for any other object.
+    if r is .GenericState && argument(rt, n, 1) == rt.nil { return .Value(if is_generic(s) { generic_state(s) } else { rt.nil }) }
     if !is_symbol(s) {
         if argument(rt, n, 1) == rt.nil || !names_function(rt, s) { return type_error(mut rt, s, A_SYMBOL) }
         let f = car(cdr(s))
-        if r is .FunctionOf || r is .IsFbound {
+        if r is .FunctionOf || r is .IsFbound || r is .GenericState {
             // Lisp's own places and those of a structure have no such function here, but may have one in another Lisp.
             if flags(f) & STANDARD != 0 || is_accessor(rt, f) { fail refuse("the function (SETF ${shown(rt, f)}) is not supported") }
         } else { check_setter(rt, f, "be redefined")? }
@@ -57,6 +71,12 @@ fn function_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe }
         }
         .IsFbound => {
             if is_undefined(rt, s) && !is_library_function(s) && may_lack_function(s) { fail refuse("FBOUNDP cannot tell about ${shown(rt, s)}, which is not supported") }
+            .Value(if !is_undefined(rt, s) || is_library_function(s) || names_operator(s) { rt.t } else { rt.nil })
+        }
+        // The same for the function of a name: NIL if it has none, T if it is an ordinary one or a macro.
+        .GenericState => {
+            if is_undefined(rt, s) && !is_library_function(s) && may_lack_function(s) { fail refuse("methods for ${shown(rt, s)} are not supported") }
+            if !is_undefined(rt, s) && is_generic(function_of(s)) { return .Value(generic_state(function_of(s))) }
             .Value(if !is_undefined(rt, s) || is_library_function(s) || names_operator(s) { rt.t } else { rt.nil })
         }
         .SetFunction => {

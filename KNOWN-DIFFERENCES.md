@@ -58,5 +58,9 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **`subtypep` says that two structure or condition types have no object in common until a type is defined below both.** Then the answer changes, as the page of `subtypep` allows for types
   defined at run time. SBCL answers `nil nil` for conditions.
 - **`subtypep` tells types of floats apart exactly.** Nothing lies between neighbours, so `(single-float (1.0) (1.0000001))` is the empty type. SBCL doesn't notice.
+- **`call-next-method` with other arguments is an error if other methods would apply to them, or the same ones in another order.** Its page says that this should be signaled; SBCL goes on.
+- **Keywords are checked in each call of a generic function if it or any of its methods has `&key`,** as CLHS 7.6.5 says. SBCL looks only at the generic function's own lambda list, and lets an unknown
+  keyword pass where a `:before` or `:after` method applies.
+- **`defgeneric` for a name with an ordinary function or a macro is a `program-error`, `defmethod` for it another `error`,** as their pages say.
 - **`generic-function` is not below `standard-object`,** as in the class precedence list on its page. In SBCL it is.
 - **`mapcar` and the others look at the function only when they call it,** so `(mapcar 0 nil)` is `nil`. SBCL signals a `type-error`.
