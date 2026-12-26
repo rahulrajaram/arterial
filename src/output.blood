@@ -9,15 +9,15 @@ const OUTPUT_FAILED: str = "the output cannot be written"
 
 /// What has been written to one of the two.
 struct Output {
-    /// Whether the last character ended a line, or there is none.
-    begins_line: bool = true
+    /// How many characters stand on the line that has begun.
+    column: u64 = 0
     /// The text, if a test keeps it, which is then not written.
     kept: Option<str> = .None
 }
 
 /// The one of `Rt.outputs` that knows whether a line begins. If both lead to the same place, that is one for both.
 fn line_state(rt: Rt, to: u64) -> u64 { if rt.has_one_output { 0 } else { to - 1 } }
-fn begins_line(rt: Rt, to: u64) -> bool { rt.outputs[line_state(rt, to)].begins_line }
+fn begins_line(rt: Rt, to: u64) -> bool { rt.outputs[line_state(rt, to)].column == 0 }
 
 /// Writes `text`. For standard output it goes into the buffer, and to the system when that is full, with each line on a terminal, before
 /// anything is written to the error output, and before the host does more than write (see `keeps_waiting`). The error output never waits.
@@ -27,7 +27,7 @@ fn begins_line(rt: Rt, to: u64) -> bool { rt.outputs[line_state(rt, to)].begins_
 fn write_text(mut rt: Rt, to: u64, text: str) needs { Sys, std.Unsafe } {
     if text == "" { return }
     let state = line_state(rt, to)
-    rt.outputs[state].begins_line = text.ends_with("\n")
+    for c in text.chars() { rt.outputs[state].column = if c == '\n' { 0 } else { rt.outputs[state].column + 1 } }
     // A test may keep the text.
     if rt.outputs[to - 1].kept is .Some(before) { rt.outputs[to - 1].kept = .Some("$before$text"); return }
     if to == ERROR_OUTPUT { send_waiting(mut rt) }
@@ -94,7 +94,7 @@ fn write_on_own_line(mut rt: Rt, to: u64, text: str) needs { Sys, std.Unsafe } {
 fn keeps_waiting(rt: Rt, stopped: u64) -> bool needs { std.Unsafe } {
     if stopped != WANTS_ANSWER { return false }
     match REQUESTS[ctx_get(rt, CTX_REQUEST)] {
-        .WriteOut | .LineBegins | .StringOf | .Part | .Join | .Digits | .Recase | .IsCondition | .ConditionNumber | .ConditionType => true
+        .WriteOut | .Column | .StringOf | .Part | .Join | .Digits | .Recase | .IsCondition | .ConditionNumber | .ConditionType => true
         .Print => { let x = argument(rt, 2, 0); !is_cons(x) && !is_structure(x) && !is_row(x) }
         _ => false
     }
@@ -103,13 +103,13 @@ fn keeps_waiting(rt: Rt, stopped: u64) -> bool needs { std.Unsafe } {
 /// Where the stream writes that has the number `n`, a fixnum.
 fn written_to(n: u64) -> u64 { if n / 2 == TERMINAL { STANDARD_OUTPUT } else { n / 2 } }
 
-/// (%write-out OUTPUT STRING), (%line-begins OUTPUT) and (%send-out NIL), before which everything waiting has been sent.
+/// (%write-out OUTPUT STRING), (%column-of OUTPUT) and (%send-out NIL), before which everything waiting has been sent.
 fn output_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     if r is .SendOut {
         if rt.output_failed { fail refuse(OUTPUT_FAILED.clone()) }
         return .Value(rt.nil)
     }
-    if r is .LineBegins { return .Value(if begins_line(rt, written_to(argument(rt, 1, 0))) { rt.t } else { rt.nil }) }
+    if r is .Column { return .Value(rt.outputs[line_state(rt, written_to(argument(rt, 1, 0)))].column * 2) }
     let s = argument(rt, 2, 1)
     let to = written_to(argument(rt, 2, 0))
     if !is_string(s) || rt.outputs[to - 1].kept is .Some(_) {
@@ -124,10 +124,13 @@ fn output_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } f
 fn write_string(mut rt: Rt, to: u64, s: u64) needs { Sys, std.Unsafe } {
     if to == ERROR_OUTPUT { send_waiting(mut rt) }
     let at = ctx_get(rt, CTX_WAITING)
+    let state = line_state(rt, to)
+    let column = rt.outputs[state].column
     let has_line = false
     let c: u32 = 0
     for i in 0..string_length(s) {
         c = string_code(s, i)
+        column = if c == 10 { 0 } else { column + 1 }
         if c < 128 { put_byte(mut rt, to, mut at, c.to_u8()); if c == 10 { has_line = true }; continue }
         if c < 2048 { put_byte(mut rt, to, mut at, (192 | c >> 6).to_u8()) }
         else {
@@ -137,8 +140,7 @@ fn write_string(mut rt: Rt, to: u64, s: u64) needs { Sys, std.Unsafe } {
         }
         put_byte(mut rt, to, mut at, (128 | c & 63).to_u8())
     }
-    let state = line_state(rt, to)
-    rt.outputs[state].begins_line = c == 10
+    rt.outputs[state].column = column
     end_writing(mut rt, to, at, has_line)
 }
 
