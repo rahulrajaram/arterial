@@ -63,6 +63,10 @@ FILE:LINE:COLUMN: error[CODE]: message
 - **Warnings** come at the end of the run, on standard error: `warning[undefined-function]` and `warning[unbound-variable]` for each name that a form uses, that nothing has defined, given a value or declared special by then
   and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, variables that it gives to BOUNDP, SET, PROGV or a SPECIAL declaration, and
   everything if the program was refused or could not be read to its end, as the rest of it may define the names.
+- **`warning[slot-type]`** follows them for each constant that cannot go into a slot of a structure because of its `:type`: a constant that `setf` stores, that a constructor is given, or that is the slot's own form where a constructor
+  is given nothing; a note says which. Left out are places where that error has been reported, types with `satisfies`, `cons` or a type that was not defined yet, keyword arguments after a key that is not written as a keyword, and
+  slots whose variable a form in the constructor's lambda list may assign. They don't change the exit status either.
+- **A value of the wrong type for a slot**, given to a constructor, is marked at the call of the constructor, as the mistake is there; the note `the slot is declared at LINE:COLUMN` names the DEFSTRUCT.
 - **A definition that ended in an error** has a note: `so NAME is not defined`, or `the older definition of NAME still stands`;
   for a variable, `so NAME has no value`, or `the older value of NAME still stands`. After a PROGN, LOCALLY or EVAL-WHEN at top level, nothing is said of names that mean something, as it may have defined them. Nothing is said either of a definition inside another form, such as LET or WHEN, which might not have run. If the only error of a later form is that exactly that name is not
   defined, it gets no report of its own, but all such forms get one line: `FILE: N later forms failed only because NAME is not defined (see LINE:COLUMN): lines ...`.
