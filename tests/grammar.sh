@@ -22,6 +22,10 @@ check() {
     judge $status "$got"
     # A malformed form inside of the function is told of when the function is compiled, and is an error only when that gets there.
     if [ "$got" = F ] && grep -q ': warning\[\(program-error\|condition\)' "$p.said"; then got="ERROR PROGRAM-ERROR"; fi
+    # A type of THE that isn't known: the function may be defined, and if the program calls it, the call has to be an error.
+    case $expected/$got in
+      "an error when called"/F$'\n'"ERROR "*|"an error when called"/refused|"defined or rejected"/F|"defined or rejected"/refused|"defined or rejected"/"ERROR PROGRAM-ERROR") echo ok; continue ;;
+    esac
     # `rejected` stands for an error or a refusal.
     if [ "$expected" = rejected ] && [ "$got" = "ERROR PROGRAM-ERROR" ]; then
       echo ok; echo error
