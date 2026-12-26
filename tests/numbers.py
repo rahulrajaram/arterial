@@ -25,7 +25,7 @@ FAMILIES = {
                           lambda n, all: n & (n - 1) == 0 and 1 < n < 1 << all['OPERATOR_SHIFT']),
     'flags of a name in a package': (r'EXPORTED|SHADOWING', lambda n, all: n & (n - 1) == 0 and n <= all['ENTRY_BITS']),
     'packages': (r'COMMON_LISP|COMMON_LISP_USER|\w+_PACKAGE', below(4096)),
-    'structure types': (r'STREAM_TYPE|RESTART_TYPE', below(1000)),
+    'structure types': (r'STREAM_TYPE|RESTART_TYPE|INSTANCE_TYPE', below(1000)),
     'uses': (r'USE_(?!KIND$)\w+', lambda n, all: n <= all['USE_KIND']),
     'fixed constants': (r'CALLED_MACRO|CALLED_FORM|FAILING_DATUM', lambda n, all: n < all['FIXED_CONSTANTS']),
     'system calls': (r'\w+_CALL', below(512)),
