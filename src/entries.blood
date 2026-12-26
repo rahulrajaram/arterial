@@ -614,9 +614,17 @@ fn has_its_parameters(macro: u64) -> bool needs { std.Unsafe } {
     false
 }
 
-/// Puts back what `expand` has changed. The handlers are in `rt.held[last]`.
+/// An error in a macro function is over, with what it reported. `before` is what the form around it was ending with, whose object stays.
+fn forget_failure(mut rt: Rt, move before: Option<Failing>, reports: u64) needs { std.Unsafe } {
+    if before is .None { store(constant_at(rt, FAILING_DATUM), rt.nil) }
+    rt.failing = move before
+    rt.reports.truncate(reports)
+}
+
+/// Puts back what `expand` has changed. The handlers are in `rt.held[last]`, and the error that a macro function around this one is ending with is behind them.
 fn end_expansion(mut rt: Rt, is_standard: bool, last: u64, nesting: u64) needs { std.Unsafe } {
     if is_standard { set_cell(value_cell_of(rt.handlers), rt.held[last]) }
+    set_cell(value_cell_of(rt.macro_failing), rt.held[last + 1])
     rt.held.truncate(last)
     rt.nesting -= nesting + EXPANDER_NESTING
     store(constant_at(rt, CALLED_MACRO), rt.nil)
@@ -694,6 +702,10 @@ fn expand(mut rt: Rt, form: u64, function: u64, nesting: u64, is_part: bool) -> 
     let is_guarded = is_part && !is_standard
     if is_standard { set_cell(handlers, rt.nil) }
     if is_guarded { let guard = internal(mut rt, "%guard")?; set_cell(handlers, cons(rt, guard, load(handlers))?) }
+    // One that is called while another is ending with an error leaves that as it is.
+    let failing = value_cell_of(rt.macro_failing)
+    rt.held.push(load(failing))
+    set_cell(failing, rt.nil)
     let reports = rt.reports.len()
     let before = rt.failing.clone()
     // What a macro function compiles by itself is no part of the program around it.
@@ -703,6 +715,7 @@ fn expand(mut rt: Rt, form: u64, function: u64, nesting: u64, is_part: bool) -> 
     let _ = open(mut rt, false, false)
     rt.entries[rt.entries.len() - 1].keeps_errors = is_standard
     rt.entries[rt.entries.len() - 1].guards_errors = is_guarded
+    let record = rt.entries[rt.entries.len() - 1].record
     let outcome = drive(mut rt, rt.expand_at) catch {
         Refused { what, is_error, fault, part } => {
             // If that is an error the program goes on.
@@ -710,16 +723,20 @@ fn expand(mut rt: Rt, form: u64, function: u64, nesting: u64, is_part: bool) -> 
             fail Refused { what: what, is_error: is_error, fault: fault, part: part }
         }
     }
+    let error = load(failing)
     end_expansion(mut rt, is_standard || is_guarded, last, nesting)
     rt.unknown_variables = variables
     rt.unknown_functions = functions
     let .Value(expansion) = outcome else {
-        if is_standard && rt.failing is .Some(f) && f.last != ERR_HEAP {
+        // Where the exit goes. An error of the macro goes to its own entry, and one that ends the whole form to 0. Anything else is another exit,
+        // and if that came from a cleanup, the error before it is over.
+        let target = ctx_get(rt, CTX_SAVED_RDX)
+        if target != record && target != 0 { forget_failure(mut rt, before.clone(), reports) }
+        if is_standard && target == record && rt.failing is .Some(f) {
             let what = f.last_name.clone()
             let last = f.last
             let said = rt.reports[rt.reports.len() - 1].message.clone()
-            rt.failing = move before
-            rt.reports.truncate(reports)
+            forget_failure(mut rt, move before, reports)
             // It has said that the call is wrong, whatever else it may lack.
             if last == ERR_ARGUMENTS && rt.wrong.take() is .Some(wrong) { fail wrong }
             // Its own checks say what is wrong. Anything else means that it met an argument of the wrong kind.
@@ -727,11 +744,10 @@ fn expand(mut rt: Rt, form: u64, function: u64, nesting: u64, is_part: bool) -> 
             if is_sure(macro) && (what == "PROGRAM-ERROR" || last == ERR_TYPE) || has_its_parameters(macro) && last == ERR_ARGUMENTS { fail malformed("this is not how ${shown(rt, macro)} is called") }
             fail refuse("expanding ${shown(rt, macro)} signalled $what")
         }
-        if is_guarded && rt.failing is .Some(f) && f.last != ERR_HEAP && f.last != ERR_STACK && load(value_cell_of(rt.macro_error)) != rt.nil {
+        if is_guarded && target == record && error != rt.nil {
             let report = rt.reports[rt.reports.len() - 1].clone()
-            rt.failing = move before
-            store(constant_at(rt, FAILING_DATUM), rt.nil)
-            rt.reports.truncate(reports)
+            set_cell(value_cell_of(rt.macro_error), error)
+            forget_failure(mut rt, move before, reports)
             let what = report.message.clone()
             rt.macro_report = .Some(move report)
             fail Refused { what: move what, is_error: true, fault: .Signalled }
