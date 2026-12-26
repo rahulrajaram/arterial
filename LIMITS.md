@@ -46,6 +46,8 @@ Where nothing is said about the future, no change is planned.
 - **One very large form.** No memory is reclaimed while a form is being read. A form that doesn't fit into the free memory is refused with `heap exhausted while reading`.
 - **Handlers.** An exhausted stack or heap can't be handled: a handler that would take it is refused ✓.
 - **Reports** show 3 calls, or 50 in the file that `--diagnostics` writes, and 200 characters of each value ✓.
+- **Warnings about missing names** can be left out by mistake. A program that asks whether a name is defined, as in `(fboundp 'p::helper)`, gets no warning about a missing `helper` of any other package either ✓:
+  names are compared without their packages here. An error when the code runs is still reported ✓. Way round: run the code that uses the name.
 - **Text** must be UTF-8. For another file the message is only `cannot read`.
 
 ## Time
