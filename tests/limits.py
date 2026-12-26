@@ -59,7 +59,11 @@ REFUSED=[
 ('`:adjustable` alone','(make-array 3 :adjustable t)','MAKE-ARRAY supports :ADJUSTABLE only with :FILL-POINTER'),
 ('as the destination of `format`',"(format (make-array 3 :element-type 'character :fill-pointer 0) \"a\")",'FORMAT to a string is not supported'),
 ('first argument of a function that signals',"(error (make-array 3 :element-type 'character :fill-pointer 0))",'this operation on an array with a fill pointer is not supported'),
-('Classes','(defclass a () ())','DEFCLASS is not supported'),
+('Classes','(change-class 1 2)','CHANGE-CLASS is not supported'),
+('once the class has instances or subclasses',"(progn (defclass a () ()) (defclass b (a) ()) (defclass a () (x)))",'other slots or superclasses for a class with instances or subclasses are not supported'),
+('once the class has instances or subclasses',"(progn (defclass a () ()) (make-instance 'a) (defclass a () (x)))",'other slots or superclasses for a class with instances or subclasses are not supported'),
+('`:metaclass` other than','(defclass a () () (:metaclass structure-class))','metaclass'),
+('for the slots of a structure or condition',"(progn (defstruct s a) (slot-value (make-s) 'a))",'not supported'),
 ('a method combination other than `standard`','(defgeneric g (x) (:method-combination list))','this method combination is not supported'),
 ('functions of Lisp such as `print-object`','(defmethod print-object ((x integer) s) x)','methods for PRINT-OBJECT are not supported'),
 ('a class of its own for the function','(defgeneric g (x) (:generic-function-class foo))','this class of generic functions is not supported'),
@@ -73,10 +77,6 @@ READERS='(define-condition a (error) ((m :initarg :m :reader msg))) (define-cond
 EVERYDAY=[('reading from standard input, as `(read-line)` does','(read-line)','reading from standard input or the terminal is not supported'),
   ('closing the terminal','(close *standard-output*)','closing the terminal is not supported'),
   
-('inside another form','(let () (defstruct p x))','DEFSTRUCT is supported only at top level'),
-('inside another form','(let () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
-('`when` or a function','(when t (defstruct p x))','DEFSTRUCT is supported only at top level'),
-('`when` or a function','(defun f () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
 ('`deftype` with parameters',"(deftype n (x) (list 'integer 0 x))",'DEFTYPE with parameters is not supported'),
 ('`subtypep` for types so large that it takes too long',"(defun nest (n) (let ((x 'integer)) (dotimes (i n x) (setq x (list 'cons x t))))) (subtypep (nest 60000) (nest 60000))",'takes too long to find out'),
 ('`setf` of a part of a string','(let ((s (string-upcase "ab"))) (setf (subseq s 0 1) "b"))','SETF of a (SUBSEQ ...) place'),
@@ -173,7 +173,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defgeneric','defmethod','defstruct','typep','find-class','subtypep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','compile','macroexpand'}
+above={'defun','defclass','slot-value','defgeneric','defmethod','defstruct','typep','find-class','subtypep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','compile','macroexpand'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)

@@ -79,6 +79,7 @@ threads and compiled files. `spec/symbols.tsv` lists every standard name.
     tests/stores.py           # every store into an object goes through one function; reads the sources, needs Python
     tests/messages.py         # that error messages are true and their advice works, over many calls; needs Python
     tests/numbers.py          # that no two constants of a family have the same number; needs Python
+    tests/kinds.py            # that CLASS-OF, TYPE-OF and TYPEP agree for an object of every kind; reads the sources, needs Python
     tests/limits.py           # the sizes in LIMITS.md, at the limit and beyond; needs Python and 4 GiB of memory
     tests/ansi.sh             # the ANSI suite; needs SBCL, and ANSI_TEST=/path/to/ansi-test
 
