@@ -51,4 +51,3 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **Floats are printed with the fewest digits that read back as the same float, also the smallest ones:** `5.0d-324`, where SBCL writes `4.9406564584124654d-324`.
   If two such numbers are equally near, the one with the even last digit is written: `433429.12`, in SBCL `433429.13`.
 - **`max` and `min` return the argument itself, never converted, and the first of those that are equal:** `(max 1 1.0)` is `1`. The standard leaves both open.
-- **`dotimes` takes a float as the count** and goes on while the variable is below it. The standard asks for an integer.
