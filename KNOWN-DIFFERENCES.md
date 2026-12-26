@@ -81,6 +81,10 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **Keywords are checked in each call of a generic function if it or any of its methods has `&key`,** as CLHS 7.6.5 says. SBCL looks only at the generic function's own lambda list, and lets an unknown
   keyword pass where a `:before` or `:after` method applies.
 - **`defgeneric` for a name with an ordinary function or a macro is a `program-error`, `defmethod` for it another `error`,** as their pages say.
+- **The initform of a shared slot runs when `defclass` does,** or, if it is inherited, as soon as all superclasses are defined. SBCL waits in some cases until the class is used.
+- **A `defclass` form that is an error leaves no class,** and the old one as it was if there is one. In SBCL a class can stay whose superclasses have no order.
+- **`make-instance` looks at the value of `:allow-other-keys` in each call.** SBCL remembers an earlier answer for the same keywords, though the value was `nil` then.
+- **The `:type` of a slot of a class is not checked,** which CLHS 7.5.3 and DEFCLASS leave undefined.
 - **A hash table is no `structure-object`,** so a method for that class doesn't apply to one. In SBCL hash tables are structures.
 - **`generic-function` is not below `standard-object`,** as in the class precedence list on its page. In SBCL it is.
 - **`mapcar` and the others look at the function only when they call it,** so `(mapcar 0 nil)` is `nil`. SBCL signals a `type-error`.
