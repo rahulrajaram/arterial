@@ -87,7 +87,7 @@ EVERYDAY=[('closing the terminal','(close *standard-output*)','closing the termi
 ('`and` between variables','(loop with x = 1 and y = 2 return y)','this clause of LOOP is not supported: AND'),
 ('that comes before the first round','(loop for x in nil for y in (list x) collect y)','uses its variable X before the first round'),
 ('`loop-finish`','(loop (loop-finish))','LOOP-FINISH is not supported'),
-('`#.` before anything but a variable, a literal or a quoted object','(list #+#.(car (list :a)) 1)','#. before a form other than a variable'),
+('`#.` before anything but a variable with a value, a literal or a quoted object','(list #+#.(car (list :a)) 1)','#. before a form other than a variable'),
 ('names with characters outside ASCII',"(list 'é)",'only printable ASCII text is supported'),
 ('`~f`','(format nil "~f" 1)','FORMAT does not support this directive'),('`~t`','(format nil "~t")','FORMAT does not support this directive'),
 ('`~<`','(format nil "~<a~>")','FORMAT does not support this directive'),('`~r` without a base','(format nil "~r" 1)','only with a base'),

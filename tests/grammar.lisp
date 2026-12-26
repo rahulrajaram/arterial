@@ -453,13 +453,13 @@
          (x (third items))
          (named (stringp x))
          (c (if named (cdr (assoc x *character-names* :test #'equal)) x))
-         (invalid (and (or named (alpha-char-p c)) (chance 4)))
+         (invalid (and (or named (alpha-char-p c)) (chance 4) (pick '("NoSuchName" "#\\b"))))
          (text (if named (map 'string (lambda (ch) (if (chance 2) (char-upcase ch) (char-downcase ch))) x) x)))
     (assert (fits (fifth rule) items))
-    ;; A constituent or a non-terminating # extends the same token (2.2). Which other names there are is up to each Lisp (13.1.7).
+    ;; A constituent or a non-terminating # extends the same token (2.2). Which other names there are is up to each Lisp (13.1.7), but none has a #.
     (values (format nil "~a~a~a~a" (first items) (second items) text
-                    (if invalid (pick '("NoSuchName" "#\\b")) ""))
-            (if (and (not invalid) (supported-p rule)) (printed-character c) "refused")
+                    (or invalid ""))
+            (cond ((equal invalid "#\\b") "ERROR READER-ERROR") ((and (not invalid) (supported-p rule)) (printed-character c)) (t "refused"))
             (cond (invalid 'unknown-name) (named 'named) (t 'single)))))
 
 ;;; Operators.
@@ -538,6 +538,8 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
                         (every (lambda (d) (function-scoped-p (cdr d) blocks tags variables (cons (block-of (car d)) blocks))) (car args)))
                     (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) variables))) (cdr args)))))
             (macrolet (and (notany (lambda (d) (gethash (symbol-name (car d)) *names*)) (car args)) ; the same
+                           ;; The function of a macro is made before the form around it runs, so it sees no block, tag or variable of that.
+                           (or *as-supported* (every (lambda (d) (macro-scoped-p (cdr d) '() '() '() (list (car d)))) (car args)))
                            (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) variables))) (cdr args))))
             (block (every (lambda (y) (scoped-p y (cons (car args) blocks) tags variables)) (cdr args)))
             (return-from (and (member (car args) blocks) (all (cdr args))))
@@ -639,7 +641,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
              (unfit-p () (and (not (accepted-p whole)) (accepted-p (with-known-types whole)) (not (names-twice-p whole)))))
      (let* ((accepted (accepted-p whole)) (unfit (unfit-p))
             ;; Elsewhere it isn't known whether the call gets to the THE, and a mutation can also make a type that fits.
-            (called (and unfit (eq operator 'the) (not exits) (member (second whole) *unfit-types* :test #'equal))))
+            (called (and unfit (eq operator 'the) (not exits) (not (endless-p whole)) (member (second whole) *unfit-types* :test #'equal))))
     (unless (malformed-dot-p items)
       (values (let ((*print-pretty* nil))
                 (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))~:[~;~%(f 1)~]" whole called))
