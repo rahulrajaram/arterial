@@ -1094,6 +1094,8 @@ fn is_no_big(t: Tree, args: List, i: u64) -> bool {
         .Textp => { gen_child(mut f, t, args, 0)?; compare_kinds(mut f, KIND_STRING, 8); .Equal }
         .Filledp => { gen_child(mut f, t, args, 0)?; compare_kinds(mut f, KIND_FILLED_STRING, 1); .Equal }
         .Packagep => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_PACKAGE); .Equal }
+        // The count, as a fixnum: see `generate`.
+        .Given(i) => { f.a.load(.Rax, slot(1)); f.a.alu_imm(.Cmp, .Rax, i.to_i64() * 2); .Above }
         .Characterp => { gen_child(mut f, t, args, 0)?; compare_character(mut f); .Equal }
         .Functionp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_FUNCTION); .Equal }
         .HashTablep => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_TABLE); .Equal }
@@ -1560,7 +1562,7 @@ fn emit_pop_list(mut f: Fn) {
         .CodeChar => { gen_child(mut f, t, args, 0)?; emit_code_character(mut f, t, args) }
         .SetCar | .SetCdr => { gen_pair(mut f, t, args)?; emit_store(mut f, if operation is .SetCar { 0 } else { 8 }) }
         .ValueOf | .OldValue | .SetValue | .Unbind | .SetFunction | .SetMacro => gen_symbol_operation(mut f, t, operation, args)?
-        .MakeStructure(_) | .Slot(_) | .SetSlot(_) | .TableCell(_) | .Entry(_) | .StringLength | .FilledCell(_) | .SetFilled | .Last | .Conses | .Steps | .Char =>
+        .MakeStructure(_) | .Slot(_) | .SetSlot(_) | .Argument(_) | .TableCell(_) | .Entry(_) | .StringLength | .FilledCell(_) | .SetFilled | .Last | .Conses | .Steps | .Char =>
             gen_object_operation(mut f, t, operation, args)?
         .Svref | .Aref | .SetSvref | .SetAref | .VectorLength => gen_array_operation(mut f, t, operation, args)?
         .Ask(request) => {
@@ -1608,6 +1610,7 @@ fn emit_pop_list(mut f: Fn) {
             emit_set(mut f, x64.at(.Rax, (STRUCTURE_SLOTS + slot.to_u64() % SLOTS_APART * 8).to_i64() - TAG_OBJECT.to_i64()), .Rdx)
             f.a.mov(.Rax, .Rdx)
         }
+        .Argument(i) => { f.a.load(.Rax, slot(1)); f.a.load(.Rax, x64.at_index(.Rbp, .Rax, .Four, 8 - i.to_i64() * 8)) }
         .TableCell(cell) => { gen_child(mut f, t, args, 0)?; emit_table_cell(mut f, t, args, cell.to_u64()) }
         .Entry(part) => { gen_pair(mut f, t, args)?; emit_entry(mut f, part.to_u64()) }
         .StringLength => {
@@ -2083,6 +2086,8 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
     let first = t.functions[n].variables.from
     let has_rest = t.functions[n].has_rest
     let k = t.functions[n].required
+    let most = k + t.functions[n].optional
+    let varies = has_rest || most > k
     if k > MAX_PARAMETERS { fail refuse("a function can have at most $MAX_PARAMETERS required parameters") }
     let a = x64.Asm.new()
     let entry = a.new_label()
@@ -2097,13 +2102,17 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
     f.a.mov(.Rbp, .Rsp)
     // The arguments come first, so that whatever stops the function later can show them.
     f.a.alu32_imm(.Cmp, .Rcx, k.to_i64())
-    trap_if(mut f, if has_rest { .Below } else { .NotEqual }, ERR_ARGUMENTS)
+    trap_if(mut f, if varies { .Below } else { .NotEqual }, ERR_ARGUMENTS)
+    if varies && !has_rest {
+        f.a.alu32_imm(.Cmp, .Rcx, most.to_i64())
+        trap_if(mut f, .Above, ERR_ARGUMENTS)
+    }
     let given: u64 = 0
     for p in parameters { if p.holder is .Variable(v) && v < k { given += 1 } }
-    if !has_rest { f.ready = given }
+    if !varies { f.ready = given }
     f.a.alu_load(.Cmp, .Rsp, field(CTX_STACK_LIMIT))
     trap_if(mut f, .Below, ERR_STACK)
-    if has_rest {
+    if varies {
         // The count, as a fixnum, for the way out.
         f.a.lea(.Rax, x64.at_index(.Rcx, .Rcx, .One, 0))
         push_value(mut f)?
@@ -2115,7 +2124,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         f.itself = 0 - f.depth.to_i64() * 8
     }
     for j in 0..k {
-        if has_rest {
+        if varies {
             // Offsets depend on the actual count, so copy the required arguments down.
             f.a.load(.Rax, x64.at_index(.Rbp, .Rcx, .Eight, 8 - j.to_i64() * 8))
             push_value(mut f)?
@@ -2129,13 +2138,13 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         // rsi walks up from the last argument; edi counts the ones left.
         f.a.lea(.Rsi, x64.at(.Rbp, 16))
         f.a.mov32(.Rdi, .Rcx)
-        f.a.alu32_imm(.Sub, .Rdi, k.to_i64())
+        f.a.alu32_imm(.Sub, .Rdi, most.to_i64())
         emit_nil(mut f)
         let again = f.a.new_label()
         let done = f.a.new_label()
         f.a.bind(again)
         f.a.test32(.Rdi, .Rdi)
-        f.a.jump_if(.Equal, done)
+        f.a.jump_if(.LessEqual, done) // it is negative if optional arguments are missing
         f.a.load(.Rdx, x64.at(.Rsi, 0))
         emit_cons(mut f)
         f.a.alu_imm(.Add, .Rsi, 8)
@@ -2161,7 +2170,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
     gen_as(mut f, t, body, true)?
     end_bindings(mut f, 0)
     // From here on nothing may touch the carry flag, which says whether there is exactly one value.
-    if has_rest {
+    if varies {
         // Moves the return address up over the arguments. r10 is twice their number.
         f.a.load(.R10, slot(1))
         f.a.leave()

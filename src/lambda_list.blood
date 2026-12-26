@@ -193,6 +193,8 @@ fn bind_list(mut rt: Rt, mut b: Binder, l: LambdaList, required: Vec<u64>, args:
     let ignore = internal(mut rt, "%ignore")?
     let next = standard(mut rt, "CDR", [args])?
     let value = standard(mut rt, "CAR", [args])?
+    // A function finds its optional arguments where the caller left them, and `args` holds only those after them.
+    let is_direct = level == 0 && !b.is_macro
     // What a macro takes apart may end in something other than NIL.
     let more = if b.is_macro { b.check(mut rt, "more", [args])? } else { args }
     for x in required {
@@ -201,15 +203,19 @@ fn bind_list(mut rt: Rt, mut b: Binder, l: LambdaList, required: Vec<u64>, args:
         bind_pattern(mut rt, mut b, x, form, level)?
         b.bind(rt, args, next)?
     }
-    for d in l.optional {
-        let form = standard(mut rt, "IF", [more, value, d.init])?
+    for i in 0..l.optional.len() {
+        let d = l.optional[i]
+        let index = (l.required.len() + i) * 2
+        let is_given = if is_direct { helper(mut rt, "%given", [index])? } else { more }
+        let given = if is_direct { helper(mut rt, "%argument", [index])? } else { value }
+        let form = standard(mut rt, "IF", [is_given, given, d.init])?
         b.parameter(level, .Positional)
         bind_pattern(mut rt, mut b, d.pattern, form, level)?
         if d.supplied != 0 {
-            let supplied = standard(mut rt, "IF", [args, rt.t, rt.nil])?
+            let supplied = standard(mut rt, "IF", [if is_direct { is_given } else { args }, rt.t, rt.nil])?
             b.bind(rt, d.supplied, supplied)?
         }
-        b.bind(rt, args, next)?
+        if !is_direct { b.bind(rt, args, next)? }
     }
     if l.rest != 0 { b.parameter(level, .Rest); b.bind(rt, l.rest, args)? }
     if l.has_key {
@@ -238,18 +244,19 @@ fn bind_list(mut rt: Rt, mut b: Binder, l: LambdaList, required: Vec<u64>, args:
                 bind_pattern(mut rt, mut b, d.pattern, form, level)?
             }
         }
-    } else if l.rest == 0 {
+    } else if l.rest == 0 && !is_direct {
         let check = b.check(mut rt, "no-more", [args])?
         b.bind(rt, ignore, check)?
     }
     for d in l.aux { b.bind(rt, d.pattern, d.init)? }
 }
 
-/// A function reduced to what the code generator handles: required parameters, one rest variable, a body.
+/// A function reduced to what the code generator handles: required parameters, a number of optional ones, one rest variable for the
+/// arguments after those, a body, which gets the optional ones with (%given N) and (%argument N).
 ///
 /// The declarations at its head hold for the required parameters. If the others are bound in a LET*, `binds_more` is
 /// true, and that has the declarations too: those about nothing it binds must not reach the default values.
-struct Lowered { required: Vec<u64>, rest: u64, body: Vec<u64>, parameters: Vec<Parameter> = [], declarations: Vec<u64> = [], binds_more: bool = false }
+struct Lowered { required: Vec<u64>, optional: u64 = 0, rest: u64, body: Vec<u64>, parameters: Vec<Parameter> = [], declarations: Vec<u64> = [], binds_more: bool = false }
 
 /// `block` names the implicit block, which covers the body but not the defaults (CLHS 5.3, DEFUN). A LAMBDA has
 /// none, and passes 0.
@@ -267,12 +274,12 @@ fn lower_function(mut rt: Rt, params: u64, body: u64, block: u64) -> Lowered nee
     let args = internal_at(mut rt, "%args", 0)?
     let b = Binder { parameters: move parameters }
     let none: Vec<u64> = []
-    // Without &optional, &rest or &key the count is checked by the function's entry code instead.
-    let takes_more = l.optional.len() > 0 || l.has_key || l.rest != 0
-    if takes_more { bind_list(mut rt, mut b, l, none, args, 0)? }
+    // Without &rest or &key the count is checked by the function's entry code, and nothing makes a list.
+    let takes_list = l.has_key || l.rest != 0
+    if takes_list || l.optional.len() > 0 { bind_list(mut rt, mut b, l, none, args, 0)? }
     else { for d in l.aux { b.bind(rt, d.pattern, d.init)? } }
     let form = let_form(mut rt, b, declarations, inner)?
-    Lowered { binds_more: true, declarations: move declarations, required: l.required.clone(), rest: if takes_more { args } else { 0 }, body: [form], parameters: b.parameters.clone() }
+    Lowered { binds_more: true, declarations: move declarations, required: l.required.clone(), optional: l.optional.len(), rest: if takes_list { args } else { 0 }, body: [form], parameters: b.parameters.clone() }
 }
 
 /// A macro function takes the whole form as its one argument.
