@@ -74,7 +74,7 @@ EVERYDAY=[
 ('`setf` of parts of strings','(let ((s (string-upcase "a"))) (setf (char s 0) #\\b))','SETF of a (CHAR ...) place'),
 ('that another condition type or a function has',READERS,'MSG cannot be a reader of B, as it is one of A already'),
 ('that another condition type or a function has','(defun msg (x) (list x)) '+READERS,'MSG cannot be a reader of A, as it is a function already'),
-('a list of variables after `for`',"(loop for (a b) in '((1 2)) collect a)",'LOOP does not support this variable in FOR: (A B)'),
+('a list of variables to bind once',"(loop with (a b) = '(1 2) return a)",'LOOP does not support this variable in WITH: (A B)'),
 ('types','(loop for x fixnum in nil)','LOOP does not support FOR with FIXNUM'),
 ('`being`','(loop for x being the hash-keys of (make-hash-table) collect x)','LOOP does not support FOR with BEING'),
 ('`and` between variables','(loop with x = 1 and y = 2 return y)','this clause of LOOP is not supported: AND'),
