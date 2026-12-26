@@ -52,6 +52,7 @@ def kind(f,r):
 def fits(value,type_):
     """Whether the value is of the type: `(OR A B)`, `(INTEGER 0 3)`, `(MOD 3)` or a name."""
     has=VALUES[value].split()
+    if type_=='(AND LIST (SATISFIES LIST-LENGTH))': type_='LIST' # none of the values is a circular list
     if type_.startswith('(OR '): return any(fits(value,t) for t in re.findall(r'\([^()]*\)|[^ ()]+',type_[4:-1]))
     number=int(value) if has==['INTEGER'] else None
     if m:=re.fullmatch(r'\((?:INTEGER|REAL) (\d+)(?: (\d+))?\)',type_): return number is not None and int(m[1])<=number and (not m[2] or number<=int(m[2]))
