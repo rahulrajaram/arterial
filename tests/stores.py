@@ -37,7 +37,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('signals','signal_stub',r'x64\.at\(\.R8, CTX_WAITING.*','the context'),
  ('signals','handle_signals','own.*|data.*','an action for the system, outside the heap'),
  ('output','fixed_structure','at.*','an object being made'),
- ('reader','read_random_state','at.*','an object being made'),
+ ('random','random_state','at.*','an object being made'),
  ('random','keep_generator','at.*','numbers, never addresses'),
  ('tables','.*',r'entries\.slot_at\(.*','the index of a table, which holds no values'),
  ('tables','index_entries|grow_index',r'index \+ slotindex\.free_slot\(.*','the index of a table, which holds no values'),
