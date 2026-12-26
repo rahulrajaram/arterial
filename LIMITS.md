@@ -93,16 +93,16 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Other definitions | `eval-when`, `deftype`, `defsetf`, `define-modify-macro`, `define-symbol-macro`, `macrolet`, `symbol-macrolet`; a `:reader` name that another condition type or a function has | `defstruct` without `:include`, `define-condition`, `defpackage` |
 | Changing places | `setf` of parts of strings; `rotatef`, `psetf`, `psetq` | `setf`, `push`, `pushnew`, `pop`, `incf` and `decf` of variables, parts of lists, slots of structures, `getf` and `gethash` |
 | Loops | `do`, `do*`, `prog`; `loop` without clauses, counting with `from` or `below`, and its clauses `do`, `while`, `when`, `sum`, `count`, `append`, `repeat` and `with` | `dotimes`, `dolist`, `tagbody`; `loop` with `for` over lists, `collect` and `always` |
-| Lists | `last`, `butlast`, `nconc`, `mapc`, `mapcan`, `maplist`, `acons`, `pairlis`, `union`, `list-length`, `assoc-if` | `append`, `reverse`, `nreverse`, `mapcar`, `member`, `assoc`, `getf` |
-| Sequences | `sort`, `position`, `find-if`, `remove-if-not`, `remove-duplicates`, `map` | `length`, `subseq`, `find`, `count`, `reduce`, `every`, `coerce` |
+| Lists | `acons`, `pairlis`, `union`, `list-length`, `nthcdr`, `copy-tree`, `rassoc` | `append`, `reverse`, `nreverse`, `nconc`, `last`, `butlast`, `mapcar`, `mapc`, `mapcan`, `maplist`, `member`, `assoc`, `assoc-if`, `getf` |
+| Sequences | `merge`, `mismatch`, `map-into`, `nsubstitute` | `length`, `subseq`, `find`, `count`, `reduce`, `every`, `coerce`; `sort`, `position`, `find-if`, `remove-if-not`, `remove-duplicates`, `substitute`, `map` |
 | Arrays | `make-array` with other than one dimension, or with `:adjustable` or `:fill-pointer`; `vector-push-extend`; `setf` of an element | `make-array`, `vector`, `aref`, `svref`, `elt`, `fill`, `replace`, `make-string`, `#(1 2)` |
 | Numbers | floats, ratios; `sqrt`, `random`, `gcd`; integers beyond 63 bits | `+`, `-`, `*`, `mod`, `rem`, `min`, `max`; `floor`, `truncate`, `round`, `abs`, `expt`, `logand`, `ash`; `/` if nothing is left over |
 | Input and output | output to the terminal or a file: `(print 1)`, `(format t "a")`; `open`, `with-open-file`, `read-line`, `with-input-from-string` | Each top-level form's value is printed. `format nil`, `with-output-to-string`, `parse-integer` |
 | `format` | `~f`, `~t`, `~<`, `~r` without a base | `~a ~s ~d ~x ~b ~o ~c ~p ~% ~& ~* ~? ~{ ~[ ~(` |
 | Classes | `defclass`, `defgeneric`, `defmethod`, `make-instance`, `with-slots` | |
 | Binding the printer's and reader's variables | `*print-base*`, `*standard-output*` and the others of the standard | Your own special variables |
-| Values and functions | `prog1`, `prog2`, `the`, `complement`, `constantly`, `fboundp`, `fdefinition`, `documentation`, `compile` | `eval`, `funcall`, `apply`, `multiple-value-bind` |
+| Values and functions | `prog1`, `prog2`, `the`, `fboundp`, `fdefinition`, `documentation`, `compile` | `eval`, `funcall`, `apply`, `multiple-value-bind`, `complement`, `constantly` |
 | Files and tools | `load`, `require`, `compile-file`, `use-package`, `trace`, `time`, `sleep`, `get-universal-time` | |
 | Reader | `#+`, `#-`, `#.`, `#x`, `#p` | `#'`, `#\a`, backquote |
 
-No threads. Strings and vectors can be changed only by `fill` and `replace` ✓. Lists can be, by `setf`, `push` and the like and by `nreverse` ✓; `rplaca` and `rplacd` are missing ✓. A structure can't be redefined with other slots ✓.
+No threads. Strings and vectors can be changed only by `fill`, `replace` and `sort` ✓. Lists can be, by `setf`, `push` and the like, and by `nreverse`, `nconc`, `mapcan` and `sort` ✓; `rplaca` and `rplacd` are missing ✓. A structure can't be redefined with other slots ✓.

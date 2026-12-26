@@ -55,7 +55,7 @@ REFUSED=[
 ('`compile-file`','(compile-file "x")','COMPILE-FILE is not supported'),
 ('`rplaca` and `rplacd` are missing','(rplaca (list 1) 2)','RPLACA is not supported'),
 ('`rplaca` and `rplacd` are missing','(rplacd (list 1) 2)','RPLACD is not supported'),
-('can be changed only by `fill` and `replace`','(let ((s "a")) (setf (char s 0) #\\b))','not supported'),
+('can be changed only by `fill`, `replace` and `sort`','(let ((s "a")) (setf (char s 0) #\\b))','not supported'),
 ("A structure can't be redefined with other slots",'(defstruct s a) (defstruct s a b)','structure'),
 ]
 
@@ -85,16 +85,20 @@ EVERYDAY=[
 ]
 # What the third column says works, one program for each row that has it.
 WORKS=[
-('by `setf`, `push` and the like and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
+('by `setf`, `push` and the like, and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
 ('`defvar` and `defparameter` anywhere','(progn (defun f () 1) (defmacro m () 2)) (let ((x 3)) (defvar *a* x) (defparameter *b* x)) (list (f) (m) *a* *b*)','(1 2 3 3)'),
 ('slots of structures, `getf` and `gethash`',"(defstruct s a) (let ((l (list 1 2)) (p nil) (h (make-hash-table)) (s (make-s :a 5))) (push 0 (cadr l)) (setf (getf p :a) 2 (gethash 1 h) 3) (incf (car l)) (decf (s-a s)) (pushnew 7 p) (list (pop p) l p (gethash 1 h) (s-a s)))",'(7 (2 (0 . 2)) (:A 2) 3 4)'),
 ('`collect` and `always`',"(list (loop for x in '(1 2) for y on '(3 4) collect (cons x y)) (loop for x in '(1 2) always x))",'(((1 3 4) (2 4)) T)'),
-('`member`, `assoc`, `getf`',"(list (append '(1) '(2)) (reverse '(1 2)) (nreverse (list 1 2)) (mapcar #'1+ '(1)) (member 2 '(1 2)) (assoc 1 '((1 . 2))) (getf '(:a 1) :a))",'((1 2) (2 1) (2 1) (2) (2) (1 . 2) 1)'),
+('`assoc-if`, `getf`',"(list (append '(1) '(2)) (reverse '(1 2)) (nreverse (list 1 2)) (mapcar #'1+ '(1)) (member 2 '(1 2)) (assoc 1 '((1 . 2))) (getf '(:a 1) :a))",'((1 2) (2 1) (2 1) (2) (2) (1 . 2) 1)'),
 ('`reduce`, `every`',"(list (length \"ab\") (subseq \"abc\" 1) (find 1 '(1)) (count 1 '(1 1)) (reduce #'+ '(1 2)) (every #'evenp '(2)))",'(2 "bc" 1 2 3 T)'),
 ('`mod`, `rem`, `min`, `max`','(list (+ 1 2) (- 1 2) (* 2 3) (mod -7 2) (rem -7 2) (min 1 2) (max 1 2))','(3 -1 6 1 -1 1 2)'),
 ('`floor`, `truncate`, `round`, `abs`, `expt`, `logand`, `ash`; `/` if nothing is left over','(list (floor 7 2) (truncate -7 2) (round 7 2) (abs -1) (expt 2 3) (logand 6 3) (ash 1 4) (/ 6 3))','(3 -3 4 1 8 2 16 2)'),
 ('`make-array`, `vector`, `aref`, `svref`, `elt`, `fill`, `replace`, `make-string`, `#(1 2)`',"(list (make-array 1 :initial-element 0) (aref (vector 1 2) 1) (svref #(1 2) 0) (elt #(1 2) 1) (fill (vector 1) 3) (replace (vector 1 2) #(5)) (make-string 1 :initial-element #\\a))",'(#(0) 2 1 2 #(3) #(5 2) "a")'),
-('Strings and vectors can be changed only by `fill` and `replace`','(let ((s (make-string 2)) (v (vector 1 2))) (fill s #\\a) (replace s "b") (replace v #(3)) (list s v))','("ba" #(3 2))'),
+('Strings and vectors can be changed only by `fill`, `replace` and `sort`','(let ((s (make-string 2)) (v (vector 1 2 1))) (fill s #\\a) (replace s "b") (replace v #(3)) (sort s #\'char<) (sort v #\'<) (list s v))','("ab" #(1 2 3))'),
+('`nconc`, `last`, `butlast`, `mapcar`, `mapc`, `mapcan`, `maplist`, `member`, `assoc`, `assoc-if`',"(list (nconc (list 1) (list 2)) (last '(1 2)) (butlast '(1 2)) (mapc #'1+ '(1)) (mapcan #'list '(1 2)) (maplist #'car '(1 2)) (assoc-if #'oddp '((2 . 1) (1 . 2))))",'((1 2) (2) (1) (1) (1 2) (1 2) (1 . 2))'),
+('`sort`, `position`, `find-if`, `remove-if-not`, `remove-duplicates`, `substitute`, `map`',"(list (sort (list 3 1 2) #'<) (position 2 '(1 2)) (find-if #'evenp '(1 2)) (remove-if-not #'evenp '(1 2)) (remove-duplicates '(1 2 1)) (substitute 3 1 '(1 2)) (map 'vector #'1+ '(1)))",'((1 2 3) 1 2 (2) (2 1) (3 2) #(2))'),
+('and by `nreverse`, `nconc`, `mapcan` and `sort`',"(let* ((a (list 1)) (b (list 2)) (c (list 2 1))) (nconc a b) (sort c #'<) (mapcan #'identity (list b (list 3))) (list a b c))",'((1 2 3) (2 3) (2))'),
+('`multiple-value-bind`, `complement`, `constantly`',"(list (funcall (complement #'evenp) 1) (funcall (constantly 2) 3))",'(T 2)'),
 ('`parse-integer`','(parse-integer "12")','12'),
 ('`every`, `coerce`',"(coerce '(1 2) 'vector)",'#(1 2)'),
 ('`format nil`, `with-output-to-string`','(list (format nil "~a" 1) (with-output-to-string (s) (princ 1 s)))','("1" "1")'),
