@@ -60,3 +60,5 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **`subtypep` tells types of floats apart exactly.** Nothing lies between neighbours, so `(single-float (1.0) (1.0000001))` is the empty type. SBCL doesn't notice.
 - **`generic-function` is not below `standard-object`,** as in the class precedence list on its page. In SBCL it is.
 - **`mapcar` and the others look at the function only when they call it,** so `(mapcar 0 nil)` is `nil`. SBCL signals a `type-error`.
+- **`shadowing-import` gives a symbol without a home package one,** the package it is imported into, as `import` does: the standard says it is like `import`. In SBCL the symbol stays without a home.
+- **Continuing a name conflict between packages keeps the symbol that was there** and makes it a shadowing symbol. That is the only way offered; SBCL lets the user choose either symbol.

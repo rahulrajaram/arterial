@@ -10,6 +10,8 @@ struct Package {
     names: Map<str, u64> = Map.new()
     /// What Lisp sees.
     object: u64 = 0
+    /// Its object is still a package, but nothing finds it.
+    is_deleted: bool = false
 }
 const EXPORTED: u64 = 1
 /// DEFPACKAGE named it in :SHADOW, so it may differ from what a used package exports.
@@ -47,10 +49,13 @@ fn first_packages() -> [Package; 4] {
 /// The number of the symbol's home package, or 0.
 fn home_of(s: u64) -> u64 needs { std.Unsafe } { flags(s) >> PACKAGE_SHIFT }
 
+/// Whether programs can find package `p`.
+fn is_registered(rt: Rt, p: u64) -> bool { p != INTERNAL_PACKAGE && !rt.packages[p].is_deleted }
+
 /// The number of the package with this name or nickname.
 fn find_package(rt: Rt, name: str) -> Option<u64> {
     for i in COMMON_LISP..rt.packages.len() {
-        if i != INTERNAL_PACKAGE && (rt.packages[i].name == name || rt.packages[i].nicknames.contains(name)) { return .Some(i) }
+        if is_registered(rt, i) && (rt.packages[i].name == name || rt.packages[i].nicknames.contains(name)) { return .Some(i) }
     }
     .None
 }
@@ -119,6 +124,7 @@ fn current_package(rt: Rt) -> u64 needs { std.Unsafe } {
 fn known_package(rt: Rt) -> u64 needs { std.Unsafe } fails { Refused } {
     let p = current_package(rt)
     if p == 0 { fail refuse("the value of *PACKAGE* is no package") }
+    if rt.packages[p].is_deleted { fail refuse("the value of *PACKAGE* is a package that DELETE-PACKAGE has deleted") }
     p
 }
 
@@ -199,15 +205,19 @@ fn new_name(v: u64) -> str needs { std.Unsafe } fails { Refused, NoPackage } {
     name
 }
 
-/// An error of a package operation. `what` is for the report.
-struct NoPackage { code: u64, datum: u64, what: str }
+/// An error of a package operation. `what` is for the report, `row` for what was needed instead.
+struct NoPackage { code: u64, datum: u64, what: str, row: Option<u64> = .None }
 
 fn twice(datum: u64, name: str) -> NoPackage { NoPackage { code: ERR_ARGUMENTS, datum: datum, what: "$name is in two options of DEFPACKAGE that exclude each other" } }
 fn conflict(datum: u64, what: str) -> NoPackage { NoPackage { code: ERR_PACKAGE, datum: datum, what: what.clone() } }
 
 /// The number of the package that `v` designates, or is.
 fn designated_package(rt: Rt, v: u64) -> u64 needs { std.Unsafe } fails { NoPackage } {
-    if is_package(v) { return package_number(v) }
+    if is_package(v) {
+        let p = package_number(v)
+        if rt.packages[p].is_deleted { fail conflict(v, "the package has been deleted") }
+        return p
+    }
     let name = designated_name(v) ?? fail NoPackage { code: ERR_TYPE, datum: v, what: "" }
     find_package(rt, name) ?? fail conflict(v, "there is no package $name")
 }
@@ -215,8 +225,8 @@ fn designated_package(rt: Rt, v: u64) -> u64 needs { std.Unsafe } fails { NoPack
 /// Runs a package operation as the answer to a request.
 fn package_answer(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     try { .Value(package_request(mut rt, r)?) } catch {
-        NoPackage { code, datum, what } => {
-            let row = if r is .SymbolPackage { A_SYMBOL } else if (r is .Intern || r is .FindStatus) && datum == argument(rt, 2, 0) { A_STRING }
+        NoPackage { code, datum, what, row: known } => {
+            let row = if known is .Some(k) { k } else if r is .SymbolPackage { A_SYMBOL } else if (r is .Intern || r is .FindStatus) && datum == argument(rt, 2, 0) { A_STRING }
                 // The standard has only a name for these two.
                 else if r is .InPackage || r is .DefinePackage { A_NAME } else { A_PACKAGE_OR_ITS_NAME }
             if code == ERR_TYPE { rt.wanted = .Some(Want { row: row, argument: 0 }) }
@@ -246,6 +256,8 @@ fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fail
             else if find_entry(rt, p, name) is .Some(_) { "INHERITED" } else { return rt.nil }
         return intern_keyword(mut rt, how)?
     }
+    if r is .PackageList { return package_list(mut rt, argument(rt, 2, 0), argument(rt, 2, 1) / 2)? }
+    if r is .ChangePackage { return change_package(mut rt)? }
     let x = argument(rt, 1, 0)
     if r is .SymbolPackage {
         if !is_symbol(x) { fail NoPackage { code: ERR_TYPE, datum: x, what: "" } }
@@ -257,6 +269,7 @@ fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fail
         let name = designated_name(x) ?? fail NoPackage { code: ERR_TYPE, datum: x, what: "" }
         return if find_package(rt, name) is .Some(p) { rt.packages[p].object } else { rt.nil }
     }
+    if r is .PackageName && is_package(x) && rt.packages[package_number(x)].is_deleted { return rt.nil }
     let p = designated_package(rt, x)?
     if r is .InPackage {
         set_package(rt, p)
@@ -415,4 +428,336 @@ fn check_user(rt: Rt, datum: u64, q: u64, p: u64, plan: Plan) fails { NoPackage 
             else { rt.packages[q].uses.any(|u| u != p && inherited(rt, [u], n) is .Some(i) && !is_symbol_of(i, entry_symbol(symbol))) }
         if clash { fail conflict(datum, "two symbols called $n would be accessible in ${rt.packages[q].name}") }
     }
+}
+
+// The lists of a package, and changes to one after it is made.
+
+/// What (%package-list PACKAGE WHAT) gives a list of. The first four can be added.
+const INTERNAL_SYMBOLS: u64 = 1
+const EXTERNAL_SYMBOLS: u64 = 2
+const INHERITED_SYMBOLS: u64 = 4
+const SHADOWING_SYMBOLS: u64 = 8
+const USED_PACKAGES: u64 = 16
+const USING_PACKAGES: u64 = 32
+const ALL_PACKAGES: u64 = 64
+const NICKNAMES: u64 = 128
+/// No list but the package itself.
+const THE_PACKAGE: u64 = 256
+/// The symbols present in any package.
+const ALL_SYMBOLS: u64 = 512
+
+fn package_list(mut rt: Rt, given: u64, what: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused, NoPackage } {
+    let out: Vec<u64> = []
+    if what == ALL_PACKAGES || what == ALL_SYMBOLS {
+        for i in COMMON_LISP..rt.packages.len() {
+            if !is_registered(rt, i) { continue }
+            if what == ALL_PACKAGES { out.push(rt.packages[i].object) } else { add_symbols_of(mut rt, i, INTERNAL_SYMBOLS | EXTERNAL_SYMBOLS, mut out)? }
+        }
+        return new_list(mut rt, out)?
+    }
+    let p = designated_package(rt, given)?
+    if what == THE_PACKAGE { return rt.packages[p].object }
+    if what == NICKNAMES { return new_strings(mut rt, rt.packages[p].nicknames.clone())? }
+    if what == USED_PACKAGES { for u in rt.packages[p].uses { out.push(rt.packages[u].object) } }
+    else if what == USING_PACKAGES { for q in users_of(rt, p) { if q != INTERNAL_PACKAGE { out.push(rt.packages[q].object) } } }
+    else { add_symbols_of(mut rt, p, what, mut out)? }
+    new_list(mut rt, out)?
+}
+
+fn no_room(rt: Rt) -> NoPackage { NoPackage { code: ERR_HEAP, datum: rt.nil, what: "" } }
+
+/// Symbols and packages don't move, so making room changes none of `xs`.
+fn new_list(mut rt: Rt, xs: [u64]) -> u64 needs { Sys, std.Unsafe } fails { Refused, NoPackage } {
+    if !has_room(mut rt, xs.len() * 16) { fail no_room(rt) }
+    list_of(rt, xs)?
+}
+
+fn new_strings(mut rt: Rt, texts: [str]) -> u64 needs { Sys, std.Unsafe } fails { Refused, NoPackage } {
+    let all: Vec<Vec<u32>> = []
+    let size = texts.len() * 16
+    for t in texts {
+        let codes: Vec<u32> = []
+        for c in t.chars() { codes.push(c.to_u64().to_u32()) }
+        size += object_size(header(KIND_STRING, 0, codes.len() * 4))
+        all.push(move codes)
+    }
+    if !has_room(mut rt, size) { fail no_room(rt) }
+    let out: Vec<u64> = []
+    for codes in all { out.push(new_string(mut rt, codes)?) }
+    list_of(rt, out)?
+}
+
+/// The packages that use package `p`, by number.
+fn users_of(rt: Rt, p: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for q in COMMON_LISP..rt.packages.len() { if rt.packages[q].uses.contains(p) { out.push(q) } }
+    out
+}
+
+/// The names of the symbols that package `p` exports.
+fn exported_names(rt: Rt, p: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if p == COMMON_LISP {
+        // NIL and T are not in that list.
+        for n in STANDARD_NAMES { out.push(n.clone()) }
+        for (n, _) in entries(rt.packages[p].names) { if !is_among(STANDARD_NAMES, n) { out.push(n.clone()) } }
+    } else { for (n, e) in entries(rt.packages[p].names) { if e & EXPORTED != 0 { out.push(n.clone()) } } }
+    out
+}
+
+/// Makes the keywords that the library's text names. It is compiled where a program first calls it, and what it brings must
+/// not turn up while the program looks at the package.
+fn add_library_keywords(mut rt: Rt) needs { std.Unsafe } fails { Refused } {
+    for d in LIBRARY {
+        let text = std.bytes.of_str(d.text)
+        for i in 1..text.len() {
+            if text[i] == 58 && is_before_token(text[i - 1]) { let _ = add_keyword_at(mut rt, text, i + 1)? }
+        }
+        // The names of keyword parameters: those behind &KEY, and the first in each list there.
+        for i in 5..text.len() {
+            if text[i - 1] != 121 || text[i - 2] != 101 || text[i - 3] != 107 || text[i - 4] != 38 || !is_whitespace(text[i]) { continue }
+            let depth: u64 = 0
+            let at = i
+            while at < text.len() && !(text[at] == 41 && depth == 0) {
+                let c = text[at]
+                if c == 40 { depth += 1 } else if c == 41 { depth -= 1 }
+                let is_first = depth == 0 && is_whitespace(text[at - 1]) || depth == 1 && text[at - 1] == 40
+                let end = if is_first { add_keyword_at(mut rt, text, at)? } else { at }
+                at = if end > at { end } else { at + 1 }
+            }
+        }
+    }
+}
+
+/// Makes the keyword whose name begins at `at`, if one does, and returns where it ends.
+fn add_keyword_at(mut rt: Rt, text: [u8], at: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let name = std.bytes.Bytes.new()
+    let end = at
+    while end < text.len() && (text[end] == 45 || is_digit(text[end]) || text[end] >= 97 && text[end] <= 122) { name.push_byte(text[end]); end += 1 }
+    if end > at { let _ = intern_keyword(mut rt, (name.to_str() ?? "?").upper())? }
+    end
+}
+
+/// A blank, a parenthesis, or one of the characters ' ` , and @.
+fn is_before_token(c: u8) -> bool { is_whitespace(c) || c == 40 || c == 39 || c == 96 || c == 44 || c == 64 }
+
+/// Adds the symbols of package `p` that are accessible in one of the ways `what`, each of them once.
+fn add_symbols_of(mut rt: Rt, p: u64, what: u64, mut out: Vec<u64>) needs { std.Unsafe } fails { Refused } {
+    let start = out.len()
+    if p == KEYWORD_PACKAGE { add_library_keywords(mut rt)? }
+    if p == COMMON_LISP {
+        if what & EXTERNAL_SYMBOLS != 0 { for n in exported_names(rt, p) { out.push(standard_symbol(mut rt, n)?) } }
+    } else {
+        for (_, e) in entries(rt.packages[p].names) {
+            let way = (if e & EXPORTED != 0 { EXTERNAL_SYMBOLS } else { INTERNAL_SYMBOLS }) | (if e & SHADOWING != 0 { SHADOWING_SYMBOLS } else { 0 })
+            if way & what != 0 { out.push(entry_symbol(e)) }
+        }
+    }
+    if what & INHERITED_SYMBOLS != 0 {
+        let before: Vec<u64> = []
+        for u in rt.packages[p].uses.clone() {
+            for n in exported_names(rt, u) {
+                if own_entry(rt, p, n) is .Some(_) || inherited(rt, before, n) is .Some(_) { continue }
+                out.push(intern_in(mut rt, u, n)?)
+            }
+            before.push(u)
+        }
+    }
+    for i in start..out.len() { note_from_text(mut rt, out[i]) }
+}
+
+/// The changes that (%change-package PACKAGE WHAT X ANYWAY) makes. It signals a conflict before it changes anything. With
+/// ANYWAY it settles the conflict instead: for the symbol that the package had before.
+const USE: u64 = 0
+const UNUSE: u64 = 1
+const EXPORT: u64 = 2
+const UNEXPORT: u64 = 3
+const IMPORT: u64 = 4
+const SHADOWING_IMPORT: u64 = 5
+const SHADOW: u64 = 6
+const UNINTERN: u64 = 7
+const DELETE: u64 = 8
+/// X is a new name and a list of nicknames, as one list.
+const RENAME: u64 = 9
+/// The same; there is no PACKAGE.
+const MAKE: u64 = 10
+
+fn change_package(mut rt: Rt) -> u64 needs { Sys, std.Unsafe } fails { Refused, NoPackage } {
+    let given = argument(rt, 4, 0)
+    let what = argument(rt, 4, 1) / 2
+    let x = argument(rt, 4, 2)
+    let anyway = argument(rt, 4, 3) != rt.nil
+    if what == MAKE { return make_package(mut rt, x, anyway)? }
+    if what == DELETE { return delete_package(mut rt, given, anyway)? }
+    let p = designated_package(rt, given)?
+    if what == USE || what == UNUSE {
+        let u = designated_package(rt, x)?
+        if what == UNUSE { forget_use(mut rt, p, u) } else { use_package(mut rt, given, p, u, anyway)? }
+        return rt.t
+    }
+    if what == RENAME {
+        if p <= INTERNAL_PACKAGE { fail refuse("another name for the package ${rt.packages[p].name} is not supported") }
+        let names = names_given(rt, x)?
+        for n in names { if find_package(rt, n) is .Some(other) && other != p { fail conflict(car(x), "another package is already called $n") } }
+        rt.packages[p].name = names[0].clone()
+        rt.packages[p].nicknames = nicknames_among(names)
+        return rt.packages[p].object
+    }
+    if what == SHADOW {
+        let n = name_given(x)?
+        let own = own_entry(rt, p, n)
+        if own is .Some(.Symbol(e)) && e & SHADOWING != 0 { return rt.t }
+        check_can_change(rt, p)?
+        if own is .Some(.Symbol(e)) { rt.packages[p].names.insert(n.clone(), e | SHADOWING) } else { let _ = add_symbol(mut rt, p, n, 0, SHADOWING)? }
+        return rt.t
+    }
+    if !is_symbol(x) { fail NoPackage { code: ERR_TYPE, datum: x, what: "", row: .Some(A_SYMBOL) } }
+    if home_of(x) == INTERNAL_PACKAGE { fail refuse("a symbol of arterial's own is not supported in other packages") }
+    let name = symbol_name(x)
+    let own = own_entry(rt, p, name)
+    // The bits of `x` itself, if it is present.
+    let bits: Option<u64> = if own is .Some(.Symbol(e)) && entry_symbol(e) == x { .Some(e & ENTRY_BITS) } else { .None }
+    if what == EXPORT { if bits is .Some(b) && b & EXPORTED != 0 { return rt.t } }
+    if what == IMPORT && bits is .Some(_) { if home_of(x) == 0 { set_home(x, p) }; return rt.t }
+    if what == UNINTERN && bits is .None { return rt.nil }
+    let is_accessible = is_symbol_of(find_entry(rt, p, name) ?? .Unmade, x)
+    if (what == EXPORT || what == UNEXPORT) && !is_accessible && !(what == EXPORT && anyway) {
+        fail conflict(given, "the symbol ${shown(rt, x)} is not accessible in ${rt.packages[p].name}")
+    }
+    if what == UNEXPORT && ((bits ?? 0) & EXPORTED == 0) { return rt.t }
+    if what == IMPORT && !is_accessible && find_entry(rt, p, name) is .Some(_) {
+        if anyway { return rt.t }
+        fail conflict(given, "another symbol called $name is accessible in ${rt.packages[p].name}")
+    }
+    check_can_change(rt, p)?
+    if what == UNEXPORT { place_symbol(mut rt, p, x, (bits ?? 0) & ~EXPORTED) }
+    else if what == IMPORT { place_symbol(mut rt, p, x, 0) }
+    else if what == SHADOWING_IMPORT {
+        if bits is .None { forget_symbol(mut rt, p, name) }
+        place_symbol(mut rt, p, x, (bits ?? 0) | SHADOWING)
+    }
+    else if what == EXPORT {
+        for q in users_of(rt, p) {
+            if is_shadowing(rt, q, name) { continue }
+            // What `q` finds without `p`.
+            let found = own_entry(rt, q, name) ?? { let others = rt.packages[q].uses.clone(); others.retain(|u| u != p); inherited(rt, others, name) ?? continue }
+            if is_symbol_of(found, x) { continue }
+            if !anyway { fail conflict(rt.packages[q].object, "two symbols called $name would be accessible in ${rt.packages[q].name}") }
+            keep_symbol(mut rt, q, name, found)?
+        }
+        if !is_accessible { forget_symbol(mut rt, p, name) }
+        place_symbol(mut rt, p, x, (bits ?? 0) | EXPORTED)
+    }
+    else {
+        assert what == UNINTERN
+        let first: Option<Named> = if is_shadowing(rt, p, name) { inherited(rt, rt.packages[p].uses, name) } else { .None }
+        if first is .Some(f) {
+            let s = made(mut rt, f, name)?
+            let is_alone = true
+            for u in rt.packages[p].uses { if inherited(rt, [u], name) is .Some(e) && !is_symbol_of(e, s) { is_alone = false } }
+            if !is_alone && !anyway { fail conflict(given, "two symbols called $name would be accessible in ${rt.packages[p].name}") }
+            forget_symbol(mut rt, p, name)
+            if !is_alone { place_symbol(mut rt, p, s, SHADOWING) }
+        } else { forget_symbol(mut rt, p, name) }
+    }
+    rt.t
+}
+
+/// CLHS 11.1.2.1.2 and 11.1.2.3 leave undefined what other changes to these two do.
+fn check_can_change(rt: Rt, p: u64) fails { Refused } {
+    if p == COMMON_LISP || p == KEYWORD_PACKAGE { fail refuse("a change of the package ${rt.packages[p].name} is not supported") }
+}
+
+fn set_home(s: u64, p: u64) needs { std.Unsafe } { set_flags(s, flags(s) & ((1 << PACKAGE_SHIFT) - 1) | p << PACKAGE_SHIFT) }
+
+/// Makes `s` present in package `p`, which has no other symbol of its name.
+fn place_symbol(mut rt: Rt, p: u64, s: u64, bits: u64) needs { std.Unsafe } {
+    rt.packages[p].names.insert(symbol_name(s), s & ~ENTRY_BITS | bits)
+    if home_of(s) == 0 { set_home(s, p) }
+}
+
+/// Takes the symbol called `name` out of package `p`, if one is present.
+fn forget_symbol(mut rt: Rt, p: u64, name: str) needs { std.Unsafe } {
+    if rt.packages[p].names.lookup_str(name) is .Some(e) {
+        if home_of(entry_symbol(e)) == p { set_home(entry_symbol(e), 0) }
+        let _ = rt.packages[p].names.remove(name.clone())
+    }
+}
+
+fn is_shadowing(rt: Rt, p: u64, name: str) -> bool { (rt.packages[p].names.lookup_str(name) ?? 0) & SHADOWING != 0 }
+
+/// Settles a conflict in package `q` for the symbol that it has found so far.
+fn keep_symbol(mut rt: Rt, q: u64, name: str, found: Named) needs { std.Unsafe } fails { Refused } {
+    let s = made(mut rt, found, name)?
+    place_symbol(mut rt, q, s, (rt.packages[q].names.lookup_str(name) ?? 0) & ENTRY_BITS | SHADOWING)
+}
+
+fn forget_use(mut rt: Rt, p: u64, u: u64) { rt.packages[p].uses.retain(|x| x != u) }
+
+fn use_package(mut rt: Rt, given: u64, p: u64, u: u64, anyway: bool) needs { std.Unsafe } fails { Refused, NoPackage } {
+    if rt.packages[p].uses.contains(u) { return }
+    if u == KEYWORD_PACKAGE || u == p { fail refuse("a package that uses KEYWORD or itself is not supported") }
+    check_can_change(rt, p)?
+    // Of the names that both sides have, those with two symbols. COMMON-LISP has so many that the other side is searched.
+    let names: Vec<str> = []
+    if u == COMMON_LISP {
+        for (n, _) in entries(rt.packages[p].names) { names.push(n.clone()) }
+        for v in rt.packages[p].uses { for n in exported_names(rt, v) { names.push(n.clone()) } }
+    } else { names = exported_names(rt, u) }
+    for n in names {
+        if is_shadowing(rt, p, n) { continue }
+        let new = inherited(rt, [u], n) ?? continue
+        let found = find_entry(rt, p, n) ?? continue
+        let s = made(mut rt, new, n)?
+        if is_symbol_of(found, s) { continue }
+        if !anyway { fail conflict(given, "two symbols called $n would be accessible in ${rt.packages[p].name}") }
+        keep_symbol(mut rt, p, n, found)?
+    }
+    rt.packages[p].uses.push(u)
+}
+
+fn name_given(v: u64) -> str needs { std.Unsafe } fails { Refused, NoPackage } {
+    if designated_name(v) is .None { fail NoPackage { code: ERR_TYPE, datum: v, what: "", row: .Some(A_NAME) } }
+    new_name(v)?
+}
+
+/// The names in a list, the first of which can also be a package, which stands for its name.
+fn names_given(rt: Rt, list: u64) -> Vec<str> needs { std.Unsafe } fails { Refused, NoPackage } {
+    let out: Vec<str> = []
+    for v in elements(rt, list)? { out.push(if out.len() == 0 && is_package(v) { rt.packages[package_number(v)].name.clone() } else { name_given(v)? }) }
+    out
+}
+
+/// What follows the first, without what is there already.
+fn nicknames_among(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..names.len() { if names[i] != names[0] && !out.contains(names[i]) { out.push(names[i].clone()) } }
+    out
+}
+
+/// With `anyway`, a name that is taken gives the package that has it, and a nickname that is taken is left out.
+fn make_package(mut rt: Rt, x: u64, anyway: bool) -> u64 needs { std.Unsafe } fails { Refused, NoPackage } {
+    let names = names_given(rt, x)?
+    for n in names { if !anyway && find_package(rt, n) is .Some(_) { fail conflict(car(x), "another package is already called $n") } }
+    if find_package(rt, names[0]) is .Some(old) { return rt.packages[old].object }
+    let nicknames = nicknames_among(names)
+    nicknames.retain(|n| find_package(rt, n) is .None)
+    let p = add_package(mut rt, Package { name: names[0].clone(), nicknames: move nicknames })?
+    rt.packages[p].object
+}
+
+/// With `anyway`, a name without a package gives NIL, and nothing uses the package any more.
+fn delete_package(mut rt: Rt, given: u64, anyway: bool) -> u64 needs { std.Unsafe } fails { Refused, NoPackage } {
+    if is_package(given) && rt.packages[package_number(given)].is_deleted { return rt.nil }
+    if anyway && designated_name(given) is .Some(n) && find_package(rt, n) is .None { return rt.nil }
+    let p = designated_package(rt, given)?
+    if p <= INTERNAL_PACKAGE { fail refuse("DELETE-PACKAGE of ${rt.packages[p].name} is not supported") }
+    for q in users_of(rt, p) {
+        if !anyway { fail conflict(given, "the package ${rt.packages[p].name} is used by ${rt.packages[q].name}") }
+        forget_use(mut rt, q, p)
+    }
+    for (_, e) in entries(rt.packages[p].names) { if home_of(entry_symbol(e)) == p { set_home(entry_symbol(e), 0) } }
+    let object = rt.packages[p].object
+    rt.packages[p] = Package { name: "", object: object, is_deleted: true }
+    rt.t
 }
