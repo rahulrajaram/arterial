@@ -1,0 +1,333 @@
+/// The nearest float to the value of a function at a rational argument.
+///
+/// Each function is worked out between two bounds, `Interval`, that hold the true value whatever was rounded on the way. If the nearest
+/// float is the same for both, it is the answer. If not, the work is done again with twice the bits. That ends, because at a rational
+/// argument these functions have a value that isn't rational, so it is neither a float nor halfway between two. The exceptions are the
+/// caller's: 0 for all but ACOS and COS, 1 for LOG, ACOS and ACOSH (Hermite, Lindemann). Powers, logarithms to a base and square roots can be
+/// rational anywhere: see powers.blood.
+namespace realmath
+
+/// `AtanBehind` is pi less the ATAN: the angle of a point to the left of the axis. `Asin` to `Atanh` take arguments that aren't
+/// negative; `AcosTurned` is the ACOS of the opposite.
+@derive(Copy, Eq, Show) pub enum Function { Exp, Log, Sin, Cos, Tan, Asin, Acos, AcosTurned, Atan, AtanBehind, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh }
+
+@derive(Copy) pub enum Answer<T> { Float(T), TooLarge, TooSmall, Undecided }
+
+/// The most bits that are tried. No argument of a program is known to need more than a few hundred beyond its own size.
+const MOST_BITS: u64 = 16384
+
+/// What an interval is multiplied with: 2^power.
+struct Scaled { value: Interval, power: i64 }
+
+fn plain(move value: Interval) -> Scaled { Scaled { value: move value, power: 0 } }
+
+// ---- series
+
+/// The sum of z^n / n for n = 1, 3, 5 and so on, with alternating signs if `turns`. `z` lies between -0.4 and 0.4.
+fn odd_series(z: Interval, turns: bool, bits: u64) -> Interval {
+    let square = product(z, z, bits)
+    let power = same(z)
+    let total = same(z)
+    let n: i64 = 1
+    loop {
+        power = product(power, square, bits)
+        n += 2
+        let term = over_whole(power, n)
+        total = if turns && n % 4 == 3 { difference(total, term) } else { sum(total, term) }
+        // The rest is smaller than the last term times 0.16 + 0.16^2 + ..., so less than one unit.
+        if is_small(term) { return widened(total) }
+    }
+}
+
+/// The sum of x^n / n! for n = `first`, `first` + `step` and so on, with alternating signs if `turns`. `x` lies between -1 and 1.
+fn factorial_series(x: Interval, first: i64, step: i64, turns: bool, bits: u64) -> Interval {
+    let factor = if step == 2 { product(x, x, bits) } else { same(x) }
+    let term = if first == 0 { at(1, bits) } else { same(x) }
+    let total = same(term)
+    let n = first
+    let is_minus = false
+    loop {
+        term = product(term, factor, bits)
+        for i in 1..step + 1 { term = over_whole(term, n + i) }
+        n += step
+        is_minus = turns && !is_minus
+        total = if is_minus { difference(total, term) } else { sum(total, term) }
+        // From n = 3 on, the rest is smaller than the last term times 1/4 + 1/16 + ...
+        if n >= 3 && is_small(term) { return widened(total) }
+    }
+}
+
+/// 1/q + 1/(3 q^3) + ..., or the same with alternating signs: atanh 1/q or atan 1/q.
+fn of_inverse(q: i64, turns: bool, bits: u64) -> Interval { odd_series(of_ratio([1u64], whole(q), 0, bits), turns, bits) }
+
+/// log 2 = 2 atanh 1/3.
+fn log_two(bits: u64) -> Interval { times_whole(of_inverse(3, false, bits), 2) }
+
+/// pi = 16 atan 1/5 - 4 atan 1/239 (Machin).
+fn half_turn(bits: u64) -> Interval { difference(times_whole(of_inverse(5, true, bits), 16), times_whole(of_inverse(239, true, bits), 4)) }
+
+// ---- functions of intervals
+
+/// How often `by` goes into `x`, to the nearest integer. It needn't be exact: what is left over is an interval again.
+fn count(x: Interval, by: Interval) -> Vec<u64> { quotient(x.low, by.low, .Round) }
+
+/// `x - n * by`.
+fn less(x: Interval, by: Interval, n: [u64]) -> Interval {
+    let (a, b) = (times(by.low, n), times(by.high, n))
+    if bignum.is_negative(n) { Interval { low: minus(x.low, a), high: minus(x.high, b) } } else { Interval { low: minus(x.low, b), high: minus(x.high, a) } }
+}
+
+/// How often the argument of `exponential` is halved, so that the series is short.
+const HALVINGS: u64 = 6
+
+/// e^x, of which the power of two is given apart. `x` is below 2^60.
+fn exponential(x: Interval, bits: u64) -> Scaled {
+    let two = log_two(bits)
+    let n = count(x, two)
+    let part = scaled(less(x, two, n), 0 - HALVINGS.to_i64())
+    let value = factorial_series(part, 0, 1, false, bits)
+    for _ in 0..HALVINGS { value = product(value, value, bits) }
+    Scaled { value: move value, power: n[0].to_i64() }
+}
+
+/// log (x * 2^power), where `x` is above 0.
+fn logarithm(x: Interval, power: i64, bits: u64) -> Interval {
+    // x = m * 2^n, with m from 3/4 to 3/2 or little beyond.
+    let n = bignum.bit_length(x.low).to_i64() - bits.to_i64()
+    let m = scaled(x, 0 - n)
+    if is_below(m.low, down([3u64], bits.to_i64() - 2)) { n -= 1; m = scaled(x, 0 - n) }
+    let one = at(1, bits)
+    let part = times_whole(odd_series(divided(difference(m, one), sum(m, one), bits), false, bits), 2)
+    if n + power == 0 { return part }
+    less(part, log_two(bits), whole(0 - n - power))
+}
+
+/// The sine and the cosine of `x`.
+fn sine_and_cosine(x: Interval, bits: u64) -> (Interval, Interval) {
+    let quarter = scaled(half_turn(bits), -1)
+    let n = count(x, quarter)
+    let part = less(x, quarter, n)
+    let s = factorial_series(part, 1, 2, true, bits)
+    let c = factorial_series(part, 0, 2, true, bits)
+    match n[0] & 3 { 0 => (move s, move c), 1 => (move c, opposite(s)), 2 => (opposite(s), opposite(c)), _ => (opposite(c), move s) }
+}
+
+/// atan (y / x), where neither is negative and not both are 0.
+fn angle(y: Interval, x: Interval, bits: u64) -> Interval {
+    if is_below(x.low, y.low) { return difference(scaled(half_turn(bits), -1), angle_below(divided(x, y, bits), bits)) }
+    angle_below(divided(y, x, bits), bits)
+}
+
+/// atan t, where `t` lies between 0 and 1 or little beyond: atan t = 2 atan (t / (1 + the root of 1 + t^2)), used three times.
+fn angle_below(t: Interval, bits: u64) -> Interval {
+    let one = at(1, bits)
+    let part = same(t)
+    for _ in 0..3 { part = divided(part, sum(one, root_of(sum(one, product(part, part, bits)), bits)), bits) }
+    times_whole(odd_series(part, true, bits), 8)
+}
+
+// ---- functions of rational arguments
+
+/// An argument: top / bottom, where bottom is above 0.
+struct Argument { top: Vec<u64>, bottom: Vec<u64> }
+
+fn interval_of(x: Argument, bits: u64) -> Interval { of_ratio(x.top, x.bottom, 0, bits) }
+
+/// About the logarithm of |x| to the base 2: the true one is less than 2 away.
+fn size(x: Argument) -> i64 { bignum.bit_length(x.top).to_i64() - bignum.bit_length(x.bottom).to_i64() }
+
+/// e^|x| and e^-|x|, both to be multiplied with the same power of two.
+fn both_exponentials(x: Interval, bits: u64) -> (Interval, Interval, i64) {
+    let e = exponential(x, bits)
+    let other = scaled(divided(at(1, bits), e.value, bits), 0 - 2 * e.power)
+    (move e.value, move other, e.power)
+}
+
+fn bounds(f: Function, x: Argument, bits: u64) -> Scaled {
+    let one = at(1, bits)
+    match f {
+        .Exp => exponential(interval_of(x, bits), bits)
+        .Log => {
+            // The quotient is near 1, so it has all its bits.
+            let n = size(x)
+            plain(logarithm(of_ratio(x.top, x.bottom, 0 - n, bits), n, bits))
+        }
+        .Sin => { let (s, _) = sine_and_cosine(interval_of(x, bits), bits); plain(move s) }
+        .Cos => { let (_, c) = sine_and_cosine(interval_of(x, bits), bits); plain(move c) }
+        .Tan => {
+            let (s, c) = sine_and_cosine(interval_of(x, bits), bits)
+            // An end at 0 or beyond says that there are too few bits. No rational number has a cosine of 0.
+            if bignum.is_negative(c.high) { plain(divided(opposite(s), opposite(c), bits)) } else if bignum.is_negative(c.low) || is_zero(c.low) { plain(anything()) } else { plain(divided(s, c, bits)) }
+        }
+        .Asin | .Acos | .AcosTurned => {
+            // The other side of the triangle, whose longest side is `bottom`.
+            let square = minus(times(x.bottom, x.bottom), times(x.top, x.top))
+            let side = root_of(of_ratio(square, times(x.bottom, x.bottom), 0, bits), bits)
+            let near = interval_of(x, bits)
+            if f is .Asin { return plain(angle(near, side, bits)) }
+            let out = angle(side, near, bits)
+            plain(if f is .Acos { move out } else { difference(half_turn(bits), out) })
+        }
+        .Atan | .AtanBehind => {
+            let out = if is_below(x.bottom, x.top) { difference(scaled(half_turn(bits), -1), angle_below(of_ratio(x.bottom, x.top, 0, bits), bits)) } else { angle_below(interval_of(x, bits), bits) }
+            plain(if f is .Atan { move out } else { difference(half_turn(bits), out) })
+        }
+        .Sinh => { let (a, b, power) = both_exponentials(interval_of(x, bits), bits); Scaled { value: difference(a, b), power: power - 1 } }
+        .Cosh => { let (a, b, power) = both_exponentials(interval_of(x, bits), bits); Scaled { value: sum(a, b), power: power - 1 } }
+        .Tanh => { let (a, b, _) = both_exponentials(interval_of(x, bits), bits); plain(divided(difference(a, b), sum(a, b), bits)) }
+        .Asinh => {
+            let near = interval_of(x, bits)
+            plain(logarithm(sum(near, root_of(sum(one, product(near, near, bits)), bits)), 0, bits))
+        }
+        .Acosh => {
+            let near = interval_of(x, bits)
+            plain(logarithm(sum(near, root_of(difference(product(near, near, bits), one), bits)), 0, bits))
+        }
+        .Atanh => {
+            let inverse = Argument { top: plus(x.bottom, x.top), bottom: minus(x.bottom, x.top) }
+            let twice = bounds(.Log, inverse, bits)
+            Scaled { value: move twice.value, power: -1 }
+        }
+    }
+}
+
+/// An interval that decides nothing.
+fn anything() -> Interval { Interval { low: whole(-1), high: whole(1) } }
+
+// ---- the nearest float
+
+/// The number of bits to begin with: some more than the format has, and what the argument needs beyond them, on whichever side of 1.
+fn first_bits(f: Function, x: Argument, precision: u64) -> u64 {
+    let far = size(x)
+    let more = match f {
+        .Log | .Atanh | .Acos | .AcosTurned | .AtanBehind | .Cos | .Exp | .Cosh | .Acosh => if far > 0 && !(f is .Log) { far } else { 0 }
+        _ => if far < 0 { 0 - far } else { far }
+    }
+    precision + 40 + more.to_u64()
+}
+
+/// Both ends as floats of the format.
+fn nearest_f64(n: [u64], power: i64) -> floattext.Nearest<f64> {
+    let top = if power > 0 { down(n, power) } else { copied(n) }
+    let bottom = if power < 0 { down([1u64], 0 - power) } else { whole(1) }
+    let x = zeros(floattext.ratio_room(top.len(), bottom.len()))
+    let y = zeros(floattext.ratio_room(top.len(), bottom.len()))
+    floattext.ratio_f64(top, bottom, mut x, mut y)
+}
+
+fn nearest_f32(n: [u64], power: i64) -> floattext.Nearest<f32> {
+    let top = if power > 0 { down(n, power) } else { copied(n) }
+    let bottom = if power < 0 { down([1u64], 0 - power) } else { whole(1) }
+    let x = zeros(floattext.ratio_room(top.len(), bottom.len()))
+    let y = zeros(floattext.ratio_room(top.len(), bottom.len()))
+    floattext.ratio_f32(top, bottom, mut x, mut y)
+}
+
+/// The value is beyond every float, below every float, or neither, as the size of the argument alone tells.
+fn is_far(f: Function, x: Argument) -> bool { f is .Exp | .Sinh | .Cosh | .Tanh && size(x) > 20 }
+
+fn far_answer<T>(f: Function, x: Argument, move one: T) -> Answer<T> {
+    if f is .Tanh { return .Float(move one) }
+    if bignum.is_negative(x.top) { .TooSmall } else { .TooLarge }
+}
+
+/// What is asked for.
+enum Task {
+    At(Function, Argument)
+    /// The first to the power of the second.
+    Power(Argument, Argument)
+    /// The logarithm of the first to the base of the second.
+    Log(Argument, Argument)
+}
+
+fn task_bounds(t: Task, bits: u64) -> Scaled {
+    match t {
+        .At(f, x) => bounds(f, x, bits)
+        .Power(x, y) => exponential(exponent(x, y, bits), bits)
+        .Log(x, base) => log_bounds(x, base, bits)
+    }
+}
+
+fn task_first_bits(t: Task, precision: u64) -> u64 {
+    match t {
+        .At(f, x) => first_bits(f, x, precision)
+        .Power(x, y) => precision + 40 + exponent_bits(x, y)
+        .Log(_, _) => precision + 40
+    }
+}
+
+fn task_far_answer<T>(t: Task, move one: T) -> Option<Answer<T>> {
+    match t {
+        .At(f, x) => if is_far(f, x) { .Some(far_answer(f, x, move one)) } else { .None }
+        .Power(x, y) => match far_power(x, y) { .None => .None, .Some(is_large) => .Some(if is_large { .TooLarge } else { .TooSmall }) }
+        .Log(_, _) => .None
+    }
+}
+
+/// The value if it is one of the few that no number of bits decides, as an integer and a power of two.
+fn task_exact(t: Task, b: Scaled, bits: u64) -> Option<(Vec<u64>, i64)> {
+    match t {
+        .At(_, _) => .None
+        .Power(x, y) => { let (n, power) = candidate(b, bits) ?? return .None; if is_power(n, power, x, y) { .Some((move n, power)) } else { .None } }
+        .Log(x, base) => { let (n, power) = candidate(b, bits) ?? return .None; if is_log(n, power, x, base) { .Some((move n, power)) } else { .None } }
+    }
+}
+
+fn answer<T>(move n: floattext.Nearest<T>) -> Answer<T> { match n { .Float(x) => .Float(move x), .TooLarge => .TooLarge, .TooSmall => .TooSmall } }
+
+fn work_f64(t: Task) -> Answer<f64> {
+    if task_far_answer(t, 1.0f64) is .Some(a) { return a }
+    let bits = task_first_bits(t, 53)
+    while bits <= MOST_BITS {
+        let b = task_bounds(t, bits)
+        let power = b.power - bits.to_i64()
+        match (nearest_f64(b.value.low, power), nearest_f64(b.value.high, power)) {
+            (.Float(low), .Float(high)) => if low.to_bits() == high.to_bits() { return .Float(low) }
+            (.TooLarge, .TooLarge) => return .TooLarge
+            (.TooSmall, .TooSmall) => if bignum.is_negative(b.value.low) == bignum.is_negative(b.value.high) { return .TooSmall }
+            _ => ()
+        }
+        if task_exact(t, b, bits) is .Some((n, power)) { return answer(nearest_f64(n, power)) }
+        bits *= 2
+    }
+    .Undecided
+}
+
+/// `work_f64` for the other format.
+fn work_f32(t: Task) -> Answer<f32> {
+    if task_far_answer(t, 1.0f32) is .Some(a) { return a }
+    let bits = task_first_bits(t, 24)
+    while bits <= MOST_BITS {
+        let b = task_bounds(t, bits)
+        let power = b.power - bits.to_i64()
+        match (nearest_f32(b.value.low, power), nearest_f32(b.value.high, power)) {
+            (.Float(low), .Float(high)) => if low.to_bits() == high.to_bits() { return .Float(low) }
+            (.TooLarge, .TooLarge) => return .TooLarge
+            (.TooSmall, .TooSmall) => if bignum.is_negative(b.value.low) == bignum.is_negative(b.value.high) { return .TooSmall }
+            _ => ()
+        }
+        if task_exact(t, b, bits) is .Some((n, power)) { return answer(nearest_f32(n, power)) }
+        bits *= 2
+    }
+    .Undecided
+}
+
+fn argument(top: [u64], bottom: [u64]) -> Argument { Argument { top: copied(top), bottom: copied(bottom) } }
+
+/// The function at `top / bottom`, where `bottom` is above 0. The argument must be one at which the function has a real value, and none of
+/// the exceptions above. Only EXP, SIN, COS and TAN take negative arguments.
+pub fn value_f64(f: Function, top: [u64], bottom: [u64]) -> Answer<f64> { work_f64(.At(f, argument(top, bottom))) }
+pub fn value_f32(f: Function, top: [u64], bottom: [u64]) -> Answer<f32> { work_f32(.At(f, argument(top, bottom))) }
+
+/// `top / bottom` to the power of `up / down`. Both ratios are in lowest terms with the lower number above 0; the first is above 0 and not 1, the
+/// second not 0.
+pub fn power_f64(top: [u64], bottom: [u64], up: [u64], down: [u64]) -> Answer<f64> { work_f64(.Power(argument(top, bottom), argument(up, down))) }
+pub fn power_f32(top: [u64], bottom: [u64], up: [u64], down: [u64]) -> Answer<f32> { work_f32(.Power(argument(top, bottom), argument(up, down))) }
+
+/// The logarithm of `top / bottom` to the base `base_top / base_bottom`, all above 0, in lowest terms, and neither ratio 1.
+pub fn log_f64(top: [u64], bottom: [u64], base_top: [u64], base_bottom: [u64]) -> Answer<f64> { work_f64(.Log(argument(top, bottom), argument(base_top, base_bottom))) }
+pub fn log_f32(top: [u64], bottom: [u64], base_top: [u64], base_bottom: [u64]) -> Answer<f32> { work_f32(.Log(argument(top, bottom), argument(base_top, base_bottom))) }
+
+/// The square root of `top / bottom`, both above 0.
+pub fn root_f64(top: [u64], bottom: [u64]) -> Answer<f64> { let (n, power) = root_and_rest(top, bottom, 53); answer(nearest_f64(n, power)) }
+pub fn root_f32(top: [u64], bottom: [u64]) -> Answer<f32> { let (n, power) = root_and_rest(top, bottom, 24); answer(nearest_f32(n, power)) }
