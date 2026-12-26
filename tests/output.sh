@@ -35,10 +35,10 @@ run p.lisp; check "report after an open line" 1 '' 'e
 p.lisp:1:33: error[type-error/argument]: argument 1 of CAR must be a list, got 5
   1 | (princ "e" *error-output*) (car 5)
     |                                 ^\n'
-printf '%s' "(princ \"a\") (find-class 'x)" >r.lisp
-run r.lisp; check "refusal" 3 'a' "r.lisp:1:13: refused: FIND-CLASS is not supported here
-  1 | (princ \"a\") (find-class 'x)
-    |             ^^^^^^^^^^^^^^^\n"
+printf '%s' "(princ \"a\") (disassemble 'x)" >r.lisp
+run r.lisp; check "refusal" 3 'a' "r.lisp:1:13: refused: DISASSEMBLE is not supported here
+  1 | (princ \"a\") (disassemble 'x)
+    |             ^^^^^^^^^^^^^^^^\n"
 # So do the lines about a definition that failed, and the warnings at the end.
 printf '%s\n' '(defun g () (if))' '(princ "x" *error-output*)' '(g)' '(defun h () (nowhere))' '(princ "y" *error-output*)' >g.lisp
 run g.lisp; check "later errors and warnings" 1 '' 'g.lisp:1:13: error[program-error]: IF needs a test and one or two forms
@@ -84,7 +84,7 @@ echo '(tagbody again (write-line "a line") (go again))' >e.lisp
 count=$((count + 1))
 case $(cat code)$(cat out) in "141a line" | "2a line") ;; *) bad=$((bad + 1)); echo "FAIL a reader that has gone: status $(cat code)" ;; esac
 # A report that cannot be written changes nothing.
-echo "(car 5) (princ 1) (find-class 'x)" >c.lisp
+echo "(car 5) (princ 1) (disassemble 'x)" >c.lisp
 : >err; timeout 20 "$program" c.lisp >out 2>&-; code=$?; check "closed error output" 3 '1' ''
 
 # So does a warning of the program, and what it writes there itself.
@@ -118,7 +118,7 @@ if [ -e /dev/full ]; then
   full "an error" '(let ((x 5)) (princ "abc") (car x))' 'type-error/argument output ' 'full.lisp:1:33: error[type-error/argument]: argument 1 of CAR must be a list, got 5\n'
   full "an error of the library" '(let ((x 5)) (princ "abc") (length x))' 'type-error/argument output ' 'full.lisp:1:36: error[type-error/argument]: argument 1 of LENGTH must be a list, a vector or a string, got 5\n'
   full "a warning" '(let ((x 5)) (princ "abc") (warn "~D is odd" x) (princ "d") (warn "not this"))' 'output ' 'WARNING: 5 is odd\n'
-  full "a refusal" "(let ((x 'c)) (princ \"abc\") (eval (list 'find-class x)))" ' output ' 'full.lisp:1:29: refused: FIND-CLASS is not supported here\n'
+  full "a refusal" "(let ((x 'c)) (princ \"abc\") (eval (list 'disassemble x)))" ' output ' 'full.lisp:1:29: refused: DISASSEMBLE is not supported here\n'
   full "a name" '(defun f () (nowhere)) (princ "abc")' 'undefined-function output ' 'full.lisp:1:14: warning[undefined-function]: there is no function NOWHERE\n'
   full "a name defined later" '(defun f () (nowhere)) (princ "abc") (defun nowhere () 1)' 'undefined-function output ' ''
   printf '%s' '(princ "b" *error-output*) (princ "a")' >m.lisp
