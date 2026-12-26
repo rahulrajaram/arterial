@@ -15,7 +15,7 @@ test "conditions, their reports and FORMAT, also with a collection at every allo
             ("(define-condition a (error) () (:report \"a\")) (define-condition b (a error) ()) (define-condition c (error) () (:report \"c\")) (define-condition d (b c a) ()) (define-condition e (d error) ()) (princ-to-string (make-condition 'e))", " A B C D E \"c\""),
             ("(define-condition a (error) () (:report \"a\")) (define-condition b (a error) ()) (define-condition c (error) () (:report \"c\")) (define-condition d (c) ()) (define-condition e (b d a) ()) (princ-to-string (make-condition 'e))", " A B C D E \"c\""),
             ("(define-condition a (error) ()) (define-condition b (a) ()) (define-condition c (a b) ())", " A B refused"),
-            ("(define-condition a (type-error) ()) (error 'a :datum 1 :expected-type 'cons)", " A ERROR TYPE-ERROR"),
+            ("(define-condition a (type-error) ()) (error 'a :datum 1 :expected-type 'cons)", " A ERROR A"),
             ("(list (typecase (make-condition 'simple-error) (warning 1) (simple-condition 2)) (typecase 5 (error 1) (t 2)) (typecase (make-condition 'simple-warning) (error 1) ((not error) 3)))", " (2 2 3)"),
             // CLHS STYLE-WARNING: a warning, and no error and no simple condition.
             ("(define-condition a (style-warning) ((x :initarg :x :reader ax))) (let ((n nil)) (list (handler-bind ((style-warning (lambda (c) (push (ax c) n) (muffle-warning c)))) (warn 'a :x 7)) n (typep (make-condition 'a) 'warning) (handler-case (warn 'a :x 8) (error () 1) (warning (c) (ax c)))))", " A (NIL (7) T 8)"),
@@ -134,6 +134,14 @@ test "the report of an uncaught condition is its own, and one that fails still n
         let (lines, bad) = results_and_reports("$given(error 'a)\n(car 1)", Memory {})
         assert lines == "A\nERROR A\nERROR TYPE-ERROR\n"
         assert bad.contains("error[unbound-slot]: the slot X of a A has no value") && bad.contains("\n  note: while reporting A\n")
+        // The first condition ends the form, however many reports fail inside its own.
+        let deep = "(define-condition a (error) () (:report (lambda (c s) (error 'b))))\n(define-condition b (error) () (:report (lambda (c s) (car 5))))\n"
+        let (ends, both) = results_and_reports("$deep(error 'a)", Memory {})
+        assert ends == "A\nB\nERROR A\n" && both.contains("2:60: error[type-error/argument]") && both.contains("\n  note: while reporting B\n  note: while reporting A\n")
+        let (_, plain) = results_and_reports("(define-condition a (error) () (:report (lambda (c s) (error 'type-error))))\n(error 'a)", Memory {})
+        assert plain.contains("1:55: error[condition]: TYPE-ERROR: this condition was signalled") && plain.contains("\n  note: while reporting A\n") && !plain.contains("reporting TYPE-ERROR")
+        let (own, turns) = results_and_reports("(define-condition a (error) () (:report (lambda (c s) (error c))))\n(error 'a)", Memory {})
+        assert own == "A\nERROR A\n" && turns.count("while reporting A") == 1
         // A report that needs itself ends with the stack. That takes too long with a collection at every allocation.
         for (program, want) in [
             ("(define-condition a (error) () (:report (lambda (c s) (format s \"~{~A~^ ~}\" (list 1 c))))) (error 'a)", " A ERROR A"),
@@ -141,6 +149,38 @@ test "the report of an uncaught condition is its own, and one that fails still n
         ] { assert "$program${all_lines(program, Memory {})}" == "$program$want" }
         // The name is gone with its form.
         assert bad.contains("argument 1 of CAR must be a list, got 1")
+    } }
+}
+
+test "an uncaught condition is reported by the name of its own type" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (super, slots) in [("program-error", ""), ("type-error", " :datum 1 :expected-type 'list"), ("division-by-zero", ""), ("control-error", ""), ("undefined-function", " :name 'f"), ("unbound-variable", " :name 'v"), ("error", "")] {
+            let (lines, report) = results_and_reports("(define-condition mine ($super) () (:report \"my own\"))\n(error 'mine$slots)", Memory {})
+            assert "$super $lines" == "$super MINE\nERROR MINE\n" && report.contains("2:1: error[condition]: MINE: my own\n")
+        }
+        assert all_lines("(error 'undefined-function :name 'f) (error 'program-error) (error 'simple-type-error :datum 1 :expected-type 'list :format-control \"a\")", Memory {}) == " ERROR UNDEFINED-FUNCTION F ERROR PROGRAM-ERROR ERROR SIMPLE-TYPE-ERROR"
+        // An unset slot is the fault of the call that reads it, not of the definition.
+        let (_, unset) = results_and_reports("(define-condition a (error) ((p :reader a-p)))\n(defun f (c)\n  (list (a-p c)))\n(f (make-condition 'a))", Memory {})
+        assert unset.contains("3:9: error[unbound-slot]: the slot P of a A has no value\n") && !unset.contains("expansion of DEFINE-CONDITION")
+    } }
+}
+
+test "ERROR with a string shows the text that FORMAT makes, and if that fails, the string and the arguments" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let given = "(define-condition a (error) () (:report \"its own\"))\n(define-condition b (error) () (:report (lambda (c s) (car 5))))\n(defvar *l* (list 1 2))\n(progn (setf (cdr (cdr *l*)) *l*) nil)\n"
+        for (form, text) in [("(error \"plain\")", "plain"), ("(error \"x ~a ~s\" 5 \"q\")", "x 5 \"q\""), ("(error \"~a ~s\" \"q\" #\\a)", "q #\\a"), ("(error \"~~ ~{~a~^, ~}~%\" '(1 2))", "~ 1, 2\\n"), ("(error \"~a\" (make-condition 'a))", "its own"),
+            ("(handler-bind ((warning #'identity)) (error \"x ~a\" 5))", "x 5"), ("(handler-bind ((error #'identity)) (error \"x ~a\" 5))", "x 5"), ("(error \"~a too many\" 1 2)", "1 too many"),
+            // It fails: a directive that arterial lacks, too few arguments, no directive, a report that fails, a loop without an end.
+            ("(error \"~f\" 5)", "~f (5)"), ("(error \"100% ~\")", "100% ~"), ("(error \"~a ~a\" 1)", "~a ~a (1)"), ("(error \"~a\" (make-condition 'b))", "~a (#<B>)"), ("(error \"~{x~}\" '(1))", "~{x~} ((1))"), ("(error \"~20000a\" 1)", "~20000a (1)")] {
+            let (lines, report) = results_and_reports("$given$form", Memory {})
+            assert "$form $report".contains(": error[simple-error]: $text\n")
+            assert lines.ends_with("\nERROR SIMPLE-ERROR\n")
+        }
+        // A printed object stops after 200 characters, as in every report.
+        let (_, long) = results_and_reports("$given(error \"x ~a y\" *l*)", Memory {})
+        assert long.contains(": x (1 2 1 2 ") && long.contains("... y\n")
+        // The handlers of the program see nothing of this, and arterial still refuses what follows.
+        assert all_lines("(let ((n 0)) (handler-bind ((error #'(lambda (c) (setq n (+ n 1))))) (handler-case (error \"~f\" 5) (error (c) n)))) (handler-case (error \"~a\" 5) (error (c) (princ-to-string c))) (error \"~f\" 5) (format nil \"~f\" 5)", Memory {}) == " 0 \"5\" ERROR SIMPLE-ERROR refused"
     } }
 }
 

@@ -53,7 +53,7 @@ Where nothing is said about the future, no change is planned.
 ## Time
 
 **Nothing stops a program that doesn't end,** and interrupting it shows no report of where it was. Use `timeout`. `equal` of two circular lists is
-such a case; the standard allows it. So is a circular list for a function that needs all of it, such as `length`, `find`, `member` or `mapcar`; `every` and `some` signal a `type-error`. A way to stop a running form is planned.
+such a case; the standard allows it. So is a circular list for a function that needs all of it, such as `length`, `find`, `member` or `mapcar`; `every`, `some` and `subseq` with an end signal a `type-error`. A way to stop a running form is planned.
 
 **Collection pauses** grow with the data that is live. arterial stops while it collects:
 

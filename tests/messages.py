@@ -12,11 +12,11 @@ here=os.path.dirname(os.path.abspath(__file__)); program=os.path.abspath(sys.arg
 # Each value with the types that it has. A number is also of the ranges that it is in, see `fits`.
 VALUES={'5':'INTEGER','-1':'INTEGER','0':'INTEGER','2':'INTEGER','nil':'NULL LIST SEQUENCE SYMBOL','\'a':'SYMBOL','"abc"':'STRING SEQUENCE','\'(1 2)':'LIST SEQUENCE',
   '\'(a 1)':'LIST SEQUENCE','\'(1 . 2)':'LIST SEQUENCE','\'((a . 1))':'LIST SEQUENCE','#\\a':'CHARACTER','#\'car':'FUNCTION','#\'+':'FUNCTION',
-  '(make-hash-table)':'HASH-TABLE',':k':'SYMBOL','\'string':'SYMBOL','\'list':'SYMBOL','(make-condition \'error)':'CONDITION','(make-condition \'warning)':'CONDITION WARNING'}
+  '(make-hash-table)':'HASH-TABLE','*package*':'PACKAGE',':k':'SYMBOL','\'string':'SYMBOL','\'list':'SYMBOL','(make-condition \'error)':'CONDITION','(make-condition \'warning)':'CONDITION WARNING'}
 FEW=['5','-1','0','nil','\'a','"abc"','\'(1 2)','#\\a','#\'car','\'string','\'list']
 ONE='''boundp length reverse append identity string string-upcase string-downcase string-capitalize values-list car cdr 1+ 1- - first rest third second caar cddr
 evenp oddp zerop plusp minusp char-code code-char char-upcase char-downcase symbol-name symbol-package copy-list nreverse hash-table-count hash-table-test clrhash
-write-string write-char make-symbol intern signal warn error read-from-string'''.split()
+write-string write-char make-symbol intern find-package package-name find-symbol signal warn error read-from-string'''.split()
 TWO='''append rem mod + * - mapcar reduce getf assoc count find search min max char char= char-equal string= string-equal string-trim string-left-trim
 string-right-trim subseq member nth some every notany notevery gethash remhash maphash < concatenate = string-upcase'''.split()
 THREE='append mapcar reduce getf subseq some every gethash concatenate +'.split()
