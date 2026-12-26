@@ -20,15 +20,15 @@ test "conditions, their reports and FORMAT, also with a collection at every allo
             // CLHS STYLE-WARNING: a warning, and no error and no simple condition.
             ("(define-condition a (style-warning) ((x :initarg :x :reader ax))) (let ((n nil)) (list (handler-bind ((style-warning (lambda (c) (push (ax c) n) (muffle-warning c)))) (warn 'a :x 7)) n (typep (make-condition 'a) 'warning) (handler-case (warn 'a :x 8) (error () 1) (warning (c) (ax c)))))", " A (NIL (7) T 8)"),
             ("(handler-case (warn 'simple-warning) (style-warning () 1) (warning () 2))", " 2"),
-            ("(make-condition 'nothing)", " refused"),
-            ("(make-condition 5)", " refused"),
-            ("(make-condition 'type-error :datum)", " refused"),
+            ("(make-condition 'nothing)", " ERROR TYPE-ERROR"),
+            ("(make-condition 5)", " ERROR TYPE-ERROR"),
+            ("(make-condition 'type-error :datum)", " ERROR PROGRAM-ERROR"),
             ("(define-condition a (error) ((x :initarg :x :reader ax))) (ax 5)", " A ERROR TYPE-ERROR"),
             ("(define-condition a (error) ((x :initarg :x :reader ax))) (ax (make-condition 'simple-error))", " A ERROR TYPE-ERROR"),
             ("(define-condition a (error) ((x :initarg :x :reader ax))) (define-condition a (error) ((x :initarg :x :reader ax2))) (ax2 (make-condition 'a :x 1))", " A A 1"),
             ("(define-condition a (error) ((x :initform 1 :reader ax))) (define-condition a (error) ((x :initform 2 :reader ax))) (ax (make-condition 'a))", " A A 2"),
             ("(error (make-condition 'simple-error) 1)", " ERROR TYPE-ERROR"),
-            ("(error nil)", " refused"),
+            ("(error nil)", " ERROR TYPE-ERROR"),
             ("(let ((a (make-condition 'simple-error :format-control \"x\")) (b (make-condition 'simple-error :format-control \"x\"))) (list (equalp a a) (equalp a b) (equal a b)))", " (T NIL NIL)"),
             ("(error \"a ~D\" 1)", " ERROR SIMPLE-ERROR"),
             ("(let ((n 0)) (define-condition a (error) ((x :initform (setq n (+ n 1)) :reader ax))) (list (ax (make-condition 'a)) (ax (make-condition 'a))))", " refused"),
@@ -152,6 +152,26 @@ test "the report of an uncaught condition is its own, and one that fails still n
     } }
 }
 
+test "what is no name of a condition type is a TYPE-ERROR, and initargs without a value are a PROGRAM-ERROR" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for form in ["(error 'nosuch)", "(error nil)", "(error :foo)", "(error t)", "(error 'integer)", "(error 'defstruct)", "(signal 'nosuch)", "(signal nil)", "(warn 'nosuch)", "(warn nil)", "(cerror \"a\" 'nosuch)", "(assert nil () 'nosuch)",
+            "(make-condition 'nosuch)", "(make-condition 5)", "(make-condition \"a\")", "(make-condition nil)", "(make-condition 'list)"] {
+            assert "$form ${all_lines("(handler-case (eval '$form) (type-error (c) (type-error-datum c) 'caught)) (handler-case $form (error () 'too)) (list 1)", STRESS)}".ends_with(" CAUGHT TOO (1)")
+        }
+        assert all_lines("(defstruct st a) (handler-case (error 'st) (type-error () 1))", STRESS) == " ST 1"
+        assert all_lines("(handler-case (error 'nosuch) (type-error (c) (type-error-datum c)))", STRESS) == " NOSUCH"
+        for form in ["(error 'simple-error :format-control)", "(error 'simple-error 1)", "(make-condition 'type-error :datum 1 :expected-type)", "(warn 'simple-warning :format-control)", "(signal 'simple-condition :format-control)"] {
+            assert "$form ${all_lines("(handler-case $form (program-error () 'caught)) (list 1)", STRESS)}" == "$form  CAUGHT (1)"
+        }
+        // The standard has these, or doesn't say that they are wrong.
+        for form in ["(error 'file-error)", "(make-condition 'floating-point-overflow)", "(warn 'file-error)", "(make-condition '(or error warning))", "(make-condition '(and error))", "(progn (deftype dt () 'simple-error) (make-condition 'dt))", "(make-condition 'error :nosuch 1)", "(error #'car)"] {
+            assert "$form ${all_lines("(handler-case (eval '$form) (error () 'caught))", Memory {})}" == "$form  refused"
+        }
+        for (form, value) in [("(handler-case (error 'simple-error :format-control \"a\" :format-control \"b\") (error (c) (princ-to-string c)))", "\"a\""), ("(signal 'simple-condition)", "NIL"), ("(let ((type 'simple-error)) (handler-case (error type) (simple-error () 1)))", "1"), ("(ignore-errors (error 'error))", "NIL"),
+            ("(handler-case (warn 'simple-warning) (warning () 2))", "2"), ("(handler-case (error (make-condition 'type-error)) (type-error () 3))", "3")] { assert "$form ${all_lines(form, STRESS)}" == "$form  $value" }
+    } }
+}
+
 test "an uncaught condition is reported by the name of its own type" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         for (super, slots) in [("program-error", ""), ("type-error", " :datum 1 :expected-type 'list"), ("division-by-zero", ""), ("control-error", ""), ("undefined-function", " :name 'f"), ("unbound-variable", " :name 'v"), ("error", "")] {
@@ -179,6 +199,11 @@ test "ERROR with a string shows the text that FORMAT makes, and if that fails, t
         // A printed object stops after 200 characters, as in every report.
         let (_, long) = results_and_reports("$given(error \"x ~a y\" *l*)", Memory {})
         assert long.contains(": x (1 2 1 2 ") && long.contains("... y\n")
+        // But not a string that is given directly, or a number of ~D.
+        for (form, text) in [("(error \"~a|\" (format nil \"~300a\" 1))", "1${repeat(" ", 299)}|"), ("(error \"~d|\" (expt 10 300))", "1${repeat("0", 300)}|"), ("(error \"~a|\" (expt 10 300))", "1${repeat("0", 199)}...|")] {
+            let (_, whole) = results_and_reports(form, Memory {})
+            assert "$form $whole".contains(": error[simple-error]: $text\n")
+        }
         // The handlers of the program see nothing of this, and arterial still refuses what follows.
         assert all_lines("(let ((n 0)) (handler-bind ((error #'(lambda (c) (setq n (+ n 1))))) (handler-case (error \"~f\" 5) (error (c) n)))) (handler-case (error \"~a\" 5) (error (c) (princ-to-string c))) (error \"~f\" 5) (format nil \"~f\" 5)", Memory {}) == " 0 \"5\" ERROR SIMPLE-ERROR refused"
     } }
