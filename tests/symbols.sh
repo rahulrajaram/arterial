@@ -51,8 +51,9 @@ redefine() {
     ask redefine "$1" "(defconstant $1 1)" "ERROR SIMPLE-ERROR"
     return
   fi
-  ask redefine "$1" "(defvar $1)" refused
-  ask redefine "$1" "(defconstant $1 1)" refused
+  local want=refused; case $1 in "&"*) want="ERROR PROGRAM-ERROR" ;; esac # no variable can have the name of a lambda list keyword
+  ask redefine "$1" "(defvar $1)" "$want"
+  ask redefine "$1" "(defconstant $1 1)" "$want"
 }
 by_name() { # a variable that arterial lacks
   local form
