@@ -24,6 +24,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('compile','emit_closure','cell','an object being made'),
  ('conditions','new_condition','.*','an object being made'),
  ('heap','alloc_object|alloc_string|new_function|cons|new_string|new_symbol','.*','an object being made'),
+ ('floats','double_object',r'at \+ 8','an object being made'),
  ('packages','add_package',r'at( \+ 8)?','an object being made'),
  ('heap','Rt.new','symbol_space.*','an object being made'),
  ('object','write_bytes','.*','characters'),

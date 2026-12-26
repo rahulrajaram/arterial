@@ -43,3 +43,11 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **`(setf (symbol-function 'name) ...)` turns a macro into a function,** as the notes of CLHS SYMBOL-FUNCTION allow. In SBCL the name stays a macro.
 - **A comma outside a backquote is no error in a text that `#+` or `#-` leaves out,** and neither is a character after `#` that no Lisp defines. The
   text may be meant for another Lisp.
+- **What `floor`, `mod` and the others leave over of floats is exact.** It is what remains of the two floats themselves, rounded only if no float is that number:
+  `(rem 1d300 7d0)` is `1.0d0`. The quotient is exact too. SBCL divides, rounds and multiplies back, and so gets other digits, or an overflow where there is none.
+- **A float too small for its format becomes the nearest one below the smallest normal float, or zero.** No `floating-point-underflow` is signalled, whatever `safety` says.
+  In a program's text such a number is a `reader-error` only if it would become zero.
+- **Too large a result is a `floating-point-overflow`, and a zero divisor a `division-by-zero`, also for floats.** There is no infinity and no value that is not a number.
+- **Floats are printed with the fewest digits that read back as the same float, also the smallest ones:** `5.0d-324`, where SBCL writes `4.9406564584124654d-324`.
+  If two such numbers are equally near, the one with the even last digit is written: `433429.12`, in SBCL `433429.13`.
+- **`max` and `min` return the argument itself, never converted, and the first of those that are equal:** `(max 1 1.0)` is `1`. The standard leaves both open.
