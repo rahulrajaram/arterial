@@ -22,6 +22,11 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   sign would be lost, and `(float-sign -0.0)` is `-1.0`. SBCL gives `-1.0` and `-1` too.
 - **`integer-decode-float` gives zero the smallest exponent of its format.** The standard allows any integer. SBCL gives 0.
 - **`(/ 0 -0.0)` is a `division-by-zero`,** as with any other zero for the divisor. SBCL signals `floating-point-invalid-operation`.
+- **Products and quotients of complex floats are rounded once,** so each part is the float nearest to the exact result: `(expt #c(1.0 2.0) 2)` is
+  `#C(-3.0 4.0)`. SBCL rounds after each step and can lose digits: it gives `#C(-3.0000005 3.9999998)`. The standard leaves the precision open.
+- **`(complex integer)` is the same type as `(complex rational)`,** so `(typep #c(1/2 2) '(complex integer))` is true. The standard has the type
+  hold what can be kept with integer parts, and arterial keeps all rational parts alike. SBCL looks at the parts.
+- **`(/ 1 #c(0.0 0.0))` is a `division-by-zero`.** SBCL signals `floating-point-invalid-operation`.
 - **`continue` after a symbol that `defpackage` was to import and that is missing makes it in the new package.** SBCL makes it in the other one.
   The standard says that no symbol is made in any package but the one being defined.
 - **`defconstant` with another value is an error without a way to continue.** The report names both values. SBCL
