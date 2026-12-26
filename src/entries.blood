@@ -712,6 +712,8 @@ fn macro_definitions(rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused
         let d = definitions[i]
         if !is_cons(d) || !is_cons(cdr(d)) || cdr(cdr(d)) != rt.nil { fail malformed_part("SYMBOL-MACROLET: a symbol macro must be (NAME FORM)", part_of_part(1, i)) }
         let s = car(d)
+        // CLHS SYMBOL-MACROLET, DEFINE-SYMBOL-MACRO: a constant is a global variable.
+        if is_symbol(s) && flags(s) & CONSTANT != 0 { fail malformed_part("${shown(rt, s)} is a constant and cannot be a symbol macro", part_of_part(1, i)) }
         check_binding_name(rt, s) catch { Refused { what, is_error, fault, .. } => { fail Refused { what: what, is_error: is_error, fault: fault, part: part_of_part(1, i) } } }
         if flags(s) & SPECIAL != 0 || declared.specials.contains(s) { fail malformed_part("${shown(rt, s)} is special and cannot be a symbol macro", part_of_part(1, i)) }
         for j in 0..i { if car(definitions[j]) == s { fail refuse("${shown(rt, s)} is defined twice in one SYMBOL-MACROLET") } }
@@ -737,6 +739,7 @@ fn define_symbol_macro(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refus
     let s = argument(rt, 2, 0)
     let form = argument(rt, 2, 1)
     if !is_symbol(s) { fail malformed("DEFINE-SYMBOL-MACRO needs a symbol for a name") }
+    if flags(s) & CONSTANT != 0 { fail malformed("${shown(rt, s)} is a constant and cannot be a symbol macro") }
     check_binding_name(rt, s)?
     if flags(s) & SPECIAL != 0 { fail malformed("${shown(rt, s)} is a special variable and cannot be a symbol macro") }
     if flags(s) & STANDARD != 0 { fail refuse("the standard name ${shown(rt, s)} cannot be a symbol macro") }
@@ -749,13 +752,26 @@ fn define_symbol_macro(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refus
     .Value(s)
 }
 
+/// Whether the program has given *MACROEXPAND-HOOK* another value. What the library is made of is not the program's.
+fn has_hook(rt: Rt) -> bool needs { std.Unsafe } {
+    let hook = load(value_cell_of(rt.hook))
+    hook != rt.funcall && hook != function_of(rt.funcall) && !rt.loading
+}
+
 /// Expands the call `form` of the macro with the function `function` in `environment` once, for a compiler that is `nesting` forms deep. The caller may hold no value that
 /// can move, except in `rt.held`: the macro function runs like any other code, so the collector does too.
 ///
 /// If the call `is_part` of a form, an error in a macro function of the program is that of a malformed form, and no handler from outside of it sees it now.
 fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64, is_part: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let macro = car(form)
-    store(constant_at(rt, CALLED_MACRO), function)
+    let macro = if is_cons(form) { car(form) } else { form }
+    let called = function
+    if flags(macro) & (STANDARD | INTERNAL) == 0 && has_hook(rt) {
+        let by_hook = internal(mut rt, "%expand-by-hook")?
+        if is_library_function(by_hook) { compile_library(mut rt, by_hook)? }
+        set_cell(value_cell_of(rt.hooked), function)
+        called = function_of(by_hook)
+    }
+    store(constant_at(rt, CALLED_MACRO), called)
     store(constant_at(rt, CALLED_FORM), form)
     store(constant_at(rt, CALLED_IN), environment)
     rt.nesting += nesting + EXPANDER_NESTING
