@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 865] = [
+const LIBRARY: [Definition; 891] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1003,10 +1003,22 @@ const LIBRARY: [Definition; 865] = [
   (if (%begins-line stream) nil (progn (terpri stream) t)))"# },
     // Whether what is written next begins a line.
     Definition { name: "%begins-line", text: r#"(defun %begins-line (stream &aux (state (%slot (%output stream) stream 0)) (parts nil))
-  (if (integerp state) (return-from %begins-line (%line-begins state)))
+  (if (integerp state) (return-from %begins-line (= (%column-of state) 0)))
   (setq parts (car state))
   (if (consp (cdr state)) (return-from %begins-line (%begins-line (car (cdr state)))))
   (if parts (eq (char (car parts) (- (%string-length (car parts)) 1)) #\Newline) t))"# },
+    // How many characters stand on the line that has begun.
+    Definition { name: "%column", text: r#"(defun %column (stream &aux (state (%slot (%output stream) stream 0)) (count 0))
+  (if (integerp state) (return-from %column (%column-of state)))
+  (if (consp (cdr state)) (return-from %column (%column (car (cdr state)))))
+  (dolist (part (car state) count)
+    (let ((i (%string-length part)))
+      (tagbody next
+        (when (< 0 i)
+          (setq i (1- i))
+          (if (eq (char part i) #\Newline) (return-from %column count))
+          (setq count (1+ count))
+          (go next))))))"# },
     Definition { name: "PRINC", text: r#"(defun princ (object &optional stream) (%write stream "") (%show object nil (%output stream)) object)"# },
     Definition { name: "PRIN1", text: r#"(defun prin1 (object &optional stream) (%write stream (%shown object t)) object)"# },
     Definition { name: "PRINT", text: r#"(defun print (object &optional stream)
@@ -1154,11 +1166,12 @@ const LIBRARY: [Definition; 865] = [
               (#\^ (if atsign (%format-mistake "FORMAT has no ~@^:" control))
                    (if (%format-ends control parameters colon state) (return-from %format-part (if colon :all t))))
               (#\? (if (eq (%format-inner control parameters colon atsign state) :all) (return-from %format-part :all)))
-              ((#\{ #\[ #\()
+              ((#\{ #\[ #\( #\<)
                (multiple-value-bind (clauses after once) (%format-clauses control i end c)
                  (let ((ended (case c
                        (#\{ (%format-iterate control (car clauses) parameters colon atsign once state))
                        (#\[ (%format-choose control clauses parameters colon atsign state))
+                       (#\< (%format-justify control clauses parameters colon atsign state))
                        (t (%format-recase control (car clauses) parameters colon atsign state)))))
                    (if ended (return-from %format-part ended)))
                  (setq i after)))
@@ -1245,29 +1258,45 @@ const LIBRARY: [Definition; 865] = [
     ((#\O #\o) (%format-integer control (%format-argument state) 8 parameters colon at state))
     ((#\X #\x) (%format-integer control (%format-argument state) 16 parameters colon at state))
     ((#\R #\r)
-     (unless (car parameters) (%refuse "FORMAT supports ~R only with a base:" control))
-     (let ((base (car parameters))) (unless (integerp base) (%wrong-type base 2 0)))
-     (unless (<= 2 (car parameters) 36) (%format-mistake "~R of FORMAT takes a base from 2 to 36:" control))
-     (%format-integer control (%format-argument state) (car parameters) (cdr parameters) colon at state))
-    ((#\C #\c) (%format-check parameters 0 control) (%format-character control (%format-argument state) colon at state))
+     (%format-check parameters 5 control)
+     (let ((base (car parameters)) (x (%format-argument state)))
+       (cond (base
+              (unless (integerp base) (%wrong-type base 2 0))
+              (unless (<= 2 base 36) (%format-mistake "~R of FORMAT takes a base from 2 to 36:" control))
+              (%format-integer control x base (cdr parameters) colon at state))
+             ((not (integerp x)) (%wrong-type x 2 0))
+             (t (%format-write state (if at (%roman x colon) (%number-words x colon)))))))
+    ((#\F #\f) (%format-no-colon colon control) (%format-fixed control (%format-argument state) parameters at state))
+    ((#\E #\e) (%format-no-colon colon control) (%format-exponent control (%format-argument state) parameters at state))
+    ((#\G #\g) (%format-no-colon colon control) (%format-general control (%format-argument state) parameters at state))
+    (#\$ (%format-money control (%format-argument state) parameters colon at state))
+    ((#\T #\t)
+     (%format-check parameters 2 control)
+     (if colon (%refuse "FORMAT does not support ~:T:" control))
+     (%format-write state (%repeated #\Space (%format-tab (%column (car state)) (%format-count (car parameters) 1 control) (%format-count (nth 1 parameters) 1 control) at))))
+    ((#\W #\w)
+     (%format-check parameters 0 control)
+     (let ((*print-pretty* (if colon t *print-pretty*)) (*print-level* (if at nil *print-level*)) (*print-length* (if at nil *print-length*)))
+       (%show (%format-argument state) (if (or *print-readably* *print-escape*) t nil) (car state))))
+    ((#\C #\c) (%format-check parameters 0 control) (%format-character (%format-argument state) colon at state))
     ((#\P #\p)
      (%format-check parameters 0 control)
      (if colon (%format-back state 1 control))
      (let ((one (eql (%format-argument state) 1)))
        (%format-write state (if at (if one "y" "ies") (if one "" "s")))))
-    ((#\% #\~ #\&)
+    ((#\% #\~ #\& #\|)
      (%format-check parameters 1 control)
      (if (or colon at) (%format-mistake "this directive of FORMAT takes no : or @:" (list c control)))
      (let ((n (%format-count (car parameters) 1 control)))
        (if (and (eq c #\&) (< 0 n) (%begins-line (car state))) (setq n (1- n)))
-       (%format-write state (%repeated (if (eq c #\~) c #\Newline) n))))
+       (%format-write state (%repeated (case c (#\~ c) (#\| #\Page) (t #\Newline)) n))))
     (#\*
      (%format-check parameters 1 control)
      (cond ((and colon at) (%format-mistake "FORMAT has no ~:@*:" control))
            (at (%set-car (cdr state) (cdr (cdr (cdr state)))) (%format-skip state (%format-count (car parameters) 0 control)))
            (colon (%format-back state (%format-count (car parameters) 1 control) control))
            (t (%format-skip state (%format-count (car parameters) 1 control)))))
-    ((#\E #\e #\F #\f #\G #\g #\$ #\T #\t #\W #\w #\_ #\I #\i #\< #\/ #\|) (%refuse "FORMAT does not support this directive:" (list c control)))
+    ((#\_ #\I #\i #\/) (%refuse "FORMAT does not support this directive:" (list c control)))
     (t (%format-mistake "FORMAT has no such directive here:" (list c control)))))"# },
     // Whether ~^ ends what it stands in (CLHS 22.3.9.2). A parameter that is NIL counts as left out.
     Definition { name: "%format-ends", text: r#"(defun %format-ends (control parameters colon state)
@@ -1324,7 +1353,7 @@ const LIBRARY: [Definition; 865] = [
     (if parameters
         (let ((least (%format-width (car parameters) control))
               (step (%format-count (car (cdr parameters)) 1 control))
-              (pad (%format-count (car (cdr (cdr parameters))) 0 control))
+              (pad (%format-width (car (cdr (cdr parameters))) control))
               (fill (%format-fill (car (cdr (cdr (cdr parameters)))) control)))
           (tagbody next
             (when (< (+ (%string-length text) pad) least) (setq pad (+ pad step)) (go next)))
@@ -1332,19 +1361,290 @@ const LIBRARY: [Definition; 865] = [
           (%format-write state text)
           (unless at (%format-write state (%repeated fill pad))))
         (%format-write state text))))"# },
+    // The directives for floats (CLHS 22.3.3). A number that is not negative has as its digits the fewest that read back as the same float, without zeros around
+    // them, and its point: it is 0.DIGITS * 10^POINT. Zero has no digits. A ratio has the first 17 digits of its exact value.
+    Definition { name: "%decimal", text: r#"(defun %decimal (x)
+  (cond ((= x 0) (values "" 0))
+        ((integerp x) (let ((text (%digits x 10))) (values (%without-zeros text 0) (%string-length text))))
+        ((floatp x) (%decimal-of-text (%print x t)))
+        (t (let* ((point (%point x)) (text (%rounded x nil 0 (- 17 point))))
+             (values (%without-zeros text 0) (+ point (- (%string-length text) 17)))))))"# },
+    Definition { name: "%point", text: r#"(defun %point (x)
+  (let ((point (- (%string-length (%digits (numerator x) 10)) (%string-length (%digits (denominator x) 10)))))
+    (if (< x (expt 10 point)) point (1+ point))))"# },
+    Definition { name: "%without-zeros", text: r#"(defun %without-zeros (text least)
+  (let ((end (%string-length text)))
+    (tagbody next (when (and (< least end) (eq (char text (1- end)) #\0)) (setq end (1- end)) (go next)))
+    (%part text 0 end)))"# },
+    // What the printer writes for a float: digits with a point, then perhaps a letter and an exponent.
+    Definition { name: "%decimal-of-text", text: r#"(defun %decimal-of-text (text)
+  (let ((point 0) (start 0) (dot 0) (end 0) (length (%string-length text)))
+    (tagbody next
+      (when (and (< end length) (or (eq (char text end) #\.) (%position (char text end) '(#\0 #\1 #\2 #\3 #\4 #\5 #\6 #\7 #\8 #\9))))
+        (if (eq (char text end) #\.) (setq dot end))
+        (setq end (1+ end))
+        (go next)))
+    (setq point (if (< end length) (+ dot (%format-number text (1+ end) length)) dot))
+    (let ((digits (%join (list (%part text (1+ dot) end) (%part text 0 dot)))))
+      (tagbody next (when (eq (char digits start) #\0) (setq start (1+ start)) (go next)))
+      (setq digits (%without-zeros digits 0))
+      (values (%part digits start (%string-length digits)) (- point start)))))"# },
+    // The digits of X * 10^PLACES as an integer, rounded once from the exact value, and up from the middle between two. If the digits of X are enough, they
+    // are taken with zeros behind them. Without DIGITS it is always the exact value.
+    Definition { name: "%rounded", text: r#"(defun %rounded (x digits point places)
+  (cond ((= x 0) "")
+        ((and digits (<= (- (%string-length digits) point) places)) (%join (list (%repeated #\0 (- (+ places point) (%string-length digits))) digits)))
+        (t (let ((n (floor (+ (* (rational x) (expt 10 places)) 1/2)))) (if (= n 0) "" (%digits n 10))))))"# },
+    // These digits with the last PLACES of them behind a point, and at least LEAST before it.
+    Definition { name: "%pointed", text: r#"(defun %pointed (text places least)
+  (let ((short (- (+ places least) (%string-length text))))
+    (if (< 0 short) (setq text (%join (list text (%repeated #\0 short)))))
+    (let* ((end (%string-length text)) (dot (- end places)))
+      (%join (list (%part text dot end) "." (%part text 0 dot))))))"# },
+    // A ratio is printed as the nearest single float where it is not said how many digits there should be, unless it is too large or too small for one.
+    Definition { name: "%format-size", text: r#"(defun %format-size (x d)
+  (let ((size (abs x)))
+    (if (and (not d) (%ratiop size) (< 1/10000000000000000000000000000000000000 size 100000000000000000000000000000000000000)) (float size 1f0) size)))"# },
+    Definition { name: "%ratiop", text: r#"(defun %ratiop (x) (and (rationalp x) (not (integerp x))))"# },
+    Definition { name: "%format-sign", text: r#"(defun %format-sign (x at)
+  (cond ((if (floatp x) (< (float-sign x) 0) (< x 0)) "-") (at "+") (t "")))"# },
+    Definition { name: "%format-scale", text: r#"(defun %format-scale (x otherwise control)
+  (cond ((null x) otherwise)
+        ((not (integerp x)) (%wrong-type x 2 0))
+        ((<= -100000 x 100000) x)
+        (t (%refuse "FORMAT supports a scale factor only from -100000 to 100000, not" (list x control)))))"# },
+    // Writes TEXT at the right end of WIDTH, or only OVER if it is too long. WIDTH and OVER may be NIL.
+    Definition { name: "%format-field", text: r#"(defun %format-field (text width over fill state)
+  (let ((short (if width (- width (%string-length text)) 0)))
+    (if (< 0 short) (%format-write state (%repeated fill short)))
+    (%format-write state (if (and over (< short 0)) (%repeated over width) text))))"# },
+    // What is no real number is printed as by ~A, in base ten.
+    Definition { name: "%format-other", text: r#"(defun %format-other (x width fill at state)
+  (let* ((text (let ((*print-base* 10) (*print-radix* nil)) (%shown x nil))) (short (- width (%string-length text))))
+    (if (and at (< 0 short)) (%format-write state (%repeated fill short)))
+    (%format-write state text)
+    (if (and (not at) (< 0 short)) (%format-write state (%repeated fill short)))))"# },
+    Definition { name: "%format-fixed", text: r#"(defun %format-fixed (control x parameters at state)
+  (%format-check parameters 5 control)
+  (let* ((width (if (car parameters) (%format-width (car parameters) control) nil))
+         (d (%format-count (nth 1 parameters) nil control))
+         (scale (%format-scale (nth 2 parameters) 0 control))
+         (over (if (nth 3 parameters) (%format-fill (nth 3 parameters) control) nil))
+         (fill (%format-fill (nth 4 parameters) control)))
+    (unless (realp x) (return-from %format-fixed (%format-other x (if width width 0) fill nil state)))
+    (let* ((sign (%format-sign x at)) (size (%format-size x d)) (room (if width (- width (%string-length sign)) nil)) (places d) (text "") (short nil))
+      (multiple-value-bind (digits point) (%decimal size)
+        (let ((before (max 0 (+ point scale))))
+          (unless d
+            (setq places (max 1 (- (%string-length digits) (+ point scale))))
+            ; As many digits as there is room for. One is always there, but it is a zero if there is no room for it.
+            (if room (setq places (min places (max (- room before 1) (if (= before 0) 1 0))))))
+          (setq text (%rounded size (if (and d (%ratiop size)) nil digits) point (+ places scale)))
+          (unless d
+            (if (= places 0) (progn (setq places 1) (setq text (if (= (%string-length text) 0) "" (%join (list "0" text))))))
+            (let ((shorter (%without-zeros text (+ 1 (max 0 (- (%string-length text) places))))))
+              (if (= (%string-length text) 0) (setq places 1))
+              (setq places (max 1 (- places (- (%string-length text) (%string-length shorter)))))
+              (setq text shorter)))))
+      (setq short (<= (%string-length text) places))
+      (setq text (%pointed text places (if (and short (or (null room) (= places 0) (< (1+ places) room))) 1 0)))
+      ; Rather no digit behind the point than the character that says that there is no room.
+      (if (and over room (not d) (not short) (= (%string-length text) (1+ room)) (= places 1) (eq (char text room) #\0)) (setq text (%part text 0 room)))
+      (%format-field (%join (list text sign)) width over fill state))))"# },
+    Definition { name: "%format-exponent", text: r#"(defun %format-exponent (control x parameters at state)
+  (%format-check parameters 7 control)
+  (let* ((width (if (car parameters) (%format-width (car parameters) control) nil))
+         (d (%format-count (nth 1 parameters) nil control))
+         (e (%format-count (nth 2 parameters) nil control))
+         (scale (%format-scale (nth 3 parameters) 1 control))
+         (over (if (nth 4 parameters) (%format-fill (nth 4 parameters) control) nil))
+         (fill (%format-fill (nth 5 parameters) control))
+         (mark (if (nth 6 parameters) (string (%format-fill (nth 6 parameters) control)) nil)))
+    (unless (realp x) (return-from %format-exponent (%format-other x (if width width 0) fill nil state)))
+    (if (and d (not (< (- 0 d) scale (+ d 2)))) (%format-mistake "the scale factor of ~E does not fit the number of digits in" control))
+    (let* ((sign (%format-sign x at)) (size (%format-size x d)) (room (if width (- width (%string-length sign)) nil)) (exact (and d (%ratiop size)))
+           (text "") (places 0) (tail "") (exponent 0) (short nil))
+      (unless mark (setq mark (%exponent-mark size)))
+      (multiple-value-bind (digits point) (%decimal size)
+        (let ((top (if exact (%point size) point)))
+          (tagbody again
+            (setq exponent (if (= size 0) 0 (- top scale)))
+            (setq tail (%digits (abs exponent) 10))
+            (if (and e width over (< e (%string-length tail))) (return-from %format-exponent (%format-field (%repeated over (1+ width)) width over fill state)))
+            (setq tail (%join (list tail (%repeated #\0 (if e (max 0 (- e (%string-length tail))) 0)) (if (< exponent 0) "-" "+") mark)))
+            (setq places (cond (d (if (< 0 scale) (1+ (- d scale)) d)) ((= size 0) 1) (t (max 1 (- (%string-length digits) scale)))))
+            (if (and room (not d) (/= size 0))
+                (setq places (min places (max (- room (%string-length tail) (max 0 scale) 1) (if (< 0 scale) 0 (- 1 scale))))))
+            (setq text (%rounded size (if exact nil digits) point (- places exponent)))
+            ; 9.96 with two digits is 10, so the exponent is one larger.
+            (when (< (max 0 (+ places scale)) (%string-length text)) (setq top (1+ top)) (go again)))))
+      (unless d
+        (let ((shorter (%without-zeros text (max 0 (- (%string-length text) (max 0 (1- places)))))))
+          (setq places (- places (- (%string-length text) (%string-length shorter))))
+          (setq text shorter)))
+      (setq short (<= (%string-length text) places))
+      (setq text (%pointed text places (if (and short (or (null room) (= places 0) (< (+ 1 places (%string-length tail)) room))) 1 0)))
+      (%format-field (%join (list tail text sign)) width over fill state))))"# },
+    // The letter that the printer writes before the exponent of X. A rational number counts as a single float.
+    Definition { name: "%exponent-mark", text: r#"(defun %exponent-mark (x)
+  (let* ((text (%print (if (floatp x) x 1f0) t)) (mark "e"))
+    (dotimes (i (%string-length text) mark) (if (%memq (char text i) '(#\d #\f)) (setq mark (string (char text i)))))))"# },
+    Definition { name: "%format-general", text: r#"(defun %format-general (control x parameters at state)
+  (%format-check parameters 7 control)
+  (unless (realp x) (return-from %format-general (%format-exponent control x parameters at state)))
+  (let* ((width (if (car parameters) (%format-width (car parameters) control) nil))
+         (d (%format-count (nth 1 parameters) nil control))
+         (e (%format-count (nth 2 parameters) nil control))
+         (size (%format-size x d)) (behind (if e (+ e 2) 4)))
+    (multiple-value-bind (digits point) (%decimal size)
+      (if (and d (%ratiop size)) (setq point (%point size)))
+      (unless d (setq d (max (%string-length digits) (min point 7))))
+      (if (<= 0 (- d point) d)
+          (progn
+            (%format-fixed control x (list (if width (max 0 (- width behind)) nil) (- d point) nil (nth 4 parameters) (nth 5 parameters)) at state)
+            (%format-write state (%repeated #\Space behind)))
+          (%format-exponent control x (%list* (car parameters) d (cdr (cdr parameters))) at state)))))"# },
+    Definition { name: "%format-money", text: r#"(defun %format-money (control x parameters colon at state)
+  (%format-check parameters 4 control)
+  (let* ((d (%format-count (car parameters) 2 control))
+         (least (%format-count (nth 1 parameters) 1 control))
+         (width (%format-width (nth 2 parameters) control))
+         (fill (%format-fill (nth 3 parameters) control)))
+    (unless (realp x) (return-from %format-money (%format-other x width fill t state)))
+    (let ((sign (%format-sign x at)) (size (abs x)))
+      (multiple-value-bind (digits point) (%decimal size)
+        (let ((number (%pointed (%rounded size (if (%ratiop size) nil digits) point d) d least)))
+          (if colon (progn (%format-write state sign) (setq width (max 0 (- width (%string-length sign))))) (setq number (%join (list number sign))))
+          (%format-field number width nil fill state))))))"# },
+    // Numbers in words and in Roman numerals (CLHS 22.3.2.1). A list of words has the last one first.
+    Definition { name: "%number-words", text: r#"(defun %number-words (n is-ordinal)
+  (let ((out nil) (size (abs n)) (scale 0) (groups nil))
+    (unless (< size (expt 10 66)) (%format-mistake "~R of FORMAT has words only for a number with at most 66 digits, not" n))
+    (tagbody next
+      (when (< 0 size)
+        (multiple-value-bind (more group) (floor size 1000) (setq groups (cons (cons group scale) groups)) (setq size more))
+        (setq scale (1+ scale))
+        (go next)))
+    (if (= n 0) (setq out (list "zero")))
+    (if (< n 0) (setq out (list "negative")))
+    (dolist (group groups)
+      (when (< 0 (car group))
+        (if out (setq out (cons " " out)))
+        (setq out (%hundreds (car group) out))
+        (if (< 0 (cdr group))
+            (setq out (%list* (nth (1- (cdr group))
+                                   '("thousand" "million" "billion" "trillion" "quadrillion" "quintillion" "sextillion" "septillion" "octillion" "nonillion"
+                                     "decillion" "undecillion" "duodecillion" "tredecillion" "quattuordecillion" "quindecillion" "sexdecillion" "septendecillion"
+                                     "octodecillion" "novemdecillion" "vigintillion"))
+                              " " out)))))
+    (%join (if is-ordinal (cons (%ordinal (car out)) (cdr out)) out))))"# },
+    Definition { name: "%hundreds", text: r#"(defun %hundreds (n out)
+  (let ((small '("one" "two" "three" "four" "five" "six" "seven" "eight" "nine" "ten" "eleven" "twelve" "thirteen" "fourteen" "fifteen" "sixteen" "seventeen"
+                 "eighteen" "nineteen")))
+    (multiple-value-bind (hundreds rest) (floor n 100)
+      (when (< 0 hundreds)
+        (setq out (%list* "hundred" " " (nth (1- hundreds) small) out))
+        (if (< 0 rest) (setq out (cons " " out))))
+      (cond ((= rest 0) out)
+            ((< rest 20) (cons (nth (1- rest) small) out))
+            (t (multiple-value-bind (tens ones) (floor rest 10)
+                 (setq out (cons (nth (- tens 2) '("twenty" "thirty" "forty" "fifty" "sixty" "seventy" "eighty" "ninety")) out))
+                 (if (= ones 0) out (%list* (nth (1- ones) small) "-" out))))))))"# },
+    Definition { name: "%ordinal", text: r#"(defun %ordinal (word)
+  (let ((end (1- (%string-length word))) (odd '("one" "first" "two" "second" "three" "third" "five" "fifth" "eight" "eighth" "nine" "ninth" "twelve" "twelfth")))
+    (tagbody next
+      (when odd
+        (if (string= (car odd) word) (return-from %ordinal (car (cdr odd))))
+        (setq odd (cdr (cdr odd)))
+        (go next)))
+    (if (eq (char word end) #\y) (%join (list "ieth" (%part word 0 end))) (%join (list "th" word)))))"# },
+    Definition { name: "%roman", text: r#"(defun %roman (n is-old)
+  (unless (<= 1 n (if is-old 4999 3999)) (%format-mistake (if is-old "~:@R of FORMAT takes a number from 1 to 4999, not" "~@R of FORMAT takes a number from 1 to 3999, not") n))
+  (let ((out nil))
+    (dolist (part (if is-old
+                      '((1000 . "M") (500 . "D") (100 . "C") (50 . "L") (10 . "X") (5 . "V") (1 . "I"))
+                      '((1000 . "M") (900 . "CM") (500 . "D") (400 . "CD") (100 . "C") (90 . "XC") (50 . "L") (40 . "XL") (10 . "X") (9 . "IX") (5 . "V") (4 . "IV") (1 . "I"))))
+      (tagbody next (when (<= (car part) n) (setq out (cons (cdr part) out)) (setq n (- n (car part))) (go next))))
+    (%join out)))"# },
+    // ~T and ~@T: how many spaces come where COLUMN characters stand on the line.
+    Definition { name: "%format-tab", text: r#"(defun %format-tab (column to step is-relative)
+  (cond (is-relative (if (= step 0) to (+ to (mod (- 0 (+ column to)) step))))
+        ((< column to) (- to column))
+        ((= step 0) 0)
+        (t (- step (mod (- column to) step)))))"# },
+    // ~<...~> (CLHS 22.3.6.2). Each part but those that a ~^ ends has its text. The first one, if a ~:; is behind it, is written only if the others do not fit on the line.
+    Definition { name: "%format-justify", text: r#"(defun %format-justify (control clauses parameters colon at state)
+  (%format-check parameters 4 control)
+  (%format-no-layout control)
+  (let* ((width (%format-width (car parameters) control))
+         (step (%format-count (nth 1 parameters) 1 control))
+         (least (%format-width (nth 2 parameters) control))
+         (fill (%format-fill (nth 3 parameters) control))
+         (texts nil) (ended nil) (first nil) (extra 0) (line 72) (total 0))
+    (if (= step 0) (%format-mistake "FORMAT pads in steps of at least 1:" control))
+    (dolist (clause clauses)
+      (unless ended
+        (let ((stream (%string-stream)))
+          (setq ended (%format-clause control clause (cons stream (cdr state))))
+          (let ((text (%finish stream)) (separator (cdr (cdr clause))))
+            (cond (ended nil)
+                  (separator
+                   (setq first text)
+                   (let ((numbers (%format-parameters control (car separator) (cdr separator) state)))
+                     (%format-check numbers 2 control)
+                     (setq extra (%format-count (car numbers) 0 control))
+                     (setq line (%format-count (nth 1 numbers) 72 control))))
+                  (t (setq texts (cons text texts))))))))
+    (setq texts (%reverse texts))
+    (dolist (text texts) (setq total (+ total (%string-length text))))
+    (let* ((between (max 0 (1- (length texts))))
+           (is-alone (and (= between 0) (not colon) (not at)))
+           (gaps (if is-alone 1 (+ between (if colon 1 0) (if at 1 0))))
+           (needed (if is-alone total (+ total (* gaps least))))
+           (all (if (<= needed width) width (+ width (* step (ceiling (- needed width) step)))))
+           (pad (- all total))
+           (out nil))
+      ; The spaces are spread evenly, and what is left over goes to the last places.
+      (flet ((gap ()
+               (let ((n (floor pad gaps)))
+                 (setq pad (- pad n))
+                 (setq gaps (1- gaps))
+                 (setq out (cons (%repeated fill n) out)))))
+        (if (or colon is-alone) (gap))
+        (let ((is-first t))
+          (dolist (text texts)
+            (if is-first (setq is-first nil) (gap))
+            (setq out (cons text out))))
+        (if at (gap)))
+      (if (and first (< line (+ (%column (car state)) all extra))) (%format-write state first))
+      (%format-write state (%join out)))
+    (if (eq ended :all) :all nil)))"# },
+    // A control string with ~<...~> may have none of the directives for the pretty printer.
+    Definition { name: "%format-no-layout", text: r#"(defun %format-no-layout (control)
+  (let ((i 0) (end (%string-length control)))
+    (tagbody next
+      (when (< i end)
+        (unless (eq (char control i) #\~) (setq i (1+ i)) (go next))
+        (multiple-value-bind (at colon) (%format-prefix control (1+ i) end)
+          (let ((c (char control at)))
+            (if (or (%memq c '(#\W #\w #\_ #\I #\i)) (and colon (%memq c '(#\T #\t #\>))))
+                (%format-mistake "~<...~> of FORMAT cannot stand in one string with a directive for the pretty printer:" control)))
+          (setq i (1+ at)))
+        (go next)))))"# },
+    Definition { name: "%format-no-colon", text: r#"(defun %format-no-colon (colon control) (if colon (%format-mistake "this directive of FORMAT takes no ::" control)))"# },
     Definition { name: "%show-in-base", text: r#"(defun %show-in-base (x base stream) (let ((*print-base* base) (*print-radix* nil)) (%show x nil stream)))"# },
     Definition { name: "%format-integer", text: r#"(defun %format-integer (control x base parameters colon at state)
   (%format-check parameters 4 control)
   (if (not (integerp x))
       (progn
-        (if parameters (%refuse "FORMAT supports an object that is no integer only without a width, not" (list x control)))
         (%show-in-base x base (car state)))
       (let ((text (%digits x base)) (sign (cond ((< x 0) "-") (at "+") (t ""))))
         (let ((least (%format-width (car parameters) control))
               (fill (%format-fill (car (cdr parameters)) control))
               (comma (car (cdr (cdr parameters))))
-              (group (%format-count (car (cdr (cdr (cdr parameters)))) 3 control)))
-          (if (= group 0) (%format-mistake "FORMAT cannot make groups of 0 digits:" control))
+              (group (if (nth 3 parameters) (nth 3 parameters) 3)))
+          (unless (integerp group) (%wrong-type group 2 0))
+          (if (< group 1) (%format-mistake "FORMAT makes groups of at least 1 digit:" control))
           (if colon (setq text (%grouped text group (string (if comma (%format-fill comma control) #\,)))))
           (setq text (%join (list text sign)))
           (if (< (%string-length text) least) (%format-write state (%repeated fill (- least (%string-length text)))))
@@ -1357,31 +1657,34 @@ const LIBRARY: [Definition; 865] = [
         (setq end (- end group))
         (go next)))
     (%join (%reverse (cons (%part text 0 end) out)))))"# },
-    Definition { name: "%format-character", text: r#"(defun %format-character (control x colon at state)
+    Definition { name: "%format-character", text: r#"(defun %format-character (x colon at state)
   (unless (%characterp x) (%wrong-type x 13 0))
-  (if (and colon at) (%refuse "FORMAT does not support ~:@C:" control))
   (let ((name (%print x t)))
     (%format-write state
-                   (cond (at name)
+                   (cond ((and at (not colon)) name)
                          ((not colon) (string x))
                          ((eq x #\Space) "Space")
                          (t (%part name 2 (%string-length name)))))))"# },
     // The clauses behind a ~{, ~[ or ~( that ends before I, each as (FROM TO . IS-DEFAULT), then where the text goes
     // on, and whether the end has a colon.
     Definition { name: "%format-clauses", text: r#"(defun %format-clauses (control i end open)
-  (let ((depth 0) (from i) (clauses nil) (is-default nil) (close (case open (#\{ #\}) (#\[ #\]) (t #\)))))
+  (let ((depth 0) (from i) (clauses nil) (is-default nil) (close (case open (#\{ #\}) (#\[ #\]) (#\< #\>) (t #\)))))
     (tagbody next
       (if (not (< i end)) (%format-mistake "a directive of FORMAT is not closed in" control))
       (unless (eq (char control i) #\~) (setq i (1+ i)) (go next))
       (multiple-value-bind (at colon atsign) (%format-prefix control (1+ i) end)
         (let ((c (char control at)))
-          (if (eq c #\<) (%refuse "FORMAT does not support this directive:" (list c control)))
           (case c
-            ((#\{ #\[ #\() (setq depth (1+ depth)))
-            ((#\} #\] #\) #\;)
+            ((#\{ #\[ #\( #\<) (setq depth (1+ depth)))
+            ((#\} #\] #\) #\> #\;)
              (when (= depth 0)
-               (if (or atsign (< (1+ i) (if colon (1- at) at))) (%refuse "FORMAT does not support parameters or @ at the end of a clause:" control))
-               (cond ((eq c #\;)
+               (if (or atsign (and (< (1+ i) (if colon (1- at) at)) (not (and colon (eq c #\;) (eq open #\<))))) (%refuse "FORMAT does not support parameters or @ at the end of a clause:" control))
+               (cond ((and (eq c #\;) (eq open #\<))
+                      (if (and colon clauses) (%format-mistake "~:; stands behind the first part of a ~< of FORMAT only:" control))
+                      (setq clauses (cons (%list* from i (if colon (cons (1+ i) at) nil)) clauses))
+                      (setq from (1+ at)))
+                     ((and (eq c #\>) colon (eq open #\<)) (%refuse "FORMAT does not support this directive:" (list "~:>" control)))
+                     ((eq c #\;)
                       (unless (eq open #\[) (%format-mistake "a ~; stands where FORMAT does not allow it in" control))
                       (if is-default (%refuse "a clause of ~[ after the one for all other numbers is not supported in FORMAT:" control))
                       (setq clauses (cons (%list* from i is-default) clauses))
