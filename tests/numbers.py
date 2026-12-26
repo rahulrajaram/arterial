@@ -14,6 +14,7 @@ def cell(n, _): return n % 8 == 0 and n > 0
 FAMILIES = {
     'tags': (r'TAG_\w+|CHARACTER', lambda n, _: n < 16 and n % 2),
     'kinds of objects': (r'KIND_\w+', below(16)),
+    'cells of a ratio': (r'RATIO_(TOP|BOTTOM)', cell),
     'cells of a function': (r'FUNCTION_(ENTRY|CAPTURES)', cell),
     'cells of a symbol': (r'SYMBOL_(NAME|FUNCTION|MACRO|FLAGS|VALUE)', lambda n, all: cell(n, all) and n <= all['SYMBOL_VALUES'] * 8),
     'cells of a structure': (r'STRUCTURE_(TYPE|SLOTS)', cell),

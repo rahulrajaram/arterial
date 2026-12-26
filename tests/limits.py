@@ -46,8 +46,6 @@ LIMITS=[
 # What the document says, and a program that is refused, with a part of the message.
 REFUSED=[
 ('a handler that would take it is refused',DOWN+'(handler-case (down 9000000) (storage-condition () 1))','a handler that would take this is not supported'),
-('ratios, so `(/ 1 3)` is refused, never rounded to a float','1/2','ratios are not supported'),
-('ratios, so `(/ 1 3)` is refused, never rounded to a float','(/ 1 3)','a quotient that is no integer is not supported'),
 ('a change of the packages COMMON-LISP and KEYWORD','(shadow "NEW" "CL")','a change of the package COMMON-LISP is not supported'),
 ('deleting or renaming these two and COMMON-LISP-USER','(delete-package "CL")','DELETE-PACKAGE of COMMON-LISP is not supported'),
 ('deleting or renaming these two and COMMON-LISP-USER','(rename-package "CL-USER" "ME")','another name for the package COMMON-LISP-USER is not supported'),
@@ -55,6 +53,7 @@ REFUSED=[
 ('a DEFPACKAGE form with `:size`, or again','(defpackage "P" (:use) (:size 10))','DEFPACKAGE option :SIZE is not supported'),
 ('or again with less than before','(progn (defpackage "P" (:use "CL")) (defpackage "P" (:use)))','with less than before'),
 ('`(expt 2.0 2)`','(expt 2.0 2)','EXPT with a float is not supported'),
+('`(expt 4 1/2)`','(expt 4 1/2)','EXPT with a ratio for the power is not supported'),
 ('`(expt 2.0 2)`','(expt 2 0.5)','EXPT with a float is not supported'),
 ('with other than one dimension',"(make-array '(2 2))",'only arrays with one dimension are supported'),
 ('`:adjustable` alone','(make-array 3 :adjustable t)','MAKE-ARRAY supports :ADJUSTABLE only with :FILL-POINTER'),
