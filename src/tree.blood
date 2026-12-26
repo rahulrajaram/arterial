@@ -362,6 +362,7 @@ fn arity(name: str, args: Parts, n: u64) fails { Refused } {
 
 fn check_binding_name(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
     if !is_symbol(s) || s == rt.nil || s == rt.t { fail malformed("cannot bind this as a variable") }
+    if is_own_name(rt, s) && !rt.loading { fail is_reserved(rt, s, "be a variable", 0) }
     if lacks_variable(s) { fail refuse("binding the standard variable ${shown(rt, s)} is not supported") }
     if flags(s) & KEYWORD != 0 { fail malformed("a keyword cannot be a variable") }
     if flags(s) & CONSTANT != 0 { fail refuse("${shown(rt, s)} is a constant") }
@@ -595,6 +596,7 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
 /// Whether FLET, LABELS or MACROLET may give the name `s`.
 fn check_local_name(rt: Rt, s: u64, kind: str, part: u64) needs { std.Unsafe } fails { Refused } {
     // Undefined for what Lisp defines as a function or macro, but allowed for its other names (CLHS 11.1.2.1.2.1).
+    if is_own_name(rt, s) && !rt.loading { fail is_reserved(rt, s, "name a local $kind", part) }
     if flags(s) & STANDARD != 0 && (is_function_known(rt, s) || !may_lack_function(s)) { fail is_lisps_own("${shown(rt, s)} is a function or macro of Lisp itself and cannot name a local $kind", part) }
     if is_lisps_name(rt, s) { fail refuse("${shown(rt, s)} is standard and cannot name a local $kind") }
 }
@@ -720,7 +722,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "MACROLET", "LOCALLY", "PROGV", "EVAL-WHEN"] { if name == x { return .Scope } }
     for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO", "CATCH", "THROW", "UNWIND-PROTECT"] { if name == x { return .Control } }
     for x in ["PUSH", "PUSHNEW", "POP", "INCF", "DECF"] { if name == x { return .Composed } }
-    if name == "DESTRUCTURING-BIND" || name == "DEFUN" || name == "DEFMACRO" || name == "%handling" || name == "%together" || name == "%before-loop" || name == "%given" || name == "%argument" || name == "%arguments-from" || name == "%key-place" || name == "%keys-known" || name == "%keys-paired" { return .Composed }
+    if name == "DESTRUCTURING-BIND" || name == "DEFUN" || name == "DEFMACRO" || name == "%handling" || name == "%associating" || name == "%together" || name == "%before-loop" || name == "%given" || name == "%argument" || name == "%arguments-from" || name == "%key-place" || name == "%keys-known" || name == "%keys-paired" { return .Composed }
     if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" || name == "%eval" { return .Values }
     for x in ["MULTIPLE-VALUE-LIST", "MULTIPLE-VALUE-BIND", "MULTIPLE-VALUE-SETQ", "MULTIPLE-VALUE-CALL", "MULTIPLE-VALUE-PROG1"] { if name == x { return .Values } }
     .Other
@@ -773,6 +775,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
 @inline(never) fn read_composed(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     .Some(if name == "DESTRUCTURING-BIND" { read_destructuring(mut rt, mut t, args)? }
         else if name == "%handling" { read_handling(mut rt, mut t, args)? }
+        else if name == "%associating" { read_associating(mut rt, mut t, args)? }
         else if name == "%before-loop" { read_before_loop(mut rt, mut t, args)? }
         else if name == "DEFUN" || name == "DEFMACRO" { read_definition(mut rt, mut t, name, args)? }
         else if name == "%together" { read_together(rt, args)? }
@@ -819,6 +822,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
             }
         }
         // With another number of arguments it is a function of the library, which says what is wrong.
+        .ListStar => { if n == 0 { return .None } }
         .Remainder | .Modulo | .Quotient | .Bits(_) | .Cons | .Char | .Svref | .Aref => { if n != 2 { return .None } }
         .Ask(.Proclaim) | .Ask(.DefineConstant) | .Ask(.DraftSpecial) => check_defined(rt, part(rt, args, 0))?
         .Increment | .Decrement | .Car | .Cdr | .Second | .Third | .Fourth | .Caar | .Cddr | .ValueOf | .CharCode | .CodeChar | .TableCell(_) => { if n != 1 { return .None } }
@@ -1043,6 +1047,40 @@ fn operator_of(name: str) -> Option<Operator> {
     t.add(.Cond(all))
 }
 
+/// (%associating FORM COUNT) is FORM in RESTART-CASE. If it is a call of ERROR, SIGNAL, WARN or CERROR, or a macro makes it one, the first COUNT restarts
+/// belong to that condition only. Which macro that is depends on the place, so RESTART-CASE itself cannot tell.
+@inline(never) fn read_associating(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let form = part(rt, args, 0)
+    let count = part(rt, args, 1)
+    if !is_cons(form) || !is_symbol(car(form)) { return read_form(mut rt, mut t, form)? }
+    let head = car(form)
+    if flags(head) & STANDARD != 0 {
+        let name = symbol_name(head)
+        if name != "ERROR" && name != "SIGNAL" && name != "WARN" && name != "CERROR" { return read_form(mut rt, mut t, form)? }
+        // What CERROR says about going on comes before the condition.
+        let rest = if name == "CERROR" { cdr(form) } else { cons(rt, rt.nil, cdr(form))? }
+        let quoted = wrap(mut rt, "QUOTE", head)?
+        let call = cons(rt, count, cons(rt, quoted, rest)?)?
+        call = cons(rt, internal(mut rt, "%signal-with")?, call)?
+        return read_form(mut rt, mut t, call)?
+    }
+    let local = t.macro_here(rt, head)
+    if local == 0 && find_name(t.function_names, head) is .Some(_) { return read_form(mut rt, mut t, form)? }
+    let macro = if local != 0 { local } else { macro_function(mut rt, head)? }
+    if macro == 0 { return read_form(mut rt, mut t, form)? }
+    let around = enter_form(mut rt, form)
+    if local == 0 { note_use(mut rt, head, USE_MACRO) }
+    let expansion = expand(mut rt, form, macro, t.nesting)?
+    rt.place = made_by(rt, rt.place, head)
+    let was_rewritten = rt.is_rewritten
+    rt.is_rewritten = true
+    let again = helper(mut rt, "%associating", [expansion, count])?
+    let node = read_form(mut rt, mut t, again)?
+    rt.is_rewritten = was_rewritten
+    rt.place = around
+    node
+}
+
 /// (%before-loop NAMES FORM) is FORM, which is evaluated before these variables of a LOOP have their first values. The standard
 /// leaves open what it would see in them.
 @inline(never) fn read_before_loop(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
@@ -1095,9 +1133,8 @@ fn check_assigned(rt: Rt, t: Tree, name: str, place: u64) needs { std.Unsafe } f
     read_form(mut rt, mut t, form)?
 }
 
-/// Whether `f` is the reader of a slot with :READ-ONLY, and no local function.
-fn is_read_only(rt: Rt, t: Tree, f: u64) -> bool {
-    if find_name(t.function_names, f) is .Some(_) { return false }
+/// Whether `f` is the reader of a slot with :READ-ONLY.
+fn is_read_only(rt: Rt, f: u64) -> bool {
     let (type_, i) = rt.readers.get(f) ?? return false
     let Structure { slots, read_only, .. } = rt.structures[type_]
     read_only.contains(slots[i])
