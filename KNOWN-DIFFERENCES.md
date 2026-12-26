@@ -9,6 +9,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   or there is a `type-error` and the slot keeps its value; a constant that cannot fit is also a warning. The standard leaves the check to the implementation. If a name of `deftype` in it is defined again,
   the slot keeps the old type, except inside `(cons ...)` or if the name was not defined yet at the `defstruct`: then each use looks it up; in SBCL a `setf` that is compiled later takes the new one. The error names the type as the program wrote it.
 - **A slot that a constructor leaves unset with `&aux` is `nil`, whatever its type.** The standard leaves reading it undefined; SBCL signals a `type-error`.
+- **`make-array` takes an `:initial-element` that is not of the `:element-type`,** as in `(make-array 3 :element-type 'fixnum :initial-element nil)`. The page says that it
+  must be of that type and names no error. SBCL signals a `type-error`.
 - **A declaration that can mean nothing is refused.** That is one with a list that is no type, an `optimize` quality
   other than the five standard ones, or a standard name as a special variable. The standard leaves these undefined.
 - **`defconstant` with another value is an error without a way to continue.** The report names both values. SBCL
