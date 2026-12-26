@@ -21,7 +21,7 @@ FAMILIES = {
     'cells of an array with a fill pointer': (r'FILLED_(STORAGE|COUNT)', lambda n, all: cell(n, all) and n <= 16),
     'cells of a record': (r'RECORD_(KIND|FIRST|SECOND)', lambda n, all: cell(n, all) and n < all['RECORD_WORDS'] * 8),
     'kinds of records': (r'RECORD_(?!KIND$|FIRST$|SECOND$|WORDS$)\w+', lambda n, _: n % 2 == 0),
-    'flags of a symbol': (r'STANDARD|STANDARD_VARIABLE|KEYWORD|INTERNAL|LIBRARY_(FUNCTION|MACRO)|CALLS_\w+|ASKS_BY_NAME|SPECIAL|CONSTANT|HAS_GRAMMAR',
+    'flags of a symbol': (r'STANDARD|STANDARD_VARIABLE|KEYWORD|INTERNAL|LIBRARY_(FUNCTION|MACRO)|CALLS_\w+|ASKS_BY_NAME|SPECIAL|CONSTANT|HAS_GRAMMAR|NAMES_A_FORM',
                           lambda n, all: n & (n - 1) == 0 and 1 < n < 1 << all['OPERATOR_SHIFT']),
     'flags of a name in a package': (r'EXPORTED|SHADOWING', lambda n, all: n & (n - 1) == 0 and n <= all['ENTRY_BITS']),
     'packages': (r'COMMON_LISP|COMMON_LISP_USER|\w+_PACKAGE', below(4096)),
