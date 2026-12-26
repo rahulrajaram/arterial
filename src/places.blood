@@ -1,10 +1,11 @@
 /// Where forms were written, from the reader to the table that belongs to each unit of code.
 ///
-/// A place is one word: where in the text the form begins, as an offset plus 1, in its low half and, above it, a number for the macro that made the form,
-/// or 0 if the user wrote it. The place 0 is none, which is what everything in the library has.
+/// A place is one word: where in the text the form begins, as an offset plus 1, in its low half and, above it, twice the number of the macro that made the form,
+/// or 0 if the user wrote it. A name that may mean nothing has a place of its own: see `is_of_symbol`. The place 0 is none, which is what everything in the library has.
 namespace arterial
 
-/// A list that the program contains as code, by the address of its first cons.
+/// A list that the program contains as code, by the address of its first cons, or a symbol in one, by that of its own cons.
+/// Above the `start` of a symbol is its number: a macro may put another into the cons.
 @derive(Copy) struct Note { at: u64, start: u64 }
 
 /// Which value a parameter's frame slot holds: that of a variable, or that of a binding of the LET* that
@@ -19,9 +20,18 @@ namespace arterial
 /// The place without the macro.
 fn start_of(place: u64) -> u64 { place & 0xffff_ffff }
 
+/// The number of the macro that made the form at `place`, or 0.
+fn maker_of(place: u64) -> u64 { if is_of_symbol(place) { 0 } else { place >> 33 } }
+
+/// Whether `place` is that of a symbol. Then the upper half says how far before it the form around it begins.
+fn is_of_symbol(place: u64) -> bool { place >> 32 & 1 == 1 }
+
+/// Where the form begins that has the part at `place`: the place itself if it is no symbol's.
+fn form_of(place: u64) -> u64 { if is_of_symbol(place) { start_of(place) - (place >> 33) } else { start_of(place) } }
+
 /// `place`, for the forms that `macro` made there. Of macros inside macros, the one that the user wrote stays.
 fn made_by(rt: Rt, place: u64, macro: u64) -> u64 {
-    if place == 0 || place >> 32 != 0 { place } else { place | symbol_number(rt, macro) << 32 }
+    if place == 0 || maker_of(place) != 0 { place } else { form_of(place) | symbol_number(rt, macro) << 33 }
 }
 
 /// Symbols never move. No symbol has the number 0, as another object comes before them.
@@ -37,33 +47,91 @@ fn note(mut rt: Rt, list: u64, start: u64) {
     rt.notes.push(Note { at: at, start: start })
 }
 
+/// Element `index` of a list that is being read is a symbol, which begins at the offset `start` - 1.
+@derive(Copy) struct Start { index: u64, start: u64 }
+
+/// A new list of the `items` from `first` on that ends in `tail`. `starts` says which are symbols to note, from the entry `base` on.
+/// Both lose those entries.
+/// The last cons is made first, so the notes are in order of address.
+fn list_with_notes(mut rt: Rt, mut items: Vec<u64>, first: u64, tail: u64, mut starts: Vec<Start>, base: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let out = tail
+    let i = items.len()
+    let left = starts.len()
+    while left > base {
+        let s = starts[left - 1]
+        while i > s.index {
+            i -= 1
+            out = cons(rt, items[i], out)?
+        }
+        rt.symbol_notes.push(Note { at: out - TAG_CONS, start: symbol_number(rt, items[i]) << 32 | s.start })
+        left -= 1
+    }
+    starts.truncate(base)
+    while i > first {
+        i -= 1
+        out = cons(rt, items[i], out)?
+    }
+    items.truncate(first)
+    out
+}
+
+/// `start` is 0 if `list` doesn't begin with a symbol of the program's code.
+fn note_symbol(mut rt: Rt, list: u64, start: u64) needs { std.Unsafe } { if start != 0 { rt.symbol_notes.push(Note { at: list - TAG_CONS, start: symbol_number(rt, car(list)) << 32 | start }) } }
+
+/// Drops the notes made since there were `lists` and `symbols` of them.
+fn forget_notes(mut rt: Rt, lists: u64, symbols: u64) {
+    rt.notes.truncate(lists)
+    rt.symbol_notes.truncate(symbols)
+}
+
+/// Makes the symbol `s`, which the cons `holder` holds, the current place, and returns the place that was current. It stays if nothing is noted:
+/// the form was made by a macro or by the compiler, or `holder` is 0.
+fn enter_symbol(mut rt: Rt, holder: u64, s: u64) -> u64 needs { std.Unsafe } {
+    let before = rt.place
+    if holder != 0 && find_note(rt.symbol_notes, holder - TAG_CONS) is .Some(noted) && noted >> 32 == symbol_number(rt, s) {
+        let start = start_of(noted)
+        // What EVAL runs can come from anywhere, so the form around it isn't known.
+        let form = if maker_of(before) != 0 && numbered_symbol(rt, maker_of(before)) == rt.eval { start } else { form_of(before) }
+        rt.place = (if form < start { start - form } else { 0 }) << 33 | 1 << 32 | start
+    }
+    before
+}
+
+/// Where what is at the address `at` begins, if it was read.
+fn find_note(notes: [Note], at: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = notes.len()
+    // What a macro has just made is newer than everything that was read.
+    if high == 0 || notes[high - 1].at < at { return .None }
+    while low < high {
+        let middle = (low + high) / 2
+        if notes[middle].at < at { low = middle + 1 } else { high = middle }
+    }
+    if notes[low].at == at { .Some(notes[low].start) } else { .None }
+}
+
 /// Makes `x` the current form, and returns the place that was current. A form without a note keeps that place:
 /// a macro made it, or it is not a list.
 fn enter_form(mut rt: Rt, x: u64) -> u64 {
     let before = rt.place
-    if !is_cons(x) { return before }
-    let at = x - TAG_CONS
-    let low: u64 = 0
-    let high = rt.notes.len()
-    // What a macro has just made is newer than everything that was read.
-    if high == 0 || rt.notes[high - 1].at < at { return before }
-    while low < high {
-        let middle = (low + high) / 2
-        if rt.notes[middle].at < at { low = middle + 1 } else { high = middle }
-    }
-    if low < rt.notes.len() && rt.notes[low].at == at { rt.place = rt.notes[low].start }
+    if is_cons(x) && find_note(rt.notes, x - TAG_CONS) is .Some(start) { rt.place = start }
     before
 }
 
-/// Follows the noted lists to where the collector has just copied them, and drops the notes of those it left.
+/// Follows what is noted to where the collector has just copied it, and drops the notes of what it left.
 fn forward_notes(mut rt: Rt) needs { std.Unsafe } {
+    rt.notes = forwarded(rt.notes)
+    rt.symbol_notes = forwarded(rt.symbol_notes)
+}
+
+fn forwarded(notes: [Note]) -> Vec<Note> needs { std.Unsafe } {
     let kept: Vec<Note> = []
-    for n in rt.notes {
+    for n in notes {
         let first = load(n.at)
         if first & 15 == TAG_FORWARDED { kept.push(Note { at: first - TAG_FORWARDED, start: n.start }) }
     }
     kept.sort_by(|a, b| a.at.cmp(b.at))
-    rt.notes = move kept
+    kept
 }
 
 // Tables. Each unit has a run of `rt.table`: the number of its parameters, each of them, then its records in

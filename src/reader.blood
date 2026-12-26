@@ -11,6 +11,8 @@ struct Reader {
     list_at: u64 = 0
     /// The text is a string of the program, so its lists have no places in the file.
     is_data: bool = false
+    /// Inside a quote that is in no template: nothing there has a place as code.
+    is_quoted: bool = false
     /// What kind of mistake the text has, if the refusal is for one.
     mistake: Mistake = .None
     fault: Unread = Unread {}
@@ -20,6 +22,9 @@ struct Reader {
     is_test: bool = false
     /// No form has begun yet, so an unfinished `#+` counts as one.
     is_between: bool = false
+    /// The elements read so far, of all lists that are not finished, and which of them are symbols to note.
+    items: Vec<u64> = []
+    starts: Vec<Start> = []
 }
 
 /// Which part of the text a mistake is about, its code if there is a special one, and what may help.
@@ -100,22 +105,26 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
     let c = r.text[r.at]
     if c == 40 {
         let start = r.at + 1
-        let noted = rt.notes.len()
+        let (lists, symbols) = (rt.notes.len(), rt.symbol_notes.len())
         r.at += 1
         let x = read_list(mut rt, mut r)?
         // Nothing in quoted data has a place: as code it can only be what a macro returned.
-        if is_cons(x) && car(x) == rt.quote && !r.quasi { rt.notes.truncate(noted) }
+        if is_cons(x) && car(x) == rt.quote && !r.quasi { forget_notes(mut rt, lists, symbols) }
         // The lists of a template are not those of the form it makes.
-        if !r.internal && !r.is_data && !r.quasi { note(mut rt, x, start) }
+        if notes_symbols(r) { note(mut rt, x, start) }
         return x
     }
     if c == 41 { fail stray(mut r) }
     if c == 39 {
         r.at += 1
-        let noted = rt.notes.len()
+        // In a template there can be code in it, after a comma.
+        let is_quoted = r.is_quoted
+        r.is_quoted = is_quoted || !r.quasi
         let x = read_datum(mut rt, mut r)?
-        if !r.quasi { rt.notes.truncate(noted) }
-        return wrap(mut rt, "QUOTE", x)?
+        r.is_quoted = is_quoted
+        let form = wrap(mut rt, "QUOTE", x)?
+        note_symbol(mut rt, cdr(form), start_of_symbol(r, x))
+        return form
     }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 40 {
         return read_vector(mut rt, mut r)?
@@ -124,7 +133,9 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 39 {
         r.at += 2
         let x = read_datum(mut rt, mut r)?
-        return wrap(mut rt, "FUNCTION", x)?
+        let form = wrap(mut rt, "FUNCTION", x)?
+        note_symbol(mut rt, cdr(form), start_of_symbol(r, x))
+        return form
     }
     if c == 96 {
         if r.quasi { fail refuse_at(r, "nested backquote is not supported") }
@@ -134,7 +145,7 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
         let x = read_datum(mut rt, mut r)?
         r.quasi = false
         let form = expand_quasi(mut rt, x)?
-        if !r.internal && !r.is_data { note(mut rt, form, start) }
+        if notes_places(r) { note(mut rt, form, start) }
         return form
     }
     if c == 44 {
@@ -149,8 +160,10 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
         // The unquoted form is ordinary code, so a comma directly inside it is an error.
         r.quasi = false
         let x = read_datum(mut rt, mut r)?
+        // Where a symbol is written goes along, as `expand_quasi` makes its cons.
+        let start = start_of_symbol(r, x)
         r.quasi = true
-        return helper(mut rt, if splice { "%splice" } else { "%unquote" }, [x])?
+        return helper(mut rt, if splice { "%splice" } else { "%unquote" }, [x, start * 2])?
     }
     read_atom(mut rt, mut r)?
 }
@@ -158,20 +171,34 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
 /// Reads #(...). A function of its own, because its variables would take host stack at every level of nested forms.
 @inline(never) fn read_vector(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
     r.at += 2
-    let noted = rt.notes.len()
-    // Its elements are data, in a template too.
-    let around = (r.quasi, r.in_vector)
+    // Its elements are data, in a template too, and have no places.
+    let around = (r.quasi, r.in_vector, r.is_quoted)
     r.quasi = false
     r.in_vector = true
+    r.is_quoted = true
     let items = read_list(mut rt, mut r)?
     r.quasi = around.0
     r.in_vector = around.1
-    rt.notes.truncate(noted)
+    r.is_quoted = around.2
     let at = items
     while is_cons(at) { at = cdr(at) }
     if at != rt.nil { fail wrong_at(mut r, "a dot is not allowed in a vector") }
     vector_from(mut rt, elements(rt, items)?)?
 }
+
+@inline(always) fn notes_places(r: Reader) -> bool { !r.internal && !r.is_data && !r.is_quoted }
+
+/// The symbols of a template are data.
+@inline(always) fn notes_symbols(r: Reader) -> bool { notes_places(r) && !r.quasi }
+
+/// Whether a message can be about this symbol alone. One about a standard operator marks its whole form.
+@inline(always) fn may_be_open(rt: Rt, s: u64, is_head: bool) -> bool needs { std.Unsafe } { s != rt.nil && s != rt.t && flags(s) & (if is_head { KEYWORD | STANDARD } else { KEYWORD }) == 0 }
+
+/// For `Reader.token_at`: what was read last is the value of a form after `#.`.
+const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Where `x`, which has just been read, was written, if it is a symbol in code, and otherwise 0.
+fn start_of_symbol(r: Reader, x: u64) -> u64 { if is_symbol(x) && r.token_at != NOWHERE && notes_symbols(r) { r.token_at + 1 } else { 0 } }
 
 /// For a `)` where a form should be.
 fn stray(mut r: Reader) -> Refused {
@@ -189,7 +216,8 @@ fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     let from = r.at - 1
     let around = r.list_at
     r.list_at = from
-    let items: Vec<u64> = []
+    let (first, base) = (r.items.len(), r.starts.len())
+    let is_noting = notes_symbols(r)
     let tail = rt.nil
     while true {
         skip_blank(mut rt, mut r)?
@@ -199,7 +227,7 @@ fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
         let next = r.at + 1
         if c == 46 && next == r.text.len() { fail ended(mut r, "inside a list", from) }
         if c == 46 && next < r.text.len() && is_delimiter(r.text[next]) {
-            if items.len() == 0 { fail wrong_at(mut r, "nothing before the dot") }
+            if r.items.len() == first { fail wrong_at(mut r, "nothing before the dot") }
             if r.quasi { fail refuse_at(r, "dotted backquote is not supported") }
             r.at += 1
             skip_blank(mut rt, mut r)?
@@ -211,15 +239,12 @@ fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
             r.at += 1
             break
         }
-        items.push(read_datum(mut rt, mut r)?)
+        let x = read_datum(mut rt, mut r)?
+        if is_noting && is_symbol(x) && r.token_at != NOWHERE && may_be_open(rt, x, r.items.len() == first) { r.starts.push(Start { index: r.items.len(), start: r.token_at + 1 }) }
+        r.items.push(x)
     }
     r.list_at = around
-    let i = items.len()
-    while i > 0 {
-        i -= 1
-        tail = cons(rt, items[i], tail)?
-    }
-    tail
+    list_with_notes(mut rt, mut r.items, first, tail, mut r.starts, base)?
 }
 
 @inline(always) fn is_whitespace(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 12 || c == 13 }
@@ -396,13 +421,14 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     let from = r.at
     r.at += 2
     // The form is ordinary code, wherever it stands: a comma directly inside it is an error, and its names are no keywords.
-    let (quasi, is_test, noted) = (r.quasi, r.is_test, rt.notes.len())
+    let (quasi, is_test, is_quoted) = (r.quasi, r.is_test, r.is_quoted)
     r.quasi = false
+    r.is_quoted = true
     r.is_test = false
     let x = read_datum(mut rt, mut r)?
     r.quasi = quasi
     r.is_test = is_test
-    rt.notes.truncate(noted)
+    r.is_quoted = is_quoted
     let v = x
     if is_symbol(x) {
         v = load(value_cell_of(x))
@@ -413,7 +439,9 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
         v = car(cdr(x))
     }
     // A template takes lists apart, but this one is an object and no part of the template.
-    if quasi && is_cons(v) { let quoted = wrap(mut rt, "QUOTE", v)?; return helper(mut rt, "%unquote", [quoted])? }
+    if quasi && is_cons(v) { let quoted = wrap(mut rt, "QUOTE", v)?; return helper(mut rt, "%unquote", [quoted, 0])? }
+    // If it is a symbol, that is written nowhere.
+    r.token_at = NOWHERE
     v
 }
 
@@ -555,6 +583,7 @@ fn read_integer(mut rt: Rt, text: str, radix: u64) -> u64 needs { std.Unsafe } f
 }
 
 /// Rewrites a backquoted datum into calls that build it. A final `,@` form becomes the tail as it is.
+/// The cons of an unquoted symbol is made here, so it is noted here.
 fn expand_quasi(mut rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     if !is_cons(x) {
         if is_fixnum(x) || x == rt.nil || x == rt.t { return x }
@@ -566,27 +595,55 @@ fn expand_quasi(mut rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused 
     if car(x) == splice { fail Refused { what: "splice outside a list" } }
     let items = elements(rt, x)?
     let built = rt.nil
+    let built_start: u64 = 0
     let pending: Vec<u64> = [] // elements before `built`, last first
+    let starts: Vec<Start> = [] // which of these are symbols of the program's code
     let i = items.len()
     while i > 0 {
         i -= 1
         if is_cons(items[i]) && car(items[i]) == splice {
-            built = prepend(mut rt, mut pending, built)?
+            if pending.len() > 0 {
+                built = prepend(mut rt, mut pending, mut starts, built, built_start)?
+                built_start = 0
+            }
             let form = car(cdr(items[i]))
-            let append = internal(mut rt, "%append2")?
-            built = if built == rt.nil { form } else { list_of(rt, [append, form, built])? }
-        } else { pending.push(expand_quasi(mut rt, items[i])?) }
+            let start = unquoted_start(items[i])
+            if built != rt.nil {
+                let tail = cons(rt, built, rt.nil)?
+                note_symbol(mut rt, tail, built_start)
+                tail = cons(rt, form, tail)?
+                note_symbol(mut rt, tail, start)
+                let append = internal(mut rt, "%append2")?
+                form = cons(rt, append, tail)?
+                start = 0
+            }
+            built = form
+            built_start = start
+        } else {
+            if is_cons(items[i]) && car(items[i]) == unquote && unquoted_start(items[i]) != 0 { starts.push(Start { index: pending.len(), start: unquoted_start(items[i]) }) }
+            pending.push(expand_quasi(mut rt, items[i])?)
+        }
     }
-    prepend(mut rt, mut pending, built)?
+    if pending.len() == 0 { built } else { prepend(mut rt, mut pending, mut starts, built, built_start)? }
 }
 
-/// `(%list* ELEMENT... TAIL)`, emptying `pending`.
-fn prepend(mut rt: Rt, mut pending: Vec<u64>, tail: u64) -> u64 needs { std.Unsafe } fails { Refused } {
-    if pending.len() == 0 { return tail }
-    pending.push(internal(mut rt, "%list*")?)
-    pending.reverse()
-    pending.push(tail)
-    let form = list_of(rt, pending)?
+/// The reader puts it into `(%unquote FORM START)`.
+fn unquoted_start(x: u64) -> u64 needs { std.Unsafe } { car(cdr(cdr(x))) / 2 }
+
+/// `(%list* ELEMENT... TAIL)`, emptying `pending`, whose first element is the last one here.
+fn prepend(mut rt: Rt, mut pending: Vec<u64>, mut starts: Vec<Start>, tail: u64, tail_start: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let out = cons(rt, tail, rt.nil)?
+    note_symbol(mut rt, out, tail_start)
+    let next: u64 = 0
+    for i in 0..pending.len() {
+        out = cons(rt, pending[i], out)?
+        if next < starts.len() && starts[next].index == i {
+            note_symbol(mut rt, out, starts[next].start)
+            next += 1
+        }
+    }
     pending.clear()
-    form
+    starts.clear()
+    let head = internal(mut rt, "%list*")?
+    cons(rt, head, out)?
 }

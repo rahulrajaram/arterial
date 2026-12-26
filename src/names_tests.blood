@@ -42,9 +42,9 @@ test "a function used as a variable, and a variable used as a function" {
     } }
 }
 
-test "a name written twice in a form, or in data, is not guessed at" {
+test "a name written twice in a form is marked where it is meant" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        assert last_report("(let ((a nope) (b (car '(nope)))) a)").starts_with("-:1:1: ")
+        assert last_report("(let ((a nope) (b (car '(nope)))) a)").starts_with("-:1:10: ")
         assert last_report("(let ((a nope)) a)").starts_with("-:1:10: ")
         // The quoted one is no use of the variable.
         assert last_report("(list 'nope nope)").starts_with("-:1:13: ")
@@ -144,6 +144,8 @@ test "nothing is said of an older definition that may be the new one" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         for (program, want) in [
             ("(progn (defun f () 1) (nofun))", ""), ("(progn (defparameter *a* 1) (nofun))", ""), ("(progn (nofun) (defun f () 1))", "so F is not defined"),
+            // What defines is the symbol of Lisp, however it is written.
+            ("(cl:defun f () (if))", "so F is not defined"), ("(defpackage p (:use cl) (:shadow defvar)) (in-package p) (defun defvar (a b) (list a b)) (defvar (nofun) 1)", ""),
             ("(defun f () 1) (defmacro bad () (car 1)) (defun f () (bad))", "the older definition of F still stands"),
         ] {
             let s = Session.new(program) catch { _ => { assert false; return } }
@@ -175,11 +177,10 @@ test "the marks stand under letters that take two columns, and standard errors t
 test "the mark stands at the use that has no value, not at a keyword, a binding or a place that is set" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         for (program, column) in [
-            ("zz", "1"), ("(list :count count)", "14"), ("(list '#:q #:q q)", "1"), ("(let ((n n)) n)", "10"), ("(let* ((n n)) n)", "11"), ("(let ((a 1)) (list a (let ((b b)) b)))", "31"), ("(dolist (x x) x)", "12"),
-            ("(progn (defvar *y*) (setq *y* *y*))", "31"), ("(progn (defvar *y*) (setf *y* *y*))", "31"), ("(multiple-value-bind (k) (values k) k)", "34"), ("(defvar *y* *y*)", "13"), ("(block bb bb)", "11"),
-            ("(flet ((ff (z) z)) (ff z))", "24"), ("((lambda (a &optional (b b)) a) 1)", "26"),
-            // The first of these is bound already, the second could be either.
-            ("(let ((a nope) (b nope)) a)", "1"),
+            ("zz", "1"), ("(list :count count)", "14"), ("(list '#:q #:q q)", "12"), ("(let ((n n)) n)", "10"), ("(let* ((n n)) n)", "11"), ("(let ((a 1)) (list a (let ((b b)) b)))", "31"), ("(dolist (x x) x)", "1"), ("(dolist (x y) x)", "12"),
+            ("(progn (defvar *y*) (setq *y* *y*))", "31"), ("(progn (defvar *y*) (setf *y* *y*))", "31"), ("(multiple-value-bind (k) (values k) k)", "34"), ("(defvar *y* *y*)", "1"), ("(block bb bb)", "11"),
+            ("(flet ((ff (z) z)) (ff z))", "24"), ("((lambda (a &optional (b b)) a) 1)", "2"),
+            ("(let ((a nope) (b nope)) a)", "10"),
         ] {
             let report = last_report(program)
             assert "$program ${report.starts_with("-:1:$column: error[unbound-variable]")} $report" == "$program true $report"
@@ -346,5 +347,100 @@ test "the text is read again only if a name is missing" {
             assert s.rt.open_names.len() > 0
             assert "$program ${name_warnings(mut s.rt, 0).len() > 0} ${s.rt.looked_to > 0}" == "$program $is_missing $is_missing"
         }
+    } }
+}
+
+test "a name that means nothing has the place where it is written, and that of the form around it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let wrong = ""
+        for (text, want) in [
+            ("(defun f (x) undefd)", "14<1"),
+            ("(defun f (x) \"doc\" (declare (ignore x)) undefd)", "41<1"),
+            ("(defmacro m (x) \"doc\" undefd)", "23<1"),
+            ("(lambda () aa)", "12<1"),
+            ("(flet ((f () aa)) (f))", "14<8"),
+            ("(labels ((f (x) aa)) (f 1))", "17<10"),
+            ("(destructuring-bind (a b) (car aa) bb)", "32<27 36<1"),
+            ("(list `(list ,undefd 2))", "15<7"),
+            ("(defun m (x) `(list ,undefd ,@undefe ,x))", "22<14 31<14"),
+            ("(let ((a 1)) (progn a b a))", "23<14"),
+            ("(let ((x 1) (y xx)) y)", "16<1"),
+            ("(let ((n n)) n)", "10<1"),
+            ("(progn (let ((abc 1)) abc) abd)", "28<1"), ("(progn 1 (progn aa))", "17<10"),
+            ("(list aa (list ab aa) ab)", "7<1 16<10 19<10 23<1"),
+            ("(if c x x)", "5<1 7<1 9<1"),
+            ("(cond (aa 1) ((car bb) cc))", "8<1 20<15 24<1"),
+            ("(when aa bb)", "7<1 10<1"),
+            ("(unwind-protect aa bb)", "17<1 20<1"),
+            ("(catch aa (throw bb cc))", "8<1 18<11 21<11"),
+            ("(funcall aa)", "10<1"),
+            ("(aa #'bb)", "7<1 1<1"),
+            ("(list 'aa aa)", "11<1"),
+            ("(multiple-value-bind (a b) aa bb)", "28<1 31<1"),
+            ("(multiple-value-call aa bb cc)", "22<1 25<1 28<1"),
+            ("(multiple-value-prog1 aa bb)", "23<1 26<1"),
+            ("(nth-value aa bb)", "12<1 15<1"),
+            ("(plusp aa)", "8<1"),
+            ("(progv aa bb cc)", "8<1 11<1 14<1"),
+            ("(list #+nothing aa bb)", "20<1"),
+            ("(list |a b| cl-user::c)", "7<1 13<1"),
+            ("aa", "1<1"),
+            // In a list that a macro or the compiler has made, only the form around it is known.
+            ("(destructuring-bind (a b) aa bb)", "1<1 30<1"), ("(case aa (1 bb))", "1<1 13<1"), ("(setf (car aa) bb)", "1<1 1<1"), ("(dolist (x x) x)", "1<1"), ("(defmacro w (x) (list (quote list) x x)) (w aa)", "42<42 42<42"),
+        ] {
+            let s = Session.new(text) catch { _ => { continue } }
+            while true { if (s.next() catch { _ => .None }) is .None { break } }
+            let found = ""
+            for o in s.rt.open_names { found = "$found ${start_of(o.place)}<${form_of(o.place)}" }
+            if found != " $want" { wrong = "$wrong\n$text:$found, not $want" }
+        }
+        assert wrong == ""
+    } }
+}
+
+test "looking for the places of many names takes time in proportion to their number" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let text = "(defun f () (progn"
+        for i in 0..5000u64 { text.push(" n$i") }
+        let s = Session.new("$text))") catch { _ => { assert false; return } }
+        assert (s.next() catch { _ => .None }) is .Some(_) && s.rt.open_names.len() == 5000
+        for i in 0..5000u64 { assert name_in(s.rt.source, Span { from: start_of(s.rt.open_names[i].place) - 1, to: after_token(s.rt.source, start_of(s.rt.open_names[i].place) - 1) }) == "N$i" }
+    } }
+}
+
+test "advice about a name comes from the bindings that the compiler has there" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let wrong = ""
+        for (text, want) in [
+            ("(defun f (value &optional (count 1)) (list cuont)) (f 1)", "did you mean COUNT, a parameter of F?"),
+            ("(defun f (&key (depth 2) &aux (width 3)) (list widht)) (f)", "did you mean WIDTH, a parameter of F?"),
+            ("(funcall (lambda (value) (funcall (lambda (other) (list valeu)) 1)) 1)", "did you mean VALUE, a parameter?"),
+            ("(let* ((first 1) (second frist)) second)", "did you mean FIRST, a variable of LET*?"),
+            ("(let ((first 1) (second frist)) second)", ""),
+            ("(let ((outer 1)) (let ((inner 2)) inner) outre)", "did you mean OUTER, a variable of LET?"),
+            ("(let ((outer 1)) (let ((inner 2)) inner) innre)", ""),
+            ("(multiple-value-bind (first second) (values 1 2) secnod)", "did you mean SECOND, a variable?"),
+            ("(destructuring-bind (first (second)) '(1 (2)) secnod)", "did you mean SECOND, a variable?"),
+            ("(dolist (count '(1)) (list cuont))", "did you mean COUNT, the variable of DOLIST?"),
+            ("(handler-case (error \"x\") (error (problem) (list problme)))", "did you mean PROBLEM, a variable of HANDLER-CASE?"),
+            ("(labels ((helper (value) (helpr value))) (helper 1))", "did you mean HELPER, a local function?"),
+            // A symbol never means a local function.
+            ("(flet ((helper () 1)) (funcall 'helpr))", ""),
+            ("(let ((value 1)) (value 2))", "VALUE is a variable here; to call the function it holds: (funcall VALUE ...)"),
+            ("(let ((v 1)) (declare (special other)) (list v ohter))", ""),
+            ("(let ((value 1)) (eval '(list valeu)))", ""),
+            // A macro may bind a name of the program, one of its own, or none.
+            ("(defmacro m (name &body b) `(let ((,name 1)) ,@b)) (m value (list valeu))", "did you mean VALUE, a variable of M?"),
+            ("(defmacro m (&body b) `(let ((value 1)) ,@b)) (m (list valeu))", ""),
+            ("(defmacro m (form) (cons 'progn (cdr (cdr form)))) (m (let ((value 1)) valeu))", ""),
+            ("(defmacro m (form) (cons 'progn (cdr (cdr form)))) (m (let ((value 1)) (list valeu)))", ""),
+            ("(defmacro m (&body b) (eval (cons 'progn b))) (let ((value 1)) (m valeu) value)", ""),
+        ] {
+            let s = Session.new(text) catch { _ => { continue } }
+            while true { if (s.next() catch { _ => .None }) is .None || s.rt.reports.len() > 0 { break } }
+            let found = if s.rt.reports.len() > 0 { s.rt.reports[0].help.clone() } else { "no report" }
+            if found != want { wrong = "$wrong\n$text: $found, not $want" }
+        }
+        assert wrong == ""
     } }
 }

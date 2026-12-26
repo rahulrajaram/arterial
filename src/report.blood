@@ -54,15 +54,20 @@ fn is_outermost(f: Frame) -> bool needs { std.Unsafe } { load(f.rbp) == 0 }
 /// Code that waits: where it goes on, and its frame.
 @derive(Copy) struct Stopped { resume: u64, rbp: u64, rsp: u64 }
 
-/// Where the nearest code stopped that waits for the entry with the frame `f`, or for one further out.
-fn waiting_for(rt: Rt, f: Frame) -> Option<Stopped> needs { std.Unsafe } {
-    // The stack grows down, so the entries are in descending order of their records.
-    let i: u64 = 0
-    let end = rt.entries.len()
-    while i < end {
-        let middle = (i + end) / 2
-        if rt.entries[middle].record > f.rbp { i = middle + 1 } else { end = middle }
+/// How many entries the frame `f` is in. The stack grows down, so they are in descending order of their records.
+fn entries_around(rt: Rt, f: Frame) -> u64 needs { std.Unsafe } {
+    let low: u64 = 0
+    let high = rt.entries.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if rt.entries[middle].record > f.rbp { low = middle + 1 } else { high = middle }
     }
+    low
+}
+
+/// Where the nearest code stopped that waits for the entry with the frame `f`, or for one further out.
+@inline(never) fn waiting_for(rt: Rt, f: Frame) -> Option<Stopped> needs { std.Unsafe } {
+    let i = entries_around(rt, f)
     while i > 0 {
         i -= 1
         let e = rt.entries[i]
@@ -100,7 +105,7 @@ fn report(mut rt: Rt, code: u64, datum: u64, address: u64, refusal: str) -> Diag
     }
     let accessor: Option<Unit> = .None
     if code == ERR_TYPE && rt.wanted is .Some(w) && (w.row == A_STRUCTURE || w.row == A_CONDITION) && innermost is .Some(f) && !is_outermost(f) && f.unit.name != 0 && !f.unit.is_library {
-        let maker = place_of(rt, f) >> 32
+        let maker = maker_of(place_of(rt, f))
         let made = if maker == 0 { "" } else { symbol_name(numbered_symbol(rt, maker)) }
         if made == "DEFSTRUCT" || made == "DEFINE-CONDITION" {
             accessor = .Some(f.unit)
@@ -112,7 +117,7 @@ fn report(mut rt: Rt, code: u64, datum: u64, address: u64, refusal: str) -> Diag
     let place = rt.place
     if innermost is .Some(f) { place = place_of(rt, f) }
     let start = start_of(place)
-    let d = Diagnostic { code: "", condition: "", message: refusal.clone(), start: start, form: start, end: end_of_datum(rt, start) }
+    let d = Diagnostic { code: "", condition: "", message: refusal.clone(), start: start, form: form_of(place), end: end_of_datum(rt, start) }
     if refusal == "" {
         d.code = code_of(rt, code)
         d.condition = if code == ERR_CONDITION { rt.unhandled.clone() } else { error_name(code) }
@@ -120,13 +125,13 @@ fn report(mut rt: Rt, code: u64, datum: u64, address: u64, refusal: str) -> Diag
         if mistake is .Some(m) { explain_arguments(rt, m, place, mut d) }
         if code == ERR_TYPE && rt.detail == "" && rt.wanted is .Some(w) { explain_type(rt, w, accessor, datum, checked, place, mut d) }
         if (code == ERR_UNDEFINED || code == ERR_UNBOUND) && rt.detail == "" {
-            explain_name(mut rt, datum, code == ERR_UNDEFINED, place, top_level_start(rt, start), mut d)
+            explain_name(mut rt, open_use(rt, datum, code == ERR_UNDEFINED, place), top_level_start(rt, start), mut d)
             d.help = d.help.replace("\n", "\\n")
             d.caused_by = cause_of(rt, datum, code == ERR_UNDEFINED)
             if d.caused_by != 0 { d.missing = shown(rt, datum) }
         }
     }
-    if place >> 32 != 0 { push_expansion(rt, place, mut d) }
+    if maker_of(place) != 0 { push_expansion(rt, place, mut d) }
     add_frames(rt, innermost, mut d)
     d
 }
@@ -136,9 +141,9 @@ fn know_positions(mut rt: Rt) { if rt.positions.len() == 0 { rt.positions = know
 
 fn push_expansion(rt: Rt, place: u64, mut d: Diagnostic) needs { std.Unsafe } {
     // The code that EVAL runs has the place of its call, which is among the frames.
-    if numbered_symbol(rt, place >> 32) == rt.eval { return }
+    if numbered_symbol(rt, maker_of(place)) == rt.eval { return }
     let b = std.bytes.Bytes.new()
-    print_atom(rt, numbered_symbol(rt, place >> 32), mut b)
+    print_atom(rt, numbered_symbol(rt, maker_of(place)), mut b)
     d.expansion.push(one_line(b))
 }
 
@@ -176,11 +181,16 @@ fn message_of(rt: Rt, code: u64, datum: u64) -> str needs { std.Unsafe } {
     else { "no memory is left" }
 }
 
-fn place_of(rt: Rt, f: Frame) -> u64 {
-    // While a macro function runs, the current place is still that of the macro call.
-    if f.unit.code == rt.expand_at { return rt.place }
+fn place_of(rt: Rt, f: Frame) -> u64 needs { std.Unsafe } {
+    if f.unit.code == rt.expand_at { return place_of_expansion(rt, f) }
     let r = recorded(rt, f.unit, f.address - f.unit.code) ?? return 0
     r.place
+}
+
+/// The entry of a macro function was opened at the place of the macro call. EVAL may have changed the current one since.
+@inline(never) fn place_of_expansion(rt: Rt, f: Frame) -> u64 needs { std.Unsafe } {
+    let n = entries_around(rt, f)
+    if n == 0 { rt.place } else { rt.entries[n - 1].place }
 }
 
 /// Adds the calls that had not returned, innermost first, each with the place it was made from. The form itself is
@@ -199,7 +209,7 @@ fn add_frames(rt: Rt, innermost: Option<Frame>, mut d: Diagnostic) needs { std.U
         let evaluating: Option<Stopped> = if is_outermost(f) { waiting_for(rt, f) } else { Option.None }
         let is_end = is_outermost(f) && evaluating is .None
         if !f.unit.is_library {
-            if waiting { d.frames[d.frames.len() - 1].at = start_of(place_of(rt, f)) }
+            if waiting { d.frames[d.frames.len() - 1].at = form_of(place_of(rt, f)) }
             waiting = false
             if !is_end {
                 read += 1
