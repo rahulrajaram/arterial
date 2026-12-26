@@ -28,7 +28,7 @@ FAMILIES = {
     'uses': (r'USE_(?!KIND$)\w+', lambda n, all: n <= all['USE_KIND']),
     'fixed constants': (r'CALLED_MACRO|CALLED_FORM|FAILING_DATUM', lambda n, all: n < all['FIXED_CONSTANTS']),
     'system calls': (r'\w+_CALL', below(512)),
-    'names without a number': (r'(SPECIAL|UNSET)_HERE', lambda n, _: n > 1 << 63),
+    'names without a number': (r'(SPECIAL|UNSET|MACRO)_HERE', lambda n, _: n > 1 << 63),
     'outputs': (r'STANDARD_OUTPUT|ERROR_OUTPUT', lambda n, _: n in (1, 2)),
     'reasons to stop': (r'WANTS_\w+', below(256)),
 }

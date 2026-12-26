@@ -126,6 +126,8 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 const SPECIAL_HERE: u64 = 0xffff_ffff_ffff_fffe
 /// The same for a variable of LOOP that has no value yet.
 const UNSET_HERE: u64 = 0xffff_ffff_ffff_fffd
+/// The number under which `Tree.function_names` has a macro of MACROLET. The function is in `Tree.macros`.
+const MACRO_HERE: u64 = 0xffff_ffff_ffff_fffc
 @derive(Copy) struct Range { from: u64 = 0, to: u64 = 0 }
 
 /// A definition, or a function written inside one.
@@ -184,6 +186,8 @@ struct Tree {
     block_names: Vec<Name> = []
     tag_names: Vec<Name> = []
     function_names: Vec<Name> = []
+    /// All macros of MACROLET around the form being read: see `Rt.macros`.
+    macros: u64 = 0
     /// Whether this is a definition of the library.
     is_library: bool = false
     nesting: u64 = 0
@@ -223,6 +227,21 @@ fn Tree.bind(mut t: Tree, mut rt: Rt, symbol: u64, special: bool) -> u64 needs {
 fn Tree.fetch(mut t: Tree, symbol: u64, number: u64) -> u64 { t.add(if number == SPECIAL_HERE { .SymbolValue(symbol) } else { .Variable(number) }) }
 fn Tree.assign(mut t: Tree, symbol: u64, number: u64, value: u64) -> u64 {
     t.add(if number == SPECIAL_HERE { .SetSymbol { symbol: symbol, value: value } } else { .Assign { variable: number, value: value } })
+}
+
+/// Adds the names of `t.macros`, up to where the list is `outer`.
+fn Tree.see_macros(mut t: Tree, rt: Rt, outer: u64) needs { std.Unsafe } {
+    let at = if t.macros == 0 { rt.nil } else { rt.held[t.macros - 1] }
+    let end = if outer == 0 { rt.nil } else { rt.held[outer - 1] }
+    while is_cons(at) && at != end {
+        t.function_names.push(Name { symbol: car(car(at)), number: MACRO_HERE, function: t.current })
+        at = cdr(at)
+    }
+}
+
+/// The function of the macro that `s` names here, if a MACROLET made it and nothing further in has the name, or 0.
+fn Tree.macro_here(t: Tree, rt: Rt, s: u64) -> u64 needs { std.Unsafe } {
+    if t.macros != 0 && find_name(t.function_names, s) is .Some(n) && n.number == MACRO_HERE { local_macro(rt, t.macros, s) } else { 0 }
 }
 
 fn Tree.new_variable(mut t: Tree) -> u64 {
@@ -373,13 +392,15 @@ fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
 
 fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let head = car(x)
-    if is_symbol(head) && t.function_names.len() > 0 && find_name(t.function_names, head) is .Some(n) {
+    let local = if is_symbol(head) { t.macro_here(rt, head) } else { 0 }
+    if local == 0 && is_symbol(head) && t.function_names.len() > 0 && find_name(t.function_names, head) is .Some(n) {
         return read_local_call(mut rt, mut t, n.number, cdr(x))?
     }
     // Before anything holds the arguments, which are of no more use after the expansion.
-    if is_symbol(head) && macro_function(mut rt, head)? != 0 {
-        note_use(mut rt, head, USE_MACRO)
-        let expansion = expand(mut rt, x, t.nesting)?
+    let macro = if local != 0 { local } else if is_symbol(head) { macro_function(mut rt, head)? } else { 0 }
+    if macro != 0 {
+        if local == 0 { note_use(mut rt, head, USE_MACRO) }
+        let expansion = expand(mut rt, x, macro, t.nesting)?
         rt.place = made_by(rt, rt.place, head)
         let was_doubtful = rt.is_doubtful
         rt.is_doubtful = was_doubtful || !is_sure(head)
@@ -520,6 +541,28 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
     t.add(if is_labels { .Labels { functions: all, body: body } } else { .Let { bindings: all, body: body } })
 }
 
+@inline(never) fn read_macrolet(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if args.len == 0 { fail malformed("MACROLET needs a list of macros") }
+    let _ = elements(rt, part(rt, args, 0))?
+    let outer = t.macros
+    let scope = t.function_names.len()
+    rt.nesting += t.nesting
+    t.macros = local_macros(mut rt, part(rt, args, 0), outer)?
+    rt.nesting -= t.nesting
+    t.see_macros(rt, outer)
+    let body = read_locally(mut rt, mut t, rest_of(args, 1))?
+    t.function_names.truncate(scope)
+    t.macros = outer
+    body
+}
+
+/// Whether FLET, LABELS or MACROLET may give the name `s`.
+fn check_local_name(rt: Rt, s: u64, kind: str, part: u64) needs { std.Unsafe } fails { Refused } {
+    // Undefined for what Lisp defines as a function or macro, but allowed for its other names (CLHS 11.1.2.1.2.1).
+    if flags(s) & STANDARD != 0 && (is_function_known(rt, s) || !may_lack_function(s)) { fail is_lisps_own("${shown(rt, s)} is a function or macro of Lisp itself and cannot name a local $kind", part) }
+    if is_lisps_name(rt, s) { fail refuse("${shown(rt, s)} is standard and cannot name a local $kind") }
+}
+
 /// The variables that hold the functions of one FLET or LABELS.
 @inline(never) fn local_names(rt: Rt, mut t: Tree, definitions: Parts) -> Vec<Name> needs { std.Unsafe } fails { Refused } {
     let names: Vec<Name> = []
@@ -527,9 +570,7 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
         let x = part(rt, definitions, i)
         if !is_cons(x) || !is_symbol(car(x)) { fail Refused { what: "FLET and LABELS need functions with a symbol for a name", is_error: !is_cons(x) || !names_function(rt, car(x)) } }
         let s = car(x)
-        // Undefined for what Lisp defines as a function or macro, but allowed for its other names (CLHS 11.1.2.1.2.1).
-        if flags(s) & STANDARD != 0 && (is_function_known(rt, s) || !may_lack_function(s)) { fail is_lisps_own("${shown(rt, s)} is a function or macro of Lisp itself and cannot name a local function", part_of_part(1, i)) }
-        if is_lisps_name(rt, s) { fail refuse("${shown(rt, s)} is standard and cannot name a local function") }
+        check_local_name(rt, s, "function", part_of_part(1, i))?
         for n in names { if n.symbol == s { fail refuse("${shown(rt, s)} is defined twice in one FLET or LABELS") } }
         names.push(Name { symbol: s, number: t.new_variable(), function: t.current, place: rt.place })
     }
@@ -558,6 +599,7 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
     if is_lambda(rt, x) { return read_lambda(mut rt, mut t, x)? }
     if !is_symbol(x) { fail Refused { what: "FUNCTION needs a symbol or a LAMBDA expression", is_error: !names_function(rt, x) } }
     if find_name(t.function_names, x) is .Some(n) {
+        if n.number == MACRO_HERE { fail refuse("#'${shown(rt, x)} is not supported where ${shown(rt, x)} is a macro of MACROLET") }
         t.use_variable(n.number)
         return t.add(.Variable(n.number))
     }
@@ -639,7 +681,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
 
 @inline(never) fn operator_kind(name: str) -> OperatorKind {
     for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
-    for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "LOCALLY", "PROGV", "EVAL-WHEN"] { if name == x { return .Scope } }
+    for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "MACROLET", "LOCALLY", "PROGV", "EVAL-WHEN"] { if name == x { return .Scope } }
     for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO", "CATCH", "THROW", "UNWIND-PROTECT"] { if name == x { return .Control } }
     for x in ["PUSH", "PUSHNEW", "POP", "INCF", "DECF"] { if name == x { return .Composed } }
     if name == "DESTRUCTURING-BIND" || name == "DEFUN" || name == "DEFMACRO" || name == "%handling" || name == "%together" || name == "%before-loop" { return .Composed }
@@ -668,6 +710,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         else if name == "LOCALLY" { read_locally(mut rt, mut t, args)? }
         else if name == "PROGV" { read_progv(mut rt, mut t, args)? }
         else if name == "EVAL-WHEN" { read_body(mut rt, mut t, rest_of(args, first_evaluated(rt, rt.held[args.at..args.at + args.len])?))? }
+        else if name == "MACROLET" { read_macrolet(mut rt, mut t, args)? }
         else { read_local_functions(mut rt, mut t, args, name == "LABELS")? })
 }
 

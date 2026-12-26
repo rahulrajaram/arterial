@@ -116,6 +116,7 @@ WORKS=[
 ('`multiple-value-bind`',"(list (eval '(+ 1 2)) (funcall #'car '(1)) (apply #'+ '(1 2)) (multiple-value-bind (a b) (values 1 2) (list b a)))",'(3 1 3 (2 1))'),
 ('`fboundp`, `fdefinition`',"(list (fboundp 'no-such) (funcall (fdefinition 'car) '(1)))",'(NIL 1)'),
 ('`#+`, `#-`, `#x`','(list #+arterial 1 #-arterial 2 #xff)','(1 255)'),
+('`macrolet`',"(let ((l (list 1 2))) (macrolet ((head (x) `(car ,x))) (setf (head l) 5) (list (head l) l)))",'(5 (5 2))'),
 ('backquote, also in another one',"(let ((x 'y)) (eval `(let ((y 5)) `(1 ,,x ,',x . ,y))))",'(1 5 Y . 5)'),
 ('backquote',"(list #'car #\\a `(1 ,@(list 2)))",'(#<FUNCTION'),
 ]

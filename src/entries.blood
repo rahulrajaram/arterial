@@ -28,6 +28,7 @@ struct Entry {
     nesting: u64
     handling: u64
     is_doubtful: bool
+    macros: u64
     drafts: u64
     /// The form that is being compiled, or running if `is_running`.
     part: Option<Begun> = .None
@@ -39,7 +40,7 @@ struct Entry {
 @derive(Copy) enum Left { One, List, Nothing }
 
 /// Forms still to be evaluated, in `rt.held[at]`: one, or a list of them.
-struct Work { at: u64, left: Left, place: u64, nesting: u64, using: u64, is_doubtful: bool }
+struct Work { at: u64, left: Left, place: u64, nesting: u64, using: u64, is_doubtful: bool, macros: u64 }
 
 /// The error that ends the current top-level form, while cleanups run. `rt.reports` begins with its report. The object it is about is in a constant.
 /// `last` and `last_name` are of the newest error, which may be one in a cleanup.
@@ -62,8 +63,9 @@ fn open(mut rt: Rt, waits: bool, evaluates: bool) -> bool needs { std.Unsafe } {
     rt.entries.push(Entry {
         waits: waits, rsp: ctx_get(rt, CTX_SAVED_RSP), rbp: ctx_get(rt, CTX_SAVED_RBP), resume: ctx_get(rt, CTX_RESUME)
         top: top, record: record, begun: begun, held: rt.held.len(), work: rt.work.len()
-        using: rt.using.len(), using_base: rt.using_base, place: rt.place, nesting: rt.nesting, handling: rt.handling, is_doubtful: rt.is_doubtful, drafts: rt.drafts.len()
+        using: rt.using.len(), using_base: rt.using_base, place: rt.place, nesting: rt.nesting, handling: rt.handling, is_doubtful: rt.is_doubtful, macros: rt.macros, drafts: rt.drafts.len()
     })
+    rt.macros = 0
     if evaluates { rt.using_base = rt.using.len() }
     store(record, ctx_get(rt, CTX_CHAIN))
     store(record + RECORD_KIND, RECORD_ENTRY)
@@ -92,6 +94,7 @@ fn close(mut rt: Rt) -> bool needs { std.Unsafe } {
     rt.nesting = e.nesting
     rt.handling = e.handling
     rt.is_doubtful = e.is_doubtful
+    rt.macros = e.macros
     ctx_set(rt, CTX_CHAIN, load(e.record))
     ctx_set(rt, CTX_STACK_TOP, e.top)
     ctx_set(rt, CTX_SAVED_RSP, e.rsp)
@@ -119,8 +122,12 @@ fn segments(rt: Rt, is_stopped: bool) -> Vec<Segment> needs { std.Unsafe } {
 /// Evaluates one top-level form. PROGN and macro calls pass their top-level status on (CLHS 3.2.3.1).
 ///
 /// `Exit` says that something further out is being left, which goes on when the caller has cleared up.
-pub fn eval(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+pub fn eval(mut rt: Rt, x: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } { eval_among(mut rt, x, 0)? }
+
+/// The same for a form that can see `macros`: see `Rt.macros`.
+fn eval_among(mut rt: Rt, x: u64, macros: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let _ = open(mut rt, false, true)
+    rt.macros = macros
     let place = rt.place
     add_work(mut rt, x, .One, place, 0)
     let out = drive(mut rt, 0)?
@@ -294,7 +301,7 @@ fn end_failing(mut rt: Rt) -> Outcome needs { std.Unsafe } {
 fn add_work(mut rt: Rt, x: u64, left: Left, place: u64, nesting: u64) {
     let using = rt.using.len()
     rt.held.push(x)
-    rt.work.push(Work { at: rt.held.len() - 1, left: left, place: place, nesting: nesting, using: using, is_doubtful: rt.is_doubtful })
+    rt.work.push(Work { at: rt.held.len() - 1, left: left, place: place, nesting: nesting, using: using, is_doubtful: rt.is_doubtful, macros: rt.macros })
 }
 
 /// Goes on with the work of the newest entry until there is code to run, or nothing left.
@@ -323,6 +330,7 @@ fn advance(mut rt: Rt) -> Step needs { Sys, execmem.Sys, std.Unsafe } fails { Re
         }
         rt.place = rt.work[i].place
         rt.is_doubtful = rt.work[i].is_doubtful
+        rt.macros = rt.work[i].macros
         let _ = if is_symbol(x) { enter_symbol(mut rt, holder, x) } else { enter_form(mut rt, x) }
         let nesting = rt.work[i].nesting
         // What waits for this counts too: a macro function may evaluate a call of itself.
@@ -335,8 +343,9 @@ fn advance(mut rt: Rt) -> Step needs { Sys, execmem.Sys, std.Unsafe } fails { Re
 /// Evaluates `x`, adds what it stands for to the work, or returns the code to run for it.
 fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let head = if is_cons(x) && is_symbol(car(x)) { car(x) } else { return .Some(compile_part(mut rt, x)?) }
-    if macro_function(mut rt, head)? != 0 {
-        let expansion = expand(mut rt, x, 0)?
+    let macro = visible_macro(mut rt, head)?
+    if macro != 0 {
+        let expansion = expand(mut rt, x, macro, 0)?
         let place = made_by(rt, rt.place, head)
         rt.is_doubtful = rt.is_doubtful || !is_sure(head)
         add_work(mut rt, expansion, .One, place, nesting + 1)
@@ -354,6 +363,18 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
         return .None
     }
     if name == "LOCALLY" { return take_apart(mut rt, x, nesting)? }
+    if name == "MACROLET" {
+        // Its forms are top-level forms too (CLHS 3.2.3.1). What it holds stays in `rt.held` as long as the work that led here.
+        let place = rt.place
+        let around = rt.macros
+        let at = rt.held.len()
+        rt.held.push(x)
+        rt.macros = local_macros(mut rt, macro_definitions(rt, x)?, around)?
+        let body = standard(mut rt, "LOCALLY", elements(rt, cdr(cdr(rt.held[at])))?)?
+        add_work(mut rt, body, .One, place, nesting + 1)
+        rt.macros = around
+        return .None
+    }
     if name == "EVAL-WHEN" {
         let parts = elements(rt, cdr(x))?
         let from = first_evaluated(rt, parts)?
@@ -384,10 +405,11 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
     let around = rt.place
     let _ = enter_form(mut rt, form)
     let place = rt.place
-    if macro_function(mut rt, head)? != 0 {
+    let macro = visible_macro(mut rt, head)?
+    if macro != 0 {
         let at = rt.held.len()
         rt.held.push(x)
-        let expansion = expand(mut rt, form, 0)?
+        let expansion = expand(mut rt, form, macro, 0)?
         // The collector may have moved them.
         let again = elements(rt, cdr(rt.held[at]))?
         rt.held.truncate(at)
@@ -409,6 +431,15 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
         let all = parts[0..n].to_vec()
         for y in elements(rt, cdr(form))? { all.push(y) }
         add_work(mut rt, standard(mut rt, "LOCALLY", all)?, .One, place, nesting + 1)
+        return .None
+    }
+    if name == "MACROLET" {
+        // (locally D (macrolet M A)) is (macrolet M (locally D A)).
+        let definitions = macro_definitions(rt, form)?
+        let all = parts[0..n].to_vec()
+        for y in elements(rt, cdr(cdr(form)))? { all.push(y) }
+        let body = standard(mut rt, "LOCALLY", all)?
+        add_work(mut rt, standard(mut rt, "MACROLET", [definitions, body])?, .One, place, nesting + 1)
         return .None
     }
     if name == "%together" {
@@ -544,11 +575,65 @@ fn end_expansion(mut rt: Rt, is_standard: bool, last: u64, nesting: u64) needs {
     store(constant_at(rt, CALLED_FORM), rt.nil)
 }
 
-/// Expands the macro call `form` once, for a compiler that is `nesting` forms deep. The caller may hold no value that
+/// The function of the macro that `s` names for the form being evaluated at top level, or 0.
+fn visible_macro(mut rt: Rt, s: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let local = local_macro(rt, rt.macros, s)
+    if local != 0 { local } else { macro_function(mut rt, s)? }
+}
+
+/// The function of the innermost of `macros` (see `Rt.macros`) with the name `s`, or 0.
+fn local_macro(rt: Rt, macros: u64, s: u64) -> u64 needs { std.Unsafe } {
+    let at = if macros == 0 { rt.nil } else { rt.held[macros - 1] }
+    while is_cons(at) {
+        if car(car(at)) == s { return cdr(car(at)) }
+        at = cdr(at)
+    }
+    0
+}
+
+fn macro_definitions(rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if !is_cons(cdr(x)) { fail malformed("MACROLET needs a list of macros") }
+    let _ = elements(rt, car(cdr(x)))?
+    car(cdr(x))
+}
+
+/// Makes the macros of a MACROLET with these `definitions` inside `around`, and returns both together: see `Rt.macros`.
+///
+/// Their functions run while the program is compiled, so they see the macros around them and no local variable or function (CLHS, MACROLET).
+/// Making them runs code of the macros around, so everything can move. The caller may hold no value that can, except in `rt.held`.
+@inline(never) fn local_macros(mut rt: Rt, definitions: u64, around: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let all = rt.held.len()
+    rt.held.push(if around == 0 { rt.nil } else { rt.held[around - 1] })
+    let rest = rt.held.len()
+    rt.held.push(definitions)
+    let names: Vec<u64> = []
+    while is_cons(rt.held[rest]) {
+        let d = car(rt.held[rest])
+        rt.held[rest] = cdr(rt.held[rest])
+        let place = enter_form(mut rt, d)
+        let parts = elements(rt, d)?
+        if parts.len() < 2 || !is_symbol(parts[0]) { fail malformed("a macro in MACROLET needs a symbol for a name, and a lambda list") }
+        let s = parts[0]
+        check_local_name(rt, s, "macro", part_of_part(1, names.len()))?
+        if names.contains(s) { fail refuse("${shown(rt, s)} is defined twice in one MACROLET") }
+        names.push(s)
+        let Lowered { required, body, .. } = lower_macro(mut rt, parts[1], cdr(cdr(d)), s)?
+        let parameters = list_of(rt, required)?
+        let lambda = standard(mut rt, "LAMBDA", [parameters, body[0]])?
+        let form = wrap(mut rt, "FUNCTION", lambda)?
+        let .Value(function) = eval_among(mut rt, form, around)? else { fail refuse("a macro of MACROLET could not be made") }
+        rt.held[all] = cons(rt, cons(rt, s, function)?, rt.held[all])?
+        rt.place = place
+    }
+    rt.held.truncate(rest)
+    all + 1
+}
+
+/// Expands the call `form` of the macro with the function `function` once, for a compiler that is `nesting` forms deep. The caller may hold no value that
 /// can move, except in `rt.held`: the macro function runs like any other code, so the collector does too.
-fn expand(mut rt: Rt, form: u64, nesting: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+fn expand(mut rt: Rt, form: u64, function: u64, nesting: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let macro = car(form)
-    store(constant_at(rt, CALLED_MACRO), macro_of(macro))
+    store(constant_at(rt, CALLED_MACRO), function)
     store(constant_at(rt, CALLED_FORM), form)
     rt.nesting += nesting + EXPANDER_NESTING
     // An error in a standard macro says that arterial cannot read the call, which is a refusal and not for handlers.

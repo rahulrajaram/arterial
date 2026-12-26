@@ -58,7 +58,7 @@ cannot be written, and 3 if the program needs something arterial does not suppor
   `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format`, `intern`, `eval-when`, and `loop`.
 
 Not yet: bit operations of integers beyond 63 bits, ratios, floats, arrays with other than one dimension, CLOS, input, files, `load`,
-`macrolet`, the package functions that change a package, threads and compiled files. `spec/symbols.tsv` lists every standard name.
+the package functions that change a package, threads and compiled files. `spec/symbols.tsv` lists every standard name.
 
 ## Test
 
