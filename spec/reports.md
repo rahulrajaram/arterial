@@ -45,11 +45,13 @@ FILE:LINE:COLUMN: error[CODE]: message
 - **The same call many times in a row**, from the same place with the same values, is one line with their number. At most 1000 calls are looked at for that.
 - **Length.** The text has at most 3 frames, the file of diagnostics 50, then how many more. A newline inside a printed object is shown as `\n`, so each frame is one line.
   Each printed value stops after 200 characters, followed by `...`, and printing really stops there, so a circular list cannot run on.
-- **While a macro runs**, its frame is the last, called at the macro call. Its error ends the top-level form that contains the call, even if the call
-  would never have run or stands inside a `defun`, which then defines nothing. The standard permits this: the compiler may signal errors from macro
-  expansion (CLHS 3.2.5), and evaluation may share its strategy (CLHS 3.1). SBCL defines the function, and the error comes when it is called.
-- **A malformed form**, one that no Lisp allows, is a `program-error` at the innermost form that is wrong, and nothing of the top-level form
-  around it has run. If a standard macro made the wrong form and arterial cannot be sure that the program is at fault, it is a refusal.
+- **While a macro runs**, its frame is the last, called at the macro call. If the call is the whole form that is evaluated, its error ends that. If it is part of a form, the call
+  signals the same error when the program comes to it (CLHS 3.2.5), and that report has the place of the call.
+- **A malformed form**, one that no Lisp allows, is a `program-error` at the innermost form that is wrong, when the program comes to it. What stands around it works.
+  If a standard macro made the wrong form and arterial cannot be sure that the program is at fault, it is a refusal, before any of the form around it has run.
+- **A form found wrong before it runs**, malformed or a call of a macro that signalled an error, is told of at once by one line, as the program may never come to it:
+  `FILE:LINE:COLUMN: warning[CODE]: message`, once for each place. CODE and message are those of the error, and the place is the one at fault, in a macro function too. It doesn't
+  change the exit status. It is left out if the wrong form is the whole one that is evaluated, or a definition itself, since that is an error at once.
   The report marks the part of the form that is wrong if the text shows it. Codes: `program-error`, `/not-a-function` for a call that begins with
   something else, `/no-block` for `return` and `return-from`, and `/standard-name` for a definition of a function, macro, structure or condition type with a name of Lisp
   itself. The standard leaves that undefined (CLHS 11.1.2.1.2); arterial calls it an error. It allows a *local* function with a name that Lisp gives no function;
@@ -63,7 +65,7 @@ FILE:LINE:COLUMN: error[CODE]: message
 - **A redefined function** that is still running keeps its old places.
 - **A refusal** has the word `refused` in place of `error[CODE]`. No handler sees it; a note says so if the program has any there. Exit status 3, even after errors.
 - **After an error** in a top-level form the program goes on with the next form. The exit status at the end is 1, and 0 only if no form ended in an error.
-- **Warnings** come at the end of the run, on standard error: `warning[undefined-function]` and `warning[unbound-variable]` for each name that a form uses, that nothing has defined, given a value or declared special by then
+- **Other warnings** come at the end of the run, on standard error: `warning[undefined-function]` and `warning[unbound-variable]` for each name that a form uses, that nothing has defined, given a value or declared special by then
   and that no error has named, at its first use. They don't change the exit status. Left out are functions that the text gives, quoted, to FBOUNDP, SYMBOL-FUNCTION or FDEFINITION, variables that it gives to BOUNDP, SET, PROGV or a SPECIAL declaration, and
   everything if the program was refused or could not be read to its end, as the rest of it may define the names.
 - **`warning[slot-type]`** follows them for each constant that cannot go into a slot of a structure because of its `:type`: a constant that `setf` stores, that a constructor is given, or that is the slot's own form where a constructor
@@ -100,7 +102,7 @@ The others have `"event":"diagnostic"` and:
 | `notes` | the other notes |
 | `caused_by` | the place of the error that left the name undefined; only if this error has no report of its own in the text |
 
-Warnings are written before each form that can do more than define something, so they are there even if it never ends. A later form may settle one:
+The warning of a form found wrong before it runs is written after the top-level form that contains it, and never withdrawn. Other warnings are written before each form that can do more than define something, so they are there even if it never ends. A later form may settle one:
 then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, also if a later form gives the name to FBOUNDP or another of those above, `happened` if an error has named it, also as a definition that failed, or `unread` if the run ends before the rest of the program is read, which may define it. Those left at the end are the ones in the text.
 
 Keys may be added. A program that reads the file should ignore keys and events that it doesn't know.

@@ -36,6 +36,8 @@ struct Entry {
     is_running: bool = false
     /// Whether it runs a standard macro, whose errors go no further.
     keeps_errors: bool = false
+    /// The same for a macro function of the program that is called for a part of a form, but not if the stack is exhausted.
+    guards_errors: bool = false
 }
 
 @derive(Copy) enum Left { One, List, Nothing }
@@ -303,11 +305,16 @@ fn raise(mut rt: Rt, code: u64, datum: u64, address: u64, rsp: u64) -> u64 needs
     enter(rt, rt.unwind_at, 0)
 }
 
-/// What an error undoes: all, or if a standard macro has met it, what that has done. The forms around the call can then
+/// What an error undoes: all, or if a macro has met it whose errors go no further, what that has done. The forms around the call can then
 /// still be left in other ways. No macro can go on without memory, so that is an error of the whole form.
 fn error_target(rt: Rt, code: u64) -> u64 {
     if code == ERR_HEAP { return 0 }
-    for e in rt.entries { if e.keeps_errors { return e.record } }
+    let i = rt.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = rt.entries[i]
+        if e.keeps_errors || e.guards_errors && code != ERR_STACK { return e.record }
+    }
     0
 }
 
@@ -370,7 +377,7 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
     if macro != 0 {
         let was_inner = rt.is_inner
         rt.is_inner = false
-        let expansion = expand(mut rt, x, macro, outer_environment(mut rt)?, 0)?
+        let expansion = expand(mut rt, x, macro, outer_environment(mut rt)?, 0, false)?
         rt.is_inner = was_inner
         let place = made_by(rt, rt.place, head)
         rt.is_doubtful = rt.is_doubtful || !is_sure(head)
@@ -438,7 +445,7 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
         rt.held.push(x)
         let was_inner = rt.is_inner
         rt.is_inner = false
-        let expansion = expand(mut rt, form, macro, outer_environment(mut rt)?, 0)?
+        let expansion = expand(mut rt, form, macro, outer_environment(mut rt)?, 0, false)?
         rt.is_inner = was_inner
         // The collector may have moved them.
         let again = elements(rt, cdr(rt.held[at]))?
@@ -695,7 +702,9 @@ fn macro_definitions(rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused
 
 /// Expands the call `form` of the macro with the function `function` in `environment` once, for a compiler that is `nesting` forms deep. The caller may hold no value that
 /// can move, except in `rt.held`: the macro function runs like any other code, so the collector does too.
-fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+///
+/// If the call `is_part` of a form, an error in a macro function of the program is that of a malformed form, and no handler from outside of it sees it now.
+fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64, is_part: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let macro = car(form)
     store(constant_at(rt, CALLED_MACRO), function)
     store(constant_at(rt, CALLED_FORM), form)
@@ -706,7 +715,9 @@ fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64) 
     let is_standard = flags(macro) & STANDARD != 0
     let last = rt.held.len()
     rt.held.push(load(handlers))
+    let is_guarded = is_part && !is_standard
     if is_standard { set_cell(handlers, rt.nil) }
+    if is_guarded { let guard = internal(mut rt, "%guard")?; set_cell(handlers, cons(rt, guard, load(handlers))?) }
     let reports = rt.reports.len()
     let before = rt.failing.clone()
     // What a macro function compiles by itself is no part of the program around it.
@@ -715,16 +726,17 @@ fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64) 
     rt.wrong = .None
     let _ = open(mut rt, false, false)
     rt.entries[rt.entries.len() - 1].keeps_errors = is_standard
+    rt.entries[rt.entries.len() - 1].guards_errors = is_guarded
     let outcome = drive(mut rt, rt.expand_at) catch {
         Refused { what, is_error, fault, part } => {
             rt.unknown_variables = variables
             rt.unknown_functions = functions
             // If that is an error the program goes on.
-            end_expansion(mut rt, is_standard, last, nesting)
+            end_expansion(mut rt, is_standard || is_guarded, last, nesting)
             fail Refused { what: what, is_error: is_error, fault: fault, part: part }
         }
     }
-    end_expansion(mut rt, is_standard, last, nesting)
+    end_expansion(mut rt, is_standard || is_guarded, last, nesting)
     rt.unknown_variables = variables
     rt.unknown_functions = functions
     let .Value(expansion) = outcome else {
@@ -740,6 +752,15 @@ fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64) 
             if is_sure(macro) && last == ERR_SIMPLE { fail malformed(said) }
             if is_sure(macro) && (what == "PROGRAM-ERROR" || last == ERR_TYPE) || has_its_parameters(macro) && last == ERR_ARGUMENTS { fail malformed("this is not how ${shown(rt, macro)} is called") }
             fail refuse("expanding ${shown(rt, macro)} signalled $what")
+        }
+        if is_guarded && rt.failing is .Some(f) && f.last != ERR_HEAP && f.last != ERR_STACK && load(value_cell_of(rt.macro_error)) != rt.nil {
+            let report = rt.reports[rt.reports.len() - 1].clone()
+            rt.failing = move before
+            store(constant_at(rt, FAILING_DATUM), rt.nil)
+            rt.reports.truncate(reports)
+            let what = report.message.clone()
+            rt.macro_report = .Some(move report)
+            fail Refused { what: move what, is_error: true, fault: .Signalled }
         }
         // The compiler gives up, and `go` goes on with the exit.
         rt.crossing = true

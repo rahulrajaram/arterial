@@ -211,8 +211,61 @@ struct Tree {
     listed: u64 = 0
     /// Whether this is a definition of the library.
     is_library: bool = false
+    /// Whether this is a form to run, and no definition.
+    is_form: bool = false
     nesting: u64 = 0
+    /// What there was before each of the calls that are being read, the innermost last. They are not in the frames of `read_form`, which can be 1000s deep.
+    extents: Vec<Extent> = []
 }
+
+/// How much there is of a tree, and the state of the compiler, before a form is read.
+@derive(Copy) struct Extent {
+    functions: u64, current: u64, nodes: u64, children: u64, waiting: u64, variables: u64, types: u64, blocks: u64, tagbodies: u64, protects: u64, tags: u64
+    variable_names: u64, block_names: u64, tag_names: u64, function_names: u64, macros: u64, tree_nesting: u64
+    held: u64, nesting: u64, handling: u64, is_doubtful: bool, is_rewritten: bool, is_inner: bool
+}
+
+@inline(never) fn Tree.keep_extent(mut t: Tree, rt: Rt) {
+    t.extents.push(Extent {
+        functions: t.functions.len(), current: t.current, nodes: t.nodes.len(), children: t.children.len(), waiting: t.waiting.len(), variables: t.variables.len(), types: t.types.len()
+        blocks: t.blocks.len(), tagbodies: t.tagbodies.len(), protects: t.protects, tags: t.tags, variable_names: t.variable_names.len(), block_names: t.block_names.len()
+        tag_names: t.tag_names.len(), function_names: t.function_names.len(), macros: t.macros, tree_nesting: t.nesting
+        held: rt.held.len(), nesting: rt.nesting, handling: rt.handling, is_doubtful: rt.is_doubtful, is_rewritten: rt.is_rewritten, is_inner: rt.is_inner
+    })
+}
+
+/// Forgets what was read of a form that turned out to be wrong. What it has said of variables, blocks and functions further out stays: that they are captured,
+/// assigned or left early only makes their code more careful.
+fn Tree.go_back(mut t: Tree, mut rt: Rt, extent: u64) needs { std.Unsafe } {
+    let e = t.extents[extent]
+    t.functions.truncate(e.functions)
+    t.current = e.current
+    t.nodes.truncate(e.nodes)
+    t.children.truncate(e.children)
+    t.waiting.truncate(e.waiting)
+    t.variables.truncate(e.variables)
+    t.types.truncate(e.types)
+    t.blocks.truncate(e.blocks)
+    t.tagbodies.truncate(e.tagbodies)
+    t.protects = e.protects
+    t.tags = e.tags
+    t.variable_names.truncate(e.variable_names)
+    t.block_names.truncate(e.block_names)
+    t.tag_names.truncate(e.tag_names)
+    // The environment of macros made inside of the form has its names, too.
+    t.leave_functions(mut rt, e.function_names)
+    t.macros = e.macros
+    t.nesting = e.tree_nesting
+    rt.held.truncate(e.held)
+    rt.nesting = e.nesting
+    rt.handling = e.handling
+    rt.is_doubtful = e.is_doubtful
+    rt.is_rewritten = e.is_rewritten
+    rt.is_inner = e.is_inner
+}
+
+/// Whether the form being read is the whole one that EVAL or the file gave. An error in that is one of evaluating it.
+fn Tree.is_outermost(t: Tree) -> bool { t.is_form && t.nesting == 1 && t.functions.len() == 1 }
 
 fn Tree.add(mut t: Tree, n: Node) -> u64 {
     t.nodes.push(Placed { node: n, place: t.place })
@@ -414,7 +467,13 @@ fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     t.nesting += 1
     let before = enter_form(mut rt, x)
     t.place = rt.place
-    let node = if is_cons(x) { read_call(mut rt, mut t, x)? } else if is_symbol(x) { read_symbol(mut rt, mut t, x, 0)? } else { read_literal(mut rt, mut t, x)? }
+    let node = if is_cons(x) {
+        let depth = t.extents.len()
+        t.keep_extent(rt)
+        let call = read_call(mut rt, mut t, x) catch { wrong => read_wrong(mut rt, mut t, wrong, depth)? }
+        t.extents.truncate(depth)
+        call
+    } else if is_symbol(x) { read_symbol(mut rt, mut t, x, 0)? } else { read_literal(mut rt, mut t, x)? }
     t.nesting -= 1
     rt.place = before
     t.place = before
@@ -459,7 +518,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
         // Not only the program is compiled while a macro is at work, but also what it calls of the library.
         let was_inner = rt.is_inner
         rt.is_inner = true
-        let expansion = expand(mut rt, x, macro, t.environment(mut rt)?, t.nesting)?
+        let expansion = expand(mut rt, x, macro, t.environment(mut rt)?, t.nesting, !t.is_outermost())?
         rt.is_inner = was_inner
         rt.place = made_by(rt, rt.place, head)
         let was_doubtful = rt.is_doubtful
@@ -498,7 +557,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     if code != entry_of(function_of(car(x))) { return }
     let form = helper(mut rt, "%look-at-constants", [x, serial])?
     let macro = macro_function(mut rt, car(form))?
-    let _ = expand(mut rt, form, macro, rt.nil, nesting)?
+    let _ = expand(mut rt, form, macro, rt.nil, nesting, false)?
 }
 
 fn not_a_function(rt: Rt, head: u64) -> Refused needs { std.Unsafe } {
@@ -598,8 +657,16 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
 /// `#'` can find it.
 @inline(never) fn read_local_functions(mut rt: Rt, mut t: Tree, args: Parts, is_labels: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len == 0 { fail malformed("FLET and LABELS need a list of functions") }
-    let definitions = hold(mut rt, part(rt, args, 0))?
     let scope = t.function_names.len()
+    let all = read_definitions(mut rt, mut t, part(rt, args, 0), is_labels)?
+    let body = read_locally(mut rt, mut t, rest_of(args, 1))?
+    t.leave_functions(mut rt, scope)
+    t.add(if is_labels { .Labels { functions: all, body: body } } else { .Let { bindings: all, body: body } })
+}
+
+/// Reads the functions of FLET or LABELS, whose names are known from then on. What it needs is gone when the body is read, which can be 1000s of forms deep.
+@inline(never) fn read_definitions(mut rt: Rt, mut t: Tree, list: u64, is_labels: bool) -> List needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let definitions = hold(mut rt, list)?
     let names = local_names(rt, mut t, definitions)?
     if is_labels { for n in names { t.function_names.push(n) } }
     let start = t.waiting.len()
@@ -610,9 +677,7 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
     }
     let all = t.take(start)
     if !is_labels { for n in names { t.function_names.push(n) } }
-    let body = read_locally(mut rt, mut t, rest_of(args, 1))?
-    t.leave_functions(mut rt, scope)
-    t.add(if is_labels { .Labels { functions: all, body: body } } else { .Let { bindings: all, body: body } })
+    all
 }
 
 @inline(never) fn read_macrolet(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
@@ -1036,6 +1101,7 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%digits" { return .Some(.Ask(.Digits)) }
     if name == "%shift" { return .Some(.Ask(.Shift)) }
     if name == "%gcd" { return .Some(.Ask(.Gcd)) }
+    if name == "%signal-wrong" { return .Some(.Ask(.SignalWrong)) }
     if name == "%unknown-names" { return .Some(.Ask(.UnknownNames)) }
     if name == "%macro-function" { return .Some(.Ask(.MacroFunction)) }
     if name == "%set-macro" { return .Some(.Ask(.SetMacroFunction)) }
@@ -1115,7 +1181,7 @@ fn operator_of(name: str) -> Option<Operator> {
     if macro == 0 { return read_form(mut rt, mut t, form)? }
     let around = enter_form(mut rt, form)
     if local == 0 { note_use(mut rt, head, USE_MACRO) }
-    let expansion = expand(mut rt, form, macro, t.environment(mut rt)?, t.nesting)?
+    let expansion = expand(mut rt, form, macro, t.environment(mut rt)?, t.nesting, !t.is_outermost())?
     rt.place = made_by(rt, rt.place, head)
     let was_rewritten = rt.is_rewritten
     rt.is_rewritten = true

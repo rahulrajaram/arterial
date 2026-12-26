@@ -17,9 +17,11 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 check() {
   for want; do
     p=${want%.want}.lisp
-    got=$(timeout 10 "$ARTERIAL" --print-values "$p" 2>/dev/null); status=$?
+    got=$(timeout 10 "$ARTERIAL" --print-values "$p" 2>"$p.said"); status=$?
     expected=$(<"$want")
     judge $status "$got"
+    # A malformed form inside of the function is told of when the function is compiled, and is an error only when that gets there.
+    if [ "$got" = F ] && grep -q ': warning\[\(program-error\|condition\)' "$p.said"; then got="ERROR PROGRAM-ERROR"; fi
     # `rejected` stands for an error or a refusal.
     if [ "$expected" = rejected ] && [ "$got" = "ERROR PROGRAM-ERROR" ]; then
       echo ok; echo error
