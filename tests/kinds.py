@@ -16,6 +16,7 @@ KINDS={ # the constant: pairs of an object and its class, or why there are none
  'SINGLE_FLOAT':[("1.5",'float'),("0.0",'float')],
  'KIND_STRING':[("\"abc\"",'string'),("(make-string 0)",'string')],
  'KIND_VECTOR':[("#(1 2)",'vector'),("(vector)",'vector')],
+ 'KIND_RAW':[("#*101",'bit-vector'),("#*",'bit-vector'),("(make-array 70 :element-type 'bit)",'bit-vector'),("(bit-not #*01)",'bit-vector')],
  'KIND_FILLED_STRING':[("(make-array 3 :element-type 'character :fill-pointer 1)",'string')],
  'KIND_FILLED_VECTOR':[("(make-array 3 :fill-pointer 1)",'vector')],
  'KIND_PACKAGE':[("*package*",'package')],
