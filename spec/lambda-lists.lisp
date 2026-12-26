@@ -12,7 +12,7 @@
 
 ;; Destructuring (3.4.4.1): a nested lambda list may stand where a list has no other meaning.
 (define pattern (or var (list destructuring)))
-(define late-pattern (or var (refused (list destructuring))))                         ; 3.4.4.1.2
+(define late-pattern (or var (list destructuring)))                                   ; 3.4.4.1.2
 (define whole (? &whole late-pattern))
 (define optional-pattern (? &optional (* (or var (list pattern init)))))
 (define rest-pattern (? (or &rest &body) late-pattern))

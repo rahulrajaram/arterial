@@ -44,6 +44,11 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   What a macro called in it defines for itself stays. A condition type that it defines below the one that was left keeps that type as its parent:
   once the outer one is defined, a handler for it doesn't get conditions of the other, and defining the other again is refused.
 - **`go` without its tag and `return-from` without its block are malformed too.** The standard leaves both undefined.
+- **`*macroexpand-hook*` gets the calls of the program's own macros and symbol macros, not those of Lisp's macros.** `when`, `setf`, `dolist` and the others are part of the compiler or
+  written for it, and are expanded without a hook. What `macroexpand` is asked about goes through the hook too.
+- **A list may stand after `&whole` in a macro's lambda list,** as wherever a parameter's name can stand (CLHS 3.4.4.1): with `(&whole (name a) b)` the call `(m 7)` gives `name` the value `m`.
+  SBCL signals an error for that call.
+- **Making a symbol macro special is a `program-error`,** by `defvar`, `defconstant` or `proclaim`. In SBCL it is an error of another type. The standard asks for a `program-error` the other way round.
 - **Macro calls are expanded also in code that can never run.** The standard leaves open when, and how often, a macro
   function is called. SBCL can leave such a call out, and expands in another order.
 - **`(setf (symbol-function 'name) ...)` turns a macro into a function,** as the notes of CLHS SYMBOL-FUNCTION allow. In SBCL the name stays a macro.

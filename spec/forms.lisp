@@ -55,7 +55,7 @@
 (operator quote "3.8" supported object)
 (operator return-from "5.3" supported (seq block-name (? form)))
 (operator setq "5.3" supported (* lexical form))
-(operator symbol-macrolet "3.8" refused (seq (list (* (list var form))) body))
+(operator symbol-macrolet "3.8" supported (seq (list (* (list var form))) body))
 (operator tagbody "5.3" supported tagged-body)                    ; a tag used twice: undefined, an error
 (operator the "3.8" refused (seq object form))
 (operator throw "5.3" supported (seq form form))
