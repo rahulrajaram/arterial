@@ -70,6 +70,7 @@ EVERYDAY=[
 ('`when` or a function','(defun f () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
 ('`defun` of a `(setf name)`','(defun (setf f) (v x) v)','DEFUN needs a symbol'),
 ('`deftype` with parameters',"(deftype n (x) (list 'integer 0 x))",'DEFTYPE with parameters is not supported'),
+('`subtypep` for types so large that it takes too long',"(defun nest (n) (let ((x 'integer)) (dotimes (i n x) (setq x (list 'cons x t))))) (subtypep (nest 60000) (nest 60000))",'takes too long to find out'),
 ('`setf` of a part of a string','(let ((s (string-upcase "ab"))) (setf (subseq s 0 1) "b"))','SETF of a (SUBSEQ ...) place'),
 ('that another condition type or a function has',READERS,'MSG cannot be a reader of B, as it is one of A already'),
 ('that another condition type or a function has','(defun msg (x) (list x)) '+READERS,'MSG cannot be a reader of A, as it is a function already'),
@@ -156,7 +157,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defstruct','typep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array'}
+above={'defun','defstruct','typep','subtypep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)
