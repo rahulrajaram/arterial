@@ -717,7 +717,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "MACROLET", "LOCALLY", "PROGV", "EVAL-WHEN"] { if name == x { return .Scope } }
     for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO", "CATCH", "THROW", "UNWIND-PROTECT"] { if name == x { return .Control } }
     for x in ["PUSH", "PUSHNEW", "POP", "INCF", "DECF"] { if name == x { return .Composed } }
-    if name == "DESTRUCTURING-BIND" || name == "DEFUN" || name == "DEFMACRO" || name == "%handling" || name == "%together" || name == "%before-loop" || name == "%given" || name == "%argument" || name == "%arguments-from" || name == "%key-place" || name == "%keys-known" || name == "%keys-paired" { return .Composed }
+    if name == "DESTRUCTURING-BIND" || name == "DEFUN" || name == "DEFMACRO" || name == "%handling" || name == "%associating" || name == "%together" || name == "%before-loop" || name == "%given" || name == "%argument" || name == "%arguments-from" || name == "%key-place" || name == "%keys-known" || name == "%keys-paired" { return .Composed }
     if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" || name == "%eval" { return .Values }
     for x in ["MULTIPLE-VALUE-LIST", "MULTIPLE-VALUE-BIND", "MULTIPLE-VALUE-SETQ", "MULTIPLE-VALUE-CALL", "MULTIPLE-VALUE-PROG1"] { if name == x { return .Values } }
     .Other
@@ -770,6 +770,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
 @inline(never) fn read_composed(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     .Some(if name == "DESTRUCTURING-BIND" { read_destructuring(mut rt, mut t, args)? }
         else if name == "%handling" { read_handling(mut rt, mut t, args)? }
+        else if name == "%associating" { read_associating(mut rt, mut t, args)? }
         else if name == "%before-loop" { read_before_loop(mut rt, mut t, args)? }
         else if name == "DEFUN" || name == "DEFMACRO" { read_definition(mut rt, mut t, name, args)? }
         else if name == "%together" { read_together(rt, args)? }
@@ -1038,6 +1039,40 @@ fn operator_of(name: str) -> Option<Operator> {
     }
     let all = t.take(start)
     t.add(.Cond(all))
+}
+
+/// (%associating FORM COUNT) is FORM in RESTART-CASE. If it is a call of ERROR, SIGNAL, WARN or CERROR, or a macro makes it one, the first COUNT restarts
+/// belong to that condition only. Which macro that is depends on the place, so RESTART-CASE itself cannot tell.
+@inline(never) fn read_associating(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let form = part(rt, args, 0)
+    let count = part(rt, args, 1)
+    if !is_cons(form) || !is_symbol(car(form)) { return read_form(mut rt, mut t, form)? }
+    let head = car(form)
+    if flags(head) & STANDARD != 0 {
+        let name = symbol_name(head)
+        if name != "ERROR" && name != "SIGNAL" && name != "WARN" && name != "CERROR" { return read_form(mut rt, mut t, form)? }
+        // What CERROR says about going on comes before the condition.
+        let rest = if name == "CERROR" { cdr(form) } else { cons(rt, rt.nil, cdr(form))? }
+        let quoted = wrap(mut rt, "QUOTE", head)?
+        let call = cons(rt, count, cons(rt, quoted, rest)?)?
+        call = cons(rt, internal(mut rt, "%signal-with")?, call)?
+        return read_form(mut rt, mut t, call)?
+    }
+    let local = t.macro_here(rt, head)
+    if local == 0 && find_name(t.function_names, head) is .Some(_) { return read_form(mut rt, mut t, form)? }
+    let macro = if local != 0 { local } else { macro_function(mut rt, head)? }
+    if macro == 0 { return read_form(mut rt, mut t, form)? }
+    let around = enter_form(mut rt, form)
+    if local == 0 { note_use(mut rt, head, USE_MACRO) }
+    let expansion = expand(mut rt, form, macro, t.nesting)?
+    rt.place = made_by(rt, rt.place, head)
+    let was_rewritten = rt.is_rewritten
+    rt.is_rewritten = true
+    let again = helper(mut rt, "%associating", [expansion, count])?
+    let node = read_form(mut rt, mut t, again)?
+    rt.is_rewritten = was_rewritten
+    rt.place = around
+    node
 }
 
 /// (%before-loop NAMES FORM) is FORM, which is evaluated before these variables of a LOOP have their first values. The standard
