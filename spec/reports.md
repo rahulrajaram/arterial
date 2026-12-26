@@ -22,7 +22,7 @@ FILE:LINE:COLUMN: error[CODE]: message
   of the text has no source line.
 - **Frames**, innermost first. Each has the place of the form in its caller that called it. Built-in functions have no frame. The form at top level has none either.
   A form that EVAL runs has the frame `(EVAL FORM)`. The place of what goes wrong in it is that of the call of EVAL.
-  Two things are marked where they are written: a variable without a value, if the call of EVAL has its name just once, and what a macro passes on to EVAL from the top-level form that is running.
+  Two things are marked where they are written: a variable without a value, if the name can only be from the call of EVAL (see below), and what a macro passes on to EVAL from the top-level form that is running.
 - **Wrong arguments** belong to the caller. The message has the number needed and the number given; the label names the parameters that are
   missing; if there are too many and the call is written as `(NAME ARG...)`, the place is the first argument that does not fit. A note shows the lambda list, and
   where the definition begins. A keyword that the function does not take is marked where it stands, with a similar name of a parameter if there is just one.
@@ -31,9 +31,10 @@ FILE:LINE:COLUMN: error[CODE]: message
   If the value isn't surely the argument as it was given, but may be a part of it, the message is `NAME needed A TYPE, got VALUE`; if a macro made the form, `expected A TYPE, got VALUE`.
   The code is `type-error/nil` if the value is NIL. A help line asks whether the first two arguments are in the wrong order only if each fits in the other's place.
   When a function that was given to another, such as MAPCAR, meets the value, the message names that function.
-- **A name without a meaning** is marked where it stands, also if the form has it twice; if a macro has moved it to a list of its own, only if the form has it just once. Otherwise the form is. A help line
+- **A name without a meaning** is marked where it stands, also if the form has it twice; if a macro has moved it to a list of its own, only if the form has it just once
+  and it can only be from there. It can if just standard macros had a hand in the code. After a macro of the program or EVAL, whose code can have names of its own, the name must be new in this top-level form, be there just once, nothing may have been read since, and the program must not have made it from a string, as with INTERN, FIND-SYMBOL or READ-FROM-STRING. Otherwise the form is marked. A help line
   offers the one name that is at most 2 letters away (1 if it has fewer than 5, none if fewer than 3) and nearer than every other: of the variables or local functions that are
-  bound there and whose names the program wrote, also where a macro binds them, then of the functions that the package of the code can use. It also says if a variable is used as a function, a function or macro as a variable, a macro as a function, if a macro was defined
+  bound there and whose names the program wrote, also where a macro binds them, and if a macro has put the name into several places, around all of them, then of the functions that the package of the code can use. It also says if a variable is used as a function, a function or macro as a variable, a macro as a function, if a macro was defined
   only after the call was compiled, or if another package has the function, or a macro that the call could mean. Nothing is offered from outside of what EVAL runs. Without a sure advice there is none.
   A name is written as the code there must write it, with its package and `|` where needed. Of the names in one top-level form that nothing defines, only the first 10 get advice.
   Functions are those of the package in which the form was read. After 20 million comparisons in one run (each close one counts 50) no function is offered any more.

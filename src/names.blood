@@ -2,9 +2,13 @@
 /// warnings about functions and variables that a program uses and never defines.
 namespace arterial
 
-/// A use of a name that meant nothing when it was compiled. A later form may still define it.
-/// `variables` and `functions` are the innermost bindings around it, as numbers of `rt.scopes`, or 0.
-@derive(Copy) struct OpenName { symbol: u64, is_function: bool, place: u64, variables: u64 = 0, functions: u64 = 0 }
+/// A use of a name that meant nothing when it was compiled. A later form may still define it. `spot` is its number in `rt.spots`.
+@derive(Copy) struct OpenName { symbol: u64, is_function: bool, place: u64, spot: u64 }
+
+/// What holds for all uses of one name at one place: a macro may have put it into several. `variables` and `functions` are the innermost bindings around
+/// all of them, as numbers of `rt.scopes`, or 0. `is_rewritten` says that a macro of the program or EVAL had a hand in the code, which can then have names that
+/// are not from the form at that place. `read` is how many top-level forms had been read, or 0 if that differs or isn't known.
+@derive(Copy) struct Spot { variables: u64 = 0, functions: u64 = 0, is_rewritten: bool, read: u64 = 0 }
 
 /// A binding around a name that means nothing. `outer` is the number of the one outside it, counted from 1, or 0. `place` is that of the form that
 /// binds it, or 0 if the program did not write the name: then nobody can have meant it. `owner` is the function of which it is a parameter.
@@ -59,7 +63,7 @@ fn after_prefix(text: [u8], from: u64) -> u64 {
 
 /// Where `symbol` is written in the form at `from`, for a place that says only which form it is: a function as its operator or quoted as one of its
 /// parts, a variable if it is there just once. A macro has moved it, so nothing tells which of two is meant.
-fn written_at(rt: Rt, from: u64, symbol: u64, is_function: bool) -> Option<Span> needs { std.Unsafe } {
+fn written_at(rt: Rt, from: u64, symbol: u64, is_function: bool, spot: Spot) -> Option<Span> needs { std.Unsafe } {
     let text = rt.live
     let package = package_at(rt, from + 1)
     let start = after_prefix(text, from)
@@ -67,10 +71,25 @@ fn written_at(rt: Rt, from: u64, symbol: u64, is_function: bool) -> Option<Span>
         let parts = parts_of(text, start)
         for i in 0..parts.len() {
             let p = Span { from: after_prefix(text, parts[i].from), to: parts[i].to }
-            if (i == 0 || p.from != parts[i].from) && names_symbol(rt, p, package, symbol) { return .Some(p) }
+            if (i == 0 || p.from != parts[i].from) && names_symbol(rt, p, package, symbol) { return if i == 0 || is_surely_from(rt, from, symbol, spot) { .Some(p) } else { .None } }
         }
         return .None
     }
+    let found = written_once(rt, start, package, symbol) ?? return .None
+    if is_surely_from(rt, from, symbol, spot) { .Some(found) } else { .None }
+}
+
+/// Whether `symbol`, in code for which the form at `from` stands, can only be from there: no macro of the program had a hand in it, or nothing before the
+/// top-level form around it had this name, nothing has been read since, it is there just once, and the program has not made it from text.
+fn is_surely_from(rt: Rt, from: u64, symbol: u64, spot: Spot) -> bool needs { std.Unsafe } {
+    if !spot.is_rewritten { return true }
+    let n = top_level_number(rt, from + 1)
+    n != 0 && n == spot.read && !rt.from_text.contains(symbol) && symbol_number(rt, symbol) >= rt.first_symbols[n - 1] && written_once(rt, after_prefix(rt.live, rt.top_levels[n - 1]), rt.top_packages[n - 1], symbol) is .Some(_)
+}
+
+/// Where `symbol` is written in the datum at `start`, if it is there just once.
+fn written_once(rt: Rt, start: u64, package: u64, symbol: u64) -> Option<Span> needs { std.Unsafe } {
+    let text = rt.live
     let found: Option<Span> = .None
     let at = start
     let end = (datum_in(text, start) ?? return .None).to
@@ -143,9 +162,11 @@ fn similar_function(mut rt: Rt, name: str, package: u64, with_macros: bool) -> O
 
 /// Names what the name of `o` may have been meant to be, and marks where it is written. `from` is where the definition or top-level form around that begins, or 0.
 fn explain_name(mut rt: Rt, o: OpenName, from: u64, mut d: Diagnostic) needs { std.Unsafe } {
-    let OpenName { symbol, is_function, place, variables, functions } = o
+    let OpenName { symbol, is_function, place, spot } = o
+    let around_it = rt.spots[spot]
+    let Spot { variables, functions, .. } = around_it
     let target = start_of(place)
-    if target != 0 && !is_of_symbol(place) && written_at(rt, target - 1, symbol, is_function) is .Some(s) {
+    if target != 0 && !is_of_symbol(place) && written_at(rt, target - 1, symbol, is_function, around_it) is .Some(s) {
         d.start = s.from + 1
         d.end = s.to
     }
@@ -202,8 +223,21 @@ fn name_key(symbol: u64, is_function: bool) -> u64 { symbol * 2 + (if is_functio
     if start_of(rt.place) == 0 { return }
     let variables = note_scopes(mut rt, t.functions, mut t.variable_names)
     let functions = if is_function { note_scopes(mut rt, t.functions, mut t.function_names) } else { 0 }
-    rt.open_names.push(OpenName { symbol: symbol, is_function: is_function, place: rt.place, variables: variables, functions: functions })
     let key = name_key(symbol, is_function)
+    let new = Spot { variables: variables, functions: functions, is_rewritten: rt.is_rewritten, read: rt.top_levels.len() }
+    let spot = rt.spots.len()
+    if rt.spot_numbers.lookup((rt.place, key)) is .Some(n) {
+        spot = n
+        let old = rt.spots[n]
+        rt.spots[n] = Spot {
+            variables: common_scope(rt, old.variables, new.variables), functions: common_scope(rt, old.functions, new.functions)
+            is_rewritten: old.is_rewritten || new.is_rewritten, read: if old.read == new.read { new.read } else { 0 }
+        }
+    } else {
+        rt.spots.push(new)
+        rt.spot_numbers.insert((rt.place, key), spot)
+    }
+    rt.open_names.push(OpenName { symbol: symbol, is_function: is_function, place: rt.place, spot: spot })
     rt.open_uses.insert(key, (rt.open_uses.get(key) ?? 0) + 1)
 }
 
@@ -225,11 +259,26 @@ fn note_scopes(mut rt: Rt, functions: [Function], mut names: Vec<Name>) -> u64 n
     outer
 }
 
+/// The innermost binding that is around both `a` and `b`, or 0. If one that is around only one of them hides another around both, nothing can be said, so it is 0 too.
+fn common_scope(rt: Rt, a: u64, b: u64) -> u64 {
+    if a == b { return a }
+    let (left, right) = (a, b)
+    let apart: Set<u64> = Set.new()
+    // The one outside has the smaller number.
+    while left != right {
+        let s = rt.scopes[std.num.max(left, right) - 1]
+        let _ = apart.insert(s.symbol)
+        if left > right { left = s.outer } else { right = s.outer }
+    }
+    if seen_from(rt, left).any(|s| apart.contains(s.symbol)) { 0 } else { left }
+}
+
 fn know_written(mut rt: Rt) needs { std.Unsafe } {
     if rt.written_in == rt.top_levels.len() { return }
     rt.written_in = rt.top_levels.len()
     rt.written = Set.new()
     for n in rt.symbol_notes { let _ = rt.written.insert(numbered_symbol(rt, n.start >> 32)) }
+    for s in rt.after_dots { let _ = rt.written.insert(s) }
     // A standard name that begins a list has no note, and (COUNT 1) may be a binding.
     for n in rt.notes { let _ = rt.written.insert(car(n.at + TAG_CONS)) }
 }
@@ -251,6 +300,8 @@ fn seen_from(rt: Rt, from: u64) -> Vec<Scope> {
 fn kind_of_variable(rt: Rt, s: Scope, package: u64) -> str needs { std.Unsafe } {
     if s.is_parameter { return if s.owner == 0 { "a parameter" } else { "a parameter of ${symbol_token(rt, s.owner, package)}" } }
     let maker = maker_of(s.place)
+    // What EVAL runs has the place of its call, which says nothing about the form that binds.
+    if maker != 0 && numbered_symbol(rt, maker) == rt.eval { return "a variable" }
     if maker != 0 {
         let name = symbol_token(rt, numbered_symbol(rt, maker), package)
         return "${if name == "DOLIST" || name == "DOTIMES" { "the" } else { "a" }} variable of $name"
@@ -261,12 +312,15 @@ fn kind_of_variable(rt: Rt, s: Scope, package: u64) -> str needs { std.Unsafe } 
 }
 
 /// The use of a name that a running program has stopped at, as it was noted when it was compiled.
+/// One that meant something then has no number, and gets one that says nothing.
 fn open_use(rt: Rt, symbol: u64, is_function: bool, place: u64) -> OpenName {
-    for i in 0..rt.open_names.len() {
-        let o = rt.open_names[rt.open_names.len() - 1 - i]
-        if o.place == place && o.symbol == symbol && o.is_function == is_function { return o }
-    }
-    OpenName { symbol: symbol, is_function: is_function, place: place }
+    OpenName { symbol: symbol, is_function: is_function, place: place, spot: rt.spot_numbers.get((place, name_key(symbol, is_function))) ?? (if maker_of(place) == 0 { 0 } else { 1 }) }
+}
+
+/// Where the form around `place` begins. A macro can have put a symbol into code for which another form stands: then it is the symbol itself.
+fn form_around(rt: Rt, place: u64) -> u64 {
+    let form = form_of(place)
+    if form != start_of(place) && end_of_datum(rt, form) < start_of(place) { start_of(place) } else { form }
 }
 
 /// Whether a warning about `o` still holds.
@@ -335,7 +389,7 @@ fn name_warnings(mut rt: Rt, first: u64) -> Vec<NameWarning> needs { std.Unsafe 
         let others = (rt.open_uses.get(key) ?? 1) - 1
         let start = start_of(o.place)
         if start != last { last = start; end = end_of_datum(rt, start) }
-        let d = Diagnostic { code: if o.is_function { "undefined-function" } else { "unbound-variable" }, condition: "", is_warning: true, message: message_for_name(rt, o.symbol, o.is_function), start: start, form: form_of(o.place), end: end }
+        let d = Diagnostic { code: if o.is_function { "undefined-function" } else { "unbound-variable" }, condition: "", is_warning: true, message: message_for_name(rt, o.symbol, o.is_function), start: start, form: form_around(rt, o.place), end: end }
         let around = top_level_start(rt, start)
         if around != form { form = around; advised = 0 }
         advised += 1

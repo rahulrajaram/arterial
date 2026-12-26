@@ -169,4 +169,8 @@ r=run(DOWN+'(down 9000000)'); check('show 3 calls',r[2].count('  in (DOWN ')==3 
 r=run(DOWN+'(down 9000000)','--diagnostics','out'); check('or 50 in the file that `--diagnostics` writes',r[2].count('"call":"(DOWN ')==50,r)
 r=run('(car 1) 2'); check('The exit status at the end is 1',r[:2]==(1,'2'),r)
 r=run('(car (format nil "~300a" 1))'); check('200 characters of each value',re.search('1 {190,199}\\.\\.\\.',r[2]) is not None,r)
+ASKS="(defpackage p (:use cl)) (defun f () (helper)) "
+r=run(ASKS+"(fboundp 'p::helper)"); q=run(ASKS+"(fboundp 'p::other)")
+check('gets no warning about a missing `helper` of any other package either',r[0]==q[0]==0 and 'there is no function HELPER' not in r[2] and 'warning[undefined-function]: there is no function HELPER' in q[2],(r,q))
+r=run(ASKS+"(fboundp 'p::helper) (f)"); check('An error when the code runs is still reported',r[0]==1 and 'error[undefined-function]: there is no function HELPER' in r[2],r)
 print(f'limits: {done} checks, {bad} failures'); sys.exit(bad>0)

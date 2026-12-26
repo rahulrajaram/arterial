@@ -444,3 +444,63 @@ test "advice about a name comes from the bindings that the compiler has there" {
         assert wrong == ""
     } }
 }
+
+test "what is marked and advised holds for the use of the name that failed" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let log_it = "(defmacro log-it (&rest body) `(progn (print level) ,@body)) "
+        let both = "(defmacro both (v x) `(progn ,x (let ((,v 1)) ,x))) "
+        let ev = "(defmacro ev (x) `(eval ,x)) "
+        let wrong = ""
+        for (text, marked, help) in [
+            // The macro has a LEVEL of its own, and the program binds another.
+            ("$log_it(log-it (let ((level 3)) 1))", "(log-it (let ((level 3)) 1))", ""),
+            ("(defmacro m (form) (nconc form (list 'level))) (m (list (let ((level 3)) 1)))", "(list (let ((level 3)) 1))", ""),
+            ("(defmacro lv () 'level) (setf (car (lv)) (let ((level 3)) 1))", "(lv)", ""),
+            ("(defmacro m (x) `(list (funcall #'helpr) ,x)) (m 'helpr)", "(m 'helpr)", ""),
+            // A name that nothing before had can only be from the call.
+            ("(defmacro m (x) (list 'list x)) (m zork)", "zork", ""), ("(defmacro m (x) (list 'list x)) (defun h () zork) (m zork)", "(m zork)", ""),
+            ("(defun h () items) (dolist (x items) x)", "items", ""),
+            // The macro puts the name into two places, and only one of them is inside the binding.
+            ("$both(defun f () (both total totl)) (f)", "totl", ""),
+            ("(defmacro twice (v x) `(list (let ((,v 1)) ,x) ,x)) (defun f () (twice total totl)) (f)", "totl", ""),
+            ("(defmacro twice (f x) `(list ,x (flet ((,f (n) n)) ,x))) (defun g () (twice helper (helpre 1))) (g)", "helpre", ""),
+            ("$both(defun f (total) (both x totl)) (f 1)", "totl", "did you mean TOTAL, a parameter of F?"),
+            ("$both(defun f (total) (both total totl)) (f 1)", "totl", ""),
+            // A name after a dot is written, too.
+            ("(defmacro m (a . forms) (list 'progn a frms)) (m 1)", "frms", "did you mean FORMS, a parameter of M?"),
+            // What EVAL runs can be from another form than its call.
+            ("$ev(defun run (f) (ev f)) (defmacro later (&rest b) `(run '(progn ,@b))) (later 1 zork)", "zork", ""),
+            ("(let ((total 2)) (eval '(let ((total 1)) totla)))", "totla", "did you mean TOTAL, a variable?"),
+            ("$ev(let ((total 2)) (ev '(let ((total 1)) totla)))", "totla", "did you mean TOTAL, a variable?"),
+            ("(defvar *c* '(print level)) (eval (progn (let ((level 3)) *c*)))", "(eval (progn (let ((level 3)) *c*)))", ""),
+            ("(defun run (c) (eval (let ((zork 1)) c))) (run 'zork)", "(eval (let ((zork 1)) c))", ""),
+            // A program can make the name itself, from a string.
+            ("(eval (list '+ (intern \"COUNTR\") (length '(countr))))", "(eval (list '+ (intern \"COUNTR\") (length '(countr))))", ""),
+            ("(defmacro m (x) (list 'list (intern \"ZORK\"))) (m (car '(zork)))", "(m (car '(zork)))", ""),
+            ("(defmacro m (x) (list 'list (find-symbol \"ZORK\"))) (m (car '(zork)))", "(m (car '(zork)))", ""),
+            ("(defmacro m (x) (list 'list (read-from-string \"zork\"))) (m (car '(zork)))", "(m (car '(zork)))", ""),
+            ("(defmacro m (x) (list 'list (car (read-from-string \"(cl-user::zork)\")))) (m (car '(zork)))", "(m (car '(zork)))", ""),
+            ("(eval '(+ countr 1))", "countr", ""), ("(eval (list '+ (intern \"OTHER\") 'countr))", "(eval (list '+ (intern \"OTHER\") 'countr))", ""),
+        ] {
+            let s = Session.new(text) catch { _ => { continue } }
+            while true { if (s.next() catch { _ => .None }) is .None || s.rt.reports.len() > 0 { break } }
+            if s.rt.reports.len() == 0 { wrong = "$wrong\n$text: no report"; continue }
+            let d = s.rt.reports[0].clone()
+            let found = text[d.start - 1..d.end]
+            if found != marked || d.help != help { wrong = "$wrong\n$text: $found, ${d.help}" }
+            if d.form > d.start || end_of_datum(s.rt, d.form) < d.end { wrong = "$wrong\n$text: the form at ${d.form} is not around ${d.start}" }
+        }
+        assert wrong == ""
+    } }
+}
+
+test "a warning at the end of the program marks a name in its last form as one before" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for text in ["(defmacro m (x) (list 'list x)) (defun f () (m zork))", "(defmacro m (x) (list 'list x)) (defun f () (m zork)) (list 1)"] {
+            let s = Session.new(text) catch { _ => { assert false; return } }
+            while true { if (s.next() catch { _ => .None }) is .None { break } }
+            let found = name_warnings(mut s.rt, 0)
+            assert found.len() == 1 && text[found[0].report.start - 1..found[0].report.end] == "zork"
+        }
+    } }
+}
