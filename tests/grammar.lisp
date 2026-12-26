@@ -49,6 +49,28 @@
       (t (one (terminal-p x (car items)))))))
 (defun match-all (xs items k)
   (if xs (match (car xs) items (lambda (left) (match-all (cdr xs) left k))) (funcall k items)))
+;; The special operators but THE, and DECLARE, each with how many forms it must have behind it to be read with their values there: at least, and at most.
+;; For those without a number that depends on what the values mean there.
+(defparameter *special-places*
+  '((quote 1 1) (setq even) (if 2 3) (progn 0) (catch 1) (throw 2 2) (multiple-value-call 1) (multiple-value-prog1 1) (unwind-protect 1)
+    (block) (eval-when) (flet) (function) (go) (labels) (let) (let*) (load-time-value) (locally) (macrolet) (progv) (return-from) (symbol-macrolet) (tagbody) (declare)))
+(defun special-place-p (item)
+  "True if ITEM is a form of one of these operators, with forms alone behind it."
+  (and (consp item) (assoc (car item) *special-places*) (listp (cdr item)) (null (cdr (last item))) (every #'form-p (cdr item))))
+(defun reading-of (item)
+  "Whether ITEM can be read when each form in it is replaced by a variable: true, NIL or :UNKNOWN."
+  (destructuring-bind (&optional least most) (cdr (assoc (car item) *special-places*))
+    (let ((n (length (cdr item))))
+      (cond ((null least) :unknown)
+            ((eq least 'even) (evenp n))
+            (t (<= least n (or most n)))))))
+(defun with-known-places (x)
+  "X, where W stands for each place that is read and for which this is unknown."
+  (flet ((known (place) (if (and (special-place-p place) (eq (reading-of place) :unknown)) 'w (with-known-places place))))
+    (cond ((or (atom x) (cdr (last x))) x)
+          ((and (member (car x) '(pop incf decf)) (cdr x)) (list* (car x) (known (second x)) (mapcar #'with-known-places (cddr x))))
+          ((and (eq (car x) 'push) (cddr x)) (list* 'push (with-known-places (second x)) (known (third x)) (mapcar #'with-known-places (cdddr x))))
+          (t (mapcar #'with-known-places x)))))
 (defun terminal-p (x item)
   (case x
     (any (not (eql item #\:)))
@@ -64,6 +86,8 @@
     (string (stringp item))
     (form (form-p item))
     (compound (and (consp item) (form-p item)))
+    (stored-special (special-place-p item))
+    (read-special (and (special-place-p item) (not (eq (reading-of item) :unknown)) (reading-of item)))
     (specializer (or (symbolp item) (and (consp item) (eq (car item) 'eql))))
     (t (eq x item)))) ; a lambda-list keyword
 (defun form-p (x)
@@ -120,6 +144,7 @@
                          (pick (cons (- (1+ (random 99))) (cdr *variables*)))
                          (if (or (> depth 2) (chance 2)) (pick (list* nil 7 ''q 'w *variables*)) (make-form depth))))
                (compound (make-form depth))
+               ((stored-special read-special) (pick '((quote q) (setq w 7) (if w 7) (progn w))))
                (symbol (pick '(nil b0 b1 :k)))
                (own-symbol (pick '(b0 b1 :k)))
                (block-name (pick '(nil b0 b0 b1)))
@@ -641,6 +666,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
              (unfit-p () (and (not (accepted-p whole)) (accepted-p (with-known-types whole)) (not (names-twice-p whole)))))
      (let* ((accepted (accepted-p whole)) (unfit (unfit-p))
             ;; Elsewhere it isn't known whether the call gets to the THE, and a mutation can also make a type that fits.
+            (unknown (and (not accepted) (accepted-p (with-known-places whole))))
             (called (and unfit (eq operator 'the) (not exits) (not (endless-p whole)) (member (second whole) *unfit-types* :test #'equal))))
     (unless (malformed-dot-p items)
       (values (let ((*print-pretty* nil))
@@ -649,12 +675,12 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
               (cond ((endless-p whole) "defined or rejected")
                     ((and accepted (not (names-twice-p whole))) "F")
                     (called "an error when called")
-                    ((or unfit (calls-situation-p whole)) "defined or rejected")
+                    ((or unfit unknown (calls-situation-p whole)) "defined or rejected")
                     ((and standard (not exits)
                           (not (defines-lisps-name-p whole)) (not (names-twice-p whole)))
                      "refused")
                     (t "rejected"))
-              (cond (accepted 'accepted) (called 'called-with-unfit-type) (unfit 'unfit-type) ((not standard) 'invalid) (t 'refused-or-undefined))))))))
+              (cond (accepted 'accepted) (called 'called-with-unfit-type) (unfit 'unfit-type) (unknown 'unknown-reading) ((not standard) 'invalid) (t 'refused-or-undefined))))))))
 (defun each-operator (names)
   "A function that makes a case for each of NAMES in turn, first without arguments."
   (let ((left names) (bare t))
