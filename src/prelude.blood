@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 583] = [
+const LIBRARY: [Definition; 593] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -290,9 +290,9 @@ const LIBRARY: [Definition; 583] = [
       (setq initial-value (if from-end (funcall f x initial-value) (funcall f initial-value x))))))"# },
     // The host knows how to report an error with a string, and no handler means no condition.
     Definition { name: "ERROR", text: r#"(defun error (datum &rest arguments)
-  (if (and (stringp datum) (null %handlers)) (%say-error datum arguments))
+  (if (and (stringp datum) (null %handlers) (null *debugger-hook*)) (%say-error datum arguments))
   (let ((condition (%to-condition datum 'simple-error arguments)))
-    (%signal condition)
+    (%offer condition)
     (if (stringp datum) (%say-error datum arguments))
     (%uncaught condition)))"# },
     // The text is what FORMAT makes. If it can't, or if that is very long, the report has the string and the arguments.
@@ -306,7 +306,17 @@ const LIBRARY: [Definition; 583] = [
     // The report is written by a function of the program, so it runs before the host ends the form. It can also
     // leave to a place in the program that is still active.
     Definition { name: "%uncaught", text: r#"(defun %uncaught (condition)
-  (let ((%handlers nil) (%around (if %reporting (cons %reporting %around) nil)) (%reporting condition)) (%end-report (%report-text condition))))"# },
+  (let ((%handlers nil) (*debugger-hook* nil) (%around (if %reporting (cons %reporting %around) nil)) (%reporting condition)) (%end-report (%report-text condition))))"# },
+    // The debugger is the report that ends the form, so all that can come before it is the function of the program.
+    Definition { name: "INVOKE-DEBUGGER", text: r#"(defun invoke-debugger (condition)
+  (unless (%is-condition condition (%condition-number 'condition)) (%wrong-type condition 16 0))
+  (%call-debugger-hook condition)
+  (%uncaught condition))"# },
+    Definition { name: "%call-debugger-hook", text: r#"(defun %call-debugger-hook (condition)
+  (let ((hook *debugger-hook*))
+    (when hook (let ((*debugger-hook* nil)) (funcall hook condition hook)))))"# },
+    // To the handlers, and if none takes it to *DEBUGGER-HOOK* (CLHS 9.1.4, ERROR).
+    Definition { name: "%offer", text: r#"(defun %offer (condition) (%signal condition) (%call-debugger-hook condition))"# },
     // CLHS 9.1.2.1.
     Definition { name: "%to-condition", text: r#"(defun %to-condition (datum default arguments)
   (cond ((stringp datum) (%make-condition default (list :format-control datum :format-arguments arguments)))
@@ -337,14 +347,14 @@ const LIBRARY: [Definition; 583] = [
     // The host calls this for an error that it has found, at the place where the error is.
     Definition { name: "%error-found", text: r#"(defun %error-found (type code datum address frame)
   (let* ((detail (%error-detail)) (expected (if (eq type 'type-error) (or (%expected-type code) %expected '%unknown))) (%expected nil))
-    (%signal (%make-condition type
+    (%offer (%make-condition (if (and detail (eq type 'program-error)) 0 type)
                               (cond ((eq type 'type-error) (list :datum datum :expected-type expected))
                                     ((or (eq type 'unbound-variable) (eq type 'undefined-function)) (list :name datum))
                                     ((eq type 'unbound-slot) (list :name datum :instance '%unknown))
                                     ((or (eq type 'division-by-zero) (eq type 'floating-point-overflow)) (list :operation '%unknown :operands '%unknown))
                                     ((or (eq type 'end-of-file) (eq type 'reader-error)) (list :stream '%unknown))
                                     ((eq type 'package-error) (list :package '%unknown))
-                                    ((eq type 'simple-error) (list :format-control "~A" :format-arguments (list detail))))))
+                                    ((or (eq type 'simple-error) (and detail (eq type 'program-error))) (list :format-control "~A" :format-arguments (list detail))))))
     (%unhandled code datum detail address frame)))"# },
     Definition { name: "HANDLER-BIND", text: r#"(defmacro handler-bind (bindings &rest forms)
   (let ((entries nil))
@@ -464,11 +474,12 @@ const LIBRARY: [Definition; 583] = [
       (%fail (make-condition 'control-error) (format nil "no restart ~S is active" restart)))))"# },
     // An error of the program with a report that its condition does not have.
     Definition { name: "%fail", text: r#"(defun %fail (error text)
-  (%signal error)
+  (%offer error)
   (let ((%handlers nil) (%around (if %reporting (cons %reporting %around) nil)) (%reporting error)) (%end-report text)))"# },
     // FUNCALL or APPLY without the arguments that it needs.
     Definition { name: "%call-too-short", text: r#"(defun %call-too-short (name &rest arguments)
-  (%fail (make-condition 'program-error) (format nil "~A needs at least ~A, got ~D" name (if (eq name 'apply) "2 arguments" "1 argument") (length arguments))))"# },
+  (let ((text (format nil "~A needs at least ~A, got ~D" name (if (eq name 'apply) "2 arguments" "1 argument") (length arguments))))
+    (%fail (%make-condition 0 (list :format-control "~A" :format-arguments (list text))) text)))"# },
     Definition { name: "%missing-setter", text: r#"(defun %missing-setter (name &rest arguments)
   (let ((setter (list 'setf name)))
     (%fail (make-condition 'undefined-function :name setter) (format nil "there is no function ~S" setter))))"# },
@@ -1473,6 +1484,17 @@ const LIBRARY: [Definition; 583] = [
     Definition { name: "ETYPECASE", text: r#"(defmacro etypecase (key &rest clauses)
   `(let ((%key ,key))
      (cond ,@(%type-clauses clauses nil) (t (let ((%expected '(or ,@(%list-of-types clauses)))) (%slot %key 0 0))))))"# },
+    // Each round looks at the place again, as the new value may fit no better. PLACE can be any form, as only a new value needs a place.
+    Definition { name: "CTYPECASE", text: r#"(defmacro ctypecase (place &rest clauses)
+  (%correcting-case place (%type-clauses clauses nil) (cons 'or (%list-of-types clauses))))"# },
+    Definition { name: "CCASE", text: r#"(defmacro ccase (place &rest clauses)
+  (%correcting-case place (%case-clauses clauses nil) (cons 'member (%list-of-keys clauses))))"# },
+    Definition { name: "%correcting-case", text: r#"(defun %correcting-case (place clauses type)
+  `(block %case
+     (tagbody %again
+       (let ((%key ,place))
+         (return-from %case
+           (cond ,@clauses (t ,(let ((new `(%check-type-failed %key ',place ',type nil))) (if (constantp place) new `(setf ,place ,new))) (go %again))))))))"# },
     Definition { name: "%list-of-types", text: r#"(defun %list-of-types (clauses) (let ((out nil)) (dolist (c clauses (%reverse out)) (setq out (cons (car c) out)))))"# },
     Definition { name: "%type-clauses", text: r#"(defun %type-clauses (clauses otherwise)
   (let ((out nil))
@@ -1881,8 +1903,10 @@ const LIBRARY: [Definition; 583] = [
   (and (dolist (x yes t) (unless (%is-name-under name (second x)) (return nil)))
        (dolist (x no t) (if (and (eq (car x) '%objects) (%is-name-under name (second x))) (return nil)))))"# },
     // The types that have a name but no other form here, except those a program defines and the conditions, each with all its supertypes.
+    // The first stands for our own condition type, which has no name of its own (see conditions.blood).
     Definition { name: "%object-types", text: r#"(defun %object-types ()
-  '((function) (compiled-function function) (generic-function function) (standard-generic-function generic-function function)
+  '((%program-error program-error simple-error simple-condition error serious-condition condition)
+    (function) (compiled-function function) (generic-function function) (standard-generic-function generic-function function)
     (package) (hash-table) (restart) (readtable) (random-state) (pathname) (logical-pathname pathname) (method-combination) (structure-object)
     (stream) (broadcast-stream stream) (concatenated-stream stream) (echo-stream stream) (file-stream stream) (string-stream stream) (synonym-stream stream) (two-way-stream stream)
     (standard-object) (class standard-object) (built-in-class class standard-object) (structure-class class standard-object) (standard-class class standard-object)
@@ -2727,8 +2751,8 @@ const LIBRARY: [Definition; 583] = [
                    (setq bindings
                      (append bindings
                        (cond ((eq kind 'list) '((%head (cons nil nil)) (%last %head)))
-                             ((eq kind 'number) '((%sum 0)))
-                             ((eq kind 'extreme) '((%most 0) (%any nil))))))))
+                             ((eq kind 'number) `((%sum ,(%loop-zero parts nil))))
+                             ((eq kind 'extreme) `((%most ,(%loop-zero parts nil)) (%any nil))))))))
                 ((%memq into intos)
                  (dolist (other seen)
                    (if (and (eq (car other) into) (not (eq (cdr other) kind)))
@@ -2740,8 +2764,8 @@ const LIBRARY: [Definition; 583] = [
                  (setq bindings
                    (append bindings
                      (cond ((eq kind 'list) (list (list into nil) (list (%loop-hidden "tail of" intos into) nil)))
-                           ((eq kind 'number) (list (list into 0)))
-                           (t (list (list into 0) (list (%loop-hidden "any of" intos into) nil)))))))))))
+                           ((eq kind 'number) (list (list into (%loop-zero parts into))))
+                           (t (list (list into (%loop-zero parts into)) (list (%loop-hidden "any of" intos into) nil)))))))))))
     (cons (cond ((eq value 'list) '(cdr %head)) ((eq value 'number) '%sum) ((eq value 'extreme) '%most) ((eq value 'truth) t))
           bindings)))"# },
     Definition { name: "%loop-clause", text: r#"(defun %loop-clause (word more parts block)
@@ -2765,8 +2789,36 @@ const LIBRARY: [Definition; 583] = [
            (let ((forms (%loop-forms word more))) (list (cdr forms) (cons 'finally (car forms)))))
           ((%loop-lacks word) (%refuse "this clause of LOOP is not supported:" word))
           (t (%malformed "no clause of LOOP begins with" word)))))"# },
-    // Whether a word that is unknown where it stands may be right there: it joins two clauses, or tells the type of a variable.
-    Definition { name: "%loop-lacks", text: r#"(defun %loop-lacks (word) (%loop-is word '("AND" "BEING" "OF-TYPE" "FIXNUM" "FLOAT" "T" "NIL")))"# },
+    // Whether a word that is unknown where it stands may be right there: it joins two clauses.
+    Definition { name: "%loop-lacks", text: r#"(defun %loop-lacks (word) (%loop-is word '("AND" "BEING")))"# },
+    // (TYPE REST...): the type that may follow a variable, else T. A type is only a hint, except where nothing else says how a variable begins.
+    Definition { name: "%loop-type", text: r#"(defun %loop-type (more)
+  (cond ((null more) (list t))
+        ((%loop-is (car more) '("OF-TYPE"))
+         (unless (and (cdr more) (or (symbolp (second more)) (consp (second more)))) (%malformed "LOOP needs a type after" (car more)))
+         (cdr more))
+        ((%memq (car more) '(fixnum float t nil)) more)
+        (t (cons t more))))"# },
+    // How a variable of this type begins if no form says it: 0 or 0.0 for a number, else NIL (CLHS 6.1.2.2).
+    Definition { name: "%loop-default", text: r#"(defun %loop-default (type)
+  (cond ((%memq type '(t nil)) nil)
+        ((%memq type '(fixnum integer number)) 0)
+        ((eq type 'float) 0.0)
+        ((not (subtypep type 'number)) nil)
+        ((subtypep type nil) nil)
+        ((subtypep type 'double-float) 0.0d0)
+        ((subtypep type 'float) 0.0)
+        (t 0)))"# },
+    // ((VARIABLE DEFAULT)...) for a tree of variables and one of types (CLHS 6.1.1.7). One type can stand for a whole branch.
+    Definition { name: "%loop-defaults", text: r#"(defun %loop-defaults (pattern type)
+  (cond ((null pattern) nil)
+        ((consp pattern)
+         (append (%loop-defaults (car pattern) (if (consp type) (car type) type)) (%loop-defaults (cdr pattern) (if (consp type) (cdr type) type))))
+        ((symbolp pattern) (list (list pattern (%loop-default type))))
+        (t (%malformed "LOOP needs a variable, not" pattern))))"# },
+    // What SUM and the like begin with, if any of them says a type of number for this result.
+    Definition { name: "%loop-zero", text: r#"(defun %loop-zero (parts into)
+  (dolist (part parts 0) (let ((zero (fourth (cdr part)))) (if (and (eq (car part) 'result) (eq (third part) into) (floatp zero)) (return zero)))))"# },
     // ((FORM...) REST...): the compound forms after a word, which end at the next word.
     Definition { name: "%loop-forms", text: r#"(defun %loop-forms (word more)
   (let ((forms nil))
@@ -2825,7 +2877,7 @@ const LIBRARY: [Definition; 583] = [
       (if (and (eq (car part) 'result) (third part) (not (%memq (third part) intos))) (setq intos (cons (third part) intos))))))"# },
     // What COLLECT and the like do, with the kind of result. INTOS are the variables after INTO up to here, the newest first.
     Definition { name: "%loop-gather", text: r#"(defun %loop-gather (word form more intos)
-  (let ((into nil) (kind nil))
+  (let ((into nil) (kind nil) (zero 0))
     (when (and more (%loop-is (car more) '("INTO")))
       (setq into (second more))
       (unless (and into (symbolp into))
@@ -2833,6 +2885,8 @@ const LIBRARY: [Definition; 583] = [
       (setq more (cddr more))
       (unless (%memq into intos) (setq intos (cons into intos)))
       (setq intos (%loop-older into intos)))
+    (unless (%loop-is word '("COLLECT" "COLLECTING" "APPEND" "APPENDING" "NCONC" "NCONCING"))
+      (let ((typed (%loop-type more))) (setq zero (%loop-default (car typed))) (setq more (cdr typed))))
     (cond ((%loop-is word '("COLLECT" "COLLECTING"))
            (setq kind 'list)
            (setq form (if into (%loop-link into intos (list 'cons form nil)) `(setq %last (%set-cdr %last (cons ,form nil))))))
@@ -2851,7 +2905,7 @@ const LIBRARY: [Definition; 583] = [
            (let ((most (or into '%most)) (any (if into (%loop-hidden "any of" intos into) '%any))
                  (best (if (%loop-is word '("MAXIMIZE" "MAXIMIZING")) 'max 'min)))
              (setq form `(let ((%new ,form)) (if ,any (setq ,most (,best ,most %new)) (setq ,most (,best %new))) (setq ,any t))))))
-    (list more form (list 'result kind into word))))"# },
+    (list more form (list 'result kind into word zero))))"# },
     Definition { name: "%loop-older", text: r#"(defun %loop-older (name names) (if (eq name (car names)) names (%loop-older name (cdr names))))"# },
     Definition { name: "%loop-link", text: r#"(defun %loop-link (into intos form)
   (let ((tail (%loop-hidden "tail of" intos into)))
@@ -2861,14 +2915,17 @@ const LIBRARY: [Definition; 583] = [
     Definition { name: "%loop-list", text: r#"(defun %loop-list (x) (if (listp x) x (%wrong-type x 3 0)))"# },
     Definition { name: "%loop-append", text: r#"(defun %loop-append (new end) (%set-cdr end new) (if new (last new) end))"# },
     Definition { name: "%loop-with", text: r#"(defun %loop-with (more parts)
-  (let ((name (car more)) (form nil))
-    (unless (and name (symbolp name))
-      (if (and more (listp name)) (%refuse "LOOP does not support this variable in WITH:" name) (%malformed "LOOP needs a variable after WITH, not" name)))
-    (setq more (cdr more))
+  (unless more (%malformed "LOOP needs a variable after WITH, not" nil))
+  (let* ((name (car more)) (typed (%loop-type (cdr more))) (bindings (%loop-defaults name (car typed))))
+    (setq more (cdr typed))
     (when (and more (%loop-is (car more) '("=")))
-      (setq form (%loop-early (%loop-need (cdr more) (car more)) parts))
-      (setq more (cddr more)))
-    (list more (list 'with name) (list 'bind (list name form)))))"# },
+      (let ((form (%loop-early (%loop-need (cdr more) (car more)) parts)))
+        (setq more (cddr more))
+        (setq bindings
+          (if (and name (symbolp name))
+              (list (list name form))
+              (let ((hidden (%loop-hidden "value" (%loop-names parts) name))) (cons (list hidden form) (%loop-variables name hidden)))))))
+    (list more (cons 'with (mapcar #'car (%loop-variables name nil))) (cons 'bind bindings))))"# },
     // A form that is evaluated once, before the first round, when the variables in FOR parts have no value yet.
     Definition { name: "%loop-early", text: r#"(defun %loop-early (form parts)
   (let ((names (%loop-part 'for parts))) (if (and names (consp form)) (list '%before-loop names form) (if (%memq form names) (list '%before-loop names form) form))))"# },
@@ -2878,7 +2935,9 @@ const LIBRARY: [Definition; 583] = [
     Definition { name: "%loop-number", text: r#"(defun %loop-number (x) (if (numberp x) x (%wrong-type x 1 0)))"# },
     Definition { name: "%loop-stride", text: r#"(defun %loop-stride (x) (if (and (numberp x) (< 0 x)) x (%wrong-type x 20 0)))"# },
     Definition { name: "%loop-for", text: r#"(defun %loop-for (more parts)
-  (let ((name (car more)) (word (second more)))
+  (unless more (%malformed "LOOP needs a variable after FOR, not" nil))
+  (let* ((name (car more)) (typed (%loop-type (cdr more))) (word (second typed)))
+    (setq more (cons name (cdr typed)))
     (cond ((or (null name) (consp name)) (%loop-for-pattern more parts))
           ((not (symbolp name)) (%malformed "LOOP needs a variable after FOR, not" name))
           ((null (cdr more)) (%malformed "in LOOP, nothing follows FOR and its variable:" name))
@@ -2893,7 +2952,7 @@ const LIBRARY: [Definition; 583] = [
              (list more (list 'for name) `(bind (,name nil)) `(start (setq ,name ,first)) `(step (setq ,name ,then)))))
           ((%loop-is word '("FROM" "UPFROM" "DOWNFROM" "TO" "UPTO" "DOWNTO" "BELOW" "ABOVE" "BY"))
            (%loop-for-number name (cdr more) parts))
-          ((or (consp word) (%loop-lacks word)) (%refuse "LOOP does not support FOR with" word))
+          ((%loop-lacks word) (%refuse "LOOP does not support FOR with" word))
           (t (%malformed "in LOOP, this cannot follow FOR and its variable:" word)))))"# },
     // FOR with a tree of variables (CLHS 6.1.1.7): a hidden variable has the value, and the others get their parts of it at once.
     Definition { name: "%loop-for-pattern", text: r#"(defun %loop-for-pattern (more parts)
@@ -2908,7 +2967,7 @@ const LIBRARY: [Definition; 583] = [
   (cond ((null pattern) nil)
         ((consp pattern) (append (%loop-variables (car pattern) (list 'car form)) (%loop-variables (cdr pattern) (list 'cdr form))))
         ((symbolp pattern) (list (list pattern form)))
-        (t (%malformed "LOOP needs a variable after FOR, not" pattern))))"# },
+        (t (%malformed "LOOP needs a variable, not" pattern))))"# },
     // IN steps before the body, ON after it. IN gives a TYPE-ERROR for the atom after a dot. The forms see the variable as it is
     // outside the LOOP.
     Definition { name: "%loop-for-list", text: r#"(defun %loop-for-list (name word more parts)

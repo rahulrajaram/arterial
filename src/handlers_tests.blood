@@ -329,3 +329,54 @@ test "a handler that takes no error leaves its report as it was, and the next er
         }
     } }
 }
+
+test "*DEBUGGER-HOOK* is called for an error that no handler took, and is NIL then" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let before = "(defun h (c me) (throw 'out (list (type-of c) (eq me #'h) *debugger-hook*)))"
+        for (form, want) in [
+            ("(error \"a\")", "(SIMPLE-ERROR T NIL)"), ("(car 1)", "(TYPE-ERROR T NIL)"), ("(eval '(if))", "(PROGRAM-ERROR T NIL)"), ("(cerror \"go\" 'type-error :datum 1 :expected-type 'symbol)", "(TYPE-ERROR T NIL)"),
+            ("(no-such-function)", "(UNDEFINED-FUNCTION T NIL)"), ("(invoke-restart 'nowhere)", "(CONTROL-ERROR T NIL)"), ("(invoke-debugger (make-condition 'condition))", "(CONDITION T NIL)"),
+            ("(handler-case (invoke-debugger (make-condition 'error)) (error () 'handled))", "(ERROR T NIL)"),
+            // What needs no debugger does not call it.
+            ("(signal \"a\")", "NIL"), ("(handler-case (error \"a\") (error () 'handled))", "HANDLED"), ("(ignore-errors (car 1))", "NIL"),
+            ("(handler-bind ((error (lambda (c) c (throw 'out 'left)))) (error \"a\"))", "LEFT"), ("(let ((*debugger-hook* nil)) (ignore-errors (car 1)) 'none)", "NONE"),
+        ] { assert "$form ${result_of("$before (catch 'out (let ((*debugger-hook* #'h)) $form))")}" == "$form H\n$want\n" }
+        // It may be a symbol, may go on by a restart, and is back after the call.
+        assert result_of("(defun g (c me) (declare (ignore me)) (continue c)) (let ((*debugger-hook* 'g)) (list (cerror \"go\" \"bad\") *debugger-hook*)) *debugger-hook*") == "G\n(NIL G)\nNIL\n"
+        // If it returns, or has an error of its own, the form ends as without it.
+        assert result_of("(defvar *n* 0) (let ((*debugger-hook* (lambda (c me) c me (setq *n* (+ *n* 1))))) (car 1)) *n*") == "*N*\nERROR TYPE-ERROR\n1\n"
+        assert result_of("(defvar *n* 0) (let ((*debugger-hook* (lambda (c me) c me (setq *n* (+ *n* 1)) (error \"b\")))) (car 1)) *n*").ends_with("\n1\n")
+        assert result_of("(setq *debugger-hook* (lambda (c me) c me (throw 'out 5))) (catch 'out (car 1)) (setq *debugger-hook* nil) (car 1)").ends_with("\n5\nNIL\nERROR TYPE-ERROR\n")
+        assert result_of("(handler-case (invoke-debugger (make-condition 'error)) (error () 'handled)) (ignore-errors (invoke-debugger (make-condition 'error)))") == "ERROR ERROR\nERROR ERROR\n"
+    } }
+}
+
+test "a PROGRAM-ERROR with a text is a SIMPLE-ERROR too, and only that" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let before = "(defun f (form) (handler-case (eval form) (error (c) (list (type-of c) (typep c 'simple-error) (typep c 'program-error) (typep c 'type-error)))))"
+        for (form, want) in [
+            ("(if)", "(PROGRAM-ERROR T T NIL)"), ("(defstruct foo a a)", "(PROGRAM-ERROR T T NIL)"), ("(funcall)", "(PROGRAM-ERROR T T NIL)"),
+            ("(car)", "(PROGRAM-ERROR NIL T NIL)"), ("(error 'program-error)", "(PROGRAM-ERROR NIL T NIL)"), ("(error \"x\")", "(SIMPLE-ERROR T NIL NIL)"), ("(car 1)", "(TYPE-ERROR NIL NIL T)"),
+        ] { assert "$form ${result_of("$before (f '$form)")}" == "$form F\n$want\n" }
+        assert result_of("(handler-case (eval '(if)) (simple-error (c) (list (princ-to-string c) (apply #'format nil (simple-condition-format-control c) (simple-condition-format-arguments c)))))") == "(\"IF needs a test and one or two forms\" \"IF needs a test and one or two forms\")\n"
+        // The standard types stay as they were, except that there is something under both.
+        assert result_of("(list (subtypep 'program-error 'simple-error) (subtypep 'simple-error 'program-error) (subtypep '(and simple-error program-error) nil) (subtypep '(and type-error program-error) nil))") == "(NIL NIL NIL T)\n"
+        assert result_of("(define-condition mine (program-error) ()) (typep (make-condition 'mine) 'simple-error)") == "MINE\nNIL\n"
+    } }
+}
+
+test "CTYPECASE and CCASE take a new value from STORE-VALUE and look again" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, want) in [
+            // The first new value is wrong too.
+            ("(let ((x 'a)) (handler-bind ((type-error (lambda (c) (store-value (if (eq (type-error-datum c) 'a) 'b 5) c)))) (list (ctypecase x (integer (list x 'int)) (string 2)) x)))", "((5 INT) 5)"),
+            ("(let ((x (list 1 'q))) (handler-bind ((type-error (lambda (c) (store-value 7 c)))) (list (ctypecase (second x) (integer 'yes)) x)))", "(YES (1 7))"),
+            ("(let ((x 3)) (handler-case (ctypecase x (symbol 1) (string 2)) (type-error (c) (list (type-error-datum c) (type-error-expected-type c) x))))", "(3 (OR SYMBOL STRING) 3)"),
+            ("(let ((x 3)) (handler-case (ccase x (1 1) ((2 a) 2)) (type-error (c) (list (type-error-datum c) (type-error-expected-type c) x))))", "(3 (MEMBER 1 2 A) 3)"),
+            // The first clause that fits, all its values, NIL for a clause without forms, and no store.
+            ("(let ((x 3)) (list (ctypecase x (integer 1) (number 2)) (ctypecase x (number)) (multiple-value-list (ctypecase x (integer (values 1 2)))) (multiple-value-list (ccase x (3 (values x 4)))) x))", "(1 NIL (1 2) (3 4) 3)"),
+            ("(list (ctypecase 5 (symbol 1) (integer 2)) (ccase 'a ((a b) 3)))", "(2 3)"),
+            ("(let ((n 0)) (flet ((f () (setq n (+ n 1)))) (ctypecase (car (list (f))) (integer n))))", "1"),
+        ] { assert "$form ${result_of(form)}" == "$form $want\n" }
+    } }
+}
