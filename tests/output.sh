@@ -141,7 +141,7 @@ echo '(defstruct a b) (let ((x nil)) (dotimes (i 7000000) (setq x (make-a :b x))
 timeout 60 "$program" long.lisp 2>err | wc -c >out; code=${PIPESTATUS[0]}; check "a long text of structures" 0 '63000003\n' ''
 
 # If the host itself fails, Blood ends the program. Here it runs out of memory over the text of a list that goes round through its CAR.
-echo '(let ((c (list 1))) (setf (car c) c) (princ "before") (princ-to-string c))' >trap.lisp
+echo '(let ((c (list 1))) (setf (car c) c) (princ "before") (prin1-to-string c))' >trap.lisp
 : >out; (ulimit -v 3350000; exec timeout 20 "$program" trap.lisp >out 2>err); code=$?
 grep -q 'blood trap: arena_out_of_memory' err && : >err; check "a failure of the host" 101 'before' ''
 # until_waiting PID: waits until it runs in a loop, by its processor time.
