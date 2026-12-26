@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 826] = [
+const LIBRARY: [Definition; 853] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -254,7 +254,7 @@ const LIBRARY: [Definition; 826] = [
     Definition { name: "VALUES", text: r#"(defun values (&rest all) (values-list all))"# },
     // The host returns the object and the position after it, or only the position if there is no object.
     Definition { name: "READ-FROM-STRING", text: r#"(defun read-from-string (string &optional (eof-error-p t) eof-value &key (start 0) end preserve-whitespace)
-  (let ((read (%read-from (if (%textp string) (%name string) string) start end preserve-whitespace eof-error-p)))
+  (let ((read (let ((%reading nil)) (%read-from (if (%textp string) (%name string) string) start end preserve-whitespace eof-error-p nil))))
     (cond ((and read (symbolp read)) (%bad-setting read))
           ((atom read) (values eof-value read))
           ((consp (cdr read)) (values (%finish-reading (car read) (make-hash-table :test 'eq)) (car (cdr read))))
@@ -283,6 +283,120 @@ const LIBRARY: [Definition; 826] = [
              (let ((new (%finish-reading (svref x i) seen))) (unless (eq new (svref x i)) (setf (svref x i) new)))))))"# },
     // The host makes this call around a top-level form with such marks.
     Definition { name: "%read-in", text: r#"(defmacro %read-in (form) (%finish-reading form (make-hash-table :test 'eq)))"# },
+    // The streams that are read from. Such a stream has in its slot a vector #(KIND CLOSED TEXT PLACE END UNREAD START): the characters of TEXT from PLACE to
+    // END are still to come, and UNREAD tells that the last one came back by UNREAD-CHAR. Every function that reads takes its characters from %NEXT, and
+    // leaves the next one there with %AHEAD, or hands TEXT to the reader. Only these know what kind of stream it is.
+    Definition { name: "%reader-of", text: r#"(defun %reader-of (stream)
+  (if (or (null stream) (eq stream t)) (%refuse "reading from standard input or the terminal is not supported: the stream is" stream))
+  (let ((state (%slot stream 1 0)))
+    (unless (simple-vector-p state) (%wrong-type stream 36 0))
+    (if (svref state 1) (error 'stream-error :stream stream))
+    state))"# },
+    // The character that comes next, or NIL at the end.
+    Definition { name: "%ahead", text: r#"(defun %ahead (state) (let ((at (svref state 3))) (if (< at (svref state 4)) (char (svref state 2) at) nil)))"# },
+    // The same, and it is read.
+    Definition { name: "%next", text: r#"(defun %next (state)
+  (let ((at (svref state 3)))
+    (when (< at (svref state 4))
+      (setf (svref state 3) (+ at 1))
+      (setf (svref state 5) nil)
+      (char (svref state 2) at))))"# },
+    Definition { name: "%at-end", text: r#"(defun %at-end (stream eof-error-p eof-value) (if eof-error-p (error 'end-of-file :stream stream) eof-value))"# },
+    Definition { name: "%input-stream", text: r#"(defun %input-stream (string &key (start 0) end)
+  (unless (%textp string) (%wrong-type string 6 0))
+  (let* ((text (%name string)) (length (%string-length text)))
+    (%check-bounds start (or end length) length)
+    (%make-structure 1 (vector :string nil text start (or end length) nil start))))"# },
+    Definition { name: "MAKE-STRING-INPUT-STREAM", text: r#"(defun make-string-input-stream (string &optional (start 0) end) (%input-stream string :start start :end end))"# },
+    Definition { name: "WITH-INPUT-FROM-STRING", text: r#"(defmacro with-input-from-string ((variable string &rest options &key (index nil has-index) start end) &body body)
+  (declare (ignore start end))
+  (let ((forms (%without-declarations body)) (bounds nil))
+    (do ((o options (cdr (cdr o)))) ((null o)) (unless (eq (car o) :index) (setq bounds (cons (car (cdr o)) (cons (car o) bounds)))))
+    `(let* ((%stream (%input-stream ,string ,@(%reverse bounds))) (,variable %stream))
+       ,@(ldiff body forms)
+       (multiple-value-prog1 (unwind-protect (progn ,@forms) (close %stream))
+         ,@(if has-index `((setf ,index (svref (%slot %stream 1 0) 3))) nil)))))"# },
+    Definition { name: "WITH-OPEN-STREAM", text: r#"(defmacro with-open-stream ((variable stream) &body body)
+  (let ((forms (%without-declarations body)))
+    `(let* ((%stream ,stream) (,variable %stream))
+       ,@(ldiff body forms)
+       (let ((%done nil)) (unwind-protect (multiple-value-prog1 (progn ,@forms) (setq %done t)) (close %stream :abort (not %done)))))))"# },
+    // T if it was open. What is behind a stream of the system stays open.
+    Definition { name: "CLOSE", text: r#"(defun close (stream &key abort)
+  (declare (ignore abort))
+  (let ((state (%slot stream 1 0)))
+    (cond ((simple-vector-p state) (if (svref state 1) nil (setf (svref state 1) t)))
+          ((integerp state) (%refuse "closing the terminal is not supported:" stream))
+          ((consp (cdr state)) (%refuse "closing a stream inside ~( of FORMAT is not supported:" stream))
+          ((cdr state) nil)
+          (t (%set-cdr state :closed) t))))"# },
+    Definition { name: "STREAMP", text: r#"(defun streamp (object) (%structure-p object 1))"# },
+    Definition { name: "INPUT-STREAM-P", text: r#"(defun input-stream-p (stream) (simple-vector-p (%slot stream 1 0)))"# },
+    Definition { name: "OUTPUT-STREAM-P", text: r#"(defun output-stream-p (stream) (not (simple-vector-p (%slot stream 1 0))))"# },
+    Definition { name: "OPEN-STREAM-P", text: r#"(defun open-stream-p (stream)
+  (let ((state (%slot stream 1 0))) (cond ((simple-vector-p state) (not (svref state 1))) ((integerp state) t) (t (listp (cdr state))))))"# },
+    Definition { name: "READ-CHAR", text: r#"(defun read-char (&optional stream (eof-error-p t) eof-value recursive-p)
+  (declare (ignore recursive-p))
+  (or (%next (%reader-of stream)) (%at-end stream eof-error-p eof-value)))"# },
+    // A string never keeps anybody waiting.
+    Definition { name: "READ-CHAR-NO-HANG", text: r#"(defun read-char-no-hang (&optional stream (eof-error-p t) eof-value recursive-p) (read-char stream eof-error-p eof-value recursive-p))"# },
+    Definition { name: "UNREAD-CHAR", text: r#"(defun unread-char (character &optional stream)
+  (unless (%characterp character) (%wrong-type character 13 0))
+  (let* ((state (%reader-of stream)) (before (- (svref state 3) 1)))
+    (if (or (svref state 5) (< before (svref state 6)) (not (eq character (char (svref state 2) before))))
+        (error "UNREAD-CHAR of ~S, which is not the character that was read last from ~S" character stream))
+    (setf (svref state 3) before)
+    (setf (svref state 5) t)
+    nil))"# },
+    // Those that the standard readtable skips (CLHS 2.1.4).
+    Definition { name: "%blankp", text: r#"(defun %blankp (character) (%memq character '(#\Space #\Newline #\Tab #\Page #\Return #\Linefeed)))"# },
+    Definition { name: "PEEK-CHAR", text: r#"(defun peek-char (&optional peek-type stream (eof-error-p t) eof-value recursive-p)
+  (unless (or (null peek-type) (eq peek-type t) (%characterp peek-type)) (%wrong-type peek-type 38 0))
+  (let ((state (%reader-of stream)) (next nil))
+    (tagbody again
+      (setq next (%ahead state))
+      (when (and next peek-type (if (eq peek-type t) (%blankp next) (not (eq next peek-type))))
+        (%next state)
+        (go again)))
+    (or next (%at-end stream (or eof-error-p recursive-p) eof-value))))"# },
+    Definition { name: "READ-LINE", text: r#"(defun read-line (&optional stream (eof-error-p t) eof-value recursive-p)
+  (declare (ignore recursive-p))
+  (let* ((state (%reader-of stream)) (text (svref state 2)) (from (svref state 3)) (end (svref state 4)) (at from))
+    (if (= from end) (return-from read-line (values (%at-end stream eof-error-p eof-value) t)))
+    (tagbody again
+      (when (and (< at end) (not (eq (char text at) #\Newline))) (setq at (+ at 1)) (go again)))
+    (setf (svref state 3) (if (< at end) (+ at 1) at))
+    (setf (svref state 5) nil)
+    (values (%part text from at) (= at end))))"# },
+    Definition { name: "LISTEN", text: r#"(defun listen (&optional stream) (if (%ahead (%reader-of stream)) t nil))"# },
+    Definition { name: "CLEAR-INPUT", text: r#"(defun clear-input (&optional stream) (%reader-of stream) nil)"# },
+    Definition { name: "CLEAR-OUTPUT", text: r#"(defun clear-output (&optional stream) (%write stream "") nil)"# },
+    // Reads an object with the reader. The first value is it, or EOF-VALUE; the second tells whether CLOSING came instead.
+    Definition { name: "%read-object", text: r#"(defun %read-object (stream eof-error-p eof-value keep closing)
+  (let* ((state (%reader-of stream)) (text (svref state 2))
+         (read (let ((%reading stream)) (%read-from text (svref state 3) (svref state 4) keep eof-error-p closing))))
+    (if (symbolp read) (%bad-setting read))
+    (setf (svref state 5) nil)
+    (setf (svref state 3) (if (consp read) (cdr read) read))
+    (cond ((not (consp read)) (values eof-value nil)) ((eq (car read) text) (values nil t)) (t (values (car read) nil)))))"# },
+    // The host has found a mistake in the text of the stream %READING. What was read is gone.
+    Definition { name: "%stop-reading", text: r#"(defun %stop-reading ()
+  (when %reading
+    (let ((state (%slot %reading 1 0))) (setf (svref state 5) nil) (setf (svref state 3) %stopped-at)))
+  (or %reading '%unknown))"# },
+    // In a call from a macro character the white space stays, as for the example of the page.
+    Definition { name: "READ", text: r#"(defun read (&optional stream (eof-error-p t) eof-value recursive-p)
+  (values (%read-object stream (or eof-error-p recursive-p) eof-value recursive-p nil)))"# },
+    Definition { name: "READ-PRESERVING-WHITESPACE", text: r#"(defun read-preserving-whitespace (&optional stream (eof-error-p t) eof-value recursive-p)
+  (values (%read-object stream (or eof-error-p recursive-p) eof-value t nil)))"# },
+    Definition { name: "READ-DELIMITED-LIST", text: r#"(defun read-delimited-list (char &optional stream recursive-p)
+  (declare (ignore recursive-p))
+  (unless (%characterp char) (%wrong-type char 13 0))
+  (let ((list nil))
+    (tagbody again
+      (multiple-value-bind (object is-closed) (%read-object stream t nil t char)
+        (unless is-closed (setq list (cons object list)) (go again))))
+    (%reverse list)))"# },
     Definition { name: "EVAL", text: r#"(defun eval (form) (%eval form))"# },
     // COMPILE sees no local names, as EVAL. What it finds wrong is not signaled but told by the second and third value, and calling the
     // function signals it then (CLHS COMPILE and 3.2.5). An unknown function may still be defined, so that alone is no failure. A function is always compiled, so a name alone only has to have one.
@@ -462,7 +576,7 @@ const LIBRARY: [Definition; 826] = [
                                     ((or (eq type 'unbound-variable) (eq type 'undefined-function)) (list :name datum))
                                     ((eq type 'unbound-slot) (list :name datum :instance '%unknown))
                                     ((or (eq type 'division-by-zero) (eq type 'floating-point-overflow)) (list :operation '%unknown :operands '%unknown))
-                                    ((or (eq type 'end-of-file) (eq type 'reader-error)) (list :stream '%unknown))
+                                    ((or (eq type 'end-of-file) (eq type 'reader-error)) (list :stream (%stop-reading)))
                                     ((eq type 'package-error) (list :package datum))
                                     ((or (eq type 'simple-error) (and detail (eq type 'program-error))) (list :format-control "~A" :format-arguments (list detail))))))
     (%unhandled code datum detail address frame)))"# },
@@ -783,6 +897,7 @@ const LIBRARY: [Definition; 826] = [
         (cond ((%is-condition condition (%condition-number 'type-error)) (format nil "~S has the wrong type" (type-error-datum condition)))
               ((%is-condition condition (%condition-number 'unbound-variable)) (format nil "the variable ~S has no value" (cell-error-name condition)))
               ((%is-condition condition (%condition-number 'undefined-function)) (format nil "there is no function ~S" (cell-error-name condition)))
+              ((%is-condition condition (%condition-number 'end-of-file)) (format nil "~S is at its end" (stream-error-stream condition)))
               (t (format nil "a condition of the type ~S" (type-of condition))))
       (unbound-slot () (format nil "a condition of the type ~S" (type-of condition))))))"# },
     // The stream that a function writes to (CLHS 21.1.4). T is the terminal, whatever *STANDARD-OUTPUT* is. A terminal stream has
@@ -797,8 +912,10 @@ const LIBRARY: [Definition; 826] = [
     Definition { name: "%write", text: r#"(defun %write (stream string)
   (let ((parts (%slot (%output stream) 1 0)))
     (cond ((integerp parts) (%write-out parts string))
+          ((simple-vector-p parts) (%wrong-type stream 37 0))
           ((null (cdr parts)) (%add-part parts string))
           ((consp (cdr parts)) (%write (car (cdr parts)) (%cased string (cdr (cdr parts)))))
+          ((eq (cdr parts) :closed) (error 'stream-error :stream stream))
           (t (%refuse "this stream is used after the WITH-OUTPUT-TO-STRING or FORMAT that made it:" stream)))
     string))"# },
     // No part is empty, so the last one tells whether a line begins, however often a program asks.
@@ -857,6 +974,7 @@ const LIBRARY: [Definition; 826] = [
   object)"# },
     Definition { name: "%stream-text", text: r#"(defun %stream-text (stream)
   (if (or (not (%structure-p stream 1)) (integerp (%slot stream 1 0))) (%wrong-type stream 26 0))
+  (if (simple-vector-p (%slot stream 1 0)) (%wrong-type stream 37 0))
   (if (consp (cdr (%slot stream 1 0))) (%refuse "the text of a stream inside ~( of FORMAT cannot be taken:" stream))
   (%join (car (%slot stream 1 0))))"# },
     Definition { name: "PRINC-TO-STRING", text: r#"(defun princ-to-string (object) (%shown object nil))"# },
@@ -1846,6 +1964,7 @@ const LIBRARY: [Definition; 826] = [
                ((eq type 'restart) (%structure-p object 2))
                ((eq type 'readtable) (%structure-p object 3))
                ((eq type 'random-state) (random-state-p object))
+               ((eq type 'string-stream) (and (%structure-p object 1) (not (integerp (%slot object 1 0)))))
                ((eq type 'boolean) (or (null object) (eq object t)))
                ((eq type 'bit) (or (eql object 0) (eql object 1)))
                ((eq type 'unsigned-byte) (and (integerp object) (<= 0 object)))
