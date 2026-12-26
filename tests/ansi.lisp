@@ -1,68 +1,131 @@
 ;;; Loads the ANSI test suite, runs each test on arterial and reports the counts. Run by tests/ansi.sh.
 ;;; A test becomes a program: the suite's own definitions that it mentions, directly or not, and then its form.
+(require :sb-posix)
 (defpackage :runner (:use :cl) (:shadow #:load))
 (in-package :runner)
-(defvar *arterial* (first (last sb-ext:*posix-argv* 4)))
-(defvar *suite* (first (last sb-ext:*posix-argv* 3)))
-(defvar *work* (first (last sb-ext:*posix-argv* 2)))
-(defvar *results* (first (last sb-ext:*posix-argv*)))
+(defvar *arterial* nil "The program under test.")
+(defvar *suite* (sb-posix:getenv "ANSI_SUITE") "The suite's directory, with a slash at its end.")
+(defvar *work* nil)
+(defvar *results* nil)
+(defvar *seconds* "10" "How long a test may take.")
+(defun standard-p (s) (and (symbolp s) (eq s (find-symbol (symbol-name s) :cl)) (eq (nth-value 1 (find-symbol (symbol-name s) :cl)) :external)))
 
 ;;; Loading. Every top-level form is evaluated, and those that define a name are kept.
 (defvar *definitions* (make-hash-table)) ; name -> the forms that define it, latest first, as (order . form)
+(defvar *functions* (make-hash-table)) ; the same for names of functions and macros, which count only where such a name can stand
 (defvar *order* 0)
 (defvar *broken* '())
+(defvar *files* (make-hash-table :test 'equal)) ; the name of a test -> its file
+(defun slot-functions (form)
+  "The names of the readers, writers and accessors that a DEFCLASS or DEFINE-CONDITION makes."
+  (when (and (member (car form) '(defclass define-condition)) (listp (fourth form)))
+    (loop for slot in (fourth form)
+          when (consp slot)
+            append (loop for (option value) on (cdr slot) by #'cddr
+                         when (member option '(:reader :writer :accessor)) collect (if (consp value) (second value) value)))))
+(defun note-names (names functions form replaces)
+  "Notes FORM under NAMES and FUNCTIONS. The suite's framework is left out, and standard names, which other DEF... forms only mention."
+  (let ((entry (cons (incf *order*) form)))
+    (flet ((add (names table)
+             (dolist (name (remove-duplicates names))
+               (when (and name (symbolp name) (not (member (symbol-package name) (list (find-package :rt) (find-package :cl)))))
+                 ;; A later function or variable replaces an earlier one; methods and the like add up.
+                 (setf (gethash name table) (if replaces (list entry) (cons entry (gethash name table))))))))
+      (add names *definitions*) (add functions *functions*))))
+(defun names-defined-by (form)
+  "Two lists: the names that FORM defines, and those of functions and macros."
+  (let ((name (second form)))
+    ;; (setf name), or (name option...)
+    (when (consp name) (setf name (if (eq (car name) 'setf) (second name) (car name))))
+    (cond ((eq (car form) 'defstruct) (names-of-structure form))
+          ((and (eq (car form) 'defmethod) (standard-p name))
+           ;; A method on a standard function belongs to the suite's classes that it is for.
+           (loop for parameter in (find-if #'listp (cddr form)) until (member parameter lambda-list-keywords)
+                 when (and (consp parameter) (symbolp (second parameter)) (not (standard-p (second parameter)))) collect (second parameter)))
+          ((member (car form) '(defun defmacro defgeneric defmethod)) (values '() (list name)))
+          (t (values (list name) (slot-functions form))))))
+(defun names-defined-inside (forms)
+  "The same for what stands in FORMS, however deep."
+  (let ((all '()) (functions '()))
+    (dolist (f forms)
+      (when (and (consp f) (symbolp (car f)))
+        (multiple-value-bind (a b)
+            (cond ((or (definition-p f) (eq (car f) 'defstruct)) (names-defined-by f))
+                  ((named f '("PROGN" "LET" "LET*" "FLET" "LABELS" "MACROLET" "LOCALLY")) (names-defined-inside (cdr f))))
+          (setf all (append a all) functions (append b functions)))))
+    (values all functions)))
+(defun definition-p (form)
+  (and (consp form) (symbolp (car form)) (eql (search "DEF" (symbol-name (car form))) 0) (consp (cdr form)) (standard-p (car form))
+       ;; NOTE-STRUCTURE notes structures once they are made.
+       (not (member (car form) '(defstruct defpackage)))
+       ;; The suite wraps two standard macros under their own names; programs use the standard ones.
+       (not (member (princ-to-string (second form)) '("HANDLER-CASE" "HANDLER-BIND") :test #'string=))))
+(defun named (form names) (member (symbol-name (car form)) names :test #'string=))
 (defun note (form)
   (when (and (consp form) (symbolp (car form)))
-    (cond ((member (car form) '(progn eval-when)) (mapc #'note (cdr form)))
-          ((and (eql (search "DEF" (symbol-name (car form))) 0) (consp (cdr form))
-                (not (string= (car form) "DEFTEST")) (not (string= (car form) "DEFPACKAGE"))
-                ;; The next function notes structures.
-                (not (member (symbol-name (car form)) '("DEFSTRUCT" "DEFSTRUCT*" "DEFSTRUCT-WITH-TESTS") :test #'string=))
-                ;; The suite wraps two standard macros under their own names; programs use the standard ones.
-                (not (member (princ-to-string (second form)) '("HANDLER-CASE" "HANDLER-BIND") :test #'string=)))
-           (let ((name (if (consp (second form)) (car (last (second form))) (second form))))
-             (when (consp (second form)) ; (setf name), or (name option...) for a structure
-               (setf name (if (eq (car (second form)) 'setf) (second (second form)) (car (second form)))))
-             (when (and name (symbolp name)
-                        ;; The suite's framework, and standard names, which other DEF... forms only mention.
-                        (not (member (symbol-package name) (list (find-package :rt) (find-package :cl)))))
-               (let ((known (gethash name *definitions*)) (entry (cons (incf *order*) form)))
-                 ;; A later function or variable replaces an earlier one; methods and the like add up.
-                 (setf (gethash name *definitions*)
-                       (if (member (car form) '(defun defmacro defvar defparameter defconstant))
-                           (list entry) (cons entry known))))))))))
-(defun note-structure (form)
-  "Notes a DEFSTRUCT that a macro of the suite made, under the name of each function the suite calls it by."
-  (let ((name (if (consp (second form)) (car (second form)) (second form))) (entry (cons (incf *order*) form)) (names '()))
+    (cond ((named form '("PROGN" "EVAL-WHEN" "WHEN" "UNLESS" "IGNORE-ERRORS" "REPORT-AND-IGNORE-ERRORS")) (mapc #'note (cdr form)))
+          ((and (named form '("EVAL")) (consp (second form)) (eq (car (second form)) 'quote)) (note (second (second form))))
+          ((named form '("LET" "LET*" "FLET" "LABELS" "MACROLET" "LOCALLY"))
+           ;; What is defined inside belongs to its surroundings.
+           (multiple-value-bind (names functions) (names-defined-inside (cdr form)) (note-names names functions form nil)))
+          ((definition-p form)
+           (multiple-value-bind (names functions) (names-defined-by form)
+             (note-names names functions form (member (car form) '(defun defmacro defvar defparameter defconstant)))))
+          ((and (macro-function (car form)) (not (standard-p (car form))) (not (eq (symbol-package (car form)) (find-package :rt)))
+                (not (named form '("DEFSTRUCT*" "DEFSTRUCT-WITH-TESTS"))))
+           ;; A macro of the suite, whose expansion may define something.
+           (let ((expansion (ignore-errors (macroexpand-1 form)))) (when expansion (note expansion)))))))
+(defun names-of-structure (form)
+  "The name that a DEFSTRUCT defines, and those of its functions. It has been made already."
+  (let* ((name (if (consp (second form)) (car (second form)) (second form))) (names '()) (prefix (format nil "~a-" name))
+         (made (ignore-errors (sb-kernel:find-defstruct-description name))))
     (labels ((add (x) (when (and x (symbolp x)) (pushnew x names)))
-             (suffixed (prefix) (find-symbol (concatenate 'string prefix (symbol-name name)) *package*)))
-      (add name) (add (suffixed "MAKE-")) (add (suffixed "COPY-"))
-      (add (find-symbol (concatenate 'string (symbol-name name) "-P") *package*))
+             (called (&rest parts) (find-symbol (format nil "~{~a~}" parts) *package*)))
+      (add (called "MAKE-" name)) (add (called "COPY-" name)) (add (called name "-P"))
       (when (consp (second form))
         (dolist (option (cdr (second form)))
-          (when (and (consp option) (member (car option) '(:constructor :copier :predicate))) (add (second option))))))
-    (dolist (n names) (push entry (gethash n *definitions*)))))
+          (when (eq option :conc-name) (setf prefix ""))
+          (when (consp option)
+            (when (eq (car option) :conc-name) (setf prefix (if (second option) (string (second option)) "")))
+            (when (member (car option) '(:constructor :copier :predicate)) (add (second option))))))
+      (dolist (slot (cddr form))
+        (let ((slot (if (consp slot) (car slot) slot)))
+          (when (symbolp slot) (add (if (string= prefix "") slot (called prefix slot))))))
+      ;; The accessors of the slots that it includes.
+      (when made (dolist (slot (sb-kernel:dd-slots made)) (add (sb-kernel:dsd-accessor-name slot)))))
+    (values (list name) names)))
+(defun read-as-another-lisp (in) (let ((*features* (remove :sbcl *features*))) (read in nil in)))
 (defun load (file &rest options)
   (declare (ignore options))
   (let* ((path (merge-pathnames file)) (*load-pathname* path) (*load-truename* (truename path))
          (*package* *package*) (*readtable* *readtable*))
     (with-open-file (in path :external-format :utf-8)
-      (loop for form = (read in nil in) until (eq form in)
-            do (note form)
-               (handler-case (handler-bind ((warning #'muffle-warning)) (eval form))
+      ;; What the suite has for SBCL alone is no part of a test here.
+      (loop for form = (read-as-another-lisp in) until (eq form in)
+            do (handler-case (handler-bind ((warning #'muffle-warning)) (eval form))
                  (error (e) (push (list (file-namestring path) form e) *broken*)))
-               (cond ((atom form))
-                     ((and (symbolp (car form)) (member (symbol-name (car form)) '("DEFSTRUCT" "DEFSTRUCT*") :test #'string=))
-                      (note-structure (cons 'defstruct (cdr form))))
-                     ((and (symbolp (car form)) (string= (car form) "DEFSTRUCT-WITH-TESTS"))
-                      (note-structure (cons 'defstruct (cdr form))))))))
+               (note form)
+               (when (and (consp form) (symbolp (car form)) (named form '("DEFSTRUCT" "DEFSTRUCT*" "DEFSTRUCT-WITH-TESTS")))
+                 (multiple-value-bind (names functions) (names-of-structure form)
+                   (note-names names functions (cons 'defstruct (cdr form)) nil)))
+               (note-tests (enough-namestring (truename path) (truename *suite*))))))
   t)
+(defvar *seen* nil "The part of the suite's list of tests whose files are known.")
+(defun entries () (cdr (symbol-value (find-symbol "*ENTRIES*" :rt))))
+(defun slot-of (slot entry) (funcall (find-symbol slot :rt) entry))
+(defun note-tests (file)
+  (when (and (find-package :rt) (find-symbol "*ENTRIES*" :rt) (boundp (find-symbol "*ENTRIES*" :rt)))
+    (loop for rest = (if *seen* (cdr *seen*) (entries)) while rest
+          do (setf *seen* rest (gethash (princ-to-string (slot-of "NAME" (car rest))) *files*) file))))
 (defun load-suite ()
   (let ((*default-pathname-defaults* (pathname *suite*)) (*package* (find-package :cl-user))
         (*standard-output* (make-broadcast-stream)) (*error-output* (make-broadcast-stream)))
     (set (intern "*EXTRINSIC-SYMBOLS*" :cl-user) '(load)) ; so that the suite calls this LOAD
     (let ((plain (intern "COMPILE-AND-LOAD" :cl-user)) (auxiliary (intern "COMPILE-AND-LOAD*" :cl-user)))
-      (setf (fdefinition plain) (lambda (file &rest options) (declare (ignore options)) (load file))
+      (setf (fdefinition plain) (lambda (file &rest options)
+                                    (declare (ignore options))
+                                    ;; A file beside the one that asks for it.
+                                    (load (if (probe-file file) file (merge-pathnames file (directory-namestring *load-pathname*)))))
             (fdefinition auxiliary)
             (lambda (file &rest options)
               (declare (ignore options)) (load (merge-pathnames file (concatenate 'string *suite* "auxiliary/"))))))
@@ -82,6 +145,17 @@
               ((atom x) (when (and x (symbolp x)) (funcall f x operator)) (return))
               ((and (member (car x) '(function quote)) (consp (cdr x)) (symbolp (second x)))
                (map-symbols f (second x) t) (return))
+              ((and (member (car x) '(let let* do do* prog prog*)) (consp (cdr x)) (consp (second x)))
+               ;; What stands first in a binding is a variable.
+               (let ((operator (pop x)) (bindings (pop x)))
+                 (funcall f operator t)
+                 (loop while (consp bindings)
+                       do (let ((b (pop bindings)))
+                            (if (and (consp b) (symbolp (car b)))
+                                (progn (when (car b) (funcall f (car b) nil)) (loop while (consp (cdr b)) do (pop b) (map-symbols f (car b))))
+                                (map-symbols f b)))))
+               (loop while (consp x) do (map-symbols f (pop x)))
+               (return))
               (t (map-symbols f (pop x) t)
                  (loop while (consp x) do (map-symbols f (pop x)))))))
 (defun circular-p (x &aux (budget 200000))
@@ -101,25 +175,70 @@
   (let ((seen (make-hash-table)) (found '()))
     (labels ((visit (x) (unless (circular-p x) (map-symbols #'look x)))
              (look (s operator)
-               (loop for entry in (gethash s *definitions*)
-                     unless (or (gethash entry seen)
-                                (and (not operator) (member (cadr entry) '(defun defmacro defgeneric defmethod))))
+               (loop for entry in (append (gethash s *definitions*) (when operator (gethash s *functions*)))
+                     unless (gethash entry seen)
                        do (setf (gethash entry seen) t) (push entry found) (visit (cdr entry)))))
       (visit form))
     (mapcar #'cdr (sort found #'< :key #'car))))
-(defun packages-of (forms &aux (found '()))
-  "A DEFPACKAGE for each package that the suite made and that the symbols of FORMS belong to."
-  (unless (circular-p forms)
-    (map-symbols (lambda (s operator)
-                   (declare (ignore operator))
-                   (let ((p (symbol-package s)))
-                     (when (and p (not (sb-ext:package-locked-p p))
-                                (not (member (package-name p) '("CL-TEST" "KEYWORD" "COMMON-LISP" "COMMON-LISP-USER") :test #'string=)))
-                       (pushnew (package-name p) found :test #'string=))))
-                 forms))
-  (loop for name in found
-        collect `(defpackage ,name (:use)
-                   (:export ,@(sort (loop for s being the external-symbols of name collect (symbol-name s)) #'string<)))))
+(defun suite-package (x)
+  "The package that the suite made and X names, or NIL."
+  (let ((p (and (or (stringp x) (symbolp x)) x
+                (or (find-package x)
+                    ;; A test may take a part of a longer string.
+                    (find-if (lambda (p &aux (n (package-name p))) (and (> (length n) 2) (eql (mismatch n (string x)) (length n)))) (list-all-packages))))))
+    (and p (not (sb-ext:package-locked-p p))
+         (not (member (package-name p) '("CL-TEST" "KEYWORD" "COMMON-LISP" "COMMON-LISP-USER" "RUNNER") :test #'string=)) p)))
+(defvar *package-operators* '(find-symbol intern export unexport import shadow shadowing-import unintern use-package unuse-package find-package
+                              package-name package-nicknames package-use-list package-used-by-list package-shadowing-symbols delete-package
+                              rename-package make-package defpackage in-package do-symbols do-external-symbols with-package-iterator
+                              apropos apropos-list packagep loop))
+(defun package-form (p)
+  "What makes a package as the suite left it."
+  (let ((home (package-name p)) (exported '()) (own '()) (imported '()))
+    (do-symbols (s p)
+      (multiple-value-bind (found how) (find-symbol (symbol-name s) p)
+        (when (and (eq found s) (not (eq how :inherited)))
+          (when (eq how :external) (push (symbol-name s) exported))
+          (cond ((eq (symbol-package s) p) (unless (eq how :external) (push (symbol-name s) own)))
+                ((symbol-package s)
+                 (push (list (if (member s (package-shadowing-symbols p)) :shadowing-import-from :import-from)
+                             (package-name (symbol-package s)) (symbol-name s))
+                       imported))))))
+    (flet ((clause (key names) (when names (list (cons key (sort (remove-duplicates names :test #'string=) #'string<))))))
+      `(defpackage ,home (:use ,@(mapcar #'package-name (package-use-list p)))
+         ,@(clause :nicknames (copy-list (package-nicknames p)))
+         ,@(clause :shadow (loop for s in (package-shadowing-symbols p) when (eq (symbol-package s) p) collect (symbol-name s)))
+         ,@imported
+         ,@(clause :intern (set-difference own (mapcar #'symbol-name (package-shadowing-symbols p)) :test #'string=))
+         ,@(clause :export exported)))))
+(defun packages-of (forms expected &aux (found '()) (named '()) (asks nil))
+  "Makes the package of the tests, those that the suite made and that FORMS mention by a symbol or by name, and goes into the first.
+EXPECTED: the name and values of the test. Its text makes their symbols, which a program that asks about packages can find."
+  (labels ((add (p) (when (and p (not (member p found))) (mapc #'add (mapcar #'suite-package (mapcar #'package-name (package-use-list p)))) (pushnew p found)))
+           (walk (x) (loop (cond ((sb-impl::comma-p x) (setf x (sb-impl::comma-expr x)))
+                                 ((atom x)
+                                  (cond ((packagep x) (add (suite-package (package-name x))))
+                                        ((or (stringp x) (keywordp x)) (push x named))
+                                        ((and x (symbolp x))
+                                         (when (member x *package-operators*) (setf asks t))
+                                         (if (symbol-package x) (add (suite-package (package-name (symbol-package x)))) (push x named))))
+                                  (return))
+                                 (t (walk (pop x)))))))
+    (unless (circular-p forms) (walk forms))
+    ;; "A" names a package only for a program that asks about packages.
+    (when asks (unless (circular-p expected) (walk expected)) (mapc #'add (mapcar #'suite-package named)))
+    `((defpackage "CL-TEST" (:use "COMMON-LISP")) ,@(mapcar #'package-form (reverse found)) (in-package "CL-TEST")
+      ,@(when asks `(',expected)))))
+(defstruct (read-time (:print-object (lambda (x out) (format out "#.~s" (read-time-form x))))) form)
+(defun with-objects-by-name (x)
+  "X with a form for each package, class and function that a macro or #. of the suite put there, as such objects have no printed form."
+  (cond ((packagep x) `(find-package ,(package-name x)))
+        ((typep x 'class) (make-read-time :form `(find-class ',(class-name x))))
+        ((and (functionp x) (symbolp (sb-kernel:%fun-name x)) (fboundp (sb-kernel:%fun-name x)))
+         (make-read-time :form `(symbol-function ',(sb-kernel:%fun-name x))))
+        ((or (atom x) (eq (car x) 'quote)) x)
+        (t (loop with result = '() while (consp x) do (push (with-objects-by-name (pop x)) result)
+                 finally (return (nreconc result x))))))
 (defmacro with-suite-syntax (&body body)
   `(with-standard-io-syntax
      (let ((*package* (find-package :cl-test)) (*print-readably* nil) (*print-pretty* t) (*print-right-margin* 100000))
@@ -129,6 +248,7 @@
   (let ((text (with-output-to-string (out)
                 (with-suite-syntax
                   (dolist (x (append definitions (list form)))
+                    (unless (circular-p x) (setf x (with-objects-by-name x)))
                     (let ((*print-circle* (or (circular-p x) (names-one-symbol-twice-p x)))) (prin1 x out) (terpri out)))))))
     (with-open-file (out (format nil "~a/~d.lisp" *work* id) :direction :output :external-format :utf-8) (write-string text out))
     (or (search "#<" text) (search "SB-" text))))
@@ -150,13 +270,11 @@
            (cond ((not (eql ,var (type-error-datum c))) (list :datum-mismatch ,var (type-error-datum c)))
                  ((typep (type-error-datum c) (type-error-expected-type c)) :is-typep)
                  (t (printable-p c)))))))"))
+(defvar *helper-forms* '())
 (defun use-helpers ()
   (let ((*package* (find-package :cl-test)))
     (dolist (text *helpers*)
-      (let ((form (read-from-string text))) (setf (gethash (second form) *definitions*) (list (cons 0 form)))))))
-
-;;; These ask for a package or a symbol that only other tests of the suite make.
-(defvar *not-alone* '("FIND-SYMBOL.9" "FIND-SYMBOL.10" "FIND-SYMBOL.11" "FIND-SYMBOL.15" "FIND-SYMBOL.16"))
+      (let ((form (read-from-string text))) (push form *helper-forms*) (setf (gethash (second form) *functions*) (list (cons 0 form)))))))
 
 ;;; Judging. OUTPUT holds a line for each definition and one for the test itself.
 (defun one-value (form values)
@@ -169,7 +287,7 @@
                       (and (= end (length line)) (funcall (find-symbol "EQUALP-WITH-CASE" :rt) x expected))))
       (error () nil))))
 (defun starts-with (prefix line) (and line (eql (mismatch prefix line) (length prefix))))
-(defun judge (status output definitions values unreadable)
+(defun judge (status output definitions values unreadable lacks)
   "The verdict, and the line that explains it."
   ;; A string in the result of the test itself may hold line breaks.
   (let* ((own (or (nthcdr definitions output) (last output)))
@@ -186,20 +304,30 @@
                            (and s (symbolp s) (or (fboundp s) (boundp s)))))
                        :unrunnable :fail)
                    line))
+          ;; Such a test may expect an error, and then any error would do.
+          ((and lacks (matches line values)) (values :fail (format nil "right only without ~a, which does not exist here" lacks)))
           ((matches line values) :pass)
           (t (values :fail line)))))
+(defun standard-functions (text)
+  "Those of the names in TEXT that the standard gives a function or operator, as one string, or NIL."
+  (let ((names (loop with start = 0 for end = (and text (position #\Space text :start start)) while end
+                     collect (subseq text start end) do (setf start (1+ end)))))
+    (let ((standard (remove-duplicates (remove-if-not (lambda (n) (let ((s (find-symbol n :cl))) (and s (fboundp s)))) names) :test #'string=)))
+      (when standard (format nil "~{~a~^ ~}" standard)))))
 (defun run-programs (*work*)
-  "Runs every program and returns a table from its number to (status . output lines)."
+  "Runs every program and returns a table from its number to (status functions-that-do-not-exist . output lines)."
   (sb-ext:run-program "/bin/bash"
     ;; Two processes for each test and no more, because there are 22,000. HEAD ends a program that prints without end;
     ;; the tests after it then have no result, which stops the report. Standard error is kept apart: its first line says why
     ;; a program was refused, and the reports of errors are no part of the answers.
-    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout 10 \"$0\" --print-values \"$p\" 2>\"$p.err\"; s=$?; why=
-                  [ $s -le 1 ] || read -r why <\"$p.err\"; why=${why#*refused: }; why=${why#*reader: }
+    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout $seconds \"$0\" --print-values \"$p\" 2>\"$p.err\"; s=$?; why=
+                  [ $s -le 1 ] || read -r why <\"$p.err\"; why=${why#*refused: }; why=${why#*reader]: }
+                  if [ $s -le 1 ] && [ -s \"$p.err\" ]; then e=$(<\"$p.err\")
+                    while [[ $e == *'there is no function '* ]]; do e=${e#*there is no function }; why+=\"${e%%[[:space:]]*} \"; done; fi
                   printf '\\n=== end %s %s\\n' $s \"$why\"; done; }
-                export -f run
+                export -f run; export seconds=$2
                 find \"$1\" -name '*.lisp' -print0 | xargs -0 -P 2 -n 40 bash -c 'run \"$@\" | head -c 50000000 >\"$1.out\"' \"$0\""
-          (concatenate 'string *arterial* "/arterial") *work*)
+          *arterial* *work* *seconds*)
     :output nil :error *error-output*)
   (let ((table (make-hash-table)) (id nil))
     (dolist (file (directory (concatenate 'string *work* "/*.out")) table)
@@ -210,8 +338,9 @@
                         ;; The added line break makes an empty line when the output already ended in one.
                         (when (equal (car lines) "") (pop lines))
                         (multiple-value-bind (status end) (parse-integer line :start 8 :junk-allowed t)
-                          (when (< (1+ end) (length line)) (push (subseq line (1+ end)) lines))
-                          (setf (gethash id table) (cons status (or (nreverse lines) (list ""))))))
+                          (let ((why (when (< (1+ end) (length line)) (subseq line (1+ end)))))
+                            (when (and why (> status 1)) (push why lines) (setf why nil))
+                            (setf (gethash id table) (list* status (standard-functions why) (or (nreverse lines) (list "")))))))
                        ((starts-with "=== " line) (setf id (parse-integer line :start 4) lines '()))
                        (t (push line lines))))))))
 
@@ -237,17 +366,17 @@
 ;;; Several processes, because one takes 20 s to write the programs alone. Each does every Nth test from start to end.
 (defun verdicts (entries)
   "Writes and runs the programs of ENTRIES, a list of (id . entry), and returns their (id verdict name line)."
-  (flet ((get-it (slot entry) (funcall (find-symbol slot :rt) entry)))
+  (progn
     (let* ((tests (loop for (id . entry) in entries
-                        collect (let* ((own (needed (get-it "FORM" entry)))
-                                       (definitions (append (packages-of (cons (get-it "FORM" entry) own)) own)))
-                                  (list id (get-it "NAME" entry) (length definitions) (get-it "VALS" entry)
-                                        (write-program id (one-value (get-it "FORM" entry) (get-it "VALS" entry)) definitions)))))
+                        collect (let* ((own (needed (slot-of "FORM" entry)))
+                                       (definitions (append (packages-of (cons (slot-of "FORM" entry) own) (cons (slot-of "NAME" entry) (slot-of "VALS" entry))) own)))
+                                  (list id (slot-of "NAME" entry) (intersection own *helper-forms*) (length definitions) (slot-of "VALS" entry)
+                                        (write-program id (one-value (slot-of "FORM" entry) (slot-of "VALS" entry)) definitions)))))
            (results (run-programs *work*)))
-      (loop for (id name definitions values unreadable) in tests
-            collect (destructuring-bind (status . output) (or (gethash id results) (error "no result for ~a" name))
-                      (multiple-value-bind (verdict line) (judge status output definitions values unreadable)
-                        (when (and (eq verdict :fail) (member (princ-to-string name) *not-alone* :test #'string=)) (setf verdict :unrunnable))
+      (loop for (id name helped definitions values unreadable) in tests
+            collect (destructuring-bind (status lacks . output) (or (gethash id results) (error "no result for ~a" name))
+                      (multiple-value-bind (verdict line) (judge status output definitions values unreadable lacks)
+                        (when (and (eq verdict :pass) helped) (setf line "with our helper"))
                         ;; As text, so that the parent needs no package to read it.
                         (list id verdict (princ-to-string name) (substitute #\Space #\Newline (or line "")))))))))
 (defun share (entries n of)
@@ -258,24 +387,46 @@
     (with-open-file (out (concatenate 'string *work* "/verdicts") :direction :output :external-format :utf-8)
       (with-standard-io-syntax (prin1 mine out)))))
 
+(defun chosen (entries only)
+  "Those of ENTRIES whose name or file is a line of the file ONLY; all without it."
+  (if (or (null only) (string= only ""))
+      entries
+      (let ((lines (make-hash-table :test 'equalp)) (used 0))
+        (with-open-file (in only) (loop for l = (read-line in nil) while l do (setf l (string-trim " " l)) (unless (string= l "") (setf (gethash l lines) t))))
+        (let ((names (make-hash-table :test 'equalp)))
+          (loop for e in entries for n = (princ-to-string (slot-of "NAME" (cdr e))) do (setf (gethash n names) t (gethash (gethash n *files*) names) t))
+          (loop for l being the hash-keys of lines unless (gethash l names) do (incf used) (format t "no test or file of the suite: ~a~%" l)))
+        (when (plusp used) (sb-ext:exit :code 2 :abort nil))
+        (loop for e in entries for n = (princ-to-string (slot-of "NAME" (cdr e)))
+              when (or (gethash n lines) (gethash (gethash n *files*) lines)) collect e))))
+(defun main ()
+  (destructuring-bind (arterial work results only processes seconds) (last sb-ext:*posix-argv* 6)
+    (setf *arterial* arterial *work* work *results* results *seconds* seconds)
+    (let* ((entries (chosen (loop for entry in (entries) for id from 1 collect (cons id entry)) only))
+           (processes (max 1 (min (parse-integer processes) (length entries))))
+           (children (progn
+                       (finish-output)
+                       (loop for n below processes
+                             collect (let ((pid (sb-posix:fork)))
+                                       (when (zerop pid)
+                                         (handler-case (progn (share entries n processes) (sb-ext:exit :code 0 :abort t))
+                                           (error (e) (format *error-output* "~a~%" e) (finish-output *error-output*)
+                                             (sb-ext:exit :code 1 :abort t))))
+                                       pid)))))
+      (when (null entries) (error "the suite defined no tests: ~s" *broken*))
+      (dolist (pid children)
+        (unless (eql (nth-value 1 (sb-posix:waitpid pid 0)) 0) (error "a process that runs tests failed")))
+      (let ((all (sort (loop for n below processes
+                             append (with-open-file (in (format nil "~a/~d/verdicts" *work* n) :external-format :utf-8)
+                                      (with-standard-io-syntax (read in))))
+                       #'< :key #'car)))
+        (unless (equal (mapcar #'car all) (mapcar #'car entries)) (error "some tests have no verdict"))
+        (sb-ext:exit :code (report (mapcar #'cdr all)))))))
+
 (load-suite)
 (use-helpers)
-(require :sb-posix)
-(let* ((entries (loop for entry in (cdr (symbol-value (find-symbol "*ENTRIES*" :rt))) for id from 1 collect (cons id entry)))
-       (processes 12)
-       (children (loop for n below processes
-                       collect (let ((pid (sb-posix:fork)))
-                                 (when (zerop pid)
-                                   (handler-case (progn (share entries n processes) (sb-ext:exit :code 0 :abort t))
-                                     (error (e) (format *error-output* "~a~%" e) (finish-output *error-output*)
-                                       (sb-ext:exit :code 1 :abort t))))
-                                 pid))))
-  (when (null entries) (error "the suite defined no tests: ~s" *broken*))
-  (dolist (pid children)
-    (unless (eql (nth-value 1 (sb-posix:waitpid pid 0)) 0) (error "a process that runs tests failed")))
-  (let ((all (sort (loop for n below processes
-                         append (with-open-file (in (format nil "~a/~d/verdicts" *work* n) :external-format :utf-8)
-                                  (with-standard-io-syntax (read in))))
-                   #'< :key #'car)))
-    (unless (equal (mapcar #'car all) (mapcar #'car entries)) (error "some tests have no verdict"))
-    (sb-ext:exit :code (report (mapcar #'cdr all)))))
+;; A saved image starts at once; loading the suite takes seven seconds.
+(let ((image (sb-posix:getenv "ANSI_IMAGE_TO_SAVE")))
+  (if image
+      (sb-ext:save-lisp-and-die image :toplevel (lambda () (sb-ext:disable-debugger) (main)))
+      (main)))
