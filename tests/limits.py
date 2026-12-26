@@ -68,6 +68,9 @@ EVERYDAY=[
 ('`when` or a function','(defun f () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
 ('`defun` of a `(setf name)`','(defun (setf f) (v x) v)','DEFUN needs a symbol'),
 ('without `:include`','(defstruct a) (defstruct (b (:include a)))','this option of DEFSTRUCT is not supported'),
+('`deftype` with parameters',"(deftype n (x) (list 'integer 0 x))",'DEFTYPE with parameters is not supported'),
+('that only the same form defines',"(let ((x 1)) (deftype n () 'integer) (typecase x (n 1)))",'not supported here, or not defined yet: N'),
+('that only the same form defines',"(let ((x 1)) (deftype n () 'integer) (check-type x n))",'not supported here, or not defined yet: N'),
 ('`setf` of parts of strings','(let ((s (string-upcase "a"))) (setf (char s 0) #\\b))','SETF of a (CHAR ...) place'),
 ('that another condition type or a function has',READERS,'MSG cannot be a reader of B, as it is one of A already'),
 ('that another condition type or a function has','(defun msg (x) (list x)) '+READERS,'MSG cannot be a reader of A, as it is a function already'),
@@ -84,6 +87,7 @@ EVERYDAY=[
 ]
 # What the third column says works, one program for each row that has it.
 WORKS=[
+('`deftype` without parameters',"(deftype small () '(integer 0 9)) (let ((l nil)) (deftype few () '(or null (cons small few)))) (let ((l nil)) (list (typep '(1 2) 'few) (typep '(1 12) 'few) (typecase l (small 1) (few 2))))",'(T NIL 2)'),
 ('`defun` and `defmacro` anywhere','(let ((n 0)) (defun bump () (setq n (1+ n))) (defun now () n)) (defun g () (defmacro m () 5)) (when t (defun h () 7)) (g) (bump) (list (now) (m) (h) (eval-when (:execute) 8))','(1 5 7 8)'),
 ('Output to the terminal: `print`, `princ`, `write-line`, `(format t "a")` ✓','(list (print 1) (princ 2) (write-line "b") (format t "a"))','(1 2 "b" NIL)'),
 ('`*standard-output*`, `*error-output*`, `*trace-output*` ✓','(with-output-to-string (*standard-output*) (let ((*trace-output* *standard-output*) (*error-output* *standard-output*)) (princ 1 *error-output*) (princ 2 *trace-output*)))','"12"'),
@@ -138,7 +142,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defstruct','define-condition','let','when','setf','loop','for','being','and','format','make-array'}
+above={'defun','defstruct','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)

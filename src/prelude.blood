@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 440] = [
+const LIBRARY: [Definition; 445] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -312,9 +312,10 @@ const LIBRARY: [Definition; 440] = [
       (setq entries (cons (%handler-entry (car b) (car (cdr b))) entries)))
     `(let ((%handlers (cons (list ,@(%reverse entries)) %handlers))) (%handling (progn ,@forms)))))"# },
     Definition { name: "%handler-entry", text: r#"(defun %handler-entry (type handler)
-  (list '%list* (%takes-storage type) (list 'function (list 'lambda '(%key) '(declare (ignorable %key)) (%type-test type))) handler))"# },
+  (list '%list* (if (or (consp type) (%defined-type type)) (list '%takes-storage (list 'quote type)) (%takes-storage type)) (list 'function (list 'lambda '(%key) '(declare (ignorable %key)) (%type-test type))) handler))"# },
     // Whether an exhausted stack or heap, which is a STORAGE-CONDITION, may be of this type.
     Definition { name: "%takes-storage", text: r#"(defun %takes-storage (type)
+  (setq type (%known-type type))
   (cond ((null type) nil)
         ((symbolp type)
          (or (%memq type '(condition serious-condition storage-condition simple-condition)) (not (%condition-number type))))
@@ -637,7 +638,7 @@ const LIBRARY: [Definition; 440] = [
     Definition { name: "%finish", text: r#"(defun %finish (stream)
   (let ((text (%stream-text stream))) (%set-cdr (%slot stream 1 0) t) text))"# },
     Definition { name: "MAKE-STRING-OUTPUT-STREAM", text: r#"(defun make-string-output-stream (&key (element-type 'character))
-  (unless (eq element-type 'character) (%refuse "this element type of a string stream is not supported:" element-type))
+  (unless (eq (%known-type element-type) 'character) (%refuse "this element type of a string stream is not supported:" element-type))
   (%string-stream))"# },
     Definition { name: "GET-OUTPUT-STREAM-STRING", text: r#"(defun get-output-stream-string (stream)
   (let ((text (%stream-text stream))) (%set-car (%slot stream 1 0) nil) text))"# },
@@ -1202,8 +1203,10 @@ const LIBRARY: [Definition; 440] = [
                ((%condition-number type) (list '%is-condition '%key (%condition-number type)))
                ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
                ((%memq type '(fixnum bignum bit unsigned-byte boolean vector simple-vector array simple-array simple-string sequence)) (list 'typep '%key (list 'quote type)))
+               ((%defined-type type) (list 'typep '%key (list 'quote type)))
                (t (%refuse "this type is not supported here, or not defined yet:" type))))
         ((not (consp type)) (%refuse "malformed type:" type))
+        ((%defined-type (car type)) (list 'typep '%key (list 'quote type)))
         ((or (eq (car type) 'or) (eq (car type) 'and))
          (let ((tests nil)) (dolist (x (cdr type) (cons (car type) (%reverse tests))) (setq tests (cons (%type-test x) tests)))))
         ((eq (car type) 'member)
@@ -1214,6 +1217,35 @@ const LIBRARY: [Definition; 440] = [
         ((eq (car type) 'eql) (list 'eql '%key (list 'quote (car (cdr type)))))
         (t (%refuse "this type is not supported here:" type))))"# },
     // The same as %TYPE-TEST, for a type that is known only when the program runs.
+    Definition { name: "DEFTYPE", text: r#"(defmacro deftype (name lambda-list &body body)
+  (%check-type-name name)
+  (if lambda-list (%refuse "DEFTYPE with parameters is not supported:" lambda-list))
+  (let ((head nil) (documentation nil))
+    (tagbody next
+      (when (and (consp body) (or (and (consp (car body)) (eq (car (car body)) 'declare)) (and (stringp (car body)) (cdr body) (not documentation))))
+        (if (stringp (car body)) (setq documentation t) (setq head (cons (car body) head)))
+        (setq body (cdr body))
+        (go next)))
+    `(%define-type ',name (function (lambda () ,@(%reverse head) (block ,name ,@body))))))"# },
+    // `%types` holds (NAME . FUNCTION) for each type of DEFTYPE. The function returns the type that the name stands for, and is
+    // called whenever that is asked, so that defining the type again also changes what is compiled already.
+    Definition { name: "%define-type", text: r#"(defun %define-type (name function)
+  (let ((old (%defined-type (%check-type-name name))))
+    (if old (%set-cdr old function) (setq %types (cons (cons name function) %types)))
+    name))"# },
+    // What `%types` has for this name, or NIL.
+    Definition { name: "%defined-type", text: r#"(defun %defined-type (name) (dolist (x %types nil) (if (eq (car x) name) (return x))))"# },
+    // A name of DEFTYPE, or a list of it, stands for another type, which can be such a name too. This gives the last one.
+    Definition { name: "%known-type", text: r#"(defun %known-type (type)
+  (let ((n 0) (found nil))
+    (tagbody next
+      (when %types
+        (setq found (%defined-type (if (consp type) (car type) type)))
+        (when found
+          (if (= (setq n (1+ n)) 1000) (%refuse "this type of DEFTYPE stands for itself:" type))
+          (setq type (apply (cdr found) (if (consp type) (cdr type) nil)))
+          (go next))))
+    type))"# },
     Definition { name: "TYPEP", text: r#"(defun typep (object type &optional environment)
   (if environment (%refuse "TYPEP with an environment is not supported:" environment))
   (cond ((eq type t) t)
@@ -1243,9 +1275,12 @@ const LIBRARY: [Definition; 440] = [
                ((eq type 'sequence) (or (listp object) (vectorp object)))
                ((%condition-number type) (if (%is-condition object (%condition-number type)) t nil))
                ((%structure-number type nil) (eql (%structure-type object) (%structure-number type nil)))
+               ((%defined-type type) (%is-of-defined-type object type))
                (t (%refuse "this type is not supported here, or not defined yet:" type))))
         ((or (not (consp type)) (not (listp (cdr type)))) (%refuse "malformed type:" type))
+        ((%defined-type (car type)) (%is-of-defined-type object type))
         (t (%is-of-compound-type object (car type) (cdr type) type))))"# },
+    Definition { name: "%is-of-defined-type", text: r#"(defun %is-of-defined-type (object type) (typep object (%known-type type)))"# },
     Definition { name: "%is-of-compound-type", text: r#"(defun %is-of-compound-type (object kind arguments type)
   (cond ((eq kind 'or) (dolist (x arguments nil) (if (typep object x) (return t))))
         ((eq kind 'and) (dolist (x arguments t) (unless (typep object x) (return nil))))
@@ -1578,6 +1613,7 @@ const LIBRARY: [Definition; 440] = [
     Definition { name: "%all-elements", text: r#"(defun %all-elements (sequences)
   (let ((out nil)) (dolist (s sequences (nreverse out)) (dolist (x (%elements s 0 nil)) (setq out (cons x out))))))"# },
     Definition { name: "CONCATENATE", text: r#"(defun concatenate (type &rest all)
+  (setq type (%known-type type))
   (cond ((or (eq type 'string) (eq type 'simple-string))
          (let ((parts nil))
            (dolist (s all (%join parts))
@@ -1775,6 +1811,7 @@ const LIBRARY: [Definition; 440] = [
     Definition { name: "%string-of", text: r#"(defun %string-of (list)
   (let ((s (%make-string (length list) #\Space))) (%fill-from s list 0)))"# },
     Definition { name: "COERCE", text: r#"(defun coerce (object type)
+  (setq type (%known-type type))
   (cond ((typep object type) object)
         ((eq type 'list) (%elements object 0 nil))
         ((%memq type '(vector simple-vector array simple-array)) (let ((l (%elements object 0 nil))) (%vector-of l (length l))))
@@ -1783,6 +1820,7 @@ const LIBRARY: [Definition; 440] = [
         (t (%refuse "COERCE does not support this type for the object:" type))))"# },
     // What an array for elements of this type can hold: T or CHARACTER.
     Definition { name: "%upgraded", text: r#"(defun %upgraded (type)
+  (setq type (%known-type type))
   (cond ((eq type t) t)
         ((%memq type '(character base-char standard-char extended-char)) 'character)
         ((%memq type '(fixnum bignum integer symbol keyword cons list atom function package hash-table string vector simple-vector simple-string sequence)) t)
@@ -2258,6 +2296,7 @@ const LIBRARY: [Definition; 440] = [
     Definition { name: "ASSOC-IF", text: r#"(defun assoc-if (f alist &key key)
   (dolist (x alist) (when (and x (funcall f (if key (funcall key (car x)) (car x)))) (return x))))"# },
     Definition { name: "MAP", text: r#"(defun map (type f s &rest more)
+  (setq type (%known-type type))
   (unless (or (null type) (eq type 'list) (%memq type '(vector simple-vector string simple-string)))
     (%refuse "MAP does not support this type:" type))
   (let ((lists (cons (%elements s 0 nil) nil)))

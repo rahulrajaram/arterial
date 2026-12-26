@@ -42,7 +42,7 @@
   (seq (* var) optional rest key aux))
 (lambda-list defsetf "3.4.7" (defsetf) refused
   (seq (* var) optional rest key (? &environment var)))
-(lambda-list deftype "3.4.8" (deftype) refused        ; as macro; a missing default is *, not NIL
+(lambda-list deftype "3.4.8" (deftype) refused        ; unless it is empty. As macro; a missing default is *, not NIL
   (at-most-once &environment macro-parts))
 (lambda-list define-modify-macro "3.4.9" (define-modify-macro) refused
   (seq (* var) optional rest))
