@@ -13,6 +13,7 @@ pub extern service Sys {
     fn truncate(fd: i32, len: i64) -> i32 = "ftruncate";
     fn close(fd: i32) -> i32 = "close";
     fn copy(dst: u64, bytes: [u8]) -> u64 = "memcpy";
+    fn copy_from(dst: u64, src: u64, len: u64) -> u64 = "memmove";
     @indirect fn invoke(fp: u64, a: u64, b: u64, c: u64) -> u64;
 }
 
@@ -90,7 +91,30 @@ pub fn Region.install(mut r: Region, code: [u8]) -> u64 needs { Sys, std.Unsafe 
     let from = r.used
     if code.len() > r.size - from { fail Error.Full }
     let _ = Sys.copy(r.write + from, code)
-    let end = from + code.len()
+    r.finish(from + code.len())
+    r.execute + from
+}
+
+/// Like `install`, for `len` bytes of code at the address `code`. `distances` has places in it and an address for each: the 4 bytes there become the distance
+/// from their end to that address, which must be below 2 GiB.
+pub fn Region.install_from(mut r: Region, code: u64, len: u64, distances: [(u64, u64)]) -> u64 needs { Sys, std.Unsafe } fails { Error } {
+    let from = r.used
+    if len > r.size - from { fail Error.Full }
+    let _ = Sys.copy_from(r.write + from, code, len)
+    for (at, to) in distances {
+        assert at + 4 <= len
+        let d = to.to_i64() - (r.execute + from + at + 4).to_i64()
+        assert d >= -0x8000_0000 && d < 0x8000_0000
+        let bits = d.to_u64()
+        for i in 0..4u64 { std.ffi.MutPtr.from_raw<u8>(r.write + from + at + i).write((bits >> i * 8 & 255).to_u8()) }
+    }
+    r.finish(from + len)
+    r.execute + from
+}
+
+/// Everything up to `end` has been written.
+fn Region.finish(mut r: Region, end: u64) needs { Sys, std.Unsafe } {
+    let from = r.used
     r.used = std.num.min((end + 15) / 16 * 16, r.size)
     // What older code left behind the end could look like an address to who reads the code, together with the new bytes before it.
     if r.used > end { let _ = Sys.copy(r.write + end, TRAPS[0..r.used - end]) }
@@ -98,7 +122,6 @@ pub fn Region.install(mut r: Region, code: [u8]) -> u64 needs { Sys, std.Unsafe 
     // through a different address. Executing CPUID discards them.
     if from < r.touched { let _ = Sys.invoke(r.serialize_at, 0, 0, 0) }
     r.touched = std.num.max(r.touched, r.used)
-    r.execute + from
 }
 
 /// Where the data starts. It holds zeros at first.
