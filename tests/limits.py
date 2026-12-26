@@ -92,7 +92,6 @@ EVERYDAY=[
 ('`~<`','(format nil "~<a~>")','FORMAT does not support this directive'),('`~r` without a base','(format nil "~r" 1)','only with a base'),
 ('`*print-circle*`',"(let ((*print-circle* t)) (prin1-to-string '(1)))",'do not support this value of this variable: (*PRINT-CIRCLE* '),
 ('`*print-pretty*`',"(let ((*print-pretty* t)) (prin1-to-string '(1)))",'do not support this value of this variable: (*PRINT-PRETTY* '),
-('`*read-suppress*`','(let ((*read-suppress* t)) (read-from-string "10"))','do not support this value of this variable: (*READ-SUPPRESS* '),
 ('`*standard-input*`','(let ((*standard-input* 1)) 1)','binding the standard variable'),
 *[('`%s`'%m,m+' 1','reader macro starting with #') for m in ('#p',)],
 ]
@@ -124,7 +123,7 @@ WORKS=[
 ('~? ~{ ~[ ~(','(format nil "~a ~s ~d ~x ~b ~o ~c ~p~*~?~{~a~}~[a~]~(A~)~&~%" 1 "a" 1 255 2 8 #\\a 2 0 "~a" (list 1) (list 1 2) 0)',''),
 ('`formatter`, and a function wherever a format control may be ✓','(format nil "~A ~?" (format nil (formatter "~A") 1) (formatter "~A") (list 2))','"1 2"'),
 ('`with-standard-io-syntax`',"(let ((*print-base* 2)) (with-standard-io-syntax (prin1-to-string 5)))",'"5"'),
-('binding or setting any of them ✓: only what would come out differently is refused; `*print-readably*`, `*print-escape*`, `*print-base*`, `*print-case*`, `*print-length*`, `*print-level*`, `*read-base*` and the others',"(let ((*print-base* 2) (*print-pretty* t) (*read-base* 16) (*print-case* :downcase)) (list (prin1-to-string 'a) (prin1-to-string 5) (read-from-string \"a\") (let ((*print-readably* t)) (prin1-to-string #\\a)) (let ((*print-escape* nil) (*print-pretty* nil) (*print-length* 1)) (write-to-string '(\"a\" 2)))))",'("a" "101" 10 "#\\\\a" "(a ...)")'),
+('binding or setting any of them ✓: only what would come out differently is refused; `*print-readably*`, `*print-escape*`, `*print-base*`, `*print-case*`, `*print-length*`, `*print-level*`, `*read-base*`, `*read-suppress*` and the others',"(let ((*print-base* 2) (*print-pretty* t) (*read-base* 16) (*print-case* :downcase)) (list (prin1-to-string 'a) (prin1-to-string 5) (read-from-string \"a\") (let ((*print-readably* t)) (prin1-to-string #\\a)) (let ((*print-escape* nil) (*print-pretty* nil) (*print-length* 1)) (write-to-string '(\"a\" 2)))))",'("a" "101" 10 "#\\\\a" "(a ...)")'),
 ('`*package*` ✓','(let ((*package* (find-package "KEYWORD"))) (list (package-name *package*) (intern "A")))','("KEYWORD" :A)'),
 ('`#.` before a variable ✓',"(typep 5 '(integer 0 #.most-positive-fixnum))",'T'),
 ('Your own special variables','(defvar *v* 1) (defun g () *v*) (let ((*v* 2)) (g))','2'),
