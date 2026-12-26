@@ -74,8 +74,7 @@ REFUSED=[
 
 READERS='(define-condition a (error) ((m :initarg :m :reader msg))) (define-condition b (error) ((n :initarg :n :reader msg))) '
 # From the section on everyday forms: what the second column says, and a program for it.
-EVERYDAY=[('reading from standard input, as `(read-line)` does','(read-line)','reading from standard input or the terminal is not supported'),
-  ('closing the terminal','(close *standard-output*)','closing the terminal is not supported'),
+EVERYDAY=[('closing the terminal','(close *standard-output*)','closing the terminal is not supported'),
   
 ('`deftype` with parameters',"(deftype n (x) (list 'integer 0 x))",'DEFTYPE with parameters is not supported'),
 ('`subtypep` for types so large that it takes too long',"(defun nest (n) (let ((x 'integer)) (dotimes (i n x) (setq x (list 'cons x t))))) (subtypep (nest 60000) (nest 60000))",'takes too long to find out'),
@@ -93,7 +92,7 @@ EVERYDAY=[('reading from standard input, as `(read-line)` does','(read-line)','r
 ('`~f`','(format nil "~f" 1)','FORMAT does not support this directive'),('`~t`','(format nil "~t")','FORMAT does not support this directive'),
 ('`~<`','(format nil "~<a~>")','FORMAT does not support this directive'),('`~r` without a base','(format nil "~r" 1)','only with a base'),
 ('`*print-pretty*`',"(let ((*print-pretty* t)) (prin1-to-string '(1)))",'do not support this value of this variable: (*PRINT-PRETTY* '),
-('`*standard-input*`','(let ((*standard-input* 1)) 1)','binding the standard variable'),
+('`*modules*`','(let ((*modules* 1)) 1)','binding the standard variable'),
 *[('`%s`'%m,m+' 1','reader macro starting with #') for m in ('#p',)],
 ]
 # What the third column says works, one program for each row that has it.
@@ -101,7 +100,7 @@ WORKS=[
 ('`deftype` without parameters',"(deftype small () '(integer 0 9)) (let ((l nil)) (deftype few () '(or null (cons small few)))) (let ((l nil)) (list (typep '(1 2) 'few) (typep '(1 12) 'few) (typecase l (small 1) (few 2))))",'(T NIL 2)'),
 ('`defun` and `defmacro` anywhere','(let ((n 0)) (defun bump () (setq n (1+ n))) (defun now () n)) (defun g () (defmacro m () 5)) (when t (defun h () 7)) (g) (bump) (list (now) (m) (h) (eval-when (:execute) 8))','(1 5 7 8)'),
 ('Output to the terminal: `print`, `princ`, `write-line`, `(format t "a")` ✓','(list (print 1) (princ 2) (write-line "b") (format t "a"))','(1 2 "b" NIL)'),
-('`*standard-output*`, `*error-output*`, `*trace-output*` ✓','(with-output-to-string (*standard-output*) (let ((*trace-output* *standard-output*) (*error-output* *standard-output*)) (princ 1 *error-output*) (princ 2 *trace-output*)))','"12"'),
+('`*standard-input*`, `*standard-output*`, `*error-output*`, `*trace-output*`, `*terminal-io*`, `*query-io*`, `*debug-io*` ✓','(with-output-to-string (*standard-output*) (let ((*trace-output* *standard-output*) (*error-output* *standard-output*)) (princ 1 *error-output*) (princ 2 *trace-output*)))','"12"'),
 ('by `setf`, `rplaca`, `rplacd`, `push` and the like, and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
 ('`defvar` and `defparameter` anywhere','(progn (defun f () 1) (defmacro m () 2)) (let ((x 3)) (defvar *a* x) (defparameter *b* x)) (list (f) (m) *a* *b*)','(1 2 3 3)'),
 ('slots of structures, `getf`, `get`, `symbol-plist` and `gethash`; `remf`',"(defstruct s a) (let ((l (list 1 2)) (p nil) (h (make-hash-table)) (s (make-s :a 5))) (push 0 (cadr l)) (setf (getf p :a) 2 (gethash 1 h) 3) (incf (car l)) (decf (s-a s)) (pushnew 7 p) (setf (get 'u 'x) 1 (symbol-plist 'v) (symbol-plist 'u)) (list (pop p) l p (gethash 1 h) (s-a s) (remf (symbol-plist 'v) 'x) (get 'u 'x)))",'(7 (2 (0 . 2)) (:A 2) 3 4 T 1)'),
@@ -145,7 +144,7 @@ def run(source,*options):
     """Exit status, last line of the output, and the reports; with --diagnostics these are what it wrote."""
     with tempfile.TemporaryDirectory() as d:
         open(d+'/p.lisp','w').write(source+'\n')
-        try: r=sp.run([program,'--print-values',*options,'p.lisp'],cwd=d,capture_output=True,text=True,timeout=120)
+        try: r=sp.run([program,'--print-values',*options,'p.lisp'],cwd=d,stdin=sp.DEVNULL,capture_output=True,text=True,timeout=120)
         except sp.TimeoutExpired: return 'no end after 120 s','',''
         report=open(d+'/out').read() if options else r.stderr
     return r.returncode,(r.stdout.splitlines() or [''])[-1],report

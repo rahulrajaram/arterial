@@ -75,7 +75,7 @@ def bad_advice(source,events):
         changed=source[:line-1]+[row[:column-1]+(new+' '+old if new=='funcall' else new)+row[end-1:]]+source[line:]
         if new==old: return f'advises what is there: {text}'
         with tempfile.TemporaryDirectory() as d:
-            open(d+'/p.lisp','w').write('\n'.join(changed)); sp.run(LIMITED+['--diagnostics','out','p.lisp'],cwd=d,capture_output=True,timeout=120)
+            open(d+'/p.lisp','w').write('\n'.join(changed)); sp.run(LIMITED+['--diagnostics','out','p.lisp'],cwd=d,stdin=sp.DEVNULL,capture_output=True,timeout=120)
             again=[e for e in map(json.loads,open(d+'/out')) if e.get('start')==g['start'] and e['code']==g['code'] or e.get('severity')=='refused' and not any(o.get('severity')=='refused' for o in events)]
         if again: return f'{text!r} does not help: {again[0]["message"]}'
     return ''
@@ -85,7 +85,7 @@ def report(source,printed):
     source=source+['']
     with tempfile.TemporaryDirectory() as d:
         open(d+'/p.lisp','w').write('\n'.join(source))
-        try: r=sp.run(LIMITED+['--print-values','--diagnostics','out','p.lisp'],cwd=d,capture_output=True,text=True,timeout=120)
+        try: r=sp.run(LIMITED+['--print-values','--diagnostics','out','p.lisp'],cwd=d,stdin=sp.DEVNULL,capture_output=True,text=True,timeout=120)
         except sp.TimeoutExpired: return None,'no end after 120 s'
         if r.returncode in (-signal.SIGXCPU,-signal.SIGKILL): return None,'no end after 20 s of processor time'
         events=[json.loads(l) for l in open(d+'/out')] if os.path.exists(d+'/out') else []

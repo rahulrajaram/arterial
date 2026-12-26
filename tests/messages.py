@@ -67,7 +67,7 @@ def run(forms):
         with tempfile.TemporaryDirectory() as d:
             while part:
                 open(d+'/p.lisp','w').write('\n'.join(part)+'\n')
-                r=sp.run([program,'--print-values','--diagnostics','out','p.lisp'],cwd=d,capture_output=True,text=True,timeout=120)
+                r=sp.run([program,'--print-values','--diagnostics','out','p.lisp'],cwd=d,stdin=sp.DEVNULL,capture_output=True,text=True,timeout=120)
                 if r.returncode not in(0,1,3): sys.exit(f'exit status {r.returncode} after {len(r.stdout.splitlines())} lines, for one of: {" ".join(part)[:3000]}\n{r.stderr[-500:]}')
                 by={}
                 for e in map(json.loads,open(d+'/out')):
