@@ -409,6 +409,17 @@ fn compare_kind(mut f: Fn, kind: u64) {
     f.a.bind(done)
 }
 
+/// The same for this kind or the one that has the bit `other` as well.
+fn compare_kinds(mut f: Fn, kind: u64, other: u64) {
+    let done = f.a.new_label()
+    compare_tag(mut f, TAG_OBJECT)
+    f.a.jump_if(.NotEqual, done)
+    f.a.load8(.Rcx, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+    f.a.alu32_imm(.And, .Rcx, (255 - (other << 4)).to_i64())
+    f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | kind << 4).to_i64())
+    f.a.bind(done)
+}
+
 /// The same for a structure of this type. The kind comes first, because other objects have no type to compare.
 fn compare_structure(mut f: Fn, type_: u64) {
     let done = f.a.new_label()
@@ -1080,6 +1091,8 @@ fn is_no_big(t: Tree, args: List, i: u64) -> bool {
         .Symbolp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_SYMBOL); .Equal }
         .Stringp => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_STRING); .Equal }
         .Vectorp => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_VECTOR); .Equal }
+        .Textp => { gen_child(mut f, t, args, 0)?; compare_kinds(mut f, KIND_STRING, 8); .Equal }
+        .Filledp => { gen_child(mut f, t, args, 0)?; compare_kinds(mut f, KIND_FILLED_STRING, 1); .Equal }
         .Packagep => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_PACKAGE); .Equal }
         .Characterp => { gen_child(mut f, t, args, 0)?; compare_character(mut f); .Equal }
         .Functionp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_FUNCTION); .Equal }
@@ -1514,6 +1527,8 @@ fn emit_pop_list(mut f: Fn) {
             f.a.load(.Rax, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
             f.a.shift(.Right, .Rax, 37)
         }
+        .FilledCell(cell) => { gen_child(mut f, t, args, 0)?; f.a.load(.Rax, object_cell(.Rax, cell.to_u64())) }
+        .SetFilled => { gen_pair(mut f, t, args)?; pop_left(mut f); emit_set(mut f, object_cell(.Rdx, FILLED_COUNT), .Rax) }
         .Maximum => { gen_pair(mut f, t, args)?; emit_better(mut f, t, args, .LessEqual) }
         .Minimum => { gen_pair(mut f, t, args)?; emit_better(mut f, t, args, .GreaterEqual) }
         .CharCode => { gen_child(mut f, t, args, 0)?; emit_character_code(mut f, t, args) }
@@ -1526,8 +1541,13 @@ fn emit_pop_list(mut f: Fn) {
             f.a.mov(.Rsi, .Rax)
             f.a.pop(.Rax)
             f.depth -= 1
+            let is_ordinary = f.a.new_label()
             compare_kind(mut f, KIND_STRING)
+            f.a.jump_if(.Equal, is_ordinary)
+            compare_kind(mut f, KIND_FILLED_STRING)
             trap_child(mut f, t, args, 0, .NotEqual, A_STRING, 0)
+            f.a.load(.Rax, object_cell(.Rax, FILLED_STORAGE))
+            f.a.bind(is_ordinary)
             f.a.mov(.Rdx, .Rax)
             f.a.mov(.Rax, .Rsi)
             f.a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
@@ -1649,10 +1669,13 @@ fn emit_character_index(mut f: Fn, t: Tree, args: List) {
     trap_child(mut f, t, args, 1, .AboveEqual, AN_INDEX, 0)
 }
 
-/// The element rsi of the array in rax: a simple vector or a string.
+/// The element rsi of the array in rax: a simple vector, a string or an array with a fill pointer, of which all elements can be reached.
 @inline(never) fn emit_aref(mut f: Fn, t: Tree, args: List) {
     let other = f.a.new_label()
     let done = f.a.new_label()
+    let is_string = f.a.new_label()
+    let again = f.a.new_label()
+    f.a.bind(again)
     compare_kind(mut f, KIND_VECTOR)
     f.a.jump_if(.NotEqual, other)
     emit_element(mut f, t, args)
@@ -1660,7 +1683,12 @@ fn emit_character_index(mut f: Fn, t: Tree, args: List) {
     f.a.jump(done)
     f.a.bind(other)
     compare_kind(mut f, KIND_STRING)
+    f.a.jump_if(.Equal, is_string)
+    compare_kinds(mut f, KIND_FILLED_STRING, 1)
     trap_child(mut f, t, args, 0, .NotEqual, AN_ARRAY, 0)
+    f.a.load(.Rax, object_cell(.Rax, FILLED_STORAGE))
+    f.a.jump(again)
+    f.a.bind(is_string)
     emit_character_index(mut f, t, args)
     f.a.load32(.Rax, x64.at_index(.Rdx, .Rax, .Two, 8 - TAG_OBJECT.to_i64()))
     f.a.shift(.Left, .Rax, 8)
@@ -1672,8 +1700,11 @@ fn emit_character_index(mut f: Fn, t: Tree, args: List) {
 @inline(never) fn emit_set_aref(mut f: Fn, t: Tree, args: List) {
     let other = f.a.new_label()
     let done = f.a.new_label()
+    let is_string = f.a.new_label()
+    let again = f.a.new_label()
     f.a.load(.Rax, slot(f.depth - 2))
     f.a.load(.Rsi, slot(f.depth - 1))
+    f.a.bind(again)
     compare_kind(mut f, KIND_VECTOR)
     f.a.jump_if(.NotEqual, other)
     emit_element(mut f, t, args)
@@ -1682,7 +1713,12 @@ fn emit_character_index(mut f: Fn, t: Tree, args: List) {
     f.a.jump(done)
     f.a.bind(other)
     compare_kind(mut f, KIND_STRING)
+    f.a.jump_if(.Equal, is_string)
+    compare_kinds(mut f, KIND_FILLED_STRING, 1)
     trap_child(mut f, t, args, 0, .NotEqual, AN_ARRAY, 0)
+    f.a.load(.Rax, object_cell(.Rax, FILLED_STORAGE))
+    f.a.jump(again)
+    f.a.bind(is_string)
     emit_character_index(mut f, t, args)
     f.a.mov(.Rsi, .Rax)
     f.a.load(.Rax, slot(f.depth))
@@ -2115,6 +2151,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
 fn stop(mut rt: Rt, code: u64, datum: u64, address: u64) -> Outcome needs { std.Unsafe } fails { Refused } {
     let limit = if code == ERR_BIGNUM { "integer result needs a bignum" }
         else if lacks_arithmetic(rt, code, datum) { "this operation on an integer beyond the fixnums is not supported" }
+        else if lacks_filled(rt, code, datum) { "this operation on an array with a fill pointer is not supported" }
         else if code == ERR_UNDEFINED && may_lack_function(datum) { "the function ${shown(rt, datum)} is not supported" }
         else if code == ERR_UNBOUND && lacks_variable(datum) { "the variable ${shown(rt, datum)} is not supported" }
         else if (code == ERR_HEAP || code == ERR_STACK) && takes_storage(rt) { "no ${if code == ERR_HEAP { "memory" } else { "stack" }} is left, and a handler that would take this is not supported" }

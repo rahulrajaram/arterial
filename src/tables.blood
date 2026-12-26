@@ -68,11 +68,11 @@ fn is_lasting(v: u64) -> bool { is_fixnum(v) || is_character(v) || is_symbol(v) 
 fn hash_word(h: Hash, v: u64) -> Hash { Hash { bits: slotindex.mix(h.bits, v), has_address: h.has_address || !is_lasting(v) } }
 
 fn hash_string(h: Hash, v: u64, folds: bool) -> Hash needs { std.Unsafe } {
-    let n = string_length(v)
+    let n = text_length(v)
     let bits = slotindex.mix(h.bits, n)
-    let at = v - TAG_OBJECT + 8
+    let at = text_start(v)
     for i in 0..(n + 1) / 2 {
-        let word = load(at + i * 8)
+        let word = text_word(at, i, n)
         bits = slotindex.mix(bits, if folds { upcase_word(word, 0, 0, 2) } else { word })
     }
     Hash { bits: bits, has_address: h.has_address }
@@ -90,7 +90,7 @@ fn hash_of(rt: Rt, by: Test, key: u64) -> Hash needs { std.Unsafe } {
     if is_big(key) && by != Test.Eq { return hash_integer(h, key) }
     if by == Test.Eq || by == Test.Eql || (is_lasting(key) && !is_character(key)) { return hash_word(h, key) }
     let folds = by == Test.Equalp
-    if is_string(key) { return hash_string(h, key, folds) }
+    if is_text(key) { return hash_string(h, key, folds) }
     // What is left to hash after `v`. A key without parts needs no memory of the host's for it.
     let left: Vec<u64> = []
     let v = key
@@ -101,21 +101,21 @@ fn hash_of(rt: Rt, by: Test, key: u64) -> Hash needs { std.Unsafe } {
             v = car(v)
             continue
         }
-        if folds && is_vector(v) {
+        if folds && is_row(v) {
             // EQUALP compares a string with a vector of characters, so the characters that this begins with are
             // hashed as `hash_string` does: two in a word.
-            let n = vector_length(v)
+            let n = row_length(v)
             h.bits = slotindex.mix(h.bits, n)
             let i: u64 = 0
             let word: u64 = 0
-            while i < n && is_character(vector_element(v, i)) {
-                word |= character_code(vector_element(v, i)).to_u64() << i % 2 * 32
+            while i < n && is_character(row_element(v, i)) {
+                word |= character_code(row_element(v, i)).to_u64() << i % 2 * 32
                 i += 1
                 if i % 2 == 0 || i == n { h.bits = slotindex.mix(h.bits, upcase_word(word, 0, 0, 2)); word = 0 }
             }
             let end = std.num.min(n, i + HASHED_PARTS)
-            while end > i { end -= 1; left.push(vector_element(v, end)) }
-        } else if is_big(v) { h = hash_integer(h, v) } else if is_string(v) { h = hash_string(h, v, folds) } else if folds && is_character(v) { h.bits = slotindex.mix(h.bits, upper_case(character_code(v).to_u64())) }
+            while end > i { end -= 1; left.push(row_element(v, end)) }
+        } else if is_big(v) { h = hash_integer(h, v) } else if is_text(v) { h = hash_string(h, v, folds) } else if folds && is_character(v) { h.bits = slotindex.mix(h.bits, upper_case(character_code(v).to_u64())) }
         else if folds && has_slots(rt, v) {
             h.bits = slotindex.mix(h.bits, structure_type(v))
             let i = slot_count(rt, v)
@@ -132,10 +132,13 @@ fn has_slots(rt: Rt, v: u64) -> bool needs { std.Unsafe } { is_structure(v) && !
 fn slot_count(rt: Rt, v: u64) -> u64 needs { std.Unsafe } { rt.structures[structure_type(v)].slots.len() }
 
 fn is_same_string(a: u64, b: u64, folds: bool) -> bool needs { std.Unsafe } {
-    if string_length(a) != string_length(b) { return false }
-    for i in 0..(string_length(a) + 1) / 2 {
-        let one = load(a - TAG_OBJECT + 8 + i * 8)
-        let other = load(b - TAG_OBJECT + 8 + i * 8)
+    let n = text_length(a)
+    if n != text_length(b) { return false }
+    let first = text_start(a)
+    let second = text_start(b)
+    for i in 0..(n + 1) / 2 {
+        let one = text_word(first, i, n)
+        let other = text_word(second, i, n)
         if one != other && (!folds || upcase_word(one, 0, 0, 2) != upcase_word(other, 0, 0, 2)) { return false }
     }
     true
@@ -148,7 +151,7 @@ fn is_same(mut rt: Rt, by: Test, a: u64, b: u64, depth: u64) -> bool needs { std
     if is_big(a) { return is_same_integer(a, b) }
     if by == Test.Eql || is_fixnum(a) || is_symbol(a) { return false }
     let folds = by == Test.Equalp
-    if is_string(a) && (is_string(b) || !folds) { return is_string(b) && is_same_string(a, b, folds) }
+    if is_text(a) && (is_text(b) || !folds) { return is_text(b) && is_same_string(a, b, folds) }
     let left: Vec<(u64, u64)> = [(a, b)]
     let compared = 0
     while left.len() > 0 {
@@ -161,12 +164,12 @@ fn is_same(mut rt: Rt, by: Test, a: u64, b: u64, depth: u64) -> bool needs { std
             if !is_cons(y) { return false }
             left.push((cdr(x), cdr(y)))
             left.push((car(x), car(y)))
-        } else if is_big(x) { if !is_same_integer(x, y) { return false } } else if folds && is_array(x) && !(is_string(x) && is_string(y)) {
+        } else if is_big(x) { if !is_same_integer(x, y) { return false } } else if folds && is_array(x) && !(is_text(x) && is_text(y)) {
             if !is_array(y) || array_length(x) != array_length(y) { return false }
             let i = array_length(x)
             while i > 0 { i -= 1; left.push((array_element(x, i), array_element(y, i))) }
-        } else if is_string(x) {
-            if !is_string(y) || !is_same_string(x, y, folds) { return false }
+        } else if is_text(x) {
+            if !is_text(y) || !is_same_string(x, y, folds) { return false }
         } else if !folds { return false }
         else if is_character(x) { if !is_character(y) || upper_case(character_code(x).to_u64()) != upper_case(character_code(y).to_u64()) { return false } }
         else if has_slots(rt, x) {

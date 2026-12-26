@@ -18,7 +18,7 @@ You need Blood 0.0.22 on Linux x86-64.
     ./arterial --print-values tests/programs/basics.lisp
 
 Without `--lto full` it builds in about a third of the time and gives the same answers, but runs up to a third
-more instructions: Blood 0.0.22 then leaves calls of very small functions in place. `tests/quick.sh` builds that way.
+more instructions, and collecting garbage takes about three times as long: Blood 0.0.22 then leaves calls of very small functions in place. `tests/quick.sh` builds that way.
 
 arterial evaluates each form in the file and prints what the program writes. With `--print-values` before the
 file it also prints the value or the error of each form on a line of its own; all tests use that. An error ends only
