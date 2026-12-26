@@ -57,7 +57,7 @@
 (operator setq "5.3" supported (* lexical form))
 (operator symbol-macrolet "3.8" refused (seq (list (* (list var form))) body))
 (operator tagbody "5.3" supported tagged-body)                    ; a tag used twice: undefined, refused
-(operator the "3.8" supported (seq type form))                       ; other types: tests/standard.cases
+(operator the "3.8" supported (seq value-type form))                       ; other types: tests/standard.cases
 (operator throw "5.3" supported (seq form form))
 (operator unwind-protect "5.3" supported (seq form (* form)))
 
