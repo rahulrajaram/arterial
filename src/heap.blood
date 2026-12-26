@@ -1,7 +1,8 @@
 /// Where Lisp objects live, and the tables the host keeps about them.
 ///
 /// Conses are in the heap. Symbols and their names have a space of their own: they never move and are
-/// never freed, so generated code may contain their addresses.
+/// never freed. It lies before the constant table and the code in one block of memory, so that generated code reaches
+/// both relative to itself and contains no address.
 /// The heap is two spaces used in turn: see collect.blood.
 namespace arterial
 
@@ -41,7 +42,7 @@ pub const STRESS: Memory = Memory { bytes: 16777216, stress: true }
 const STRESS_RANGE: u64 = 274877906944
 
 const CODE_BYTES: u64 = 268435456
-/// The constant table holds every value in generated code that is neither a symbol nor a fixnum. It lies
+/// The constant table holds every value in generated code that is neither a symbol, a fixnum nor a character. It lies
 /// directly before the code, which reads it relative to itself.
 const MAX_CONSTANTS: u64 = 8388608
 const STACK_BYTES: u64 = 67108864
@@ -430,8 +431,6 @@ struct Rt {
     says_mistakes: bool = false
     /// The number that GENSYM puts in the next name.
     gensyms: u64 = 1
-    /// Where generated code contains the address of a symbol. An image loaded elsewhere needs these.
-    addresses: Vec<u64> = []
     /// True while a definition of the library, which may define standard functions, is being compiled.
     loading: bool = false
     nil: u64 = 0
@@ -462,13 +461,12 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     let heap = map_or_refuse(mapped, if memory.stress { PROT_NONE } else { PROT_READ_WRITE })?
     if memory.stress && Sys.protect(heap, memory.bytes, PROT_READ_WRITE) != 0 { fail Refused { what: "mprotect failed" } }
     let stack = map_or_refuse(STACK_BYTES, PROT_READ_WRITE)?
-    let symbol_space = map_or_refuse(SYMBOL_BYTES, PROT_READ_WRITE)?
-    let code = try { execmem.Region.with_data(CODE_BYTES, MAX_CONSTANTS * 8)? } catch {
+    let code = try { execmem.Region.with_data(CODE_BYTES, SYMBOL_BYTES + MAX_CONSTANTS * 8)? } catch {
         _ => { fail Refused { what: "cannot reserve code memory" } }
     }
     // These are barely used at first, and zeroing a huge page for each would show in the startup time.
-    let _ = Sys.advise(code.data(), MAX_CONSTANTS * 8, MADV_NOHUGEPAGE)
-    let _ = Sys.advise(symbol_space, SYMBOL_BYTES, MADV_NOHUGEPAGE)
+    let _ = Sys.advise(code.data(), SYMBOL_BYTES + MAX_CONSTANTS * 8, MADV_NOHUGEPAGE)
+    let symbol_space = code.data()
     let rt = Rt {
         ctx: ctx, code: move code, symbol_space: symbol_space, stress: memory.stress
         heap: heap, heap_end: heap + memory.bytes, space_bytes: memory.bytes, spare: heap + memory.bytes, reserved_end: heap + mapped
@@ -671,7 +669,7 @@ fn new_symbol(mut rt: Rt, name: str, flags: u64) -> u64 needs { std.Unsafe } fai
 }
 
 /// Where entry `i` of the constant table is.
-@inline fn constant_at(rt: Rt, i: u64) -> u64 { rt.code.data() + i * 8 }
+@inline fn constant_at(rt: Rt, i: u64) -> u64 { rt.symbol_space + SYMBOL_BYTES + i * 8 }
 
 /// Adds `v` to the constant table and returns where it is.
 fn add_constant(mut rt: Rt, v: u64) -> u64 needs { std.Unsafe } fails { Refused } {
