@@ -585,6 +585,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
                 (some (lambda (d) (and (consp d) (names-twice-p (cons 'defun d)))) (flat (cadr x))))
            (names-twice-p (car x)) (names-twice-p (cdr x)))))
 ;; A type can be defined after the function whose THE names it, so arterial may define the function, and then only a call is an error.
+(defvar *unfit-types* '(nil 5 :k b0 (g w) (values b0 t) (if)))
 (defun with-known-types (x)
   "X with T for the type in each THE that has some other than the grammar's."
   (cond ((atom x) x)
@@ -600,7 +601,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
   (let* ((form (loop (let ((*variables* '())) (catch 'retry (return (make-form 0 operator))))))
          (items (flat (cdr form)))
          (items (cond (bare '())
-                      ((and (eq operator 'the) (chance 3)) (cons (pick '(nil 5 :k b0 (g w) (values b0 t) (if))) (cdr items)))
+                      ((and (eq operator 'the) (chance 3)) (cons (pick *unfit-types*) (cdr items)))
                       ((chance 2) items)
                       ((chance 4) (append items '(w)))
                       (t (mutate items '(nil t 5 :k w v0 b0 a0 dot (w) (w 7) (v0 7 8) (g w) (7) (if 7) (quote) (quote q)
@@ -612,8 +613,8 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
     (labels ((accepted-p (x) (let ((*standard* nil)) (and (form-p x) (scoped-p x '(b0 nil) '(a0 5) '(w)))))
              (unfit-p () (and (not (accepted-p whole)) (accepted-p (with-known-types whole)) (not (names-twice-p whole)))))
      (let* ((accepted (accepted-p whole)) (unfit (unfit-p))
-            ;; Elsewhere it isn't known whether the call gets to the THE.
-            (called (and unfit (eq operator 'the) (not exits))))
+            ;; Elsewhere it isn't known whether the call gets to the THE, and a mutation can also make a type that fits.
+            (called (and unfit (eq operator 'the) (not exits) (member (second whole) *unfit-types* :test #'equal))))
     (unless (malformed-dot-p items)
       (values (let ((*print-pretty* nil))
                 (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))~:[~;~%(f 1)~]" whole called))
