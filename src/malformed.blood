@@ -7,6 +7,7 @@ fn fault_code(fault: Malformation) -> str {
         .NotAFunction => "program-error/not-a-function"
         .NoBlock => "program-error/no-block"
         .StandardName => "program-error/standard-name"
+        .Signalled => "condition"
     }
 }
 
@@ -17,6 +18,60 @@ fn malformed_report(rt: Rt, place: u64, wrong: Refused) -> Diagnostic needs { st
     // The parts of a form that a macro made are not in the text.
     if maker_of(place) != 0 { push_expansion(rt, place, mut d) } else if start != 0 { explain_syntax(rt, wrong, mut d) }
     d
+}
+
+/// Compiles a malformed form as a call that signals what is wrong when the program comes to it, so that the rest of the program can do without it (CLHS 3.2.5).
+/// `wrong` says what it is, and `rt.place` where. A refusal stays one: arterial may be at fault, and so it may be if a standard macro that nobody has checked made the form.
+@inline(never) fn read_wrong(mut rt: Rt, mut t: Tree, wrong: Refused) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let is_signalled = wrong.fault == Malformation.Signalled
+    if !wrong.is_error || rt.crossing || t.is_library || t.is_outermost() || !is_signalled && rt.is_doubtful && maker_of(rt.place) != 0 { fail wrong.clone() }
+    let place = rt.place
+    t.go_back(mut rt)
+    know_positions(mut rt)
+    note_mistake(mut rt, if is_signalled { rt.macro_report.take() ?? malformed_report(rt, place, wrong) } else { malformed_report(rt, place, wrong) })
+    // For COMPILE that is as bad as an unknown variable.
+    rt.unknown_variables += 1
+    let form = if is_signalled {
+        let cell = value_cell_of(rt.macro_error)
+        let quoted = wrap(mut rt, "QUOTE", load(cell))?
+        set_cell(cell, rt.nil)
+        helper(mut rt, "%signal-again", [quoted])?
+    } else {
+        let codes: Vec<u32> = []
+        for c in wrong.what.chars() { codes.push(c.to_u64().to_u32()) }
+        helper(mut rt, "%signal-wrong", [new_string(mut rt, codes)?, number_of_fault(wrong.fault) * 2, wrong.part * 2])?
+    }
+    rt.place = place
+    t.place = place
+    read_call(mut rt, mut t, form)?
+}
+
+const MALFORMATIONS: [Malformation; 5] = [.Syntax, .NotAFunction, .NoBlock, .StandardName, .Signalled]
+
+fn number_of_fault(fault: Malformation) -> u64 {
+    for i in 0..MALFORMATIONS.len() { if MALFORMATIONS[i] == fault { return i } }
+    0
+}
+
+/// (%signal-wrong TEXT FAULT PART): the program has come to a malformed form.
+fn signal_wrong(mut rt: Rt) -> Outcome needs { std.Unsafe } {
+    let what = designated_name(argument(rt, 3, 0)) ?? "?"
+    rt.detail = what.clone()
+    rt.malformed = .Some(Refused { what: move what, is_error: true, fault: MALFORMATIONS[argument(rt, 3, 1) / 2], part: argument(rt, 3, 2) / 2 })
+    .Error { code: ERR_ARGUMENTS, datum: rt.nil }
+}
+
+/// Tells of a form that is wrong before it runs, as it may never do that: one line, once for each place.
+fn note_mistake(mut rt: Rt, report: Diagnostic) needs { Sys, std.Unsafe } {
+    let d = report.clone()
+    d.is_warning = true
+    d.condition = ""
+    if !rt.known_mistakes.insert("${d.start} ${d.message}") { return }
+    if rt.says_mistakes {
+        let text = "${shown_place(rt, d.start)}: warning[${d.code}]: ${d.message.replace("\n", "\\n")}"
+        write_on_own_line(mut rt, ERROR_OUTPUT, text)
+    }
+    rt.mistakes.push(move d)
 }
 
 fn explain_syntax(rt: Rt, wrong: Refused, mut d: Diagnostic) {
@@ -37,6 +92,7 @@ fn explain_syntax(rt: Rt, wrong: Refused, mut d: Diagnostic) {
     let operator = name_in(text, form[0])
     match wrong.fault {
         .StandardName => { d.help = "choose another name" }
+        .Signalled => {}
         .NotAFunction => {
             let head = text[form[0].from..form[0].to]
             // `#'car` and `'car`: whoever quotes the name of a function wants to call it.
