@@ -109,4 +109,6 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **`read` with a true RECURSIVE-P may be called from anywhere.** In SBCL it is a `reader-error` outside a reader macro.
 - **After a mistake in the text a stream stands behind the character or name that is wrong,** which need not be the place where SBCL stopped. In both, a loop that reads on comes to an end.
 - **A label such as `#1=` in `read-delimited-list` counts in one object of the list.** In SBCL it counts until the list ends.
+- **On standard input `read` waits for the character after the object,** also after a `)`, because it takes one white character with it. If more text could still belong to the object, nothing is decided before it comes.
+- **`*terminal-io*`, `*query-io*` and `*debug-io*` read standard input and write to standard output,** also where a program has a terminal of its own beside them.
 - **`input-stream-p` of a closed stream is still true,** like `output-stream-p` in the example of `close`. In SBCL it is false.

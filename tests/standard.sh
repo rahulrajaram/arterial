@@ -11,7 +11,7 @@ check() { # program, line with the mark and the expected answer; the first word 
   mark=${line%%=> *} want=${line#*=> }
   printf '%s\n' "$program" >"$p"
   # In processor time, so that other work on the machine makes no difference. The clock only stops what waits for ever.
-  got=$(ulimit -t 20; exec timeout 120 ./arterial --print-values "$p" 2>/dev/null); status=$?
+  got=$(ulimit -t 20; exec timeout 120 ./arterial --print-values "$p" 2>/dev/null </dev/null); status=$?
   judge $status "$got"; got=${got//$'\n'/ | }
   if [ "$got" = "$want" ]; then
     if [ -z "$mark" ]; then echo pass; return; fi

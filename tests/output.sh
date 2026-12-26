@@ -244,5 +244,53 @@ count=$((count + 1))
 echo '(defun f (n) (let ((l nil)) (dotimes (i n) (setq l (cons "aé€𝄞" l))) (format t "~{~A~}" l))) (princ (with-output-to-string (*standard-output*) (f 30001)))' >l.lisp
 run l.lisp; for ((i = 0; i < 30001; i++)); do printf 'aé€𝄞'; done >want.out
 count=$((count + 1)); cmp want.out out || { bad=$((bad + 1)); echo "FAIL a long text"; }
+
+# Standard input: from a file, from a pipe that gives it in pieces, and none. A piece can end inside a character, a name, a form or a word.
+cat >i.lisp <<'L'
+(print (list (read-char) (peek-char) (read-line) (read) (read) (read-line) (read-char *terminal-io*) (unread-char #\é) (read-line)))
+(print (list (read) (read-char) (interactive-stream-p *query-io*) (read-delimited-list #\]) (read-preserving-whitespace) (read-char)))
+(print (list (read nil nil :end) (read-line nil nil :end) (read-char t nil :end) (peek-char nil nil nil :end) (read-char-no-hang nil nil :end) (listen)))
+(print (list (handler-case (read) (end-of-file (c) (eq (stream-error-stream c) *standard-input*))) (streamp *standard-input*)))
+L
+printf 'ab c\n(1 (2)\n "a b") foo\nrest of it\néa line\na\\ b ;c\n1 |] | ] x y ' >i.txt
+want='\n(#\\a #\\b "b c" (1 (2) "a b") FOO "rest of it" #\\\303\251 NIL "\303\251a line") \n(|A B| #\\; NIL (C 1 |] |) X #\\ ) \n(Y :END :END :END :END NIL) \n(T T) '
+run i.lisp <i.txt; check "standard input from a file" 0 "$want" ''
+run i.lisp < <(for piece in 'ab' ' c\n(1 (2' ')\n "a ' 'b") fo' 'o\nrest of' ' it\n\303' '\251a line\na\\' ' ' 'b ;' 'c\n1 |' '] |' ' ] x' ' y '; do printf "$piece"; sleep 0.05; done); check "standard input in pieces" 0 "$want" ''
+echo '(print (list (handler-case (read-char) (end-of-file () :end) (stream-error () :error))))' >i.lisp
+run i.lisp </; check "standard input that cannot be read" 0 '\n(:ERROR) ' ''
+run i.lisp </dev/null; check "no standard input" 0 '\n(:END) ' ''
+printf '\377a' >i.txt; run i.lisp <i.txt; [ $code = 3 ] || { bad=$((bad + 1)); echo "FAIL standard input that is not UTF-8: $code"; }; count=$((count + 1))
+# What stands before the end of a piece can be a mistake only without the rest; and the last character of a piece can come back when the next is there.
+echo '(print (list (read) (read) (read) (read-char) (read-char) (peek-char) (unread-char #\b) (read-line)))' >i.lisp
+run i.lisp < <(for piece in ':' 'k cl-user:' ':a #' '\\Space ab' 'c\n'; do printf "$piece"; sleep 0.05; done); check "names in pieces" 0 '\n(:K A #\\  #\\a #\\b #\\c NIL "bc") ' ''
+# A long line and a long form, in time that grows with their length.
+python3 -c 'print("x" * 3000000); print("(" + "(a) " * 1000000 + ")")' >i.txt
+echo '(print (list (length (read-line)) (length (read))))' >i.lisp
+(ulimit -t 8; "$program" i.lisp <i.txt >out 2>err); code=$?; check "long standard input" 0 '\n(3000000 1000000) ' ''
+# A terminal is asked, and nothing else.
+echo '(print (list (interactive-stream-p *standard-input*) (interactive-stream-p *terminal-io*) (interactive-stream-p *standard-output*)))' >i.lisp
+count=$((count + 1)); python3 - "$program" <<'P' || bad=$((bad + 1))
+import subprocess as sp,sys,pty
+m,s=pty.openpty(); out=sp.run([sys.argv[1],'i.lisp'],stdin=s,stdout=sp.PIPE).stdout
+if out!=b'\n(T T NIL) ': print('FAIL a terminal as standard input:',out); sys.exit(1)
+P
+# Nothing has come yet, but it may: only reading waits.
+echo '(print (list (listen) (read-char-no-hang) (clear-input))) (finish-output) (print (read-char))' >i.lisp
+run i.lisp < <(sleep 0.5; printf 'a'); check "standard input that is late" 0 '\n(NIL NIL NIL) \n#\\a ' ''
+# What waits is seen before the program waits.
+echo '(progn (princ "name? ") (princ (read-line)) (princ " age? ") (princ (read-line)))' >i.lisp
+count=$((count + 1)); python3 - "$program" <<'P' || bad=$((bad + 1))
+import subprocess as sp,sys,select
+p=sp.Popen([sys.argv[1],'i.lisp'],stdin=sp.PIPE,stdout=sp.PIPE); all=b''
+for want,answer in ((b'name? ',b'x\n'),(b'name? x age? ',b'7\n')):
+    while all!=want and select.select([p.stdout],[],[],10)[0]:
+        c=p.stdout.read1(99)
+        if not c: break
+        all+=c
+    if all!=want: print('FAIL a question before its answer:',all); p.kill(); sys.exit(1)
+    p.stdin.write(answer); p.stdin.flush()
+out,_=p.communicate()
+if out!=b'7': print('FAIL a question before its answer:',all,out); sys.exit(1)
+P
 echo "output: $count checks, $bad wrong"
 [ $bad = 0 ]
