@@ -114,9 +114,10 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Input and output | `open`, `with-open-file`, `read-line`, `with-input-from-string` | Output to the terminal: `print`, `princ`, `write-line`, `(format t "a")` ✓. `--print-values` also prints each top-level form's value. `format nil`, `with-output-to-string`, `parse-integer` |
 | `format` | `~f`, `~e`, `~g`, `~$`, `~t`, `~<`, `~r` without a base | `~a ~s ~d ~x ~b ~o ~c ~p ~% ~& ~* ~? ~{ ~[ ~(` |
 | Classes | `defclass`, `defgeneric`, `defmethod`, `make-instance`, `with-slots` | |
+| Packages | a change of the packages COMMON-LISP and KEYWORD; deleting or renaming these two and COMMON-LISP-USER; a package that uses KEYWORD or itself; a DEFPACKAGE form with `:size`, or again with less than before | `make-package`, `use-package`, `export`, `import`, `shadow`, `unintern`, `delete-package`, `do-symbols`, `with-package-iterator` and the rest of the standard's chapter 11 |
 | Binding the printer's and reader's variables | `*print-base*`, `*standard-input*` and the others of the standard | Your own special variables; `*standard-output*`, `*error-output*`, `*trace-output*` ✓; `*package*` ✓ |
 | Values and functions | `prog1`, `prog2`, `the`, `documentation`, `compile` | `eval`, `funcall`, `apply`, `multiple-value-bind`, `complement`, `constantly`, `fboundp`, `fdefinition` |
-| Files and tools | `load`, `require`, `compile-file`, `use-package`, `trace`, `time`, `sleep`, `get-universal-time` | |
+| Files and tools | `load`, `require`, `compile-file`, `trace`, `time`, `sleep`, `get-universal-time` | |
 | Reader | `#.` before anything but a variable, a literal or a quoted object; `#p`; names with characters outside ASCII | `#'`, `#\a`, `#+`, `#-`, `#x`; comments in `#\|...\|#`, also in each other; backquote, also in another one; `#.` before a variable ✓ |
 
 No threads. Strings and vectors can be changed by `setf` of `aref`, `svref`, `char` and `elt`, and by `fill`, `replace` and `sort` ✓. Lists can be, by `setf`, `push` and the like, and by `nreverse`, `nconc`, `mapcan` and `sort` ✓; `rplaca` and `rplacd` are missing ✓. A structure can't be redefined with other slots ✓.
