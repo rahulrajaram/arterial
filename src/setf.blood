@@ -20,6 +20,12 @@ fn resolve_place(mut rt: Rt, mut t: Tree, args: Parts, i: u64) needs { Sys, exec
 fn expand_place(mut rt: Rt, mut t: Tree, args: Parts, i: u64) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     while true {
         let place = part(rt, args, i)
+        if is_symbol(place) && t.symbol_form(rt, place) is .Some(form) {
+            note_use(mut rt, place, USE_VARIABLE)
+            rt.held[args.at + i] = form
+            deeper(mut rt, t)?
+            continue
+        }
         if !is_cons(place) || !is_symbol(car(place)) { return }
         let local = t.macro_here(rt, car(place))
         if local != 0 {
@@ -29,7 +35,7 @@ fn expand_place(mut rt: Rt, mut t: Tree, args: Parts, i: u64) needs { Sys, execm
             continue
         }
         if find_name(t.function_names, car(place)) is .Some(_) { return }
-        if operator_name(rt, car(place)) == "GETF" && is_cons(cdr(place)) && is_cons(car(cdr(place))) {
+        if operator_name(rt, car(place)) == "GETF" && is_cons(cdr(place)) && (is_cons(car(cdr(place))) || is_symbol(car(cdr(place))) && t.symbol_form(rt, car(cdr(place))) is .Some(_)) {
             // Its first argument is a place itself.
             let at = rt.held.len()
             rt.held.push(car(cdr(place)))
@@ -97,7 +103,7 @@ fn deeper(mut rt: Rt, t: Tree) fails { Refused } {
 fn is_still(rt: Rt, t: Tree, x: u64) -> bool needs { std.Unsafe } {
     if is_cons(x) { return is_symbol(car(x)) && operator_name(rt, car(x)) == "QUOTE" }
     if !is_symbol(x) || x == rt.nil || x == rt.t || flags(x) & KEYWORD != 0 { return true }
-    find_name(t.variable_names, x) is .Some(n) && n.number != SPECIAL_HERE
+    find_name(t.variable_names, x) is .Some(n) && n.number != SPECIAL_HERE && n.number != SYMBOL_MACRO_HERE
 }
 
 /// A form that can be written instead of `x`: `x` itself, or a new variable for its value.
@@ -219,6 +225,38 @@ fn property_form(mut rt: Rt, t: Tree, parts: [u64], value: u64) -> u64 needs { s
     check_inner_variable(rt, t, "SETF", place)?
     let value = part(rt, args, i + 1)
     if is_cons(place) { store_form(mut rt, t, place, value)? } else { standard(mut rt, "SETQ", [place, value])? }
+}
+
+/// MULTIPLE-VALUE-SETQ where one of `names` is a symbol macro: the subforms of all places come first, then `args`' form, and then each place gets its value
+/// (CLHS MULTIPLE-VALUE-SETQ, 5.1.2.3).
+@inline(never) fn set_values_form(mut rt: Rt, mut t: Tree, names: Parts, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    rt.place_variables = 0
+    // Expanding a place can move the form.
+    let held = rt.held.len()
+    rt.held.push(form)
+    for i in 0..names.len {
+        let s = part(rt, names, i)
+        check_binding_name(rt, s)?
+        resolve_place(mut rt, mut t, names, i)?
+        check_inner_variable(rt, t, "MULTIPLE-VALUE-SETQ", part(rt, names, i))?
+    }
+    let p = BoundPlace {}
+    let places: Vec<u64> = []
+    for i in 0..names.len { places.push(p.simplify(mut rt, part(rt, names, i), false)?) }
+    let subforms = p.bindings.len()
+    let stores: Vec<u64> = []
+    let values: Vec<u64> = []
+    for place in places {
+        let v = p.once(mut rt, rt.nil, false)?
+        values.push(v)
+        stores.push(if is_cons(place) { store_form(mut rt, t, place, v)? } else { standard(mut rt, "SETQ", [place, v])? })
+    }
+    stores.push(values[0])
+    p.bindings.truncate(subforms)
+    let bind: Vec<u64> = [list_of(rt, values)?, rt.held[held]]
+    for s in stores { bind.push(s) }
+    let whole = standard(mut rt, "MULTIPLE-VALUE-BIND", bind)?
+    p.around(mut rt, whole)?
 }
 
 /// PUSH, PUSHNEW, POP, INCF and DECF.

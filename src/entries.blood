@@ -397,13 +397,13 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
         return .None
     }
     if name == "LOCALLY" { return take_apart(mut rt, x, nesting)? }
-    if name == "MACROLET" {
+    if name == "MACROLET" || name == "SYMBOL-MACROLET" {
         // Its forms are top-level forms too (CLHS 3.2.3.1). What it holds stays in `rt.held` as long as the work that led here.
         let place = rt.place
         let around = rt.macros
         let at = rt.held.len()
         rt.held.push(x)
-        rt.macros = local_macros(mut rt, macro_definitions(rt, x)?, around)?
+        rt.macros = if name == "MACROLET" { local_macros(mut rt, macro_definitions(rt, x)?, around)? } else { let parts = hold(mut rt, cdr(x))?; local_symbol_macros(mut rt, parts, around)? }
         let body = standard(mut rt, "LOCALLY", elements(rt, cdr(cdr(rt.held[at])))?)?
         add_work(mut rt, body, .One, place, nesting + 1)
         rt.macros = around
@@ -647,7 +647,7 @@ fn outer_environment(mut rt: Rt) -> u64 needs { std.Unsafe } fails { Refused } {
 
 /// What a macro function gets to know of the place of the call (CLHS 3.1.1.4): `functions` has (NAME . FUNCTION) for each macro of MACROLET and (NAME)
 /// for each local function, the innermost first. Nothing changes it later, so a program may keep it. NIL is the one where nothing local is seen.
-/// The second slot is for symbol macros, in the same way.
+/// A symbol macro is ((NAME) FORM) in the same list, and a variable that hides one is ((NAME)).
 fn new_environment(mut rt: Rt, functions: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     if functions == rt.nil { return rt.nil }
     let h = header(KIND_STRUCTURE, 3, 0)
@@ -698,6 +698,55 @@ fn macro_definitions(rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused
     }
     rt.held.truncate(rest)
     all + 1
+}
+
+/// The same for the symbol macros of SYMBOL-MACROLET, whose arguments are `args`: ((NAME) FORM) for each.
+@inline(never) fn local_symbol_macros(mut rt: Rt, args: Parts, around: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if args.len == 0 { fail malformed("SYMBOL-MACROLET needs a list of symbol macros") }
+    if !is_cons(part(rt, args, 0)) && part(rt, args, 0) != rt.nil { fail malformed_part("SYMBOL-MACROLET needs a list of symbol macros", 1) }
+    let definitions = elements(rt, part(rt, args, 0))?
+    let declared = take_declarations(mut rt, rest_of(args, 1))?
+    let all = rt.held.len()
+    rt.held.push(if around == 0 { rt.nil } else { rt.held[around - 1] })
+    for i in 0..definitions.len() {
+        let d = definitions[i]
+        if !is_cons(d) || !is_cons(cdr(d)) || cdr(cdr(d)) != rt.nil { fail malformed_part("SYMBOL-MACROLET: a symbol macro must be (NAME FORM)", part_of_part(1, i)) }
+        let s = car(d)
+        check_binding_name(rt, s) catch { Refused { what, is_error, fault, .. } => { fail Refused { what: what, is_error: is_error, fault: fault, part: part_of_part(1, i) } } }
+        if flags(s) & SPECIAL != 0 || declared.specials.contains(s) { fail malformed_part("${shown(rt, s)} is special and cannot be a symbol macro", part_of_part(1, i)) }
+        for j in 0..i { if car(definitions[j]) == s { fail refuse("${shown(rt, s)} is defined twice in one SYMBOL-MACROLET") } }
+        let entry = cons(rt, list_of(rt, [s])?, cdr(d))?
+        rt.held[all] = cons(rt, entry, rt.held[all])?
+    }
+    all + 1
+}
+
+/// The entry for `s` in a list of ((NAME) FORM), which can have others: the innermost, or 0.
+fn symbol_macro(all: u64, s: u64) -> u64 needs { std.Unsafe } {
+    let at = all
+    while is_cons(at) {
+        let name = car(car(at))
+        if is_cons(name) && car(name) == s { return car(at) }
+        at = cdr(at)
+    }
+    0
+}
+
+/// (%define-symbol-macro NAME FORM), of DEFINE-SYMBOL-MACRO.
+fn define_symbol_macro(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refused } {
+    let s = argument(rt, 2, 0)
+    let form = argument(rt, 2, 1)
+    if !is_symbol(s) { fail malformed("DEFINE-SYMBOL-MACRO needs a symbol for a name") }
+    check_binding_name(rt, s)?
+    if flags(s) & SPECIAL != 0 { fail malformed("${shown(rt, s)} is a special variable and cannot be a symbol macro") }
+    if flags(s) & STANDARD != 0 { fail refuse("the standard name ${shown(rt, s)} cannot be a symbol macro") }
+    let all = value_cell_of(rt.symbol_macros)
+    let old = symbol_macro(load(all), s)
+    if old != 0 { set_cell(cdr(old) - TAG_CONS, form) } else {
+        let entry = cons(rt, list_of(rt, [s])?, list_of(rt, [form])?)?
+        set_cell(all, cons(rt, entry, load(all))?)
+    }
+    .Value(s)
 }
 
 /// Expands the call `form` of the macro with the function `function` in `environment` once, for a compiler that is `nesting` forms deep. The caller may hold no value that
