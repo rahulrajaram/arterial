@@ -73,6 +73,7 @@
 (operator nth-value "5.3" supported (seq form form))
 (operator or "5.3" supported (* form))
 (operator prog1 "5.3" supported (seq form (* form)))
+(operator with-standard-io-syntax "23.2" supported (* form))
 (operator prog2 "5.3" supported (seq form form (* form)))
 (operator psetq "5.3" supported (* lexical form))
 (operator return "5.3" supported (? form))                        ; needs an enclosing block named NIL
