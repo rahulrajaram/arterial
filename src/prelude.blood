@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 749] = [
+const LIBRARY: [Definition; 750] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -381,13 +381,13 @@ const LIBRARY: [Definition; 749] = [
   (let ((text (%error-text control arguments)))
     (if (and text (< (%string-length text) 10000)) (%error text nil) (%error control arguments))))"# },
     Definition { name: "%error-text", text: r#"(defun %error-text (control arguments)
-  (let ((%formatting t)
+  (let ((%formatting (list %handlers))
         (%handlers (list (list (%list* nil #'(lambda (c) (%is-condition c (%condition-number 'error))) #'(lambda (c) (return-from %error-text nil)))))))
     (%format-to-string control arguments)))"# },
     // The report is written by a function of the program, so it runs before the host ends the form. It can also
     // leave to a place in the program that is still active.
     Definition { name: "%uncaught", text: r#"(defun %uncaught (condition)
-  (let ((%handlers nil) (*debugger-hook* nil) (%around (if %reporting (cons %reporting %around) nil)) (%reporting condition)) (%end-report (%report-text condition))))"# },
+  (let ((%around (if %reporting (cons %reporting %around) nil)) (%reporting condition)) (%end-report (let ((%standard-text :report)) (%report-text condition)))))"# },
     // The debugger is the report that ends the form, so all that can come before it is the function of the program.
     Definition { name: "INVOKE-DEBUGGER", text: r#"(defun invoke-debugger (condition)
   (unless (%is-condition condition (%condition-number 'condition)) (%wrong-type condition 16 0))
@@ -558,7 +558,7 @@ const LIBRARY: [Definition; 749] = [
     // An error of the program with a report that its condition does not have.
     Definition { name: "%fail", text: r#"(defun %fail (error control &rest arguments)
   (%offer error)
-  (let ((%handlers nil) (%around (if %reporting (cons %reporting %around) nil)) (%reporting error)) (%end-report (%format-to-string control arguments))))"# },
+  (let ((%handlers nil) (%around (if %reporting (cons %reporting %around) nil)) (%reporting error)) (%end-report (apply #'%own-text control arguments))))"# },
     // FUNCALL or APPLY without the arguments that it needs.
     Definition { name: "%call-too-short", text: r#"(defun %call-too-short (name &rest arguments)
   (let ((text (format nil "~A needs at least ~A, got ~D" name (if (eq name 'apply) "2 arguments" "1 argument") (length arguments))))
@@ -579,10 +579,12 @@ const LIBRARY: [Definition; 749] = [
   (let ((condition (%to-condition datum 'simple-warning arguments)))
     (unless (%is-condition condition (%condition-number 'warning)) (%wrong-type condition 23 0))
     (restart-case (signal condition) (muffle-warning () (return-from warn nil)))
-    (fresh-line *error-output*)
-    (write-string "WARNING: " *error-output*)
-    (let ((%handlers nil) (%standard-text t)) (%show condition (not (%has-report condition)) (%output *error-output*)))
-    (terpri *error-output*)
+    ;; The report can write a warning itself, or not come to its end.
+    (let ((text (let ((%standard-text :report)) (%shown condition (not (%has-report condition))))))
+      (fresh-line *error-output*)
+      (write-string "WARNING: " *error-output*)
+      (write-string text *error-output*)
+      (terpri *error-output*))
     nil))"# },
     Definition { name: "CERROR", text: r#"(defun cerror (control datum &rest arguments)
   (let ((condition (%to-condition datum 'simple-error (if (%is-condition datum (%condition-number 'condition)) nil arguments))))
@@ -747,7 +749,12 @@ const LIBRARY: [Definition; 749] = [
           (t nil))))"# },
     // PRINC binds these (CLHS PRINC). Only what names one of the printer's variables makes the printer look at them, so what every program needs must not.
     Definition { name: "%run-report", text: r#"(defun %run-report (report condition stream)
-  (let ((*print-escape* nil) (*print-readably* nil)) (funcall report condition stream)))"# },
+  (let ((*print-escape* nil) (*print-readably* nil)) (%call-program report condition stream)))"# },
+    // Calls code of the program while something is formatted. What holds for our own printing (see `print_to_string`) is off until the call ends, in whatever way:
+    // %STANDARD-TEXT is T for the texts of arterial and :REPORT for the report of a condition, and %FORMATTING is a list for the text of an error, whose
+    // first element has the handlers of the program. They come before the one that %ERROR-TEXT has.
+    Definition { name: "%call-program", text: r#"(defun %call-program (function &rest arguments)
+  (let ((%standard-text nil) (%handlers (if %formatting (append (car %formatting) %handlers) %handlers)) (%formatting nil)) (apply function arguments)))"# },
     // What PRINC writes for a condition whose type has no report. The standard leaves the text open (CLHS 9.1.3). It must not fail, so a slot without a
     // value is no error here, and it names no type for a TYPE-ERROR, because those that arterial finds itself do not know it.
     Definition { name: "%default-report", text: r#"(defun %default-report (condition)
@@ -840,7 +847,7 @@ const LIBRARY: [Definition; 749] = [
          (report (cond (is-condition (%condition-part (%condition-type object) -3))
                        ((and (not escape) (%structure-p object 2)) (%slot object 2 2)))))
     (cond ((and report is-condition) (%run-report report object stream))
-          (report (funcall report stream))
+          (report (%call-program report stream))
           ((and is-condition (%is-condition object (%condition-number 'simple-condition)))
            (let ((arguments (%condition-slot object 'simple-condition :format-arguments)))
              (%format-run (%condition-slot object 'simple-condition :format-control) (%list* stream arguments arguments))))
@@ -853,7 +860,7 @@ const LIBRARY: [Definition; 749] = [
          (let ((text (%report-text object)))
            (if text text (%default-report object))))
         ((%structure-p object 2)
-         (cond ((%slot object 2 2) (let ((stream (%string-stream))) (funcall (%slot object 2 2) stream) (%stream-text stream)))
+         (cond ((%slot object 2 2) (let ((stream (%string-stream))) (%call-program (%slot object 2 2) stream) (%stream-text stream)))
                ((%slot object 2 0) (%shown (%slot object 2 0) nil))
                (t (let ((text (%print object nil))) (if (stringp text) text (%no-text text))))))
         (t (let ((text (%print object nil))) (if (stringp text) text (%no-text text))))))"# },
@@ -922,7 +929,7 @@ const LIBRARY: [Definition; 749] = [
     Definition { name: "%format-run", text: r#"(defun %format-run (control state)
   (if (%textp control) (setq control (%name control)))
   (cond ((stringp control) (%format-part control 0 (%string-length control) state))
-        ((%functionp control) (%set-car (cdr state) (%format-place (car (cdr state)) (apply control (car state) (car (cdr state))))) nil)
+        ((%functionp control) (%set-car (cdr state) (%format-place (car (cdr state)) (apply #'%call-program control (car state) (car (cdr state))))) nil)
         (t (%wrong-type control 6 0))))"# },
     // The place in the list LEFT that REST stands for. A function gets a copy of the list, so what it returns is seldom a part of LEFT itself.
     Definition { name: "%format-place", text: r#"(defun %format-place (left rest)
