@@ -286,9 +286,11 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
       definitions))
 
 ;;; Judging. OUTPUT holds a line for each definition and one for the test itself.
+(defvar *mark* "--- value of the test" "The line before the value of the test itself, since the test may print, too.")
 (defun one-value (form)
-  "FORM as one whose only value is the list of its values, as only the first is printed and the suite compares all."
-  `(multiple-value-list ,form))
+  "FORM as one whose only value is the list of its values, as only the first is printed and the suite compares all. It prints the mark last."
+  (let ((v (intern "VALUES-OF-THE-TEST" :cl-test)))
+    `(let ((,v (multiple-value-list ,form))) (princ ,(format nil "~%~a~%" *mark*)) ,v)))
 (defun matches (line values)
   (let ((expected values))
     (handler-case (with-suite-syntax
@@ -299,7 +301,8 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
 (defun judge (status output definitions values unreadable lacks)
   "The verdict, and the line that explains it."
   ;; A string in the result of the test itself may hold line breaks.
-  (let* ((own (or (nthcdr definitions output) (last output)))
+  (let* ((mark (position *mark* output :test #'equal :from-end t))
+         (own (cond (mark (nthcdr (1+ mark) output)) ((nthcdr definitions output)) (t (last output))))
          (line (format nil "~{~a~^~%~}" own)))
     (cond ((= status 3) (values :refused line))
           ;; 1 if a line reports an error, else 0.
