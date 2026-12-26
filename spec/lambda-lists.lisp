@@ -12,14 +12,14 @@
 
 ;; Destructuring (3.4.4.1): a nested lambda list may stand where a list has no other meaning.
 (define pattern (or var (list destructuring)))
-(define late-pattern (or var (refused (list destructuring))))                         ; 3.4.4.1.2
+(define late-pattern (or var (list destructuring)))                                   ; 3.4.4.1.2
 (define whole (? &whole late-pattern))
 (define optional-pattern (? &optional (* (or var (list pattern init)))))
 (define rest-pattern (? (or &rest &body) late-pattern))
 (define key-pattern (? &key (* (or var (list (or var (list name pattern)) init)))
                        (? &allow-other-keys)))
 ;; &ENVIRONMENT may stand between any two parts, but only once.
-(define environment (? (refused (seq &environment var))))
+(define environment (? (seq &environment var)))
 (define macro-parts
   (or (seq whole environment (* pattern) environment optional-pattern environment
            rest-pattern environment key-pattern environment aux environment)

@@ -146,6 +146,14 @@ const SPECIAL_HERE: u64 = 0xffff_ffff_ffff_fffe
 const UNSET_HERE: u64 = 0xffff_ffff_ffff_fffd
 /// The number under which `Tree.function_names` has a macro of MACROLET. The function is in `Tree.macros`.
 const MACRO_HERE: u64 = 0xffff_ffff_ffff_fffc
+/// The number under which `Tree.variable_names` has a symbol macro. The form is in the list for `Tree.environment`.
+const SYMBOL_MACRO_HERE: u64 = 0xffff_ffff_ffff_fffb
+/// The number under which `Tree.function_names` has a symbol macro, or a variable that hides one, for the environment. Such a name is written as `variable_key` has it,
+/// so that no function is found by it.
+const VARIABLE_HERE: u64 = 0xffff_ffff_ffff_fffa
+fn variable_key(s: u64) -> u64 { s - TAG_SYMBOL }
+/// Where the names of a scope begin.
+@derive(Copy) struct Names { variables: u64, functions: u64 }
 @derive(Copy) struct Range { from: u64 = 0, to: u64 = 0 }
 
 /// A definition, or a function written inside one.
@@ -208,6 +216,11 @@ struct Tree {
     function_names: Vec<Name> = []
     /// All macros of MACROLET around the form being read: see `Rt.macros`.
     macros: u64 = 0
+    /// Where `rt.held` has what `environment` has made: the list of the first `listed` names of `function_names`, and the environment with it, or NIL.
+    made: u64 = 0
+    listed: u64 = 0
+    /// Whether a SYMBOL-MACROLET has been read.
+    has_symbol_macros: bool = false
     /// Whether this is a definition of the library.
     is_library: bool = false
     /// Whether this is a form to run, and no definition.
@@ -235,7 +248,7 @@ struct Tree {
 
 /// Forgets what was read of a form that turned out to be wrong. That variables further out are captured or assigned, or blocks are left early,
 /// stays: it only makes their code more careful. But what leaves a block or a tagbody from another function is a variable that was new in this form, so nothing may keep its number.
-fn Tree.go_back(mut t: Tree, mut rt: Rt, extent: u64) {
+fn Tree.go_back(mut t: Tree, mut rt: Rt, extent: u64) needs { std.Unsafe } {
     let e = t.extents[extent]
     t.functions.truncate(e.functions)
     t.current = e.current
@@ -260,7 +273,8 @@ fn Tree.go_back(mut t: Tree, mut rt: Rt, extent: u64) {
     t.variable_names.truncate(e.variable_names)
     t.block_names.truncate(e.block_names)
     t.tag_names.truncate(e.tag_names)
-    t.function_names.truncate(e.function_names)
+    // The environment of macros made inside of the form has its names, too.
+    t.leave_functions(mut rt, e.function_names)
     t.macros = e.macros
     t.nesting = e.tree_nesting
     rt.held.truncate(e.held)
@@ -290,8 +304,36 @@ fn Tree.take(mut t: Tree, start: u64) -> List {
 fn Tree.declare(mut t: Tree, mut rt: Rt, symbol: u64) -> u64 needs { std.Unsafe } {
     note_use(mut rt, symbol, USE_BOUND)
     let number = t.new_variable()
-    t.variable_names.push(Name { symbol: symbol, number: number, function: t.current, place: rt.place })
+    t.see_variable(rt, Name { symbol: symbol, number: number, function: t.current, place: rt.place })
     number
+}
+
+/// Makes a variable visible. If it hides a symbol macro, the environment says so.
+fn Tree.see_variable(mut t: Tree, rt: Rt, n: Name) needs { std.Unsafe } {
+    if t.symbol_form(rt, n.symbol) is .Some(_) { t.function_names.push(Name { symbol: variable_key(n.symbol), number: VARIABLE_HERE, function: t.current }) }
+    t.variable_names.push(n)
+}
+
+fn Tree.names(t: Tree) -> Names { Names { variables: t.variable_names.len(), functions: t.function_names.len() } }
+
+/// Forgets all names that came after `scope`.
+fn Tree.leave(mut t: Tree, mut rt: Rt, scope: Names) needs { std.Unsafe } {
+    t.variable_names.truncate(scope.variables)
+    t.leave_functions(mut rt, scope.functions)
+}
+
+/// The form that `s` stands for here, if it is a symbol macro and no variable.
+fn Tree.symbol_form(t: Tree, rt: Rt, s: u64) -> Option<u64> needs { std.Unsafe } {
+    let is_global = flags(s) & NAMES_A_FORM != 0
+    if !t.has_symbol_macros && !is_global { return .None }
+    let all = load(value_cell_of(rt.symbol_macros))
+    if find_name(t.variable_names, s) is .Some(n) {
+        // All of SYMBOL-MACROLET are in the list from the start, and what is not yet in it would have been found first.
+        if n.number != SYMBOL_MACRO_HERE { return .None }
+        all = rt.held[t.made]
+    } else if !is_global { return .None }
+    let entry = symbol_macro(all, s)
+    if entry == 0 { .None } else { .Some(car(cdr(entry))) }
 }
 
 /// Declares a variable, or the binding of a special one.
@@ -311,12 +353,53 @@ fn Tree.assign(mut t: Tree, symbol: u64, number: u64, value: u64) -> u64 {
 }
 
 /// Adds the names of `t.macros`, up to where the list is `outer`.
-fn Tree.see_macros(mut t: Tree, rt: Rt, outer: u64) needs { std.Unsafe } {
+fn Tree.see_macros(mut t: Tree, mut rt: Rt, outer: u64) needs { std.Unsafe } fails { Refused } {
+    t.list_functions(mut rt)?
     let at = if t.macros == 0 { rt.nil } else { rt.held[t.macros - 1] }
     let end = if outer == 0 { rt.nil } else { rt.held[outer - 1] }
+    // Several of MACROLET at once, where an inner one may have the name of an outer one: the list is in order already.
+    let is_first = t.function_names.len() == 0
+    if is_first { rt.held[t.made] = at }
     while is_cons(at) && at != end {
-        t.function_names.push(Name { symbol: car(car(at)), number: MACRO_HERE, function: t.current })
+        let name = car(car(at))
+        if is_cons(name) {
+            t.has_symbol_macros = true
+            t.variable_names.push(Name { symbol: car(name), number: SYMBOL_MACRO_HERE, function: t.current })
+            t.function_names.push(Name { symbol: variable_key(car(name)), number: VARIABLE_HERE, function: t.current })
+        } else { t.function_names.push(Name { symbol: name, number: MACRO_HERE, function: t.current }) }
+        if !is_first { rt.held[t.made] = cons(rt, car(at), rt.held[t.made])? }
+        rt.held[t.made + 1] = rt.nil
+        t.listed += 1
         at = cdr(at)
+    }
+}
+
+/// Brings the list for `environment` up to date. Those of MACROLET are in it already.
+fn Tree.list_functions(mut t: Tree, mut rt: Rt) needs { std.Unsafe } fails { Refused } {
+    while t.listed < t.function_names.len() {
+        let n = t.function_names[t.listed]
+        let name = if n.number == VARIABLE_HERE { list_of(rt, [n.symbol + TAG_SYMBOL])? } else { n.symbol }
+        name = cons(rt, name, rt.nil)?
+        rt.held[t.made] = cons(rt, name, rt.held[t.made])?
+        rt.held[t.made + 1] = rt.nil
+        t.listed += 1
+    }
+}
+
+/// What a macro that is called here gets for &ENVIRONMENT. Each name is put into the list once, however many macros are called where it is seen.
+fn Tree.environment(mut t: Tree, mut rt: Rt) -> u64 needs { std.Unsafe } fails { Refused } {
+    t.list_functions(mut rt)?
+    if rt.held[t.made + 1] == rt.nil { rt.held[t.made + 1] = new_environment(mut rt, rt.held[t.made])? }
+    rt.held[t.made + 1]
+}
+
+/// Forgets the functions and macros that came after the first `scope`.
+fn Tree.leave_functions(mut t: Tree, mut rt: Rt, scope: u64) needs { std.Unsafe } {
+    t.function_names.truncate(scope)
+    while t.listed > scope {
+        rt.held[t.made] = cdr(rt.held[t.made])
+        rt.held[t.made + 1] = rt.nil
+        t.listed -= 1
     }
 }
 
@@ -395,25 +478,28 @@ fn cons_of_part(rt: Rt, p: Parts, i: u64) -> u64 { if p.apart == 0 { 0 } else { 
 /// `read_form` for a part of a form. A symbol gets the place where it is written.
 fn read_part(mut rt: Rt, mut t: Tree, p: Parts, i: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let x = part(rt, p, i)
-    if is_symbol(x) { read_symbol(mut rt, mut t, x, cons_of_part(rt, p, i))? } else { read_form(mut rt, mut t, x)? }
+    if is_symbol(x) { read_evaluated_symbol(mut rt, mut t, x, cons_of_part(rt, p, i))? } else { read_form(mut rt, mut t, x)? }
 }
 
-/// (%make-structure TYPE SLOT...), (%slot X TYPE INDEX) and (%structure-p X TYPE), with numbers that a macro wrote.
+/// The number of the type in the calls below: a macro wrote it, or the library has the name of an own type.
+fn type_in_library(x: u64) -> u64 needs { std.Unsafe } { if is_symbol(x) { own_type(symbol_name(x)) } else { x / 2 } }
+
+/// (%make-structure TYPE SLOT...), (%slot X TYPE INDEX) and (%structure-p X TYPE), with numbers that a macro wrote, or names of own types.
 fn read_structure_operator(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if name == "%make-structure" {
-        let type_ = part(rt, args, 0) / 2
+        let type_ = type_in_library(part(rt, args, 0))
         let all = read_all(mut rt, mut t, rest_of(args, 1))?
         assert all.len == rt.structures[type_].slots.len()
         return .Some(t.add(.Operation { operation: .MakeStructure(type_.to_u32()), args: all }))
     }
     if name == "%store-slot" {
-        let slot = part(rt, args, 1) / 2 * SLOTS_APART + part(rt, args, 2) / 2
+        let slot = type_in_library(part(rt, args, 1)) * SLOTS_APART + part(rt, args, 2) / 2
         rt.held[args.at + 1] = part(rt, args, 3)
         let both = read_all(mut rt, mut t, Parts { at: args.at, len: 2 })?
         return .Some(t.add(.Operation { operation: .SetSlot(slot.to_u32()), args: both }))
     }
     if name != "%slot" && name != "%structure-p" && name != "%exactly-p" { return .None }
-    let type_ = part(rt, args, 1) / 2
+    let type_ = type_in_library(part(rt, args, 1))
     let index = if name == "%slot" { part(rt, args, 2) / 2 } else { 0 }
     let all = read_all(mut rt, mut t, Parts { at: args.at, len: 1 })?
     .Some(t.add(if name == "%slot" { .Operation { operation: .Slot((type_ * SLOTS_APART + index).to_u32()), args: all } } else { .Test { predicate: if name == "%structure-p" { .Structure(type_.to_u32()) } else { .Exactly(type_.to_u32()) }, args: all } }))
@@ -450,7 +536,7 @@ fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
         let call = read_call(mut rt, mut t, x) catch { wrong => read_wrong(mut rt, mut t, wrong, depth)? }
         t.extents.truncate(depth)
         call
-    } else if is_symbol(x) { read_symbol(mut rt, mut t, x, 0)? } else { read_literal(mut rt, mut t, x)? }
+    } else if is_symbol(x) { read_evaluated_symbol(mut rt, mut t, x, 0)? } else { read_literal(mut rt, mut t, x)? }
     t.nesting -= 1
     rt.place = before
     t.place = before
@@ -459,6 +545,26 @@ fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
 
 @inline(never) fn read_literal(mut rt: Rt, mut t: Tree, v: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     t.add(if is_symbol(v) || is_fixnum(v) || is_character(v) || is_single(v) { .Literal(v) } else { .Constant(add_constant(mut rt, v)?) })
+}
+
+/// A symbol that is evaluated: `holder` is the cons it was read in, or 0.
+fn read_evaluated_symbol(mut rt: Rt, mut t: Tree, s: u64, holder: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if t.symbol_form(rt, s) is .Some(form) { read_symbol_form(mut rt, mut t, s, form)? } else { read_symbol(mut rt, mut t, s, holder)? }
+}
+
+/// What the symbol macro `s` with the form `form` expands to: that form, if no hook says otherwise.
+fn Tree.expand_symbol(mut t: Tree, mut rt: Rt, s: u64, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    note_use(mut rt, s, USE_VARIABLE)
+    if has_hook(rt) { expand(mut rt, s, rt.nil, t.environment(mut rt)?, t.nesting, !t.is_outermost())? } else { form }
+}
+
+@inline(never) fn read_symbol_form(mut rt: Rt, mut t: Tree, s: u64, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let was_rewritten = rt.is_rewritten
+    rt.is_rewritten = true
+    let expansion = t.expand_symbol(mut rt, s, form)?
+    let node = read_form(mut rt, mut t, expansion)?
+    rt.is_rewritten = was_rewritten
+    node
 }
 
 @inline(never) fn read_symbol(mut rt: Rt, mut t: Tree, s: u64, holder: u64) -> u64 needs { std.Unsafe } fails { Refused } {
@@ -495,7 +601,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
         // Not only the program is compiled while a macro is at work, but also what it calls of the library.
         let was_inner = rt.is_inner
         rt.is_inner = true
-        let expansion = expand(mut rt, x, macro, t.nesting, !t.is_outermost())?
+        let expansion = expand(mut rt, x, macro, t.environment(mut rt)?, t.nesting, !t.is_outermost())?
         rt.is_inner = was_inner
         rt.place = made_by(rt, rt.place, head)
         let was_doubtful = rt.is_doubtful
@@ -534,7 +640,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     if code != entry_of(function_of(car(x))) { return }
     let form = helper(mut rt, "%look-at-constants", [x, serial])?
     let macro = macro_function(mut rt, car(form))?
-    let _ = expand(mut rt, form, macro, nesting, false)?
+    let _ = expand(mut rt, form, macro, rt.nil, nesting, false)?
 }
 
 fn not_a_function(rt: Rt, head: u64) -> Refused needs { std.Unsafe } {
@@ -570,7 +676,7 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
     let index = t.functions.len()
     let around = t.current
     let place = t.place
-    let scope = t.variable_names.len()
+    let scope = t.names()
     let variables = t.variables.len()
     let blocks = t.blocks.len()
     let tags = t.tags
@@ -594,7 +700,7 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
     t.functions[index].variables = Range { from: variables, to: t.variables.len() }
     t.functions[index].blocks = Range { from: blocks, to: t.blocks.len() }
     t.functions[index].tags = Range { from: tags, to: t.tags }
-    t.variable_names.truncate(scope)
+    t.leave(mut rt, scope)
     t.current = around
     t.place = place
     index
@@ -641,8 +747,16 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
 /// `#'` can find it.
 @inline(never) fn read_local_functions(mut rt: Rt, mut t: Tree, args: Parts, is_labels: bool, is_lisps: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len == 0 { fail malformed("FLET and LABELS need a list of functions") }
-    let definitions = hold(mut rt, part(rt, args, 0))?
     let scope = t.function_names.len()
+    let all = read_definitions(mut rt, mut t, part(rt, args, 0), is_labels, is_lisps)?
+    let body = read_locally(mut rt, mut t, rest_of(args, 1))?
+    t.leave_functions(mut rt, scope)
+    t.add(if is_labels { .Labels { functions: all, body: body } } else { .Let { bindings: all, body: body } })
+}
+
+/// Reads the functions of FLET or LABELS, whose names are known from then on. What it needs is gone when the body is read, which can be 1000s of forms deep.
+@inline(never) fn read_definitions(mut rt: Rt, mut t: Tree, list: u64, is_labels: bool, is_lisps: bool) -> List needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let definitions = hold(mut rt, list)?
     let names = local_names(mut rt, mut t, definitions, is_lisps)?
     if is_labels { for n in names { t.function_names.push(n) } }
     let start = t.waiting.len()
@@ -653,9 +767,20 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
     }
     let all = t.take(start)
     if !is_labels { for n in names { t.function_names.push(n) } }
+    all
+}
+
+/// SYMBOL-MACROLET. The forms go the same way as the macros of MACROLET.
+@inline(never) fn read_symbol_macrolet(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let outer = t.macros
+    let scope = t.names()
+    let macros = local_symbol_macros(mut rt, args, outer)?
+    t.macros = macros
+    t.see_macros(mut rt, outer)?
     let body = read_locally(mut rt, mut t, rest_of(args, 1))?
-    t.function_names.truncate(scope)
-    t.add(if is_labels { .Labels { functions: all, body: body } } else { .Let { bindings: all, body: body } })
+    t.leave(mut rt, scope)
+    t.macros = outer
+    body
 }
 
 @inline(never) fn read_macrolet(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
@@ -666,9 +791,9 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
     rt.nesting += t.nesting
     t.macros = local_macros(mut rt, part(rt, args, 0), outer)?
     rt.nesting -= t.nesting
-    t.see_macros(rt, outer)
+    t.see_macros(mut rt, outer)?
     let body = read_locally(mut rt, mut t, rest_of(args, 1))?
-    t.function_names.truncate(scope)
+    t.leave_functions(mut rt, scope)
     t.macros = outer
     body
 }
@@ -802,7 +927,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
 
 @inline(never) fn operator_kind(name: str) -> OperatorKind {
     for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
-    for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "MACROLET", "LOCALLY", "PROGV", "EVAL-WHEN", "%flet-next"] { if name == x { return .Scope } }
+    for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "MACROLET", "SYMBOL-MACROLET", "LOCALLY", "PROGV", "EVAL-WHEN", "%flet-next"] { if name == x { return .Scope } }
     for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO", "CATCH", "THROW", "UNWIND-PROTECT"] { if name == x { return .Control } }
     for x in ["PUSH", "PUSHNEW", "POP", "INCF", "DECF", "PSETF", "ROTATEF", "SHIFTF", "REMF"] { if name == x { return .Composed } }
     if name == "DESTRUCTURING-BIND" || name == "DEFUN" || name == "DEFMACRO" || name == "%handling" || name == "%associating" || name == "%together" || name == "%before-loop" || name == "%given" || name == "%argument" || name == "%arguments-from" || name == "%key-place" || name == "%keys-known" || name == "%keys-paired" { return .Composed }
@@ -832,6 +957,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         else if name == "PROGV" { read_progv(mut rt, mut t, args)? }
         else if name == "EVAL-WHEN" { read_body(mut rt, mut t, rest_of(args, first_evaluated(rt, rt.held[args.at..args.at + args.len])?))? }
         else if name == "MACROLET" { read_macrolet(mut rt, mut t, args)? }
+        else if name == "SYMBOL-MACROLET" { read_symbol_macrolet(mut rt, mut t, args)? }
         else { read_local_functions(mut rt, mut t, args, name == "LABELS", name == "%flet-next")? })
 }
 
@@ -1037,6 +1163,7 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%proclaim" { return .Some(.Ask(.Proclaim)) }
     if name == "%draft-special" { return .Some(.Ask(.DraftSpecial)) }
     if name == "%defined" { return .Some(.Ask(.Defined)) }
+    if name == "%define-symbol-macro" { return .Some(.Ask(.DefineSymbolMacro)) }
     if name == "%define-constant" { return .Some(.Ask(.DefineConstant)) }
     if name == "%wrong-type" { return .Some(.Ask(.WrongType)) }
     if name == "%string" { return .Some(.Ask(.StringOf)) }
@@ -1093,6 +1220,8 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%gcd" { return .Some(.Ask(.Gcd)) }
     if name == "%signal-wrong" { return .Some(.Ask(.SignalWrong)) }
     if name == "%unknown-names" { return .Some(.Ask(.UnknownNames)) }
+    if name == "%macro-function" { return .Some(.Ask(.MacroFunction)) }
+    if name == "%set-macro" { return .Some(.Ask(.SetMacroFunction)) }
     if name == "%to-float" { return .Some(.Ask(.ToFloat)) }
     if name == "%divide" { return .Some(.Ask(.Divide)) }
     if name == "%random" { return .Some(.Ask(.Random)) }
@@ -1161,6 +1290,15 @@ fn operator_of(name: str) -> Option<Operator> {
 @inline(never) fn read_associating(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let form = part(rt, args, 0)
     let count = part(rt, args, 1)
+    if is_symbol(form) && t.symbol_form(rt, form) is .Some(written) {
+        let was_rewritten = rt.is_rewritten
+        rt.is_rewritten = true
+        let expansion = t.expand_symbol(mut rt, form, written)?
+        let again = helper(mut rt, "%associating", [expansion, count])?
+        let node = read_form(mut rt, mut t, again)?
+        rt.is_rewritten = was_rewritten
+        return node
+    }
     if !is_cons(form) || !is_symbol(car(form)) { return read_form(mut rt, mut t, form)? }
     let head = car(form)
     if flags(head) & STANDARD != 0 {
@@ -1179,7 +1317,7 @@ fn operator_of(name: str) -> Option<Operator> {
     if macro == 0 { return read_form(mut rt, mut t, form)? }
     let around = enter_form(mut rt, form)
     if local == 0 { note_use(mut rt, head, USE_MACRO) }
-    let expansion = expand(mut rt, form, macro, t.nesting, !t.is_outermost())?
+    let expansion = expand(mut rt, form, macro, t.environment(mut rt)?, t.nesting, !t.is_outermost())?
     rt.place = made_by(rt, rt.place, head)
     let was_rewritten = rt.is_rewritten
     rt.is_rewritten = true
@@ -1193,15 +1331,15 @@ fn operator_of(name: str) -> Option<Operator> {
 /// (%before-loop NAMES FORM) is FORM, which is evaluated before these variables of a LOOP have their first values. The standard
 /// leaves open what it would see in them.
 @inline(never) fn read_before_loop(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let scope = t.variable_names.len()
+    let scope = t.names()
     let names = part(rt, args, 0)
     while is_cons(names) {
-        t.variable_names.push(Name { symbol: car(names), number: UNSET_HERE, function: t.current })
+        t.see_variable(rt, Name { symbol: car(names), number: UNSET_HERE, function: t.current })
         names = cdr(names)
     }
     let form = part(rt, args, 1)
     let node = read_form(mut rt, mut t, form)?
-    t.variable_names.truncate(scope)
+    t.leave(mut rt, scope)
     node
 }
 
@@ -1264,9 +1402,11 @@ fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { std.Uns
     if args.len == 0 { return t.add(.Nil) }
     let start = t.waiting.len()
     for i in 0..args.len / 2 {
-        let s = part(rt, args, i * 2)
-        let node = if name == "SETF" && is_cons(s) { read_store(mut rt, mut t, args, i * 2)? } else {
-            let variable = read_place(mut rt, mut t, name, s)?
+        // Of a symbol macro, SETQ is SETF (CLHS SETQ).
+        let was_symbol = is_symbol(part(rt, args, i * 2))
+        if was_symbol { resolve_place(mut rt, mut t, args, i * 2)? }
+        let node = if is_cons(part(rt, args, i * 2)) && (name == "SETF" || was_symbol) { read_store(mut rt, mut t, args, i * 2)? } else {
+            let variable = read_place(mut rt, mut t, name, part(rt, args, i * 2))?
             let value = read_part(mut rt, mut t, args, i * 2 + 1)?
             t.assign(part(rt, args, i * 2), variable, value)
         }
@@ -1279,11 +1419,11 @@ fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { std.Uns
 
 @inline(never) fn read_let(mut rt: Rt, mut t: Tree, args: Parts, sequential: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len == 0 { fail malformed("LET needs a list of variables") }
-    let scope = t.variable_names.len()
+    let scope = t.names()
     let declarations: u64 = 0
     let all = read_bindings(mut rt, mut t, args, sequential, mut declarations)?
     let body = read_body(mut rt, mut t, rest_of(args, 1 + declarations))?
-    t.variable_names.truncate(scope)
+    t.leave(mut rt, scope)
     t.add(.Let { bindings: all, body: body })
 }
 
@@ -1307,6 +1447,7 @@ fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { std.Uns
         check_binding_name(rt, symbol) catch { Refused { what, is_error, fault, .. } => { fail Refused { what: what, is_error: is_error, fault: fault, part: part_of_part(1, i) } } }
         let value = read_first_value(mut rt, mut t, binding)?
         let special = is_special(declared, symbol)
+        let seen = t.names()
         let variable = t.bind(mut rt, symbol, special)
         if special && !sequential && i + 1 < bindings.len {
             t.variables[variable].special = 0
@@ -1314,7 +1455,7 @@ fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { std.Uns
         }
         if !sequential {
             // LET's variables become visible together, after the last value.
-            t.variable_names.truncate(t.variable_names.len() - 1)
+            t.leave(mut rt, seen)
             for o in fresh { if o.symbol == symbol { fail malformed_part("variable bound twice in one LET", part_of_part(1, i)) } }
             fresh.push(Name { symbol: symbol, number: if special { SPECIAL_HERE } else { variable }, function: t.current, place: rt.place })
         }
@@ -1322,7 +1463,7 @@ fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { std.Uns
         t.waiting.push(value)
     }
     t.bind_late(late)
-    for v in fresh { t.variable_names.push(v) }
+    for v in fresh { t.see_variable(rt, v) }
     t.apply(mut rt, declared)?
     t.take(start)
 }
@@ -1439,6 +1580,13 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
 @inline(never) fn read_set_values(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     arity("MULTIPLE-VALUE-SETQ", args, 2)?
     let names = hold(mut rt, part(rt, args, 0))?
+    for i in 0..names.len {
+        let s = part(rt, names, i)
+        if is_symbol(s) && t.symbol_form(rt, s) is .Some(_) {
+            let form = set_values_form(mut rt, mut t, names, part(rt, args, 1))?
+            return read_form(mut rt, mut t, form)?
+        }
+    }
     let form = read_body(mut rt, mut t, rest_of(args, 1))?
     let start = t.waiting.len()
     if names.len < 2 {
@@ -1502,7 +1650,7 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
     let names = hold(mut rt, part(rt, args, 0))?
     let form = read_body(mut rt, mut t, Parts { at: args.at + 1, len: 1, apart: args.apart })?
     let declared = take_declarations(mut rt, rest_of(args, 2))?
-    let scope = t.variable_names.len()
+    let scope = t.names()
     let start = t.waiting.len()
     let late: Vec<Name> = []
     for i in 0..names.len {
@@ -1521,7 +1669,7 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
     let variables = t.take(start)
     t.apply(mut rt, declared)?
     let body = read_body(mut rt, mut t, rest_of(args, 2 + declared.forms))?
-    t.variable_names.truncate(scope)
+    t.leave(mut rt, scope)
     if late.len() > 0 {
         t.bind_late(late)
         let bindings = t.take(start)
