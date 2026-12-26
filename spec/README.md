@@ -22,6 +22,7 @@ the code is wrong, unless an entry misstates the standard.
 | `packages.lisp` | Package definitions, symbol lookup, identity and printing | `tests/grammar.sh` |
 | `eval.lisp` | EVAL, lexical and dynamic scope, function and macro definitions | `tests/grammar.sh` |
 | `places.lisp` | Place evaluation order, CASE and ECASE, equality, parity and extrema | `tests/grammar.sh` |
+| `classes.tsv` | The classes of figure 4-8: the class of each and its class precedence list | `tests/classes.sh` |
 | `values.tsv` | Which values of an inner form each form passes on | `tests/values.sh` |
 | `dependencies.tsv` | What a compiled definition depends on, and which changes make it out of date | the tests of slice 3, to come |
 | `reports.md` | What an error report looks like | `tests/reports.py`, `tests/messages.py` |

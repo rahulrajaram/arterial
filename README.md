@@ -71,6 +71,7 @@ the package functions that change a package, threads and compiled files. `spec/s
     tests/grammar.sh          # tokens, lambda lists and operators from spec/; SBCL only runs the generator
     tests/stress.sh PROGRAM   # all of the above with a collection at every allocation, each one checked;
                               # PROGRAM comes from: blood build arterial_stress.main -o PROGRAM --lto full
+    tests/classes.sh          # the standard classes and what each is below, from spec/classes.tsv; no SBCL needed
     tests/values.sh           # which forms pass on multiple values, from spec/values.tsv; no SBCL needed
     tests/output.sh           # what the program writes, where, and its exit status
     tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
