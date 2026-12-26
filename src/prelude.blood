@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 898] = [
+const LIBRARY: [Definition; 900] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -64,7 +64,7 @@ const LIBRARY: [Definition; 898] = [
     // Handlers come first: they need no text, and the list may be long or circular.
     Definition { name: "%mismatch", text: r#"(defun %mismatch (rest)
   (let ((error (make-condition 'program-error)) (few nil) (n 0))
-    (%signal error)
+    (if (%signal error) (setq %macro-failing error))
     (let ((%handlers nil) (%around (if %reporting (cons %reporting %around) nil)) (%reporting error) (at rest))
       (tagbody next
         (when (and (consp at) (< n 20)) (setq few (cons (car at) few)) (setq at (cdr at)) (setq n (1+ n)) (go next)))
@@ -744,14 +744,21 @@ const LIBRARY: [Definition; 898] = [
     Definition { name: "%say-error", text: r#"(defun %say-error (control arguments)
   (let ((text (%error-text control arguments)))
     (if (and text (< (%string-length text) 10000)) (%error text nil) (%error control arguments))))"# },
+    // While the text for an error that nobody took is made, the program's handlers are off, and no code of the program can leave: what is unhandled must not
+    // turn into something that the program goes on from. If an error in there has ended the form already, there is one more report.
     Definition { name: "%error-text", text: r#"(defun %error-text (control arguments)
-  (let ((%formatting t)
-        (%handlers (list (list (%list* nil #'(lambda (c) (%is-condition c (%condition-number 'error))) #'(lambda (c) (return-from %error-text nil)))))))
-    (%format-to-string control arguments)))"# },
-    // The report is written by a function of the program, so it runs before the host ends the form. It can also
-    // leave to a place in the program that is still active.
+  (let* ((text nil) (is-made nil) (is-wrong nil) (reports (%count-reports nil)) (%formatting t)
+        (%handlers (list (list (%list* nil #'(lambda (c) (%is-condition c (%condition-number 'error))) #'(lambda (c) (setq is-wrong t) (return-from %error-text nil)))))))
+    (unwind-protect (progn (setq text (%format-to-string control arguments)) (setq is-made t))
+      (if (and (not is-made) (not is-wrong) (= reports (%count-reports nil))) (%error control arguments)))
+    text))"# },
+    // The report is written by a function of the program, so it runs before the host ends the form.
     Definition { name: "%uncaught", text: r#"(defun %uncaught (condition)
-  (let ((%handlers nil) (*debugger-hook* nil) (%around (if %reporting (cons %reporting %around) nil)) (%reporting condition)) (%end-report (%report-text condition))))"# },
+  (let ((%handlers nil) (*debugger-hook* nil) (%around (if %reporting (cons %reporting %around) nil)) (%reporting condition)
+        (text nil) (is-made nil) (reports (%count-reports nil)))
+    (unwind-protect (progn (setq text (let ((%standard-text :report)) (%report-text condition))) (setq is-made t))
+      (if (and (not is-made) (= reports (%count-reports nil))) (%end-report "its report failed: it left for a place outside of it")))
+    (%end-report text)))"# },
     // The debugger is the report that ends the form, so all that can come before it is the function of the program.
     Definition { name: "INVOKE-DEBUGGER", text: r#"(defun invoke-debugger (condition)
   (unless (%is-condition condition (%condition-number 'condition)) (%wrong-type condition 16 0))
@@ -759,9 +766,12 @@ const LIBRARY: [Definition; 898] = [
   (%uncaught condition))"# },
     Definition { name: "%call-debugger-hook", text: r#"(defun %call-debugger-hook (condition)
   (let ((hook *debugger-hook*))
-    (when hook (let ((*debugger-hook* nil)) (funcall hook condition hook)))))"# },
-    // To the handlers, and if none takes it to *DEBUGGER-HOOK* (CLHS 9.1.4, ERROR).
-    Definition { name: "%offer", text: r#"(defun %offer (condition) (%signal condition) (%call-debugger-hook condition))"# },
+    (when hook (let ((*debugger-hook* nil)) (%call-program hook condition hook)))))"# },
+    // To the handlers, and if none takes it to *DEBUGGER-HOOK* (CLHS 9.1.4, ERROR). Only an error that comes back from both is what a macro function ends with.
+    Definition { name: "%offer", text: r#"(defun %offer (condition)
+  (let ((in-macro (%signal condition)))
+    (%call-debugger-hook condition)
+    (if in-macro (setq %macro-failing condition))))"# },
     // CLHS 9.1.2.1.
     Definition { name: "%to-condition", text: r#"(defun %to-condition (datum default arguments)
   (cond ((or (stringp datum) (%functionp datum)) (%make-condition default (list :format-control datum :format-arguments arguments)))
@@ -775,22 +785,23 @@ const LIBRARY: [Definition; 898] = [
     Definition { name: "%no-condition-type", text: r#"(defun %no-condition-type (type row)
   (if (or (consp type) (%defined-type type)) (%refuse "a condition type is supported only by its own name, not as" type))
   (cond ((= row 22) (%wrong-type type 22 1)) ((= row 23) (%wrong-type type 23 1)) (t (%wrong-type type 28 1))))"# },
-    // Handlers: see handlers.blood. Each runs with only those active that are outside its cluster (CLHS 9.1.4).
+    // Handlers: see handlers.blood. T means that an error got as far as the call of a macro function. Each runs with only those active that are outside its cluster (CLHS 9.1.4),
+    // and as code of the program, also when the error is in a text that arterial makes: see `%call-program`.
     Definition { name: "%signal", text: r#"(defun %signal (condition)
-  (let ((clusters %handlers))
+  (let ((clusters %handlers) (%standard-text nil) (%formatting nil))
     (tagbody next
       (when clusters
         (let ((cluster (car clusters)))
           (setq clusters (cdr clusters))
           (when (eq cluster '%guard)
-            (when (%is-condition condition (%condition-number 'error)) (setq %macro-error condition) (return-from %signal nil))
+            (when (%is-condition condition (%condition-number 'error)) (return-from %signal t))
             (setq cluster nil))
           (let ((%handlers clusters))
             (dolist (entry cluster)
               (if (funcall (car (cdr entry)) condition) (funcall (cdr (cdr entry)) condition)))))
         (go next)))
     nil))"# },
-    Definition { name: "SIGNAL", text: r#"(defun signal (datum &rest arguments) (%signal (%to-condition datum 'simple-condition arguments)))"# },
+    Definition { name: "SIGNAL", text: r#"(defun signal (datum &rest arguments) (%signal (%to-condition datum 'simple-condition arguments)) nil)"# },
     // The host calls this for an error that it has found, at the place where the error is.
     Definition { name: "%error-found", text: r#"(defun %error-found (type code datum address frame)
   (let* ((detail (%error-detail)) (expected (if (eq type 'type-error) (or (%expected-type code) %expected '%unknown))) (%expected nil))
@@ -801,7 +812,8 @@ const LIBRARY: [Definition; 898] = [
                                     ((or (eq type 'division-by-zero) (eq type 'floating-point-overflow)) (list :operation '%unknown :operands '%unknown))
                                     ((or (eq type 'end-of-file) (eq type 'reader-error)) (list :stream (%stop-reading)))
                                     ((eq type 'package-error) (list :package datum))
-                                    ((or (eq type 'simple-error) (and detail (eq type 'program-error))) (list :format-control "~A" :format-arguments (list detail))))))
+                                    ((eq type 'simple-error) (list :format-control "~A" :format-arguments (list detail)))
+                                    ((and detail (eq type 'program-error)) (list :text detail)))))
     (%unhandled code datum detail address frame)))"# },
     Definition { name: "HANDLER-BIND", text: r#"(defmacro handler-bind (bindings &rest forms)
   (let ((entries nil))
@@ -923,11 +935,11 @@ const LIBRARY: [Definition; 898] = [
     // An error of the program with a report that its condition does not have.
     Definition { name: "%fail", text: r#"(defun %fail (error control &rest arguments)
   (%offer error)
-  (let ((%handlers nil) (%around (if %reporting (cons %reporting %around) nil)) (%reporting error)) (%end-report (%format-to-string control arguments))))"# },
+  (let ((%handlers nil) (%around (if %reporting (cons %reporting %around) nil)) (%reporting error)) (%end-report (apply #'%own-text control arguments))))"# },
     // FUNCALL or APPLY without the arguments that it needs.
     Definition { name: "%call-too-short", text: r#"(defun %call-too-short (name &rest arguments)
   (let ((text (format nil "~A needs at least ~A, got ~D" name (if (eq name 'apply) "2 arguments" "1 argument") (length arguments))))
-    (%fail (%make-condition 0 (list :format-control "~A" :format-arguments (list text))) "~A" text)))"# },
+    (%fail (%make-condition 0 (list :text text)) "~A" text)))"# },
     Definition { name: "%missing-setter", text: r#"(defun %missing-setter (name &rest arguments)
   (let ((setter (list 'setf name)))
     (%fail (make-condition 'undefined-function :name setter) "there is no function ~S" setter)))"# },
@@ -944,10 +956,13 @@ const LIBRARY: [Definition; 898] = [
   (let ((condition (%to-condition datum 'simple-warning arguments)))
     (unless (%is-condition condition (%condition-number 'warning)) (%wrong-type condition 23 0))
     (restart-case (signal condition) (muffle-warning () (return-from warn nil)))
-    (fresh-line *error-output*)
-    (write-string "WARNING: " *error-output*)
-    (let ((%handlers nil) (%standard-text t)) (%show condition (not (%has-report condition)) (%output *error-output*)))
-    (terpri *error-output*)
+    ;; The report can write a warning itself, or not come to its end, so the whole line is made first. It is one text, because ~& and ~T in the report count from its beginning.
+    (let ((line (%string-stream)))
+      (write-string "WARNING: " line)
+      (let ((%standard-text :report)) (%show condition (not (%has-report condition)) line))
+      (fresh-line *error-output*)
+      (write-string (%stream-text line) *error-output*)
+      (terpri *error-output*))
     nil))"# },
     Definition { name: "CERROR", text: r#"(defun cerror (control datum &rest arguments)
   (let ((condition (%to-condition datum 'simple-error (if (%is-condition datum (%condition-number 'condition)) nil arguments))))
@@ -1101,18 +1116,26 @@ const LIBRARY: [Definition; 898] = [
         (setq keys (cdr keys))))
     (%new-condition type (%reverse values))))"# },
     Definition { name: "%has-report", text: r#"(defun %has-report (condition)
-  (or (%condition-part (%condition-type condition) -3) (%is-condition condition (%condition-number 'simple-condition))))"# },
+  (or (%condition-part (%condition-type condition) -3) (%told condition) (%is-condition condition (%condition-number 'simple-condition))))"# },
+    // The text of a PROGRAM-ERROR that arterial has found itself, or NIL for any other condition. It is no SIMPLE-CONDITION, as its TYPE-OF is PROGRAM-ERROR.
+    Definition { name: "%told", text: r#"(defun %told (condition)
+  (if (eql (%condition-type condition) (%condition-number 0)) (%condition-slot condition 'program-error :text) nil))"# },
     // What the condition's own report writes, or NIL if its type has none that the standard describes.
     Definition { name: "%report-text", text: r#"(defun %report-text (condition)
   (let ((report (%condition-part (%condition-type condition) -3)))
     (cond (report (let ((stream (%string-stream))) (%run-report report condition stream) (%stream-text stream)))
+          ((%told condition))
           ((%is-condition condition (%condition-number 'simple-condition))
            (%format-to-string (%condition-slot condition 'simple-condition :format-control)
                               (%condition-slot condition 'simple-condition :format-arguments)))
           (t nil))))"# },
     // PRINC binds these (CLHS PRINC). Only what names one of the printer's variables makes the printer look at them, so what every program needs must not.
     Definition { name: "%run-report", text: r#"(defun %run-report (report condition stream)
-  (let ((*print-escape* nil) (*print-readably* nil)) (funcall report condition stream)))"# },
+  (let ((*print-escape* nil) (*print-readably* nil)) (%call-program report condition stream)))"# },
+    // Calls code of the program while something is formatted. What holds for our own printing (see `print_to_string`) is off until the call ends, in whatever way:
+    // %STANDARD-TEXT is T for the texts of arterial and :REPORT for the report of a condition, and %FORMATTING is T for the text of an error.
+    Definition { name: "%call-program", text: r#"(defun %call-program (function &rest arguments)
+  (let ((%standard-text nil) (%formatting nil)) (apply function arguments)))"# },
     // What PRINC writes for a condition whose type has no report. The standard leaves the text open (CLHS 9.1.3). It must not fail, so a slot without a
     // value is no error here, and it names no type for a TYPE-ERROR, because those that arterial finds itself do not know it.
     Definition { name: "%default-report", text: r#"(defun %default-report (condition)
@@ -1229,7 +1252,8 @@ const LIBRARY: [Definition; 898] = [
          (report (cond (is-condition (%condition-part (%condition-type object) -3))
                        ((and (not escape) (%structure-p object restart)) (%slot object restart 2)))))
     (cond ((and report is-condition) (%run-report report object stream))
-          (report (funcall report stream))
+          (report (%call-program report stream))
+          ((and is-condition (%told object)) (%write stream (%told object)))
           ((and is-condition (%is-condition object (%condition-number 'simple-condition)))
            (let ((arguments (%condition-slot object 'simple-condition :format-arguments)))
              (%format-run (%condition-slot object 'simple-condition :format-control) (%list* stream arguments arguments))))
@@ -1242,7 +1266,7 @@ const LIBRARY: [Definition; 898] = [
          (let ((text (%report-text object)))
            (if text text (%default-report object))))
         ((%structure-p object restart)
-         (cond ((%slot object restart 2) (let ((stream (%string-stream))) (funcall (%slot object restart 2) stream) (%stream-text stream)))
+         (cond ((%slot object restart 2) (let ((stream (%string-stream))) (%call-program (%slot object restart 2) stream) (%stream-text stream)))
                ((%slot object restart 0) (%shown (%slot object restart 0) nil))
                (t (let ((text (%print object nil))) (if (stringp text) text (%no-text text))))))
         (t (let ((text (%print object nil))) (if (stringp text) text (%no-text text))))))"# },
@@ -1311,7 +1335,7 @@ const LIBRARY: [Definition; 898] = [
     Definition { name: "%format-run", text: r#"(defun %format-run (control state)
   (if (%textp control) (setq control (%name control)))
   (cond ((stringp control) (%format-part control 0 (%string-length control) state))
-        ((%functionp control) (%set-car (cdr state) (%format-place (car (cdr state)) (apply control (car state) (car (cdr state))))) nil)
+        ((%functionp control) (%set-car (cdr state) (%format-place (car (cdr state)) (apply #'%call-program control (car state) (car (cdr state))))) nil)
         (t (%wrong-type control 6 0))))"# },
     // The place in the list LEFT that REST stands for. A function gets a copy of the list, so what it returns is seldom a part of LEFT itself.
     Definition { name: "%format-place", text: r#"(defun %format-place (left rest)
@@ -1652,7 +1676,7 @@ const LIBRARY: [Definition; 898] = [
     // has what each element is: the number of a slot, or a form for one that is no slot. `type` in the functions below is a number or (KIND . LAYOUT).
     Definition { name: "DEFSTRUCT", text: r#"(defmacro defstruct (name &rest slots)
   (let* ((options (if (consp name) (%structure-options (cdr name)) nil)) (called (if (consp name) (car name) name))
-         (kind (%structure-kind options called)) (include (%find-option options :include))
+         (kind (let ((k (%structure-kind options called))) (if (consp k) (return-from defstruct k) k))) (include (%find-option options :include))
          (parent (if include (%included-structure (car (cdr include)) kind) nil)) (parts nil) (names nil) (read-only nil) (specs nil) (types nil) (typed nil) (type nil)
          (readers (car (cdr (cdr parent)))) (makers nil) (functions nil) (definitions nil) (notes nil) (values nil) (prefix nil) (copier nil) (predicate nil) (standard nil) (i 0))
     (if (%textp (car slots)) (setq slots (cdr slots)))
@@ -1763,18 +1787,18 @@ const LIBRARY: [Definition; 898] = [
       (when (and key (eql (car s) key))
         (if (and kind (not (eq kind (car (car (cdr (cdr (cdr s)))))))) (%malformed "an included structure must have the same :TYPE:" name))
         (return (if kind (list (car s) (car (cdr s)) (car (cdr (cdr s))) (cdr (car (cdr (cdr (cdr s)))))) s))))))"# },
-    // What the objects are: NIL, LIST, VECTOR or STRING.
+    // What the objects are: NIL, LIST, VECTOR or STRING. If two options don't go together, a form that says so: no page makes that a PROGRAM-ERROR.
     Definition { name: "%structure-kind", text: r#"(defun %structure-kind (options name)
   (let* ((option (%find-option options :type)) (type (car (cdr option))) (predicate (%find-option options :predicate)))
     (cond ((null option)
            (if (%find-option options :initial-offset) (%malformed "DEFSTRUCT allows :INITIAL-OFFSET only with :TYPE:" name))
            nil)
           (t (%check-type-name name)
-             (if (and (car (cdr predicate)) (not (%find-option options :named))) (%malformed "a structure with :TYPE and without :NAMED cannot have a predicate:" (car (cdr predicate))))
+             (if (and (car (cdr predicate)) (not (%find-option options :named))) (return-from %structure-kind (list 'error "a structure with :TYPE and without :NAMED cannot have a predicate: ~S" (list 'quote (car (cdr predicate))))))
              (cond ((eq type 'list) 'list)
                    ((eq type 'vector) 'vector)
                    ((and (consp type) (eq (car type) 'vector) (consp (cdr type)) (null (cdr (cdr type))))
-                    (if (and (%find-option options :named) (not (subtypep 'symbol (car (cdr type))))) (%malformed "the elements of this :TYPE cannot be the name of a structure:" type))
+                    (if (and (%find-option options :named) (not (subtypep 'symbol (car (cdr type))))) (return-from %structure-kind (list 'error "the elements of this :TYPE cannot be the name of a structure: ~S" (list 'quote type))))
                     (cond ((eq (%upgraded (car (cdr type))) t) 'vector)
                           (t 'string)))
                    (t (%refuse "this :TYPE of DEFSTRUCT is not supported:" type)))))))"# },
@@ -2491,10 +2515,8 @@ const LIBRARY: [Definition; 898] = [
   (and (dolist (x yes t) (unless (%is-name-under name (second x)) (return nil)))
        (dolist (x no t) (if (and (eq (car x) '%objects) (%is-name-under name (second x))) (return nil)))))"# },
     // The types that have a name but no other form here, except those a program defines and the conditions, each with all its supertypes.
-    // The first stands for our own condition type, which has no name of its own (see conditions.blood).
     Definition { name: "%object-types", text: r#"(defun %object-types ()
-  '((%program-error program-error simple-error simple-condition error serious-condition condition)
-    (function) (compiled-function function) (generic-function function) (standard-generic-function generic-function function)
+  '((function) (compiled-function function) (generic-function function) (standard-generic-function generic-function function)
     (package) (hash-table) (restart) (readtable) (random-state) (pathname) (logical-pathname pathname) (method-combination) (structure-object)
     (stream) (broadcast-stream stream) (concatenated-stream stream) (echo-stream stream) (file-stream stream) (string-stream stream) (synonym-stream stream) (two-way-stream stream)
     (standard-object) (class standard-object) (built-in-class class standard-object) (structure-class class standard-object) (standard-class class standard-object)
@@ -3905,7 +3927,8 @@ const LIBRARY: [Definition; 898] = [
     Definition { name: "%never-coerced", text: r#"(defun %never-coerced (object type)
   (cond ((%memq type '(float short-float single-float double-float long-float complex)) (not (numberp object)))
         ((%memq type '(function compiled-function)) (not (or (symbolp object) (consp object))))
-        ((%memq type '(null cons)) (not (or (listp object) (vectorp object))))
+        ;; An array type can be one of vectors.
+        ((%memq type '(null cons array simple-array)) (not (or (listp object) (vectorp object))))
         ((%memq type '(or and not satisfies)) nil)
         ((eq type 'member) t)
         (t (%no-sequences-p type))))"# },
