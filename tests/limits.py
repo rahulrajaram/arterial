@@ -77,10 +77,6 @@ READERS='(define-condition a (error) ((m :initarg :m :reader msg))) (define-cond
 EVERYDAY=[('reading from standard input, as `(read-line)` does','(read-line)','reading from standard input or the terminal is not supported'),
   ('closing the terminal','(close *standard-output*)','closing the terminal is not supported'),
   
-('inside another form','(let () (defstruct p x))','DEFSTRUCT is supported only at top level'),
-('inside another form','(let () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
-('`when` or a function','(when t (defstruct p x))','DEFSTRUCT is supported only at top level'),
-('`when` or a function','(defun f () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
 ('`deftype` with parameters',"(deftype n (x) (list 'integer 0 x))",'DEFTYPE with parameters is not supported'),
 ('`subtypep` for types so large that it takes too long',"(defun nest (n) (let ((x 'integer)) (dotimes (i n x) (setq x (list 'cons x t))))) (subtypep (nest 60000) (nest 60000))",'takes too long to find out'),
 ('`setf` of a part of a string','(let ((s (string-upcase "ab"))) (setf (subseq s 0 1) "b"))','SETF of a (SUBSEQ ...) place'),

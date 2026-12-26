@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 916] = [
+const LIBRARY: [Definition; 926] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -811,8 +811,8 @@ const LIBRARY: [Definition; 916] = [
     // Conditions: see conditions.blood. The program's forms stand in functions whose own variables no program can
     // name.
     Definition { name: "DEFINE-CONDITION", text: r#"(defmacro define-condition (name supertypes slots &rest options)
+  (%check-parts 'define-condition (list slots options))
   (let ((own nil) (functions nil) (inits nil) (defaults nil) (report nil) (seen nil) (type nil) (i -4))
-    (unless (listp slots) (%malformed "DEFINE-CONDITION needs a list of slots, not" slots))
     (dolist (slot slots)
       (let ((rest (if (consp slot) (cdr slot) nil)) (initargs nil) (init nil) (slot-name (if (consp slot) (car slot) slot)) (given nil))
         (tagbody next
@@ -1450,10 +1450,11 @@ const LIBRARY: [Definition; 916] = [
     // the name if :TYPE makes its objects lists or vectors, which have no type of their own. PARTS are the slots as %SLOT-PARTS gives them. LAYOUT is NIL, or
     // has what each element is: the number of a slot, or a form for one that is no slot. `type` in the functions below is a number or (KIND . LAYOUT).
     Definition { name: "DEFSTRUCT", text: r#"(defmacro defstruct (name &rest slots)
+  (%check-parts 'defstruct (list (if (consp name) (cdr name) nil) slots))
   (let* ((options (if (consp name) (%structure-options (cdr name)) nil)) (called (if (consp name) (car name) name))
          (kind (%structure-kind options called)) (include (%find-option options :include))
          (parent (if include (%included-structure (car (cdr include)) kind) nil)) (parts nil) (names nil) (read-only nil) (specs nil) (types nil) (typed nil) (type nil)
-         (readers (car (cdr (cdr parent)))) (makers nil) (functions nil) (definitions nil) (notes nil) (values nil) (prefix nil) (copier nil) (predicate nil) (standard nil) (i 0))
+         (readers (car (cdr (cdr parent)))) (own-readers nil) (makers nil) (functions nil) (definitions nil) (notes nil) (values nil) (prefix nil) (copier nil) (predicate nil) (standard nil) (i 0))
     (if (%textp (car slots)) (setq slots (cdr slots)))
     (setq parts (append (if parent (%included-parts (car (cdr parent)) (%slot-parts (cdr (cdr include)))) nil) (%slot-parts slots)))
     (dolist (part parts)
@@ -1478,6 +1479,7 @@ const LIBRARY: [Definition; 916] = [
                           ((consp prefix) (%symbol-from nil (list called "-" (car part))))
                           (t (%symbol-from nil (list prefix (car part)))))))
         ;; A reader that the included structure has already serves for this one too (CLHS DEFSTRUCT, :CONC-NAME).
+        (setq own-readers (cons (if (%memq reader readers) nil reader) own-readers))
         (unless (%memq reader readers)
           (setq functions (cons reader functions))
           (if kind
@@ -1522,7 +1524,67 @@ const LIBRARY: [Definition; 916] = [
         (setq functions (cdr functions))
         (go next)))
     (unless kind (%note-constructor called standard))
-    `(progn (%together defstruct (%defined ,(if kind called type) ,@makers) ,@definitions) ,@notes ',called)))"# },
+    `(progn (%together defstruct (%defined ,(if kind called type) ,@makers) ,@definitions) ,@notes ,@(%waiting-setters parts (%reverse own-readers)) ',called)))"# },
+    // For the calls of (SETF READER) that were compiled before the DEFSTRUCT: from then on they store into the slot too.
+    Definition { name: "%waiting-setters", text: r#"(defun %waiting-setters (parts readers)
+  (let ((out nil))
+    (dolist (part parts out)
+      (if (and (car readers) (not (car (cdr (cdr (cdr part))))) (%set-accessor (car readers) nil))
+        (setq out (cons `(%set-accessor ',(car readers) (function (lambda (%new structure) (setf (,(car readers) structure) %new)))) out)))
+      (setq readers (cdr readers)))))"# },
+    // DEFSTRUCT and DEFINE-CONDITION below the top level: the definition happens when the form runs, and nothing is known of it before. Then EVAL gets
+    // the same definition, in which each form is a call of a function that was made here, so that the form keeps the variables and functions around it.
+    Definition { name: "%later-defstruct", text: r#"(defmacro %later-defstruct (name &rest slots)
+  (%check-parts 'defstruct (list (if (consp name) (cdr name) nil) slots))
+  `(%eval (list 'defstruct ,(if (consp name) `(list ',(car name) ,@(mapcar #'%later-option (cdr name))) (list 'quote name)) ,@(%later-slots slots))))"# },
+    // Whether X is no list that ends with NIL.
+    Definition { name: "%improper", text: r#"(defun %improper (x) (or (not (listp x)) (%circle x) (cdr (last x))))"# },
+    // Each of LISTS must be a proper list, and each cons in it one too.
+    Definition { name: "%check-parts", text: r#"(defun %check-parts (operator lists)
+  (dolist (list lists)
+    (if (%improper list) (%malformed "a list ends with a dot, or never, in" operator))
+    (dolist (x list) (if (and (consp x) (%improper x)) (%malformed (%join (list ":" (symbol-name operator) "a list ends with a dot, or never, in ")) x)))))"# },
+    Definition { name: "%later-slots", text: r#"(defun %later-slots (slots)
+  (mapcar (lambda (slot)
+            (if (and (consp slot) (consp (cdr slot)))
+              `(list* ',(car slot) ,(%later-form (car (cdr slot)) nil) ',(cdr (cdr slot)))
+              (list 'quote slot)))
+          slots))"# },
+    // A form that gives the form to be evaluated in place of FORM, which sees the VARIABLES that come before it.
+    Definition { name: "%later-form", text: r#"(defun %later-form (form variables)
+  (if (constantp form)
+    (list 'quote form)
+    `(list 'funcall (function (lambda ,variables (declare (ignorable ,@variables)) ,form)) ,@(mapcar (lambda (v) (list 'quote v)) variables))))"# },
+    Definition { name: "%later-option", text: r#"(defun %later-option (option)
+  (cond ((or (not (consp option)) (null (cdr option))) (list 'quote option))
+        ((eq (car option) :include) `(list* :include ',(car (cdr option)) (list ,@(%later-slots (cdr (cdr option))))))
+        ((and (eq (car option) :constructor) (cdr (cdr option)) (not (%improper (car (cdr (cdr option))))))
+         `(list* :constructor ',(car (cdr option)) (list ,@(%later-parameters (car (cdr (cdr option))))) ',(cdr (cdr (cdr option)))))
+        (t (list 'quote option))))"# },
+    Definition { name: "%later-parameters", text: r#"(defun %later-parameters (list)
+  (let ((out nil) (variables nil))
+    (dolist (p list (%reverse out))
+      (let ((variable (cond ((%memq p '(&optional &rest &key &allow-other-keys &aux)) nil) ((atom p) p) ((consp (car p)) (car (last (car p)))) (t (car p)))))
+        (setq out (cons (if (and (consp p) (consp (cdr p))) `(list* ',(car p) ,(%later-form (car (cdr p)) (reverse variables)) ',(cdr (cdr p))) (list 'quote p)) out))
+        (if (and variable (symbolp variable)) (setq variables (cons variable variables)))
+        (if (and (consp p) (consp (cdr p)) (consp (cdr (cdr p))) (symbolp (car (cdr (cdr p))))) (setq variables (cons (car (cdr (cdr p))) variables)))))))"# },
+    Definition { name: "%later-define-condition", text: r#"(defmacro %later-define-condition (name supertypes slots &rest options)
+  (%check-parts 'define-condition (list slots options))
+  `(%eval (list 'define-condition ',name ',supertypes
+                (list ,@(mapcar (lambda (slot) (if (consp slot) `(cons ',(car slot) ,(%later-pairs (cdr slot) '(:initform))) (list 'quote slot))) slots))
+                ,@(mapcar (lambda (o)
+                            (cond ((not (and (consp o) (consp (cdr o)))) (list 'quote o))
+                                  ((eq (car o) :default-initargs) `(cons :default-initargs ,(%later-pairs (cdr o) nil)))
+                                  ((and (eq (car o) :report) (not (%textp (car (cdr o)))))
+                                   `(list* :report (list 'lambda '(%told %out) (list 'funcall (function (lambda (%told %out) (funcall (function ,(car (cdr o))) %told %out))) '%told '%out))
+                                           ',(cdr (cdr o))))
+                                  (t (list 'quote o))))
+                          options))))"# },
+    // Every second element of LIST is a form, after one of KEYS if there are some.
+    Definition { name: "%later-pairs", text: r#"(defun %later-pairs (list keys)
+  (if (and (consp list) (consp (cdr list)))
+    `(list* ',(car list) ,(if (or (null keys) (%memq (car list) keys)) (%later-form (car (cdr list)) nil) (list 'quote (car (cdr list)))) ,(%later-pairs (cdr (cdr list)) keys))
+    (list 'quote list)))"# },
     // The slots as lists: NAME, FORM for its initial value, TYPE, whether it is read-only, and whether :TYPE and :READ-ONLY were given.
     Definition { name: "%slot-parts", text: r#"(defun %slot-parts (slots)
   (let ((out nil))
