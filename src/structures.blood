@@ -12,6 +12,8 @@ struct Structure {
     condition: Option<Condition> = .None
     /// Whether its definition failed, so that the name does not mean it. Objects of it can still exist.
     is_gone: bool = false
+    /// The number of the structure that :INCLUDE names, or 0. Its slots are the first of this one.
+    parent: u64 = 0
 }
 
 /// What a definition has registered while its functions are still to be compiled. Their forms can use it. If one of them is
@@ -27,14 +29,42 @@ struct Draft {
     readers: Vec<(u64, (u64, u64))> = []
 }
 const MAX_SLOTS: u64 = 1000
-/// The type of a string stream. Its slot holds a cons, whose CAR is the list of the parts, the last one first.
-const STREAM_TYPE: u64 = 1
-/// The type of a restart. Its slots hold the name, the function, and those that :REPORT and :TEST give, or NIL.
-const RESTART_TYPE: u64 = 2
-/// The type of an environment: see `new_environment`.
-const ENVIRONMENT_TYPE: u64 = 3
+/// The types of structures that are arterial's own, by number, and how many slots each has. No program sees one of these numbers: its first type gets the one after them. The library
+/// writes the name where a macro writes the number of another type, as in (%structure-p x restart), so a type can be given another number here alone.
+struct OwnType { name: str, slots: u64 = 0 }
+const OWN_TYPES: [OwnType; 16] = [
+    OwnType { name: "" }
+    // Its slot holds a cons, whose CAR is the list of the parts, the last one first, or a fixnum for the terminal.
+    OwnType { name: "STREAM", slots: 1 }
+    // The name, the function, and those that :REPORT and :TEST give, or NIL.
+    OwnType { name: "RESTART", slots: 4 }
+    // Nothing can change one of these two yet, so each stands for the standard one. The slot is NIL.
+    OwnType { name: "READTABLE", slots: 1 }, OwnType { name: "PPRINT-DISPATCH-TABLE", slots: 1 }
+    OwnType { name: "RANDOM-STATE" }
+    // See `new_environment`.
+    OwnType { name: "ENVIRONMENT", slots: 2 }
+    OwnType { name: "STANDARD-OBJECT" }, OwnType { name: "ARRAY" }
+    // Free.
+    OwnType { name: "" }, OwnType { name: "" }, OwnType { name: "" }, OwnType { name: "" }, OwnType { name: "" }, OwnType { name: "" }, OwnType { name: "" }
+]
+const STREAM_TYPE: u64 = own_type("STREAM")
+const RESTART_TYPE: u64 = own_type("RESTART")
+const READTABLE_TYPE: u64 = own_type("READTABLE")
+const DISPATCH_TYPE: u64 = own_type("PPRINT-DISPATCH-TABLE")
+const ENVIRONMENT_TYPE: u64 = own_type("ENVIRONMENT")
+const LAST_OWN_TYPE: u64 = 15
+
+/// The number of the own type `name`.
+fn own_type(name: str) -> u64 {
+    for i in 1..16u64 { if OWN_TYPES[i].name == name { return i } }
+    assert false
+    0
+}
+
 const SLOTS_APART: u64 = 1024
 const MAX_STRUCTURES: u64 = 1000000
+/// Where the context has, for each structure type, the number of the one it includes, or 0. Compiled code looks there if an object has another type than the one it needs.
+const PARENTS: u64 = PAGE + OUTPUT_BUFFER + PAGE
 
 /// The number of the type, and where the first slot is, from the start of the object.
 const STRUCTURE_TYPE: u64 = 8
@@ -61,7 +91,7 @@ fn check_structure(rt: Rt, at: u64) needs { std.Unsafe } {
 }
 
 /// Answers what the macros and EQUALP ask. None of it allocates in the heap.
-fn structure_request(mut rt: Rt, r: Request) -> Outcome needs { std.Unsafe } fails { Refused } {
+fn structure_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     let x = argument(rt, 2, 0)
     let y = argument(rt, 2, 1)
     match r {
@@ -108,6 +138,13 @@ fn structure_request(mut rt: Rt, r: Request) -> Outcome needs { std.Unsafe } fai
         // (%note-reader NAME TYPE INDEX), where the index is NIL for a condition type
         .NoteReader => {
             let f = argument(rt, 3, 0)
+            if is_symbol(argument(rt, 3, 1)) {
+                let place = argument(rt, 3, 2)
+                let _ = rt.readers.remove(f)
+                rt.typed_readers.insert(f, (symbol_name(argument(rt, 3, 1)) == "LIST", car(place) / 2, cdr(place) != rt.nil))
+                return .Value(rt.nil)
+            }
+            let _ = rt.typed_readers.remove(f)
             if argument(rt, 3, 2) == rt.nil {
                 rt.condition_readers.insert(f, (argument(rt, 3, 1) / 2, entry_of(function_of(f))))
                 return .Value(rt.nil)
@@ -116,6 +153,16 @@ fn structure_request(mut rt: Rt, r: Request) -> Outcome needs { std.Unsafe } fai
             if n > 0 { rt.drafts[n - 1].readers.push((f, rt.readers.get(f) ?? (0, 0))) }
             rt.readers.insert(f, (argument(rt, 3, 1) / 2, argument(rt, 3, 2) / 2))
             .Value(rt.nil)
+        }
+        // (%copy-of-structure STRUCTURE)
+        .CopyStructure => {
+            let bytes = object_size(load(argument(rt, 1, 0) - TAG_OBJECT))
+            if !has_room(mut rt, bytes) { return heap_error(rt) }
+            // Making room can have moved it.
+            let old = argument(rt, 1, 0) - TAG_OBJECT
+            let at = alloc_object(mut rt, KIND_STRUCTURE, header_values(load(old)), 0)?
+            for i in 1..bytes / 8 { store(at + i * 8, load(old + i * 8)) }
+            .Value(at + TAG_OBJECT)
         }
         // (%warn-unfit MESSAGE VALUE IS-DEFAULT)
         .WarnUnfit => { note_unfit(mut rt, designated_name(argument(rt, 3, 0)) ?? "?", argument(rt, 3, 1), argument(rt, 3, 2) != rt.nil); .Value(rt.nil) }
@@ -129,7 +176,7 @@ fn structure_request(mut rt: Rt, r: Request) -> Outcome needs { std.Unsafe } fai
         .Defined => { keep(mut rt, argument(rt, 1, 0)); .Value(rt.t) }
         _ => {
             let known = rt.structures.len()
-            let n = define_structure(mut rt, x, elements(rt, car(y))?, elements(rt, cdr(y))?)?
+            let n = define_structure(mut rt, x, if car(y) == rt.nil { 0 } else { car(y) / 2 }, elements(rt, car(cdr(y)))?, elements(rt, cdr(cdr(y)))?)?
             draft_type(mut rt, n, known)
             .Value(n * 2)
         }
@@ -146,8 +193,8 @@ fn is_own_name(rt: Rt, s: u64) -> bool needs { std.Unsafe } { flags(s) & INTERNA
 /// The error for a program that defines a name of Lisp or of the library.
 fn is_reserved(rt: Rt, s: u64, cannot: str, part: u64) -> Refused needs { std.Unsafe } { is_lisps_own("${shown(rt, s)} is a name of Lisp itself and cannot $cannot", part) }
 
-/// The number of the type with this name and these slots, which is a new one unless it is defined already.
-fn define_structure(mut rt: Rt, name: u64, slots: Vec<u64>, read_only: Vec<u64>) -> u64 needs { std.Unsafe } fails { Refused } {
+/// The number of the type with this name, parent and slots, which is a new one unless it is defined already.
+fn define_structure(mut rt: Rt, name: u64, parent: u64, slots: Vec<u64>, read_only: Vec<u64>) -> u64 needs { std.Unsafe } fails { Refused } {
     if !is_symbol(name) { fail malformed("DEFSTRUCT needs a symbol to define") }
     if is_lisps_name(rt, name) { fail is_reserved(rt, name, "name a structure", 1) }
     let called = shown(rt, name)
@@ -162,12 +209,15 @@ fn define_structure(mut rt: Rt, name: u64, slots: Vec<u64>, read_only: Vec<u64>)
     let old = structure_number(rt, name)
     if old != 0 {
         if rt.structures[old].condition is .Some(_) { fail refuse("$called is a condition type already and cannot name a structure too") }
+        if rt.structures[old].parent != parent { fail refuse("defining the structure $called again with another :INCLUDE is not supported") }
         if rt.structures[old].slots == slots && rt.structures[old].read_only == read_only { return old }
         fail refuse("defining the structure $called again with other slots is not supported: it has ${slot_names(rt, rt.structures[old])}, now ${slot_names(rt, Structure { name: name, slots: slots.clone(), read_only: read_only.clone() })}")
     }
     if rt.structures.len() > MAX_STRUCTURES { fail refuse("a program can define at most $MAX_STRUCTURES structures") }
-    rt.structures.push(Structure { name: name, slots: slots.clone(), read_only: read_only.clone() })
-    rt.structures.len() - 1
+    rt.structures.push(Structure { name: name, slots: slots.clone(), read_only: read_only.clone(), parent: parent })
+    let number = rt.structures.len() - 1
+    if parent != 0 { store(rt.ctx + PARENTS + number * 8, parent * 2) }
+    number
 }
 
 fn slot_names(rt: Rt, s: Structure) -> str needs { std.Unsafe } {

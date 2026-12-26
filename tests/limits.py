@@ -48,12 +48,14 @@ REFUSED=[
 ('a handler that would take it is refused',DOWN+'(handler-case (down 9000000) (storage-condition () 1))','a handler that would take this is not supported'),
 ('ratios, so `(/ 1 3)` is refused, never rounded to a float','1/2','ratios are not supported'),
 ('ratios, so `(/ 1 3)` is refused, never rounded to a float','(/ 1 3)','a quotient that is no integer is not supported'),
+('a change of the packages COMMON-LISP and KEYWORD','(shadow "NEW" "CL")','a change of the package COMMON-LISP is not supported'),
+('deleting or renaming these two and COMMON-LISP-USER','(delete-package "CL")','DELETE-PACKAGE of COMMON-LISP is not supported'),
+('deleting or renaming these two and COMMON-LISP-USER','(rename-package "CL-USER" "ME")','another name for the package COMMON-LISP-USER is not supported'),
+('a package that uses KEYWORD or itself','(use-package "KEYWORD")','a package that uses KEYWORD or itself is not supported'),
+('a DEFPACKAGE form with `:size`, or again','(defpackage "P" (:use) (:size 10))','DEFPACKAGE option :SIZE is not supported'),
+('or again with less than before','(progn (defpackage "P" (:use "CL")) (defpackage "P" (:use)))','with less than before'),
 ('`(expt 2.0 2)`','(expt 2.0 2)','EXPT with a float is not supported'),
 ('`(expt 2.0 2)`','(expt 2 0.5)','EXPT with a float is not supported'),
-('constants such as `most-positive-single-float` and `pi`','pi','PI is not supported yet'),
-('constants such as `most-positive-single-float` and `pi`','most-positive-single-float','MOST-POSITIVE-SINGLE-FLOAT is not supported yet'),
-('arrays with a float type for their elements',"(make-array 2 :element-type 'single-float)",'an array with this element type is not supported'),
-('of integers beyond 63 bits','(logand 4611686018427387904 7)','this operation on an integer beyond the fixnums is not supported'),
 ('with other than one dimension',"(make-array '(2 2))",'only arrays with one dimension are supported'),
 ('`:adjustable` alone','(make-array 3 :adjustable t)','MAKE-ARRAY supports :ADJUSTABLE only with :FILL-POINTER'),
 ('as the destination of `format`',"(format (make-array 3 :element-type 'character :fill-pointer 0) \"a\")",'FORMAT to a string is not supported'),
@@ -62,8 +64,6 @@ REFUSED=[
 ('`defgeneric`','(defgeneric g (x))','DEFGENERIC is not supported'),
 ('`open`','(open "x")','OPEN is not supported'),
 ('`compile-file`','(compile-file "x")','COMPILE-FILE is not supported'),
-('`rplaca` and `rplacd` are missing','(rplaca (list 1) 2)','RPLACA is not supported'),
-('`rplaca` and `rplacd` are missing','(rplacd (list 1) 2)','RPLACD is not supported'),
 ("A structure can't be redefined with other slots",'(defstruct s a) (defstruct s a b)','structure'),
 ]
 
@@ -75,15 +75,11 @@ EVERYDAY=[
 ('`when` or a function','(when t (defstruct p x))','DEFSTRUCT is supported only at top level'),
 ('`when` or a function','(defun f () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
 ('`defun` of a `(setf name)`','(defun (setf f) (v x) v)','DEFUN needs a symbol'),
-('without `:include`','(defstruct a) (defstruct (b (:include a)))','this option of DEFSTRUCT is not supported'),
-('such as `pathname` or `(vector t)`','(defstruct p (x 1 :type pathname))','this type is not supported here: PATHNAME'),
-('such as `pathname` or `(vector t)`','(defstruct p (x 1 :type (vector t)))','this type is not supported here: (VECTOR T)'),
 ('`deftype` with parameters',"(deftype n (x) (list 'integer 0 x))",'DEFTYPE with parameters is not supported'),
+('`subtypep` for types so large that it takes too long',"(defun nest (n) (let ((x 'integer)) (dotimes (i n x) (setq x (list 'cons x t))))) (subtypep (nest 60000) (nest 60000))",'takes too long to find out'),
 ('`setf` of a part of a string','(let ((s (string-upcase "ab"))) (setf (subseq s 0 1) "b"))','SETF of a (SUBSEQ ...) place'),
 ('that another condition type or a function has',READERS,'MSG cannot be a reader of B, as it is one of A already'),
 ('that another condition type or a function has','(defun msg (x) (list x)) '+READERS,'MSG cannot be a reader of A, as it is a function already'),
-('a list of variables to bind once',"(loop with (a b) = '(1 2) return a)",'LOOP does not support this variable in WITH: (A B)'),
-('types','(loop for x fixnum in nil)','LOOP does not support FOR with FIXNUM'),
 ('`being`','(loop for x being the hash-keys of (make-hash-table) collect x)','LOOP does not support FOR with BEING'),
 ('`and` between variables','(loop with x = 1 and y = 2 return y)','this clause of LOOP is not supported: AND'),
 ('that comes before the first round','(loop for x in nil for y in (list x) collect y)','uses its variable X before the first round'),
@@ -92,7 +88,10 @@ EVERYDAY=[
 ('names with characters outside ASCII',"(list 'é)",'only printable ASCII text is supported'),
 ('`~f`','(format nil "~f" 1)','FORMAT does not support this directive'),('`~t`','(format nil "~t")','FORMAT does not support this directive'),
 ('`~<`','(format nil "~<a~>")','FORMAT does not support this directive'),('`~r` without a base','(format nil "~r" 1)','only with a base'),
-('`*print-base*`','(let ((*print-base* 2)) 1)','binding the standard variable'),('`*standard-input*`','(let ((*standard-input* 1)) 1)','binding the standard variable'),
+('`*print-circle*`',"(let ((*print-circle* t)) (prin1-to-string '(1)))",'do not support this value of this variable: (*PRINT-CIRCLE* '),
+('`*print-pretty*`',"(let ((*print-pretty* t)) (prin1-to-string '(1)))",'do not support this value of this variable: (*PRINT-PRETTY* '),
+('`*read-suppress*`','(let ((*read-suppress* t)) (read-from-string "10"))','do not support this value of this variable: (*READ-SUPPRESS* '),
+('`*standard-input*`','(let ((*standard-input* 1)) 1)','binding the standard variable'),
 *[('`%s`'%m,m+' 1','reader macro starting with #') for m in ('#p',)],
 ]
 # What the third column says works, one program for each row that has it.
@@ -101,15 +100,15 @@ WORKS=[
 ('`defun` and `defmacro` anywhere','(let ((n 0)) (defun bump () (setq n (1+ n))) (defun now () n)) (defun g () (defmacro m () 5)) (when t (defun h () 7)) (g) (bump) (list (now) (m) (h) (eval-when (:execute) 8))','(1 5 7 8)'),
 ('Output to the terminal: `print`, `princ`, `write-line`, `(format t "a")` ✓','(list (print 1) (princ 2) (write-line "b") (format t "a"))','(1 2 "b" NIL)'),
 ('`*standard-output*`, `*error-output*`, `*trace-output*` ✓','(with-output-to-string (*standard-output*) (let ((*trace-output* *standard-output*) (*error-output* *standard-output*)) (princ 1 *error-output*) (princ 2 *trace-output*)))','"12"'),
-('by `setf`, `push` and the like, and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
+('by `setf`, `rplaca`, `rplacd`, `push` and the like, and by `nreverse`',"(let* ((l (list :a 1)) (m l) (k (list 1 2 3))) (setf (getf l :a) 2) (nreverse k) (setf (cdr m) (list 5)) (push 6 (cdr k)) (list m k))",'((:A 5) (1 6))'),
 ('`defvar` and `defparameter` anywhere','(progn (defun f () 1) (defmacro m () 2)) (let ((x 3)) (defvar *a* x) (defparameter *b* x)) (list (f) (m) *a* *b*)','(1 2 3 3)'),
-('slots of structures, `getf` and `gethash`',"(defstruct s a) (let ((l (list 1 2)) (p nil) (h (make-hash-table)) (s (make-s :a 5))) (push 0 (cadr l)) (setf (getf p :a) 2 (gethash 1 h) 3) (incf (car l)) (decf (s-a s)) (pushnew 7 p) (list (pop p) l p (gethash 1 h) (s-a s)))",'(7 (2 (0 . 2)) (:A 2) 3 4)'),
+('slots of structures, `getf`, `get`, `symbol-plist` and `gethash`; `remf`',"(defstruct s a) (let ((l (list 1 2)) (p nil) (h (make-hash-table)) (s (make-s :a 5))) (push 0 (cadr l)) (setf (getf p :a) 2 (gethash 1 h) 3) (incf (car l)) (decf (s-a s)) (pushnew 7 p) (setf (get 'u 'x) 1 (symbol-plist 'v) (symbol-plist 'u)) (list (pop p) l p (gethash 1 h) (s-a s) (remf (symbol-plist 'v) 'x) (get 'u 'x)))",'(7 (2 (0 . 2)) (:A 2) 3 4 T 1)'),
 ('`loop` with or without clauses, and its other clauses',"(list (loop for x in '(1 2) for y on '(3 4) collect (cons x y)) (loop for x across \"ab\" for i from 1 below 9 always x) (loop repeat 2 for i downfrom 5 with k = 2 while i do (list i) unless nil sum (* i k) end) (loop (return 5)))",'(((1 3 4) (2 4)) T 18 5)'),
 ('`assoc-if`, `getf`',"(list (append '(1) '(2)) (reverse '(1 2)) (nreverse (list 1 2)) (mapcar #'1+ '(1)) (member 2 '(1 2)) (assoc 1 '((1 . 2))) (getf '(:a 1) :a))",'((1 2) (2 1) (2 1) (2) (2) (1 . 2) 1)'),
 ('`reduce`, `every`',"(list (length \"ab\") (subseq \"abc\" 1) (find 1 '(1)) (count 1 '(1 1)) (reduce #'+ '(1 2)) (every #'evenp '(2)))",'(2 "bc" 1 2 3 T)'),
 ('`mod`, `rem`, `min`, `max`','(list (+ 1 2) (- 1 2) (* 2 3) (mod -7 2) (rem -7 2) (min 1 2) (max 1 2))','(3 -1 6 1 -1 1 2)'),
 ('`1.5`, `1.5d0`, `float`, `coerce` to a float type',"(list 1.5 1.5d0 (float 1) (coerce 1 'double-float))",'(1.5 1.5d0 1.0 1.0d0)'),
-('`floor`, `truncate`, `round`, `abs`, `expt`, `gcd`, `lcm`, `logand`, `ash`; `/` of floats, and of integers if nothing is left over','(list (floor 7 2) (truncate -7 2) (round 7 2) (abs -1) (expt 2 3) (gcd 12 18) (lcm 4 6) (logand 6 3) (ash 1 4) (/ 6 3) (/ 1.5 2) (floor 2.5))','(3 -3 4 1 8 6 12 2 16 2 0.75 2)'),
+('`floor`, `truncate`, `round`, `abs`, `expt`, `gcd`, `lcm`, `isqrt`, `logand`, `logbitp`, `ash`; `/` of floats, and of integers if nothing is left over','(list (floor 7 2) (truncate -7 2) (round 7 2) (abs -1) (expt 2 3) (gcd 12 18) (lcm 4 6) (isqrt 17) (logand 6 3) (logbitp 1 2) (ash 1 4) (/ 6 3) (/ 1.5 2) (floor 2.5))','(3 -3 4 1 8 6 12 4 2 T 16 2 0.75 2)'),
 ('`make-array`, `vector`, `aref`, `svref`, `elt`, `fill`, `replace`, `make-string`, `#(1 2)`',"(list (make-array 1 :initial-element 0) (aref (vector 1 2) 1) (svref #(1 2) 0) (elt #(1 2) 1) (fill (vector 1) 3) (replace (vector 1 2) #(5)) (make-string 1 :initial-element #\\a))",'(#(0) 2 1 2 #(3) #(5 2) "a")'),
 ('Strings and vectors can be changed by `setf` of `aref`, `svref`, `char` and `elt`',"(let ((s (make-string 2 :initial-element #\\a)) (v (vector 1 2 1))) (setf (aref v 0) 5 (svref v 1) 6 (elt v 2) 7 (char s 1) #\\b) (list s v))",'("ab" #(5 6 7))'),
 ('and by `fill`, `replace` and `sort`','(let ((s (make-string 2)) (v (vector 1 2 1))) (fill s #\\a) (replace s "b") (replace v #(3)) (sort s #\'char<) (sort v #\'<) (list s v))','("ab" #(1 2 3))'),
@@ -121,8 +120,12 @@ WORKS=[
 ('`every`, `coerce`',"(coerce '(1 2) 'vector)",'#(1 2)'),
 ('`format nil`, `with-output-to-string`','(list (format nil "~a" 1) (with-output-to-string (s) (princ 1 s)))','("1" "1")'),
 ('~? ~{ ~[ ~(','(format nil "~a ~s ~d ~x ~b ~o ~c ~p~*~?~{~a~}~[a~]~(A~)~&~%" 1 "a" 1 255 2 8 #\\a 2 0 "~a" (list 1) (list 1 2) 0)',''),
+('`formatter`, and a function wherever a format control may be ✓','(format nil "~A ~?" (format nil (formatter "~A") 1) (formatter "~A") (list 2))','"1 2"'),
+('`with-standard-io-syntax`',"(let ((*print-base* 2)) (with-standard-io-syntax (prin1-to-string 5)))",'"5"'),
+('binding or setting any of them ✓: only what would come out differently is refused; `*print-readably*`, `*print-escape*`, `*print-base*`, `*print-case*`, `*print-length*`, `*print-level*`, `*read-base*` and the others',"(let ((*print-base* 2) (*print-pretty* t) (*read-base* 16) (*print-case* :downcase)) (list (prin1-to-string 'a) (prin1-to-string 5) (read-from-string \"a\") (let ((*print-readably* t)) (prin1-to-string #\\a)) (let ((*print-escape* nil) (*print-pretty* nil) (*print-length* 1)) (write-to-string '(\"a\" 2)))))",'("a" "101" 10 "#\\\\a" "(a ...)")'),
 ('`*package*` ✓','(let ((*package* (find-package "KEYWORD"))) (list (package-name *package*) (intern "A")))','("KEYWORD" :A)'),
 ('`#.` before a variable ✓',"(typep 5 '(integer 0 #.most-positive-fixnum))",'T'),
+("`do-symbols`, `with-package-iterator` and the rest of the standard's chapter 11",'(let ((p (make-package "P"))) (export (intern "A" p) p) (use-package p) (list (do-symbols (s p) (return (symbol-name s))) (with-package-iterator (next p :external) (nth-value 2 (next))) (length (package-used-by-list p))))','("A" :EXTERNAL 1)'),
 ('Your own special variables','(defvar *v* 1) (defun g () *v*) (let ((*v* 2)) (g))','2'),
 ('`multiple-value-bind`',"(list (eval '(+ 1 2)) (funcall #'car '(1)) (apply #'+ '(1 2)) (multiple-value-bind (a b) (values 1 2) (list b a)))",'(3 1 3 (2 1))'),
 ('`compile` of a lambda expression or a name',"(progn (compile 'f '(lambda (x) (* x 2))) (list (funcall (compile nil '(lambda (x) (+ x 1))) 1) (f 4) (compile 'f)))",'(2 8 F)'),
@@ -168,7 +171,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defstruct','typep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','compile','macroexpand'}
+above={'defun','defstruct','typep','subtypep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','compile','macroexpand'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)

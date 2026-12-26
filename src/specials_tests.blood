@@ -86,15 +86,15 @@ test "constants and names without a value" {
         assert result_of("(defconstant +c+ 5) (defconstant +c+ 5) (defconstant +c+ 6) +c+ (set '+c+ 4) (makunbound '+c+) (set nil 1) (set :a 1) (symbol-value '+c+)")
             == "+C+\n+C+\nERROR SIMPLE-ERROR\n5\nERROR SIMPLE-ERROR\nERROR SIMPLE-ERROR\nERROR SIMPLE-ERROR\nERROR SIMPLE-ERROR\n5\n"
         for p in ["(let ((+c+ 1)) 1)", "(setq +c+ 1)", "(lambda (+c+) 1)", "(multiple-value-bind (+c+) 1 1)", "(push 1 +c+)"] {
-            assert result_of("(defconstant +c+ 5) $p").starts_with("+C+\nrefused: ")
+            assert result_of("(defconstant +c+ 5) $p") == "+C+\nERROR PROGRAM-ERROR\n"
         }
         assert result_of("(set 'x 1) x (boundp 'x) (makunbound 'x) (boundp 'x) x (list (symbol-value nil) (symbol-value t) (symbol-value :a)) (symbol-value 'x) (boundp 5) (symbol-value 5) (set 5 1)")
             == "1\n1\nT\nX\nNIL\nERROR UNBOUND-VARIABLE X\n(NIL T :A)\nERROR UNBOUND-VARIABLE X\nERROR TYPE-ERROR\nERROR TYPE-ERROR\nERROR TYPE-ERROR\n"
         assert result_of("(list (funcall #'boundp 'x) (funcall 'set 'x 2) (funcall #'symbol-value 'x) (funcall #'makunbound 'x))") == "(NIL 2 2 X)\n"
         assert result_of("(defvar *v*) (boundp '*v*) (defvar *v* 1 \"doc\") (defvar *v* (car 5)) *v* (defparameter *v* 2 \"doc\") *v*") == "*V*\nNIL\n*V*\n*V*\n1\n*V*\n2\n"
         assert result_of("(defconstant +c+ 5) (set '+c+ 6) +c+ (set 'nil 5) (symbol-value 'nil)") == "+C+\nERROR SIMPLE-ERROR\n5\nERROR SIMPLE-ERROR\nNIL\n"
-        for p in ["(defconstant x 1 'doc)", "(defvar nil)", "(defvar :k 1)", "(progn (defconstant c 1) (defvar c 2))", "(defconstant (q) nil)"] { assert result_of(p).starts_with("refused: ") }
-        for p in ["(defvar x 1 5)", "(defvar x 1 nil)", "(defparameter x 1 5)", "(defvar 'q nil)", "(defparameter 5 nil)"] { assert result_of(p) == "ERROR PROGRAM-ERROR\n" }
+        for p in ["(defconstant x 1 'doc)", "(defconstant (q) nil)"] { assert result_of(p).starts_with("refused: ") }
+        for p in ["(defvar nil)", "(defvar :k 1)", "(progn (defconstant c 1) (defvar c 2))", "(defvar x 1 5)", "(defvar x 1 nil)", "(defparameter x 1 5)", "(defvar 'q nil)", "(defparameter 5 nil)"] { assert result_of(p) == "ERROR PROGRAM-ERROR\n" }
     } }
 }
 
@@ -165,10 +165,10 @@ test "declarations keep to the names that are the program's own" {
         }
         assert result_of("(defconstant +c+ 5) (let () (declare (special +c+)) +c+)") == "+C+\n5\n"
         for name in ["nil", "t", ":k"] {
-            for p in ["(defparameter $name 5)", "(defun f () (defparameter $name 5))", "(defvar $name 5)", "(defun f () (defvar $name))"] { assert result_of(p).starts_with("refused: ") }
+            for p in ["(defparameter $name 5)", "(progn (defun f () (defparameter $name 5)) (f))", "(defvar $name 5)", "(progn (defun f () (defvar $name)) (f))"] { assert result_of(p) == "ERROR PROGRAM-ERROR\n" }
         }
         // Another one may become a constant after the function was compiled.
-        assert result_of("(defconstant +c+ 5) (defparameter +c+ 6)").starts_with("+C+\nrefused: ")
+        assert result_of("(defconstant +c+ 5) (defparameter +c+ 6)") == "+C+\nERROR PROGRAM-ERROR\n"
         assert result_of("(defun f () (defparameter +c+ 6)) (defconstant +c+ 5) (f) +c+").ends_with("ERROR SIMPLE-ERROR\n5\n")
     } }
 }
@@ -203,10 +203,12 @@ test "FTYPE is about types of functions" {
 
 test "a definition of a name that belongs to the standard is refused where it is written, not where it runs" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        for name in ["&mine", "list", "*print-base*", "nil"] {
+        for name in ["&mine", "list", "*terminal-io*", "nil"] {
             for form in ["(defvar $name 1)", "(defparameter $name 1)", "(defconstant $name 1)", "(declaim (special v0 $name))"] {
-                for p in [form.clone(), "(defun f () $form)", "(let ((x 1)) (if (eql x 2) $form) x)"] {
-                    assert "$p ${result_with(p, Memory {})}".starts_with("$p refused: ")
+                for (p, passed) in [(form.clone(), "ERROR PROGRAM-ERROR"), ("(defun f () $form)", "F"), ("(let ((x 1)) (if (eql x 2) $form) x)", "1")] {
+                    // A constant can never be a variable: an error where the program comes to it. The others can be in a Lisp that has more than arterial.
+                    let is_wrong = (name == "nil" || name == ":k") && (form.starts_with("(defv") || form.starts_with("(defp"))
+                    assert "$p ${result_with(p, Memory {})}".starts_with(if is_wrong { "$p $passed" } else { "$p refused: " })
                 }
             }
         }
@@ -240,5 +242,16 @@ test "no declaration about variables takes a keyword, NIL or T for one" {
             }
         }
         assert result_of("(let ((x 1)) (declare (ignorable x) (ignore) (dynamic-extent x (function car)) (integer)) x)") == "1\n"
+    } }
+}
+
+test "binding or changing a constant is an error that a handler can take, and leaves the constant alone (CLHS 3.1.2.1.1.3)" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for form in ["(setq pi 3)", "(setf pi 3)", "(let ((pi 3)) pi)", "(let* ((x 1) (pi x)) pi)", "(multiple-value-bind (pi) 3 pi)", "(dolist (pi '(3)) pi)", "(funcall (lambda (pi) pi) 3)", "(defvar pi 3)", "(defparameter pi 3)", "(defconstant pi 3)", "(set 'pi 3)", "(let ((k 3)) k)", "(setq k 3)", "(incf k)", "(defconstant k 3)", "(defvar k 3)"] {
+            let program = "(defconstant k 2) (list (handler-case (eval '$form) (error () 'wrong)) pi k)"
+            assert "$form${all_lines(program, STRESS)}" == "$form K (WRONG 3.141592653589793d0 2)"
+        }
+        // The nearest that is right.
+        assert all_lines("(defconstant k 2) (defconstant k 2) (let ((kk pi) (l k)) (setq kk (* 2 l)) (list kk l k)) (let ((x 'pi)) (list x (symbol-value x)))", STRESS) == " K K (4 2 2) (PI 3.141592653589793d0)"
     } }
 }

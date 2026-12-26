@@ -69,6 +69,8 @@ namespace arterial
     CallWithValues { function: u64, form: u64 }
     /// Gives the variables, of which there are at least two, the values of `form`, and NIL to those left over.
     BindValues { variables: List, form: u64, body: u64 }
+    /// THE: the values of `form`, after `check` has looked at the first one, in `variable`. What `check` returns is not used.
+    Checked { variable: u64, form: u64, check: u64 }
     /// PROGV: `old` makes a list of symbols and their values, which come back at the end, and `set` gives the new ones.
     Rebind { old: u64, set: u64, body: u64 }
 }
@@ -76,7 +78,7 @@ namespace arterial
 const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
 /// What leaves its answer in the processor's flags.
-@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Eql, Fixnump, Null, Consp, Atom, Integerp, Numberp, Floatp, Doublep, Evenp, Oddp, SameCharacters, SameStrings, Symbolp, Stringp, Vectorp, Textp, Filledp, Packagep, Listp, Characterp, Keywordp, HashTablep, Functionp, Structure(u32), Boundp, Constantp, Lacking, Given(u32), KeysKnown(u32), KeysPaired(u32) }
+@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Eql, Fixnump, Null, Consp, Atom, Integerp, Numberp, Floatp, Doublep, Evenp, Oddp, SameCharacters, SameStrings, Symbolp, Stringp, Vectorp, Textp, Filledp, Packagep, Listp, Characterp, Keywordp, HashTablep, Functionp, Structure(u32), Exactly(u32), Boundp, Constantp, Lacking, Given(u32), KeysKnown(u32), KeysPaired(u32) }
 
 @derive(Copy) enum Operator {
     Arithmetic(Arithmetic)
@@ -434,25 +436,28 @@ fn read_part(mut rt: Rt, mut t: Tree, p: Parts, i: u64) -> u64 needs { Sys, exec
     if is_symbol(x) { read_symbol(mut rt, mut t, x, cons_of_part(rt, p, i))? } else { read_form(mut rt, mut t, x)? }
 }
 
-/// (%make-structure TYPE SLOT...), (%slot X TYPE INDEX) and (%structure-p X TYPE), with numbers that a macro wrote.
+/// The number of the type in the calls below: a macro wrote it, or the library has the name of an own type.
+fn type_in_library(x: u64) -> u64 needs { std.Unsafe } { if is_symbol(x) { own_type(symbol_name(x)) } else { x / 2 } }
+
+/// (%make-structure TYPE SLOT...), (%slot X TYPE INDEX) and (%structure-p X TYPE), with numbers that a macro wrote, or names of own types.
 fn read_structure_operator(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if name == "%make-structure" {
-        let type_ = part(rt, args, 0) / 2
+        let type_ = type_in_library(part(rt, args, 0))
         let all = read_all(mut rt, mut t, rest_of(args, 1))?
         assert all.len == rt.structures[type_].slots.len()
         return .Some(t.add(.Operation { operation: .MakeStructure(type_.to_u32()), args: all }))
     }
     if name == "%store-slot" {
-        let slot = part(rt, args, 1) / 2 * SLOTS_APART + part(rt, args, 2) / 2
+        let slot = type_in_library(part(rt, args, 1)) * SLOTS_APART + part(rt, args, 2) / 2
         rt.held[args.at + 1] = part(rt, args, 3)
         let both = read_all(mut rt, mut t, Parts { at: args.at, len: 2 })?
         return .Some(t.add(.Operation { operation: .SetSlot(slot.to_u32()), args: both }))
     }
-    if name != "%slot" && name != "%structure-p" { return .None }
-    let type_ = part(rt, args, 1) / 2
+    if name != "%slot" && name != "%structure-p" && name != "%exactly-p" { return .None }
+    let type_ = type_in_library(part(rt, args, 1))
     let index = if name == "%slot" { part(rt, args, 2) / 2 } else { 0 }
     let all = read_all(mut rt, mut t, Parts { at: args.at, len: 1 })?
-    .Some(t.add(if name == "%slot" { .Operation { operation: .Slot((type_ * SLOTS_APART + index).to_u32()), args: all } } else { .Test { predicate: .Structure(type_.to_u32()), args: all } }))
+    .Some(t.add(if name == "%slot" { .Operation { operation: .Slot((type_ * SLOTS_APART + index).to_u32()), args: all } } else { .Test { predicate: if name == "%structure-p" { .Structure(type_.to_u32()) } else { .Exactly(type_.to_u32()) }, args: all } }))
 }
 
 fn arity(name: str, args: Parts, n: u64) fails { Refused } {
@@ -464,7 +469,11 @@ fn check_binding_name(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
     if is_own_name(rt, s) && !rt.loading { fail is_reserved(rt, s, "be a variable", 0) }
     if lacks_variable(s) { fail refuse("binding the standard variable ${shown(rt, s)} is not supported") }
     if flags(s) & KEYWORD != 0 { fail malformed("a keyword cannot be a variable") }
-    if flags(s) & CONSTANT != 0 { fail refuse("${shown(rt, s)} is a constant") }
+    if flags(s) & CONSTANT != 0 { fail malformed("${shown(rt, s)} is a constant") }
+}
+
+/// In a lambda list, and for a special variable. LET and the like can bind any such name (CLHS 11.1.2.1.2).
+fn check_no_marker(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
     // Only those of COMMON-LISP mean something, but another one is more likely a misspelling than a variable.
     if symbol_name(s).starts_with("&") { fail Refused { what: "${shown(rt, s)} is not allowed here", is_error: flags(s) & STANDARD != 0 } }
 }
@@ -832,9 +841,9 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
     for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "MACROLET", "LOCALLY", "PROGV", "EVAL-WHEN"] { if name == x { return .Scope } }
     for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO", "CATCH", "THROW", "UNWIND-PROTECT"] { if name == x { return .Control } }
-    for x in ["PUSH", "PUSHNEW", "POP", "INCF", "DECF"] { if name == x { return .Composed } }
+    for x in ["PUSH", "PUSHNEW", "POP", "INCF", "DECF", "PSETF", "ROTATEF", "SHIFTF", "REMF"] { if name == x { return .Composed } }
     if name == "DESTRUCTURING-BIND" || name == "DEFUN" || name == "DEFMACRO" || name == "%handling" || name == "%associating" || name == "%together" || name == "%before-loop" || name == "%given" || name == "%argument" || name == "%arguments-from" || name == "%key-place" || name == "%keys-known" || name == "%keys-paired" { return .Composed }
-    if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" || name == "%eval" { return .Values }
+    if name == "VALUES" || name == "THE" || name == "NTH-VALUE" || name == "%values-list" || name == "%eval" { return .Values }
     for x in ["MULTIPLE-VALUE-LIST", "MULTIPLE-VALUE-BIND", "MULTIPLE-VALUE-SETQ", "MULTIPLE-VALUE-CALL", "MULTIPLE-VALUE-PROG1"] { if name == x { return .Values } }
     .Other
 }
@@ -891,6 +900,8 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         else if name == "DEFUN" || name == "DEFMACRO" { read_definition(mut rt, mut t, name, args)? }
         else if name == "%together" { read_together(rt, args)? }
         else if name == "%given" || name == "%argument" || name == "%arguments-from" || name == "%key-place" || name == "%keys-known" || name == "%keys-paired" { read_arguments(rt, mut t, name, args) }
+        else if name == "PSETF" || name == "ROTATEF" || name == "SHIFTF" { read_exchange(mut rt, mut t, name, args)? }
+        else if name == "REMF" { read_removal(mut rt, mut t, args)? }
         else { read_modification(mut rt, mut t, name, args)? })
 }
 
@@ -1020,7 +1031,7 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%xor" { return .Some(.Bits(.Xor)) }
     if name == "CONS" { return .Some(.Cons) }
     if name == "LIST" { return .Some(.List) }
-    if name == "%list*" { return .Some(.ListStar) }
+    if name == "LIST*" || name == "%list*" { return .Some(.ListStar) }
     if name == "CAR" || name == "FIRST" { return .Some(.Car) }
     if name == "CDR" || name == "REST" { return .Some(.Cdr) }
     if name == "SECOND" || name == "CADR" { return .Some(.Second) }
@@ -1102,13 +1113,17 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%send-out" { return .Some(.Ask(.SendOut)) }
     if name == "%line-begins" { return .Some(.Ask(.LineBegins)) }
     if name == "%end-report" { return .Some(.Ask(.EndReport)) }
+    if name == "%copy-of-structure" { return .Some(.Ask(.CopyStructure)) }
+    if name == "%type-fact" { return .Some(.Ask(.TypeFact)) }
     if name == "%condition-type" { return .Some(.Ask(.ConditionType)) }
     if name == "%join" { return .Some(.Ask(.Join)) }
     if name == "%print" { return .Some(.Ask(.Print)) }
     if name == "%error-detail" { return .Some(.Ask(.ErrorDetail)) }
+    if name == "%expected-type" { return .Some(.Ask(.ExpectedType)) }
     if name == "%unhandled" { return .Some(.Ask(.Unhandled)) }
     if name == "%digits" { return .Some(.Ask(.Digits)) }
     if name == "%shift" { return .Some(.Ask(.Shift)) }
+    if name == "%bits" { return .Some(.Ask(.Bits)) }
     if name == "%gcd" { return .Some(.Ask(.Gcd)) }
     if name == "%signal-wrong" { return .Some(.Ask(.SignalWrong)) }
     if name == "%unknown-names" { return .Some(.Ask(.UnknownNames)) }
@@ -1127,6 +1142,8 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%current-package" { return .Some(.Ask(.CurrentPackage)) }
     if name == "%intern" { return .Some(.Ask(.Intern)) }
     if name == "%find-status" { return .Some(.Ask(.FindStatus)) }
+    if name == "%package-list" { return .Some(.Ask(.PackageList)) }
+    if name == "%change-package" { return .Some(.Ask(.ChangePackage)) }
     if name == "%error" { return .Some(.Ask(.SignalError)) }
     if name == "%defpackage" { return .Some(.Ask(.DefinePackage)) }
     if name == "%in-package" { return .Some(.Ask(.InPackage)) }
@@ -1366,6 +1383,7 @@ fn Tree.bind_late(mut t: Tree, late: Vec<Name>) {
         else if name == "MULTIPLE-VALUE-PROG1" { read_keep_values(mut rt, mut t, args)? }
         else if name == "MULTIPLE-VALUE-LIST" { read_list_of_values(mut rt, mut t, args)? }
         else if name == "NTH-VALUE" { read_nth_value(mut rt, mut t, args)? }
+        else if name == "THE" { read_the(mut rt, mut t, args)? }
         else if name == "%eval" { let form = read_part(mut rt, mut t, args, 0)?; t.add(.Eval(form)) }
         else { read_values_list(mut rt, mut t, args)? })
 }
@@ -1485,6 +1503,26 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
 @inline(never) fn read_values_list(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let list = read_body(mut rt, mut t, args)?
     t.add(.ValuesList(list))
+}
+
+/// The library knows the types. A type with VALUES needs all the values in a list, any other only the first.
+@inline(never) fn read_the(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    arity("THE", args, 2)?
+    let type_ = part(rt, args, 0)
+    if (is_any(rt, type_) || !is_result_type(rt, type_, 0)) && !may_become_type(rt, type_, 0) { fail malformed_part("what follows THE is no type", 1) }
+    if is_cons(type_) && is_symbol(car(type_)) && operator_name(rt, car(type_)) == "VALUES" {
+        let all = helper(mut rt, "%the-values", [type_, part(rt, args, 1)])?
+        return read_form(mut rt, mut t, all)?
+    }
+    let form = read_part(mut rt, mut t, args, 1)?
+    if part(rt, args, 0) == rt.t { return form }
+    let scope = t.variable_names.len()
+    let key = internal(mut rt, "%key")?
+    let variable = t.bind(mut rt, key, false)
+    let test_form = helper(mut rt, "%the-test", [part(rt, args, 0)])?
+    let check = read_form(mut rt, mut t, test_form)?
+    t.variable_names.truncate(scope)
+    t.add(.Checked { variable: variable, form: form, check: check })
 }
 
 @inline(never) fn read_bind_values(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {

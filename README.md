@@ -40,7 +40,7 @@ cannot be written, and 3 if the program needs something arterial does not suppor
   `--diagnostics OUT` also writes it to a file as JSON, and `arterial --explain CODE` says what a code means. See `spec/reports.md`.
 - A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
-- Packages: `defpackage`, `in-package`, `find-package` and names with `:` and `::`. `*package*` is not a variable yet.
+- Packages: all functions and macros of the standard's chapter 11, names with `:` and `::`, and `*package*`.
 - `defstruct` with the options `:constructor`, `:copier`, `:predicate` and `:conc-name`; a slot takes only what its `:type` allows. `typecase` and `etypecase`.
 - `first`, `rest`, `equal`, `mapcar`, `reduce`, and `error`.
 - `eval`, with exits, handlers and all values through it. Macro functions can do anything other functions can.
@@ -58,8 +58,8 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - Hash tables, conditions (`define-condition`, `handler-case`, `handler-bind`, `restart-case`), `setf`,
   `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format`, `intern`, `eval-when`, and `loop`.
 
-Not yet: bit operations of integers beyond 63 bits, ratios, arrays with other than one dimension, CLOS, input, files, `load`,
-the package functions that change a package, threads and compiled files. `spec/symbols.tsv` lists every standard name.
+Not yet: ratios, arrays with other than one dimension, CLOS, input, files, `load`,
+threads and compiled files. `spec/symbols.tsv` lists every standard name.
 
 ## Test
 

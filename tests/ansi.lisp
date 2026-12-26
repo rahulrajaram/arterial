@@ -243,11 +243,28 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
   `(with-standard-io-syntax
      (let ((*package* (find-package :cl-test)) (*print-readably* nil) (*print-pretty* t) (*print-right-margin* 100000))
        ,@body)))
+(defvar *named* (make-hash-table)) ; an uninterned symbol of the suite -> the one written for it
+(defun name-for (s)
+  "A symbol of the suite's package for the uninterned S, of the same name if no other has it, because names of functions are made from it."
+  (or (gethash s *named*)
+      (setf (gethash s *named*)
+            (loop for i from 0 for name = (symbol-name s) then (format nil "~a-NAMELESS-~d" s i)
+                  unless (find-symbol name :cl-test) return (intern name :cl-test)))))
+(defun with-shared-symbols-named (forms)
+  "FORMS, where an uninterned symbol that two of them mention has a package. Written one by one, each form would read another symbol."
+  (let ((seen '()) (names '()))
+    (dolist (form forms)
+      (let ((own '()))
+        (unless (circular-p form) (map-symbols (lambda (s operator) (declare (ignore operator)) (unless (symbol-package s) (pushnew s own))) form))
+        (dolist (s own)
+          (when (and (member s seen) (not (assoc s names))) (push (cons s (name-for s)) names)))
+        (setf seen (append own seen))))
+    (if names (mapcar (lambda (form) (if (circular-p form) form (sublis names form))) forms) forms)))
 (defun write-program (id form definitions)
   "Writes the program. True if no other Lisp can read it: it holds an object without a printed form, or a name of SBCL's own."
   (let ((text (with-output-to-string (out)
                 (with-suite-syntax
-                  (dolist (x (append definitions (list form)))
+                  (dolist (x (with-shared-symbols-named (append definitions (list form))))
                     (unless (circular-p x) (setf x (with-objects-by-name x)))
                     (let ((*print-circle* (or (circular-p x) (names-one-symbol-twice-p x)))) (prin1 x out) (terpri out)))))))
     (with-open-file (out (format nil "~a/~d.lisp" *work* id) :direction :output :external-format :utf-8) (write-string text out))
@@ -271,17 +288,28 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
                  ((typep (type-error-datum c) (type-error-expected-type c)) :is-typep)
                  (t (printable-p c)))))))"))
 (defvar *helper-forms* '())
+(defvar *printable-in-standard-syntax* nil "PRINTABLE-P for a test inside WITH-STANDARD-IO-SYNTAX, which would ask that everything can be read back. The suite's own doesn't ask that either.")
 (defun use-helpers ()
   (let ((*package* (find-package :cl-test)))
     (dolist (text *helpers*)
-      (let ((form (read-from-string text))) (push form *helper-forms*) (setf (gethash (second form) *functions*) (list (cons 0 form)))))))
+      (let ((form (read-from-string text))) (push form *helper-forms*) (setf (gethash (second form) *functions*) (list (cons 0 form)))))
+    (setf *printable-in-standard-syntax* (read-from-string "(defun printable-p (x) (let ((*print-readably* nil)) (if (stringp (prin1-to-string x)) t nil)))"))
+    (push *printable-in-standard-syntax* *helper-forms*)
+    ;; The one function of the framework that tests call, as the suite defines it.
+    (let ((form (read-from-string "(defun my-aref (a &rest args) (apply #'aref a args))"))) (setf (gethash (second form) *functions*) (list (cons 0 form))))))
+(defun with-fitting-helpers (form definitions)
+  (if (block found (map-symbols (lambda (s operator) (declare (ignore operator)) (when (eq s 'with-standard-io-syntax) (return-from found t))) form))
+      (substitute-if *printable-in-standard-syntax* (lambda (d) (and (eq (car d) 'defun) (eq (second d) (second *printable-in-standard-syntax*)))) definitions)
+      definitions))
 
 ;;; Judging. OUTPUT holds a line for each definition and one for the test itself.
-(defun one-value (form values)
-  "FORM, or one whose only value is the list of its values if the test expects none or several, as only the first is printed."
-  (if (= (length values) 1) form `(multiple-value-list ,form)))
+(defvar *mark* "--- value of the test" "The line before the value of the test itself, since the test may print, too.")
+(defun one-value (form)
+  "FORM as one whose only value is the list of its values, as only the first is printed and the suite compares all. It prints the mark last."
+  (let ((v (intern "VALUES-OF-THE-TEST" :cl-test)))
+    `(let ((,v (multiple-value-list ,form))) (princ ,(format nil "~%~a~%" *mark*)) ,v)))
 (defun matches (line values)
-  (let ((expected (if (= (length values) 1) (first values) values)))
+  (let ((expected values))
     (handler-case (with-suite-syntax
                     (multiple-value-bind (x end) (read-from-string line)
                       (and (= end (length line)) (funcall (find-symbol "EQUALP-WITH-CASE" :rt) x expected))))
@@ -290,7 +318,8 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
 (defun judge (status output definitions values unreadable lacks)
   "The verdict, and the line that explains it."
   ;; A string in the result of the test itself may hold line breaks.
-  (let* ((own (or (nthcdr definitions output) (last output)))
+  (let* ((mark (position *mark* output :test #'equal :from-end t))
+         (own (cond (mark (nthcdr (1+ mark) output)) ((nthcdr definitions output)) (t (last output))))
          (line (format nil "~{~a~^~%~}" own)))
     (cond ((= status 3) (values :refused line))
           ;; 1 if a line reports an error, else 0.
@@ -368,10 +397,10 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
   "Writes and runs the programs of ENTRIES, a list of (id . entry), and returns their (id verdict name line)."
   (progn
     (let* ((tests (loop for (id . entry) in entries
-                        collect (let* ((own (needed (slot-of "FORM" entry)))
+                        collect (let* ((own (with-fitting-helpers (slot-of "FORM" entry) (needed (slot-of "FORM" entry))))
                                        (definitions (append (packages-of (cons (slot-of "FORM" entry) own) (cons (slot-of "NAME" entry) (slot-of "VALS" entry))) own)))
                                   (list id (slot-of "NAME" entry) (intersection own *helper-forms*) (length definitions) (slot-of "VALS" entry)
-                                        (write-program id (one-value (slot-of "FORM" entry) (slot-of "VALS" entry)) definitions)))))
+                                        (write-program id (one-value (slot-of "FORM" entry)) definitions)))))
            (results (run-programs *work*)))
       (loop for (id name helped definitions values unreadable) in tests
             collect (destructuring-bind (status lacks . output) (or (gethash id results) (error "no result for ~a" name))

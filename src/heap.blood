@@ -34,9 +34,9 @@ pub extern service Sys {
 ///
 /// `stress` collects whenever it is allowed, never uses an address twice, and checks every step. With `counts` a program
 /// ends with a line that says how often it collected and how much it allocated.
-@derive(Copy) pub struct Memory { pub bytes: u64 = 1073741824, pub stress: bool = false, pub counts: bool = false }
+@derive(Copy) pub struct Memory { pub bytes: u64 = 1073741824, pub stress: bool = false, pub counts: bool = false, range: u64 = STRESS_RANGE }
 pub const STRESS: Memory = Memory { bytes: 16777216, stress: true }
-/// Address space that stress mode moves through.
+/// Address space that stress mode moves through. It is never given back, so a process can have 500 such heaps.
 const STRESS_RANGE: u64 = 274877906944
 
 const CODE_BYTES: u64 = 268435456
@@ -332,8 +332,8 @@ struct Rt {
     failed: Map<u64, u64> = Map.new()
     /// See `similar_function`.
     compared: u64 = 0
-    /// The types of structures and conditions, by number. There is no number 0, and the first three are arterial's own: see `STREAM_TYPE`.
-    structures: Vec<Structure> = [Structure { name: 0, slots: [], read_only: [] }, Structure { name: 0, slots: [0], read_only: [] }, Structure { name: 0, slots: [0, 0, 0, 0], read_only: [] }, Structure { name: 0, slots: [0, 0], read_only: [] }]
+    /// The types of structures and conditions, by number. There is no number 0, and the first ones are arterial's own: see `OWN_TYPES`.
+    structures: Vec<Structure> = []
     /// The condition that ended the form, as the value line names it, or nothing.
     unhandled: str = ""
     /// The symbol whose value is the list of active handlers: see handlers.blood.
@@ -354,8 +354,12 @@ struct Rt {
     place_variables: u64 = 0
     /// The type and the index of the slot that a function made by DEFSTRUCT reads.
     readers: Map<u64, (u64, u64)> = Map.new()
+    /// The readers of structures that are lists or vectors: whether it is a list, the place, and whether SETF may not change it.
+    typed_readers: Map<u64, (bool, u64, bool)> = Map.new()
     /// The definitions that are not complete yet, from the outside in: see structures.blood.
     drafts: Vec<Draft> = []
+    /// *DEBUGGER-HOOK*, or 0 until a program or the library names it.
+    debugger_hook: u64 = 0
     /// The type and the code of a function made by DEFINE-CONDITION for a slot. The program may have redefined it since.
     condition_readers: Map<u64, (u64, u64)> = Map.new()
     /// Standard output and the error output: see output.blood. They may lead to the same place, and the first to a terminal.
@@ -381,6 +385,15 @@ struct Rt {
     conditions: u64 = 0
     /// Whether to print as PRINC does, without what the reader would need.
     plain: bool = false
+    /// A variable that is true while arterial writes a warning, which the program's variables do not change.
+    standard_text: u64 = 0
+    /// Whether to print as the program's variables say, and what they say.
+    obeys: bool = false
+    style: Style = Style {}
+    /// Whether the style may be another than the usual one. If not, printing is as fast as without styles.
+    is_styled: bool = false
+    /// The symbols that `SETTINGS` lists, or 0 for one that nothing has named. Empty as long as that is so for all.
+    settings: Vec<u64> = []
     /// How many times the compiler has met a variable, and a function, that nothing had defined yet.
     unknown_variables: u64 = 0
     unknown_functions: u64 = 0
@@ -422,9 +435,9 @@ fn map_or_refuse(len: u64, prot: i32) -> u64 needs { Sys, execmem.Sys, std.Unsaf
 }
 
 fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    // The buffer of output.blood lies behind it.
-    let ctx = map_or_refuse(PAGE + OUTPUT_BUFFER + PAGE, PROT_READ_WRITE)?
-    let mapped = if memory.stress { STRESS_RANGE } else { memory.bytes * 2 }
+    // The buffer of output.blood lies behind it, and then the table that structures.blood describes.
+    let ctx = map_or_refuse(PARENTS + (MAX_STRUCTURES + 2) * 8, PROT_READ_WRITE)?
+    let mapped = if memory.stress { memory.range } else { memory.bytes * 2 }
     let heap = map_or_refuse(mapped, if memory.stress { PROT_NONE } else { PROT_READ_WRITE })?
     if memory.stress && Sys.protect(heap, memory.bytes, PROT_READ_WRITE) != 0 { fail Refused { what: "mprotect failed" } }
     let stack = map_or_refuse(STACK_BYTES, PROT_READ_WRITE)?
@@ -474,6 +487,11 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     rt.symbol_bytes_used = object_size(first)
     rt.undefined = symbol_space + TAG_FUNCTION
     ctx_set(rt, CTX_UNDEFINED, rt.undefined)
+    for own in OWN_TYPES {
+        let slots: Vec<u64> = []
+        for _ in 0..own.slots { slots.push(0) }
+        rt.structures.push(Structure { name: 0, slots: slots, read_only: [] })
+    }
     for p in first_packages() { let _ = add_package(mut rt, p.clone())? }
     rt.nil = add_symbol(mut rt, COMMON_LISP, "NIL", 0, EXPORTED)?
     rt.t = add_symbol(mut rt, COMMON_LISP, "T", 0, EXPORTED)?
@@ -493,19 +511,24 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     rt.quote = standard_symbol(mut rt, "QUOTE")?
     rt.handlers = internal(mut rt, "%handlers")?
     rt.reporting = internal(mut rt, "%reporting")?
+    rt.standard_text = internal(mut rt, "%standard-text")?
     rt.around = internal(mut rt, "%around")?
     rt.formatting = internal(mut rt, "%formatting")?
     // The active restarts, the newest first, and conses of a condition and the restarts that belong to it.
     let restarts = internal(mut rt, "%restarts")?
     let associated = internal(mut rt, "%associated")?
     rt.types = internal(mut rt, "%types")?
+    // What an object should have been that no clause of ECASE or ETYPECASE takes, or that the library found wrong without a row of `WANTED`.
+    let expected = internal(mut rt, "%expected")?
     // *FEATURES* is made when its name is first read, but a program finds what is in it at any time.
     for name in FEATURES { let _ = intern_keyword(mut rt, name)? }
     let slot_types = internal(mut rt, "%slot-types")?
     let macro_functions = internal(mut rt, "%macro-functions")?
     let slot_makers = internal(mut rt, "%slot-makers")?
+    let all_structures = internal(mut rt, "%structures")?
+    let properties = internal(mut rt, "%properties")?
     rt.macro_error = internal(mut rt, "%macro-error")?
-    for s in [rt.handlers, rt.reporting, rt.around, rt.formatting, restarts, associated, rt.types, slot_types, slot_makers, macro_functions, rt.macro_error] {
+    for s in [rt.handlers, rt.reporting, rt.standard_text, rt.around, rt.formatting, restarts, associated, rt.types, slot_types, slot_makers, macro_functions, all_structures, expected, properties, rt.macro_error] {
         set_flags(s, flags(s) | SPECIAL)
         set_cell(value_cell_of(s), rt.nil)
     }
@@ -698,15 +721,21 @@ fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) -> bool nee
     let open: Vec<u64> = []
     let depth: u64 = 0
     let at = v
+    let length = if rt.is_styled { rt.style.length } else { NO_LIMIT }
+    // How many elements of each open list have been printed, if that matters.
+    let is_counted = length != NO_LIMIT
+    let counts: Vec<u64> = []
     while out.len() + depth <= limit {
-        if is_cons(at) {
+        if rt.is_styled && (is_cons(at) || is_row(at) || is_structure(at)) && abbreviate(rt, at, depth, mut out) {
+            // Printed already.
+        } else if is_cons(at) {
+            if is_counted { counts.push(1) }
             out.push_str("(")
             open.push(cdr(at))
             depth += 1
             at = car(at)
             continue
-        }
-        if is_structure(at) && !is_opaque(rt, at) {
+        } else if is_structure(at) && !is_opaque(rt, at) {
             out.push_str("#S(")
             print_symbol(rt, rt.structures[structure_type(at)].name, mut out)
             open.push(at)
@@ -726,10 +755,19 @@ fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) -> bool nee
             if slot > 0 { last -= 1 }
             let rest = open[last]
             if slot == 0 && is_cons(rest) {
+                if is_counted {
+                    let n = counts.len() - 1
+                    if counts[n] >= length { out.push_str(" ...)"); open.truncate(last); counts.truncate(n); depth -= 1; continue }
+                    counts[n] += 1
+                }
                 out.push_str(" ")
                 open[last] = cdr(rest)
                 at = car(rest)
                 found = true
+            } else if slot > length && slot <= (if is_row(rest) { row_length(rest) } else { rt.structures[structure_type(rest)].slots.len() }) {
+                out.push_str(" ...)")
+                open.truncate(last)
+                depth -= 1
             } else if slot > 0 && is_row(rest) {
                 if slot <= row_length(rest) {
                     if slot > 1 { out.push_str(" ") }
@@ -743,7 +781,7 @@ fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) -> bool nee
                 }
             } else if slot > 0 && slot <= rt.structures[structure_type(rest)].slots.len() {
                 out.push_str(" :")
-                push_name(symbol_name(rt.structures[structure_type(rest)].slots[slot - 1]), mut out)
+                push_styled(rt, symbol_name(rt.structures[structure_type(rest)].slots[slot - 1]), mut out)
                 out.push_str(" ")
                 open[last + 1] = slot + 1 << 4 | TAG_SLOT
                 at = slot_of(rest, slot - 1)
@@ -760,6 +798,7 @@ fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) -> bool nee
                     }
                     print_atom(rt, rest, mut out)
                 }
+                if is_counted && slot == 0 { counts.truncate(counts.len() - 1) }
                 out.push_str(")")
                 open.truncate(last)
                 depth -= 1
@@ -772,7 +811,34 @@ fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) -> bool nee
 
 const TAG_SLOT: u64 = 13
 
+/// Whether *PRINT-LEVEL*, *PRINT-LENGTH* 0 or *PRINT-ARRAY* leaves only this of an object at that depth.
+fn abbreviate(rt: Rt, x: u64, depth: u64, mut out: std.bytes.Bytes) -> bool needs { std.Unsafe } {
+    let style = rt.style
+    if style.length > 0 && depth < style.level && !style.hides_vectors { return false }
+    if is_row(x) && style.hides_vectors { out.push_str("#<VECTOR :LENGTH ${row_length(x)}>"); return true }
+    if is_structure(x) && is_opaque(rt, x) { return false }
+    if depth >= style.level { out.push_str("#"); return true }
+    if style.length > 0 || is_row(x) && row_length(x) == 0 || is_structure(x) && rt.structures[structure_type(x)].slots.len() == 0 { return false }
+    if is_cons(x) { out.push_str("(...)") }
+    else if is_row(x) { out.push_str("#(...)") }
+    else {
+        out.push_str("#S(")
+        print_symbol(rt, rt.structures[structure_type(x)].name, mut out)
+        out.push_str(" ...)")
+    }
+    true
+}
+
+/// An integer in the base that *PRINT-BASE* asks for, with its mark if *PRINT-RADIX* does.
+fn print_styled_integer(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    let base = rt.style.base
+    if rt.style.shows_radix && base != 10 { out.push_str(if base == 2 { "#b" } else if base == 8 { "#o" } else if base == 16 { "#x" } else { "#${base}r" }) }
+    for c in number_text(words_of(v), base) { out.push_byte(c) }
+    if rt.style.shows_radix && base == 10 { out.push_str(".") }
+}
+
 fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    if rt.is_styled && (is_fixnum(v) || is_big(v)) && (rt.style.shows_radix || rt.style.base != 10) { print_styled_integer(rt, v, mut out); return }
     if is_fixnum(v) { out.push_i64(v.to_i64() / 2); return }
     if is_big(v) { print_integer(v, mut out); return }
     if is_float(v) { print_float(rt, v, mut out); return }
@@ -784,6 +850,7 @@ fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
         return
     }
     if is_package(v) {
+        if rt.packages[package_number(v)].is_deleted { out.push_str("#<deleted PACKAGE>"); return }
         out.push_str("#<PACKAGE \"")
         for c in std.bytes.of_str(rt.packages[package_number(v)].name) {
             if c == 34 || c == 92 { out.push_byte(92) }
@@ -796,7 +863,7 @@ fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
         out.push_str("#<")
         if structure_type(v) == STREAM_TYPE { out.push_str(if is_fixnum(slot_of(v, 0)) { "TERMINAL-STREAM" } else { "STRING-STREAM" }) }
         else if structure_type(v) == RESTART_TYPE { out.push_str("RESTART "); print_symbol(rt, slot_of(v, 0), mut out) }
-        else if structure_type(v) == ENVIRONMENT_TYPE { out.push_str("ENVIRONMENT") }
+        else if structure_type(v) <= LAST_OWN_TYPE { out.push_str(OWN_TYPES[structure_type(v)].name) }
         else { print_symbol(rt, rt.structures[structure_type(v)].name, mut out) }
         out.push_str(">")
         return
@@ -837,29 +904,34 @@ const CONTROL_NAMES: [str; 32] = ["Nul", "Soh", "Stx", "Etx", "Eot", "Enq", "Ack
     "So", "Si", "Dle", "Dc1", "Dc2", "Dc3", "Dc4", "Nak", "Syn", "Etb", "Can", "Em", "Sub", "Esc", "Fs", "Gs", "Rs", "Us"]
 
 /// Whether reading `name` back without escapes would give something else.
-fn needs_escape(name: str) -> bool {
+fn needs_escape(name: str) -> bool { needs_escape_in(name, 10) }
+
+fn needs_escape_in(name: str, base: u64) -> bool {
     let dots = true
     for c in std.bytes.of_str(name) {
         if is_delimiter(c) || (c >= 97 && c <= 122) || c == 35 || c == 58 || c == 92 || c == 124 { return true }
         if c != 46 { dots = false }
     }
-    dots || is_potential_number(name) // an empty name counts as all dots
+    dots || is_potential_number(name, base) // an empty name counts as all dots
 }
 
-/// CLHS 2.3.1.1: text that some implementation could read as a number.
-fn is_potential_number(name: str) -> bool {
+/// CLHS 2.3.1.1: text that some implementation could read as a number if *READ-BASE* is `base`.
+fn is_potential_number(name: str, input_base: u64) -> bool {
     let text = std.bytes.of_str(name)
+    // Letters are digits only in tokens without a decimal point.
+    let base = input_base
+    for c in text { if c == 46 { base = 10 } }
     let n = text.len()
     let first = text[0]
-    if !is_digit(first) && !is_sign(first) && first != 46 && first != 94 && first != 95 { return false }
+    if !is_digit(first) && !is_digit_of(first, base) && !is_sign(first) && first != 46 && first != 94 && first != 95 { return false }
     if is_sign(text[n - 1]) { return false }
     let digits = false
     for i in 0..n {
         let c = text[i]
-        if is_digit(c) { digits = true; continue }
+        if is_digit(c) || is_digit_of(c, base) { digits = true; continue }
         // A letter marks a number only when no other letter is next to it.
         if is_letter(c) {
-            if i + 1 < n && is_letter(text[i + 1]) { return false }
+            if i + 1 < n && is_letter(text[i + 1]) && !is_digit_of(text[i + 1], base) { return false }
             continue
         }
         if !is_sign(c) && c != 47 && c != 46 && c != 94 && c != 95 { return false }

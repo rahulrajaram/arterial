@@ -57,7 +57,7 @@
 (operator setq "5.3" supported (* lexical form))
 (operator symbol-macrolet "3.8" refused (seq (list (* (list var form))) body))
 (operator tagbody "5.3" supported tagged-body)                    ; a tag used twice: undefined, an error
-(operator the "3.8" refused (seq object form))
+(operator the "3.8" supported (seq value-type form))                       ; other types: tests/standard.cases
 (operator throw "5.3" supported (seq form form))
 (operator unwind-protect "5.3" supported (seq form (* form)))
 
@@ -72,6 +72,11 @@
 (operator multiple-value-setq "5.3" supported (seq (list (* lexical)) form))
 (operator nth-value "5.3" supported (seq form form))
 (operator or "5.3" supported (* form))
+(operator prog1 "5.3" supported (seq form (* form)))
+(operator with-standard-io-syntax "23.2" supported (* form))
+(operator formatter "22.4" supported string)
+(operator prog2 "5.3" supported (seq form form (* form)))
+(operator psetq "5.3" supported (* lexical form))
 (operator return "5.3" supported (? form))                        ; needs an enclosing block named NIL
 (operator unless "5.3" supported (seq form (* form)))
 (operator values "5.3" supported (* form))
