@@ -5,6 +5,9 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **Type declarations are not checked.** SBCL treats `(declare (type fixnum x))` as an assertion and signals an
   error when a value of another type is bound to `x`. arterial accepts the declaration and ignores it. Operations
   still check their arguments, so a wrong type is reported where it matters, not where it was declared.
+- **`the` always checks the values that its type names.** One of another type is a `type-error` with that value, also when `the` is a place, before anything is
+  stored. A value that is missing counts as `nil`, except after `&optional`. The standard leaves a wrong value undefined; SBCL signals the same error, but lets some
+  go when it doesn't know how many values there are: with `(defun two () (values 'a 1))`, `(multiple-value-list (the character (two)))` is `(a 1)` there. A type that `typep` doesn't know here is refused, except that one like `(function (t) t)` asks only for a function.
 - **The `:type` of a structure's slot is checked, and stays what it was at the `defstruct`.** What a constructor or `setf` puts into the slot has that type,
   or there is a `type-error` and the slot keeps its value; a constant that cannot fit is also a warning. The standard leaves the check to the implementation. If a name of `deftype` in it is defined again,
   the slot keeps the old type, except inside `(cons ...)` or if the name was not defined yet at the `defstruct`: then each use looks it up; in SBCL a `setf` that is compiled later takes the new one. The error names the type as the program wrote it.
