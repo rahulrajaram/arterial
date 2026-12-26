@@ -73,7 +73,7 @@ test "names that a program looks up while it runs give no warning" {
 
 test "a definition that failed: a note, and later errors that come of it are marked" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        let s = Session.new("(defmacro bad (x) (car x))\n(defun half (x) (bad 1))\n(half 4)\n(defun use-it () (half 1))\n(defun half (x) x)\n(half 1)\n(defun half (x) (bad 2))\n(half 3)") catch { _ => { assert false; return } }
+        let s = Session.new("(defmacro bad (x) (car x))\n(defun half (x x) (bad 1))\n(half 4)\n(defun use-it () (half 1))\n(defun half (x) x)\n(half 1)\n(defun half (x x) (bad 2))\n(half 3)") catch { _ => { assert false; return } }
         let causes: Vec<u64> = []
         let notes = ""
         while true {
@@ -81,7 +81,7 @@ test "a definition that failed: a note, and later errors that come of it are mar
             if newest_report(s.rt) is .Some(d) { causes.push(d.caused_by); for n in d.notes { notes.push("$n;") } }
             if result is .None { break }
         }
-        assert causes == [0, 24, 0]
+        assert causes == [0, 28, 0]
         assert notes == "so HALF is not defined;the older definition of HALF still stands;"
         assert name_warnings(mut s.rt, 0).len() == 0
     } }
@@ -89,10 +89,10 @@ test "a definition that failed: a note, and later errors that come of it are mar
 
 test "a definition that failed with two errors belongs to the first" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        let s = Session.new("(defmacro bad () (unwind-protect\n(car 1)\n(cdr 2)))\n(defun half ()\n(bad))\n(half)") catch { _ => { assert false; return } }
+        let s = Session.new("(list 1)\n(defvar *half* (unwind-protect\n(car 1)\n(cdr 2)))\n(list *half*)") catch { _ => { assert false; return } }
         for _ in 0..2 { let _ = s.next() catch { _ => .None } }
         assert s.rt.reports.len() == 2 && s.rt.reports[0].got == "1" && s.rt.reports[1].got == "2"
-        assert s.rt.reports[0].notes.contains("so HALF is not defined") && s.rt.reports[1].notes.len() == 0
+        assert s.rt.reports[0].notes.contains("so *HALF* has no value") && s.rt.reports[1].notes.len() == 0
         let first = s.rt.reports[0].start
         let _ = s.next() catch { _ => .None }
         assert s.rt.reports.len() == 1 && s.rt.reports[0].caused_by == first && first != 0
@@ -145,8 +145,8 @@ test "nothing is said of an older definition that may be the new one" {
         for (program, want) in [
             ("(progn (defun f () 1) (nofun))", ""), ("(progn (defparameter *a* 1) (nofun))", ""), ("(progn (nofun) (defun f () 1))", "so F is not defined"),
             // What defines is the symbol of Lisp, however it is written.
-            ("(cl:defun f () (if))", "so F is not defined"), ("(defpackage p (:use cl) (:shadow defvar)) (in-package p) (defun defvar (a b) (list a b)) (defvar (nofun) 1)", ""),
-            ("(defun f () 1) (defmacro bad () (car 1)) (defun f () (bad))", "the older definition of F still stands"),
+            ("(cl:defun f (5) 1)", "so F is not defined"), ("(defpackage p (:use cl) (:shadow defvar)) (in-package p) (defun defvar (a b) (list a b)) (defvar (nofun) 1)", ""),
+            ("(defun f () 1) (defun f (x x) 1)", "the older definition of F still stands"),
         ] {
             let s = Session.new(program) catch { _ => { assert false; return } }
             let found = ""
@@ -195,8 +195,8 @@ test "names of two packages are two names" {
         assert !last_report("$two(let ((b::w 1)) (w))").contains("help: W is a variable")
         // The failed definition of one says nothing of the other.
         for (program, want) in [
-            ("$two(defun foo () (if)) (in-package b) (foo)", "0"), ("$two(defun foo () (if)) (in-package b) (a::foo)", "1"), ("$two(defun b::foo () (if)) (in-package b) (foo)", "1"),
-            ("$two(defun b::foo () (if)) (foo)", "0"), ("(defpackage my (:use)) (defun my::union (x) (if)) (my::union 1)", "1"),
+            ("$two(defun foo (5) 1) (in-package b) (foo)", "0"), ("$two(defun foo (5) 1) (in-package b) (a::foo)", "1"), ("$two(defun b::foo (5) 1) (in-package b) (foo)", "1"),
+            ("$two(defun b::foo (5) 1) (foo)", "0"), ("(defpackage my (:use)) (defun my::union (x x) 1) (my::union 1)", "1"),
         ] {
             let s = Session.new(program) catch { _ => { assert false; return } }
             let follows = ""
@@ -206,8 +206,8 @@ test "names of two packages are two names" {
             }
             assert "$program $follows" == "$program $want"
         }
-        assert warnings_of("$two(defun f () (foo)) (defun b::foo () (if))").len() == 1
-        assert warnings_of("$two(defun f () (b::foo)) (defun b::foo () (if))") == []
+        assert warnings_of("$two(defun f () (foo)) (defun b::foo (5) 1)").len() == 1
+        assert warnings_of("$two(defun f () (b::foo)) (defun b::foo (5) 1)") == []
         // No package has this name, and nobody can ask for it.
         assert last_report("(defvar #:union (car 5))").contains("must be a list, got 5") && !last_report("(defvar #:union (car 5))").contains("note")
     } }
@@ -250,7 +250,7 @@ test "advice is what the reader takes for the function that is meant" {
         assert !last_report("(defpackage b (:use cl) (:shadow loop)) (in-package b)\n(funcall #'loop)").contains("help")
         assert !last_report("(progn (defvar *x*) (car 5))").contains("so *X*")
         // The name of another package is written with it.
-        assert last_report("(defpackage p (:use cl)) (defun foo () 1)\n(defun p::foo () (if))").contains("so P::FOO is not defined")
+        assert last_report("(defpackage p (:use cl)) (defun foo () 1)\n(defun p::foo (5) 1)").contains("so P::FOO is not defined")
         assert last_report("(defvar |Item| (car 5))").contains("so |Item| has no value")
         // A character is no name, whatever it looks like.
         assert last_report("(list #\\a |#a|)").starts_with("-:1:11: ")
@@ -268,16 +268,16 @@ test "advice is what the reader takes for the function that is meant" {
         // It is read in the package of the code, not in the one that is current when it runs.
         assert last_report("(defpackage lib (:use cl)) (in-package lib) (defun f (a) a)\n(defun g () (f 1 2)) (in-package cl-user) (lib::g)").starts_with("-:2:18: ")
         // Of two failed definitions the first is named.
-        let s = Session.new("(defun foo () (if))\n(defun foo () (if 1)) (foo)") catch { _ => { assert false; return } }
+        let s = Session.new("(defun foo (5) 1)\n(defun foo () (if 1)) (foo)") catch { _ => { assert false; return } }
         for _ in 0..3 { let _ = s.next() catch { _ => .None } }
-        assert cause_of(s.rt, intern(mut s.rt, "FOO") catch { _ => 0 }, true) == 15
+        assert cause_of(s.rt, intern(mut s.rt, "FOO") catch { _ => 0 }, true) == 1
     } }
 }
 
 test "a variable that had a value after its definition failed is not missing because of that" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        for (program, follows) in [("(defvar *x* (car 5)) (list *x*)", true), ("(defvar *x* (car 5)) (setq *x* 1) (makunbound '*x*) (list *x*)", false), ("(defvar *x* (car 5)) (progv '(*x*) nil *x*)", false), ("(progn (defvar *x*) (car 5)) (list *x*)", false), ("(progn (car 5) (defvar *x* 1)) (list *x*)", true), ("(defun g () (if)) (defvar *x* 1) (makunbound '*x*) (g)", true), ("(defun g () (if)) (list g)", false),
-            ("(defun g () (if)) (defun g () 1) (fmakunbound 'g) (g)", false), ("(defun g () (if)) (fmakunbound 'g) (g)", true)] {
+        for (program, follows) in [("(defvar *x* (car 5)) (list *x*)", true), ("(defvar *x* (car 5)) (setq *x* 1) (makunbound '*x*) (list *x*)", false), ("(defvar *x* (car 5)) (progv '(*x*) nil *x*)", false), ("(progn (defvar *x*) (car 5)) (list *x*)", false), ("(progn (car 5) (defvar *x* 1)) (list *x*)", true), ("(defun g (5) 1) (defvar *x* 1) (makunbound '*x*) (g)", true), ("(defun g (5) 1) (list g)", false),
+            ("(defun g (5) 1) (defun g () 1) (fmakunbound 'g) (g)", false), ("(defun g (5) 1) (fmakunbound 'g) (g)", true)] {
             let s = Session.new(program) catch { _ => { assert false; return } }
             let last = false
             while true {

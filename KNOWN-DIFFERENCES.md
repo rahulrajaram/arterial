@@ -28,19 +28,19 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   combining vowel sign do not end a word. In SBCL they do.
 - **`prin1` of a character outside ASCII writes the character itself,** as in `#\é`. SBCL writes its Unicode name.
   The control characters 128 to 159 are written by number, as `#\U+0085`.
-- **A function that `compile` found an error in signals it on every call.** The second and third value of `compile` are true then, as in SBCL. But SBCL
-  replaces only the wrong form, so a call that never gets there still works: `(funcall (compile nil '(lambda (x) (if x 1 (let)))) t)` is 1 there and a
-  `program-error` here. An error that a macro signals is signaled again as it was; SBCL makes it a `program-error`. A call with the wrong number of
-  arguments, or a constant of the wrong type, is not found before it runs. The standard leaves all of this open.
+- **A function whose lambda list or declarations are wrong signals that on every call,** when `compile` made it. The second and third value of `compile` are true then, as in SBCL,
+  and also if a form inside is malformed. A call with the wrong number of arguments, or a constant of the wrong type, is not found before it runs. The standard leaves this open.
 - **`eval` compiles each part of a form just before it runs it.** What the compiler can't do ends the program where the
   form is evaluated, and no handler sees it. SBCL evaluates simple calls without its compiler.
-- **A malformed form ends the whole top-level form that contains it,** before any of that runs, with a `program-error`:
-  after `(defun f () (if))` there is no `f`. In `eval` a handler sees the error. The standard lets a compiler signal it
-  (CLHS 3.2.5). SBCL warns, and the error comes when the malformed part runs.
-  The forms of a `progn` or `locally` at top level are top-level forms themselves: in `(progn (setq *n* 1) (if))` the first one runs.
-  A definition with such a form in it leaves nothing behind: no type, function, reader or special variable, and what had the name before stays.
-  What a macro called in it defines for itself stays. A condition type that it defines below the failed one keeps that failed type as its parent:
-  once the failed one is defined correctly, a handler for it doesn't get conditions of the other, and defining the other again is refused.
+- **A malformed form is an error when the program comes to it,** as in SBCL, and the forms around it work: `(list (if nil (if) 2))` is `(2)`. A line on standard error tells of
+  it when it is compiled. The innermost wrong form is replaced; one with a wrong list of variables or parameters is so as a whole. If that is the whole form that `eval` or
+  the file gives, or a definition itself, as in `(defun f (x x) 1)`, evaluating it is the error, and nothing is defined. In `handler-case` and `restart-case` a wrong clause
+  counts only if it is chosen; SBCL signals an error for the whole form.
+- **An error that a macro function signals inside a form is signalled again, as it was, where the call stands.** No handler from outside the macro function sees it earlier. SBCL makes
+  it a `program-error`. If the call is the whole form that is evaluated, its error is one of evaluating it, and handlers see it while the macro function runs.
+- **A definition whose evaluation is left by a macro function,** with `throw` for example, leaves nothing behind: no type, function, reader or special variable, and what had the name before stays.
+  What a macro called in it defines for itself stays. A condition type that it defines below the one that was left keeps that type as its parent:
+  once the outer one is defined, a handler for it doesn't get conditions of the other, and defining the other again is refused.
 - **`go` without its tag and `return-from` without its block are malformed too.** The standard leaves both undefined.
 - **Macro calls are expanded also in code that can never run.** The standard leaves open when, and how often, a macro
   function is called. SBCL can leave such a call out, and expands in another order.
