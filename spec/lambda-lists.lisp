@@ -19,7 +19,7 @@
 (define key-pattern (? &key (* (or var (list (or var (list name pattern)) init)))
                        (? &allow-other-keys)))
 ;; &ENVIRONMENT may stand between any two parts, but only once.
-(define environment (? (refused (seq &environment var))))
+(define environment (? (seq &environment var)))
 (define macro-parts
   (or (seq whole environment (* pattern) environment optional-pattern environment
            rest-pattern environment key-pattern environment aux environment)

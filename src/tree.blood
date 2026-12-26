@@ -206,6 +206,9 @@ struct Tree {
     function_names: Vec<Name> = []
     /// All macros of MACROLET around the form being read: see `Rt.macros`.
     macros: u64 = 0
+    /// Where `rt.held` has what `environment` has made: the list of the first `listed` names of `function_names`, and the environment with it, or NIL.
+    made: u64 = 0
+    listed: u64 = 0
     /// Whether this is a definition of the library.
     is_library: bool = false
     nesting: u64 = 0
@@ -248,12 +251,46 @@ fn Tree.assign(mut t: Tree, symbol: u64, number: u64, value: u64) -> u64 {
 }
 
 /// Adds the names of `t.macros`, up to where the list is `outer`.
-fn Tree.see_macros(mut t: Tree, rt: Rt, outer: u64) needs { std.Unsafe } {
+fn Tree.see_macros(mut t: Tree, mut rt: Rt, outer: u64) needs { std.Unsafe } fails { Refused } {
+    t.list_functions(mut rt)?
     let at = if t.macros == 0 { rt.nil } else { rt.held[t.macros - 1] }
     let end = if outer == 0 { rt.nil } else { rt.held[outer - 1] }
+    // Several of MACROLET at once, where an inner one may have the name of an outer one: the list is in order already.
+    let is_first = t.function_names.len() == 0
+    if is_first { rt.held[t.made] = at }
     while is_cons(at) && at != end {
         t.function_names.push(Name { symbol: car(car(at)), number: MACRO_HERE, function: t.current })
+        if !is_first { rt.held[t.made] = cons(rt, car(at), rt.held[t.made])? }
+        rt.held[t.made + 1] = rt.nil
+        t.listed += 1
         at = cdr(at)
+    }
+}
+
+/// Brings the list for `environment` up to date. Those of MACROLET are in it already.
+fn Tree.list_functions(mut t: Tree, mut rt: Rt) needs { std.Unsafe } fails { Refused } {
+    while t.listed < t.function_names.len() {
+        let name = cons(rt, t.function_names[t.listed].symbol, rt.nil)?
+        rt.held[t.made] = cons(rt, name, rt.held[t.made])?
+        rt.held[t.made + 1] = rt.nil
+        t.listed += 1
+    }
+}
+
+/// What a macro that is called here gets for &ENVIRONMENT. Each name is put into the list once, however many macros are called where it is seen.
+fn Tree.environment(mut t: Tree, mut rt: Rt) -> u64 needs { std.Unsafe } fails { Refused } {
+    t.list_functions(mut rt)?
+    if rt.held[t.made + 1] == rt.nil { rt.held[t.made + 1] = new_environment(mut rt, rt.held[t.made])? }
+    rt.held[t.made + 1]
+}
+
+/// Forgets the functions and macros that came after the first `scope`.
+fn Tree.leave_functions(mut t: Tree, mut rt: Rt, scope: u64) needs { std.Unsafe } {
+    t.function_names.truncate(scope)
+    while t.listed > scope {
+        rt.held[t.made] = cdr(rt.held[t.made])
+        rt.held[t.made + 1] = rt.nil
+        t.listed -= 1
     }
 }
 
@@ -422,7 +459,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
         // Not only the program is compiled while a macro is at work, but also what it calls of the library.
         let was_inner = rt.is_inner
         rt.is_inner = true
-        let expansion = expand(mut rt, x, macro, t.nesting)?
+        let expansion = expand(mut rt, x, macro, t.environment(mut rt)?, t.nesting)?
         rt.is_inner = was_inner
         rt.place = made_by(rt, rt.place, head)
         let was_doubtful = rt.is_doubtful
@@ -461,7 +498,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     if code != entry_of(function_of(car(x))) { return }
     let form = helper(mut rt, "%look-at-constants", [x, serial])?
     let macro = macro_function(mut rt, car(form))?
-    let _ = expand(mut rt, form, macro, nesting)?
+    let _ = expand(mut rt, form, macro, rt.nil, nesting)?
 }
 
 fn not_a_function(rt: Rt, head: u64) -> Refused needs { std.Unsafe } {
@@ -574,7 +611,7 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
     let all = t.take(start)
     if !is_labels { for n in names { t.function_names.push(n) } }
     let body = read_locally(mut rt, mut t, rest_of(args, 1))?
-    t.function_names.truncate(scope)
+    t.leave_functions(mut rt, scope)
     t.add(if is_labels { .Labels { functions: all, body: body } } else { .Let { bindings: all, body: body } })
 }
 
@@ -586,9 +623,9 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
     rt.nesting += t.nesting
     t.macros = local_macros(mut rt, part(rt, args, 0), outer)?
     rt.nesting -= t.nesting
-    t.see_macros(rt, outer)
+    t.see_macros(mut rt, outer)?
     let body = read_locally(mut rt, mut t, rest_of(args, 1))?
-    t.function_names.truncate(scope)
+    t.leave_functions(mut rt, scope)
     t.macros = outer
     body
 }
@@ -1000,6 +1037,8 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%shift" { return .Some(.Ask(.Shift)) }
     if name == "%gcd" { return .Some(.Ask(.Gcd)) }
     if name == "%unknown-names" { return .Some(.Ask(.UnknownNames)) }
+    if name == "%macro-function" { return .Some(.Ask(.MacroFunction)) }
+    if name == "%set-macro" { return .Some(.Ask(.SetMacroFunction)) }
     if name == "%to-float" { return .Some(.Ask(.ToFloat)) }
     if name == "%divide" { return .Some(.Ask(.Divide)) }
     if name == "%equal-folded" { return .Some(.Ask(.EqualFolded)) }
@@ -1076,7 +1115,7 @@ fn operator_of(name: str) -> Option<Operator> {
     if macro == 0 { return read_form(mut rt, mut t, form)? }
     let around = enter_form(mut rt, form)
     if local == 0 { note_use(mut rt, head, USE_MACRO) }
-    let expansion = expand(mut rt, form, macro, t.nesting)?
+    let expansion = expand(mut rt, form, macro, t.environment(mut rt)?, t.nesting)?
     rt.place = made_by(rt, rt.place, head)
     let was_rewritten = rt.is_rewritten
     rt.is_rewritten = true

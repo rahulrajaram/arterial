@@ -5,16 +5,18 @@
 ///      [&aux {var | (var [init])}*])
 ///
 /// A pattern is a variable; in a macro it may also be a nested lambda list. Macros also allow a leading
-/// `&whole var`, `&body`, and a dotted tail that means `&rest`. `&environment` is refused for now.
+/// `&whole var`, `&body`, and a dotted tail that means `&rest`. The list of a macro itself, but no nested one, may have
+/// `&environment var` between any two of these groups, or before or after them all.
 namespace arterial
 
-@derive(Copy, Eq) enum LambdaKind { Function, Macro }
+@derive(Copy, Eq) enum LambdaKind { Function, Macro, Nested }
 
 /// `supplied` is 0 when the program names no supplied-p variable.
 @derive(Copy) struct Defaulted { key: u64 = 0, pattern: u64, init: u64, supplied: u64 = 0 }
 
 struct LambdaList {
     whole: u64 = 0
+    environment: u64 = 0
     required: Vec<u64> = []
     optional: Vec<Defaulted> = []
     rest: u64 = 0
@@ -36,11 +38,12 @@ fn check_no_pattern(rt: Rt, x: u64, marker: str, is_macro: bool) needs { std.Uns
 /// Parses `list`, adding every variable to `names`, which must stay distinct.
 fn parse_lambda_list(mut rt: Rt, list: u64, kind: LambdaKind, mut names: Vec<u64>) -> LambdaList needs { std.Unsafe } fails { Refused } {
     let out = LambdaList {}
-    let is_macro = kind == LambdaKind.Macro
+    let is_macro = kind != LambdaKind.Function
     // 0 required, 1 optional, 2 after rest, 3 key, 4 after allow-other-keys, 5 aux
     let section: u64 = 0
     let at = list
     let first = true
+    let ends_group = false
     let n: u64 = 0
     while is_cons(at) {
         // A name that comes twice ends most circular lists, but the pattern NIL has no name.
@@ -74,11 +77,23 @@ fn parse_lambda_list(mut rt: Rt, list: u64, kind: LambdaKind, mut names: Vec<u64
                 out.allow_other_keys = true
             } else if marker == "&AUX" && section < 5 {
                 section = 5
-            } else if is_macro && marker == "&ENVIRONMENT" { fail unread_lambda_list("$marker") } else { fail bad_lambda_list("$marker is not allowed here") }
+            } else if kind == LambdaKind.Macro && marker == "&ENVIRONMENT" && out.environment == 0 {
+                if !is_cons(at) || !is_symbol(car(at)) { fail bad_lambda_list("&ENVIRONMENT needs a variable") }
+                out.environment = car(at)
+                add_name(rt, out.environment, is_macro, mut names)?
+                at = cdr(at)
+                // It may stand between the groups of parameters, but not inside one (CLHS 3.4.4).
+                ends_group = section != 0 || out.required.len() > 0
+                first = false
+                continue
+            } else { fail bad_lambda_list("$marker is not allowed here") }
             first = false
+            if ends_group && section == 4 { fail bad_lambda_list("&ENVIRONMENT stands before &ALLOW-OTHER-KEYS") }
+            ends_group = false
             continue
         }
         first = false
+        if ends_group { fail bad_lambda_list("a parameter follows &ENVIRONMENT and its variable") }
         if section == 0 {
             add_pattern(mut rt, x, is_macro, is_macro, mut names)?
             out.required.push(x)
@@ -143,7 +158,7 @@ fn add_pattern(mut rt: Rt, x: u64, may_nest: bool, is_macro: bool, mut names: Ve
         // A pattern can contain itself.
         if rt.nesting >= MAX_NESTING { fail refuse("patterns are nested more than $MAX_NESTING deep") }
         rt.nesting += 1
-        let _ = parse_lambda_list(mut rt, x, .Macro, mut names)?
+        let _ = parse_lambda_list(mut rt, x, .Nested, mut names)?
         rt.nesting -= 1
         return
     }
@@ -187,7 +202,7 @@ fn bind_pattern(mut rt: Rt, mut b: Binder, pattern: u64, form: u64, level: u64) 
     let args = internal_at(mut rt, "%args", level + 1)?
     b.bind(rt, args, form)?
     let names: Vec<u64> = []
-    let nested = parse_lambda_list(mut rt, pattern, .Macro, mut names)?
+    let nested = parse_lambda_list(mut rt, pattern, .Nested, mut names)?
     if nested.whole != 0 { b.bind(rt, nested.whole, args)? }
     bind_list(mut rt, mut b, nested, nested.required, args, level + 1)?
 }
@@ -302,14 +317,16 @@ fn lower_macro(mut rt: Rt, params: u64, body: u64, block: u64) -> Lowered needs 
     let Body { forms, declarations } = split_body(rt, body)
     let inner = block_form(mut rt, block, forms)?
     let form = internal(mut rt, "%form")?
+    let environment = internal(mut rt, "%environment")?
     let args = internal_at(mut rt, "%args", 0)?
     let b = Binder { is_macro: true }
+    if l.environment != 0 { b.bind(rt, l.environment, environment)? }
     if l.whole != 0 { b.bind(rt, l.whole, form)? }
     let rest = standard(mut rt, "CDR", [form])?
     b.bind(rt, args, rest)?
     bind_list(mut rt, mut b, l, l.required, args, 0)?
     let whole = let_form(mut rt, b, declarations, inner)?
-    Lowered { required: [form], rest: 0, body: [whole], parameters: b.parameters.clone() }
+    Lowered { required: [form, environment], rest: 0, body: [whole], parameters: b.parameters.clone() }
 }
 
 /// The LET* that does what `(destructuring-bind lambda-list expression declaration* form*)` says (CLHS 3.4.5).

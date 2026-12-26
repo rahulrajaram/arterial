@@ -23,6 +23,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('.*','.*',r'x64\.at\(ALLOC.*','an object being made'),
  ('compile','emit_closure','cell','an object being made'),
  ('conditions','new_condition','.*','an object being made'),
+ ('entries','new_environment','.*','an object being made'),
  ('heap','alloc_object|alloc_string|new_function|cons|new_string|new_symbol','.*','an object being made'),
  ('floats','double_object',r'at \+ 8','an object being made'),
  ('packages','add_package',r'at( \+ 8)?','an object being made'),

@@ -370,7 +370,7 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
     if macro != 0 {
         let was_inner = rt.is_inner
         rt.is_inner = false
-        let expansion = expand(mut rt, x, macro, 0)?
+        let expansion = expand(mut rt, x, macro, outer_environment(mut rt)?, 0)?
         rt.is_inner = was_inner
         let place = made_by(rt, rt.place, head)
         rt.is_doubtful = rt.is_doubtful || !is_sure(head)
@@ -438,7 +438,7 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
         rt.held.push(x)
         let was_inner = rt.is_inner
         rt.is_inner = false
-        let expansion = expand(mut rt, form, macro, 0)?
+        let expansion = expand(mut rt, form, macro, outer_environment(mut rt)?, 0)?
         rt.is_inner = was_inner
         // The collector may have moved them.
         let again = elements(rt, cdr(rt.held[at]))?
@@ -614,6 +614,7 @@ fn end_expansion(mut rt: Rt, is_standard: bool, last: u64, nesting: u64) needs {
     rt.nesting -= nesting + EXPANDER_NESTING
     store(constant_at(rt, CALLED_MACRO), rt.nil)
     store(constant_at(rt, CALLED_FORM), rt.nil)
+    store(constant_at(rt, CALLED_IN), rt.nil)
 }
 
 /// The function of the macro that `s` names for the form being evaluated at top level, or 0.
@@ -630,6 +631,28 @@ fn local_macro(rt: Rt, macros: u64, s: u64) -> u64 needs { std.Unsafe } {
         at = cdr(at)
     }
     0
+}
+
+/// The environment of a form that is evaluated by itself, where only macros of MACROLET can be around.
+fn outer_environment(mut rt: Rt) -> u64 needs { std.Unsafe } fails { Refused } {
+    if rt.macros == 0 { rt.nil } else { new_environment(mut rt, rt.held[rt.macros - 1])? }
+}
+
+/// What a macro function gets to know of the place of the call (CLHS 3.1.1.4): `functions` has (NAME . FUNCTION) for each macro of MACROLET and (NAME)
+/// for each local function, the innermost first. Nothing changes it later, so a program may keep it. NIL is the one where nothing local is seen.
+/// The second slot is for symbol macros, in the same way.
+fn new_environment(mut rt: Rt, functions: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if functions == rt.nil { return rt.nil }
+    let h = header(KIND_STRUCTURE, 3, 0)
+    let size = object_size(h)
+    let at = alloc(rt, size)?
+    store(at + size - 8, 0)
+    store(at, h)
+    store(at + STRUCTURE_TYPE, ENVIRONMENT_TYPE * 2)
+    store(at + STRUCTURE_SLOTS, functions)
+    store(at + STRUCTURE_SLOTS + 8, rt.nil)
+    count_made(mut rt, KIND_STRUCTURE, size)
+    at + TAG_OBJECT
 }
 
 fn macro_definitions(rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused } {
@@ -670,12 +693,13 @@ fn macro_definitions(rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused
     all + 1
 }
 
-/// Expands the call `form` of the macro with the function `function` once, for a compiler that is `nesting` forms deep. The caller may hold no value that
+/// Expands the call `form` of the macro with the function `function` in `environment` once, for a compiler that is `nesting` forms deep. The caller may hold no value that
 /// can move, except in `rt.held`: the macro function runs like any other code, so the collector does too.
-fn expand(mut rt: Rt, form: u64, function: u64, nesting: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let macro = car(form)
     store(constant_at(rt, CALLED_MACRO), function)
     store(constant_at(rt, CALLED_FORM), form)
+    store(constant_at(rt, CALLED_IN), environment)
     rt.nesting += nesting + EXPANDER_NESTING
     // An error in a standard macro says that arterial cannot read the call, which is a refusal and not for handlers.
     let handlers = value_cell_of(rt.handlers)
@@ -685,17 +709,24 @@ fn expand(mut rt: Rt, form: u64, function: u64, nesting: u64) -> u64 needs { Sys
     if is_standard { set_cell(handlers, rt.nil) }
     let reports = rt.reports.len()
     let before = rt.failing.clone()
+    // What a macro function compiles by itself is no part of the program around it.
+    let variables = rt.unknown_variables
+    let functions = rt.unknown_functions
     rt.wrong = .None
     let _ = open(mut rt, false, false)
     rt.entries[rt.entries.len() - 1].keeps_errors = is_standard
     let outcome = drive(mut rt, rt.expand_at) catch {
         Refused { what, is_error, fault, part } => {
+            rt.unknown_variables = variables
+            rt.unknown_functions = functions
             // If that is an error the program goes on.
             end_expansion(mut rt, is_standard, last, nesting)
             fail Refused { what: what, is_error: is_error, fault: fault, part: part }
         }
     }
     end_expansion(mut rt, is_standard, last, nesting)
+    rt.unknown_variables = variables
+    rt.unknown_functions = functions
     let .Value(expansion) = outcome else {
         if is_standard && rt.failing is .Some(f) && f.last != ERR_HEAP {
             let what = f.last_name.clone()
