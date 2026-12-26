@@ -9,6 +9,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   or there is a `type-error` and the slot keeps its value; a constant that cannot fit is also a warning. The standard leaves the check to the implementation. If a name of `deftype` in it is defined again,
   the slot keeps the old type, except inside `(cons ...)` or if the name was not defined yet at the `defstruct`: then each use looks it up; in SBCL a `setf` that is compiled later takes the new one. The error names the type as the program wrote it.
 - **A slot that a constructor leaves unset with `&aux` is `nil`, whatever its type.** The standard leaves reading it undefined; SBCL signals a `type-error`.
+- **`make-array` takes an `:initial-element` that is not of the `:element-type`,** as in `(make-array 3 :element-type 'fixnum :initial-element nil)`. The page says that it
+  must be of that type and names no error. SBCL signals a `type-error`.
 - **A declaration that can mean nothing is refused.** That is one with a list that is no type, an `optimize` quality
   other than the five standard ones, or a standard name as a special variable. The standard leaves these undefined.
 - **`defconstant` with another value is an error without a way to continue.** The report names both values. SBCL
@@ -51,3 +53,10 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **Floats are printed with the fewest digits that read back as the same float, also the smallest ones:** `5.0d-324`, where SBCL writes `4.9406564584124654d-324`.
   If two such numbers are equally near, the one with the even last digit is written: `433429.12`, in SBCL `433429.13`.
 - **`max` and `min` return the argument itself, never converted, and the first of those that are equal:** `(max 1 1.0)` is `1`. The standard leaves both open.
+- **Every character is a `base-char`, and there is no `extended-char`.** CLHS 13.1.4 leaves both to the implementation. So `(subtypep 'character 'base-char)` is true, and each string is a `base-string`.
+  In SBCL only ASCII characters are base characters.
+- **`subtypep` says that two structure or condition types have no object in common until a type is defined below both.** Then the answer changes, as the page of `subtypep` allows for types
+  defined at run time. SBCL answers `nil nil` for conditions.
+- **`subtypep` tells types of floats apart exactly.** Nothing lies between neighbours, so `(single-float (1.0) (1.0000001))` is the empty type. SBCL doesn't notice.
+- **`generic-function` is not below `standard-object`,** as in the class precedence list on its page. In SBCL it is.
+- **`mapcar` and the others look at the function only when they call it,** so `(mapcar 0 nil)` is `nil`. SBCL signals a `type-error`.

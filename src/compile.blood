@@ -84,7 +84,7 @@ const MAX_DEPTH: u64 = 4000
 const MAX_PARAMETERS: u64 = 8191
 
 /// Where a check goes that fails. `is_left` says that the value at fault is in rdx, not rax.
-@derive(Copy) struct Stub { error: u64, label: x64.Label, is_left: bool, place: u64, ready: u64, want: u64 }
+@derive(Copy) struct Stub { error: u64, label: x64.Label, is_left: bool, place: u64, ready: u64, want: u64, back: Option<x64.Label> = .None }
 /// Where an operation on integers goes when the fixnums don't suffice: the host does it instead, and the code goes on at
 /// `back` with the result in rax. An overflow has changed the operands, so it goes to `overflow`, which restores them.
 /// The numbers of the arguments, for reports, are the `count` from `first` in `Fn.arguments`.
@@ -151,7 +151,7 @@ fn stub(mut f: Fn, error: u64, is_left: bool, want: u64) -> x64.Label {
     let n = f.stubs.len()
     if n > 0 {
         let s = f.stubs[n - 1]
-        if s.place == f.place && s.error == error && s.is_left == is_left && s.ready == f.ready && s.want == want { return s.label }
+        if s.place == f.place && s.error == error && s.is_left == is_left && s.ready == f.ready && s.want == want && s.back is .None { return s.label }
     }
     let label = f.a.new_label()
     f.stubs.push(Stub { error: error, label: label, is_left: is_left, place: f.place, ready: f.ready, want: want })
@@ -172,6 +172,15 @@ fn trap_if(mut f: Fn, c: x64.Cond, error: u64) {
 @inline(never) fn trap_type(mut f: Fn, c: x64.Cond, want: u64) {
     let l = stub(mut f, ERR_TYPE, false, want)
     f.a.jump_if(c, l)
+}
+
+/// The same if the flags say that the structure in rax is not of the type that `want` names. If its type includes that one, the code goes on after this.
+@inline(never) fn trap_structure(mut f: Fn, want: u64) {
+    let label = f.a.new_label()
+    let back = f.a.new_label()
+    f.stubs.push(Stub { error: ERR_TYPE, label: label, is_left: false, place: f.place, ready: f.ready, want: want, back: .Some(back) })
+    f.a.jump_if(.NotEqual, label)
+    f.a.bind(back)
 }
 
 /// Stops with a TYPE-ERROR for the value in rax, that of child `i`. A function of its own, because every value made in
@@ -388,9 +397,9 @@ fn unless_fixnum(mut f: Fn, way: Slow) {
 /// Pops the left operand into rdx and requires fixnums in rdx and rax.
 @inline(never) fn fixnum_pair(mut f: Fn, t: Tree, args: List) {
     pop_left(mut f)
-    check_fixnum(mut f, t, args, 1, A_NUMBER)
+    check_fixnum(mut f, t, args, 1, AN_INTEGER)
     f.a.test8_imm(.Rdx, 1)
-    let l = stub(mut f, ERR_TYPE, true, packed_want(A_NUMBER, argument_of(f, t, args, 0), 0))
+    let l = stub(mut f, ERR_TYPE, true, packed_want(AN_INTEGER, argument_of(f, t, args, 0), 0))
     f.a.jump_if(.NotEqual, l)
 }
 
@@ -430,6 +439,28 @@ fn compare_structure(mut f: Fn, type_: u64) {
     f.a.load(.Rcx, x64.at(.Rax, STRUCTURE_TYPE.to_i64() - TAG_OBJECT.to_i64()))
     f.a.alu_imm(.Cmp, .Rcx, (type_ * 2).to_i64())
     f.a.bind(done)
+}
+
+/// The same for a structure of this type or of one that includes it.
+fn compare_descendant(mut f: Fn, type_: u64) {
+    let done = f.a.new_label()
+    compare_kind(mut f, KIND_STRUCTURE)
+    f.a.jump_if(.NotEqual, done)
+    f.a.load(.Rcx, x64.at(.Rax, STRUCTURE_TYPE.to_i64() - TAG_OBJECT.to_i64()))
+    let next = f.a.new_label()
+    f.a.bind(next)
+    f.a.alu_imm(.Cmp, .Rcx, (type_ * 2).to_i64())
+    f.a.jump_if(.Equal, done)
+    emit_parent(mut f)
+    f.a.jump_if(.NotEqual, next)
+    f.a.alu_imm(.Cmp, .Rcx, (type_ * 2).to_i64()) // 0 is no type
+    f.a.bind(done)
+}
+
+/// Replaces the number of a structure type in rcx, a fixnum, by that of the one it includes, or 0. Then the flags say Equal.
+fn emit_parent(mut f: Fn) {
+    f.a.load(.Rcx, x64.at_index(CONTEXT, .Rcx, .Four, PARENTS.to_i64()))
+    f.a.alu_imm(.Cmp, .Rcx, 0)
 }
 
 fn compare_character(mut f: Fn) {
@@ -1129,7 +1160,8 @@ fn is_no_big(t: Tree, args: List, i: u64) -> bool {
         .Functionp => { gen_child(mut f, t, args, 0)?; compare_tag(mut f, TAG_FUNCTION); .Equal }
         .HashTablep => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_TABLE); .Equal }
         .Keywordp => { gen_child(mut f, t, args, 0)?; compare_keyword(mut f); .Equal }
-        .Structure(type_) => { gen_child(mut f, t, args, 0)?; compare_structure(mut f, type_.to_u64()); .Equal }
+        .Structure(type_) => { gen_child(mut f, t, args, 0)?; compare_descendant(mut f, type_.to_u64()); .Equal }
+        .Exactly(type_) => { gen_child(mut f, t, args, 0)?; compare_structure(mut f, type_.to_u64()); .Equal }
         .Constantp => { gen_child(mut f, t, args, 0)?; compare_symbol(mut f, t, args, CONSTANT | KEYWORD); .NotEqual }
         .Boundp => { gen_child(mut f, t, args, 0)?; compare_symbol(mut f, t, args, 0); .NotEqual }
         .Lacking => { gen_child(mut f, t, args, 0)?; compare_symbol(mut f, t, args, STANDARD_VARIABLE | INTERNAL); .NotEqual }
@@ -1720,7 +1752,7 @@ fn emit_pop_list(mut f: Fn) {
         .Slot(slot) => {
             gen_child(mut f, t, args, 0)?
             compare_structure(mut f, slot.to_u64() / SLOTS_APART)
-            trap_child(mut f, t, args, 0, .NotEqual, A_STRUCTURE, slot.to_u64() / SLOTS_APART)
+            trap_structure(mut f, packed_want(A_STRUCTURE, argument_of(f, t, args, 0), slot.to_u64() / SLOTS_APART))
             f.a.load(.Rax, x64.at(.Rax, (STRUCTURE_SLOTS + slot.to_u64() % SLOTS_APART * 8).to_i64() - TAG_OBJECT.to_i64()))
         }
         .SetSlot(slot) => {
@@ -1731,7 +1763,7 @@ fn emit_pop_list(mut f: Fn) {
             f.depth -= 1
             compare_structure(mut f, slot.to_u64() / SLOTS_APART)
             // The structure is no argument of the SETF form, so the report doesn't number it.
-            trap_type(mut f, .NotEqual, packed_want(A_STRUCTURE, 0, slot.to_u64() / SLOTS_APART))
+            trap_structure(mut f, packed_want(A_STRUCTURE, 0, slot.to_u64() / SLOTS_APART))
             emit_set(mut f, x64.at(.Rax, (STRUCTURE_SLOTS + slot.to_u64() % SLOTS_APART * 8).to_i64() - TAG_OBJECT.to_i64()), .Rdx)
             f.a.mov(.Rax, .Rdx)
         }
@@ -2309,6 +2341,21 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         let s = f.stubs[i]
         f.a.bind(s.label)
         if s.is_left { f.a.mov(.Rax, .Rdx) }
+        if s.back is .Some(back) {
+            // Whether an outer type is the one, which begins with the parent: the type itself is another.
+            let wrong = f.a.new_label()
+            let next = f.a.new_label()
+            compare_kind(mut f, KIND_STRUCTURE)
+            f.a.jump_if(.NotEqual, wrong)
+            f.a.load(.Rcx, x64.at(.Rax, STRUCTURE_TYPE.to_i64() - TAG_OBJECT.to_i64()))
+            f.a.bind(next)
+            emit_parent(mut f)
+            f.a.jump_if(.Equal, wrong)
+            f.a.alu_imm(.Cmp, .Rcx, (s.want >> 16).to_i64() * 2)
+            f.a.jump_if(.Equal, back)
+            f.a.jump(next)
+            f.a.bind(wrong)
+        }
         // How many there were, as a fixnum. The collector sees this value.
         if s.error == ERR_ARGUMENTS { f.a.lea(.Rax, x64.at_index(.Rcx, .Rcx, .One, 0)) }
         if s.want & 255 == AN_INDEX { f.a.store(field(CTX_LENGTH), .Rcx) }
