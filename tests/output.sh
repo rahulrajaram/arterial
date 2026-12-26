@@ -256,9 +256,9 @@ printf '\377a' >i.txt; run i.lisp <i.txt; [ $code = 3 ] || { bad=$((bad + 1)); e
 echo '(print (list (read) (read) (read) (read-char) (read-char) (peek-char) (unread-char #\b) (read-line)))' >i.lisp
 run i.lisp < <(for piece in ':' 'k cl-user:' ':a #' '\\Space ab' 'c\n'; do printf "$piece"; sleep 0.05; done); check "names in pieces" 0 '\n(:K A #\\  #\\a #\\b #\\c NIL "bc") ' ''
 # A long line and a long form, in time that grows with their length.
-python3 -c 'print("x" * 3000000); print("(" + "(a) " * 300000 + ")")' >i.txt
+python3 -c 'print("x" * 3000000); print("(" + "(a) " * 1000000 + ")")' >i.txt
 echo '(print (list (length (read-line)) (length (read))))' >i.lisp
-(ulimit -t 5; "$program" i.lisp <i.txt >out 2>err); code=$?; check "long standard input" 0 '\n(3000000 300000) ' ''
+(ulimit -t 8; "$program" i.lisp <i.txt >out 2>err); code=$?; check "long standard input" 0 '\n(3000000 1000000) ' ''
 # A terminal is asked, and nothing else.
 echo '(print (list (interactive-stream-p *standard-input*) (interactive-stream-p *terminal-io*) (interactive-stream-p *standard-output*)))' >i.lisp
 count=$((count + 1)); python3 - "$program" <<'P' || bad=$((bad + 1))
@@ -270,16 +270,19 @@ P
 echo '(print (list (listen) (read-char-no-hang) (clear-input))) (finish-output) (print (read-char))' >i.lisp
 run i.lisp < <(sleep 0.5; printf 'a'); check "standard input that is late" 0 '\n(NIL NIL NIL) \n#\\a ' ''
 # What waits is seen before the program waits.
-echo '(progn (princ "name? ") (princ (read-line)))' >i.lisp
+echo '(progn (princ "name? ") (princ (read-line)) (princ " age? ") (princ (read-line)))' >i.lisp
 count=$((count + 1)); python3 - "$program" <<'P' || bad=$((bad + 1))
 import subprocess as sp,sys,select
-p=sp.Popen([sys.argv[1],'i.lisp'],stdin=sp.PIPE,stdout=sp.PIPE); asked=b''
-while asked!=b'name? ' and select.select([p.stdout],[],[],10)[0]:
-    c=p.stdout.read1(9)
-    if not c: break
-    asked+=c
-out,_=p.communicate(b'x\n')
-if (asked,out)!=(b'name? ',b'x'): print('FAIL a question before its answer:',asked,out); sys.exit(1)
+p=sp.Popen([sys.argv[1],'i.lisp'],stdin=sp.PIPE,stdout=sp.PIPE); all=b''
+for want,answer in ((b'name? ',b'x\n'),(b'name? x age? ',b'7\n')):
+    while all!=want and select.select([p.stdout],[],[],10)[0]:
+        c=p.stdout.read1(99)
+        if not c: break
+        all+=c
+    if all!=want: print('FAIL a question before its answer:',all); p.kill(); sys.exit(1)
+    p.stdin.write(answer); p.stdin.flush()
+out,_=p.communicate()
+if out!=b'7': print('FAIL a question before its answer:',all,out); sys.exit(1)
 P
 echo "output: $count checks, $bad wrong"
 [ $bad = 0 ]
