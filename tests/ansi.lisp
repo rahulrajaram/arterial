@@ -243,11 +243,28 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
   `(with-standard-io-syntax
      (let ((*package* (find-package :cl-test)) (*print-readably* nil) (*print-pretty* t) (*print-right-margin* 100000))
        ,@body)))
+(defvar *named* (make-hash-table)) ; an uninterned symbol of the suite -> the one written for it
+(defun name-for (s)
+  "A symbol of the suite's package for the uninterned S, of the same name if no other has it, because names of functions are made from it."
+  (or (gethash s *named*)
+      (setf (gethash s *named*)
+            (loop for i from 0 for name = (symbol-name s) then (format nil "~a-NAMELESS-~d" s i)
+                  unless (find-symbol name :cl-test) return (intern name :cl-test)))))
+(defun with-shared-symbols-named (forms)
+  "FORMS, where an uninterned symbol that two of them mention has a package. Written one by one, each form would read another symbol."
+  (let ((seen '()) (names '()))
+    (dolist (form forms)
+      (let ((own '()))
+        (unless (circular-p form) (map-symbols (lambda (s operator) (declare (ignore operator)) (unless (symbol-package s) (pushnew s own))) form))
+        (dolist (s own)
+          (when (and (member s seen) (not (assoc s names))) (push (cons s (name-for s)) names)))
+        (setf seen (append own seen))))
+    (if names (mapcar (lambda (form) (if (circular-p form) form (sublis names form))) forms) forms)))
 (defun write-program (id form definitions)
   "Writes the program. True if no other Lisp can read it: it holds an object without a printed form, or a name of SBCL's own."
   (let ((text (with-output-to-string (out)
                 (with-suite-syntax
-                  (dolist (x (append definitions (list form)))
+                  (dolist (x (with-shared-symbols-named (append definitions (list form))))
                     (unless (circular-p x) (setf x (with-objects-by-name x)))
                     (let ((*print-circle* (or (circular-p x) (names-one-symbol-twice-p x)))) (prin1 x out) (terpri out)))))))
     (with-open-file (out (format nil "~a/~d.lisp" *work* id) :direction :output :external-format :utf-8) (write-string text out))
