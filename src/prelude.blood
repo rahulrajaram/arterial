@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 934] = [
+const LIBRARY: [Definition; 964] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -259,7 +259,7 @@ const LIBRARY: [Definition; 934] = [
     // For standard input the reader says -1 if the object can go on after TEXT. Then this gets more, and the third value is :MORE if there was any.
     Definition { name: "%read-text", text: r#"(defun %read-text (stream state text start end keep eof-error-p closing)
   (let ((read (let ((%reading stream))
-                (%read-from text start end keep (if (and state (eq (svref state 0) :console)) '%unfinished eof-error-p) closing)))
+                (%read-from text start end keep (cond ((not (and state (%can-grow state))) eof-error-p) ((%at-seam state) '%seam-follows) (t '%unfinished)) closing)))
         (rest nil) (place nil))
     (when (eql read -1)
       (if (%more-input state) (return-from %read-text (values nil nil :more)))
@@ -303,28 +303,99 @@ const LIBRARY: [Definition; 934] = [
     // The streams that are read from. Such a stream has in its slot a vector #(KIND CLOSED TEXT PLACE END UNREAD START): the characters of TEXT from PLACE to
     // END are still to come, and UNREAD tells that the last one came back by UNREAD-CHAR. Every function that reads takes its characters from %NEXT-CHARACTER, and
     // leaves the next one there with %AHEAD, or hands TEXT to the reader. Only these know what kind of stream it is.
-    Definition { name: "%reader-of", text: r#"(defun %reader-of (stream)
+    Definition { name: "%reader-of", text: r#"(defun %reader-of (stream &optional how)
   (setq stream (%source-of stream))
   (let ((state (%slot stream stream 0)))
     (if (or (eq state 0) (eq state 3)) (return-from %reader-of (%console)))
     (unless (simple-vector-p state) (%wrong-type stream 42 0))
     (if (svref state 1) (error 'stream-error :stream stream))
-    state))"# },
-    // The character that comes next, or NIL at the end.
+    (if (eq (svref state 0) :string) state (%reader-behind stream state how))))"# },
+    // A stream made of others has a vector #(TYPE CLOSED ...) with the name of its type: a synonym stream the symbol, a two-way stream the streams for input
+    // and output, an echo stream these and whether its last character came back by UNREAD-CHAR, the others a list of streams. The first value is the
+    // state with the text. The second has the state of each echo stream on the way there, and the third tells whether another stream follows
+    // when this text ends. HOW is :NOW if nothing may wait or be dropped, and :BACK if nothing may be read ahead.
+    Definition { name: "%reader-behind", text: r#"(defun %reader-behind (stream state how)
+  (case (svref state 0)
+    (synonym-stream (%reader-of (symbol-value (svref state 2)) how))
+    (two-way-stream (%reader-of (svref state 2) how))
+    (echo-stream
+     (multiple-value-bind (reader echoes follows) (%reader-of (svref state 2) how) (values reader (append echoes (list state)) follows)))
+    (concatenated-stream
+     (let ((streams (svref state 2)))
+       (tagbody again
+         (if (null streams) (return-from %reader-behind (vector :string nil "" 0 0 nil 0)))
+         (multiple-value-bind (reader echoes follows) (%reader-of (car streams) how)
+           (if (or (eq how :back) (and how (not (%is-ready reader))) (%ahead reader))
+               (return-from %reader-behind (values reader echoes (or follows (consp (cdr streams)))))))
+         (setq streams (cdr streams))
+         (unless how (setf (svref state 2) streams))
+         (go again))))
+    (t (%wrong-type stream 42 0))))"# },
+    // What was read of the text up to PLACE goes to the echo streams, but no character twice.
+    Definition { name: "%advance", text: r#"(defun %advance (state place echoes)
+  (let ((from (svref state 3)))
+    (when (< from place)
+      (dolist (echo echoes)
+        (let ((start (if (and (svref state 5) (svref echo 4)) (+ from 1) from)))
+          (setf (svref echo 4) nil)
+          (if (< start place) (%write (svref echo 3) (%part (svref state 2) start place)))))))
+  (setf (svref state 5) nil)
+  (setf (svref state 3) place))"# },
+    Definition { name: "%take", text: r#"(defun %take (state echoes)
+  (if echoes (let ((next (%ahead state))) (if next (%advance state (+ (svref state 3) 1) echoes)) next) (%next-character state)))"# },
+
     // What standard input has given and nobody has read yet. It is made when a program first reads, and *STANDARD-INPUT* and *TERMINAL-IO* share it.
     Definition { name: "%console", text: r#"(defun %console () (or %console (setq %console (vector :console nil "" 0 0 nil 0))))"# },
     // Gets more text behind what is left, and says whether there is any. The character before it stays, for UNREAD-CHAR.
     Definition { name: "%more-input", text: r#"(defun %more-input (state)
-  (when (eq (svref state 0) :console)
-    (let* ((at (svref state 3)) (new (%get-input 0 (- (svref state 4) at))))
-      (if (eq new t) (error 'stream-error :stream *standard-input*))
-      (when new
-        (let ((keep (if (< (svref state 6) at) (- at 1) at)))
-          (setf (svref state 2) (%join (list new (%part (svref state 2) keep (svref state 4)))))
-          (setf (svref state 3) (- at keep))
-          (setf (svref state 4) (%string-length (svref state 2)))
-          (setf (svref state 6) 0)
-          t)))))"# },
+  (case (svref state 0)
+    (:joint (%grow-joint state))
+    (:console
+     (let* ((at (svref state 3)) (new (%get-input 0 (- (svref state 4) at))))
+       (if (eq new t) (error 'stream-error :stream *standard-input*))
+       (when new
+         (let ((keep (if (< (svref state 6) at) (- at 1) at)))
+           (setf (svref state 2) (%join (list new (%part (svref state 2) keep (svref state 4)))))
+           (setf (svref state 3) (- at keep))
+           (setf (svref state 4) (%string-length (svref state 2)))
+           (setf (svref state 6) 0)
+           t))))))"# },
+    // READ from an echo stream, or from one that another stream follows, has a state of its own, #(:JOINT nil TEXT PLACE END nil 0 STATE ECHOES FOLLOWS STREAM
+    // BEFORE): BEFORE is the text of earlier streams that belongs to this object, and TEXT begins with it. It is what the mistakes of the reader get as %READING.
+    // Whether the text is all that this part of a concatenated stream has, and another part follows.
+    Definition { name: "%at-seam", text: r#"(defun %at-seam (state)
+  (and (eq (svref state 0) :joint) (svref state 9)
+       (or (eq (svref state 12) (svref state 7)) (not (%can-grow (svref state 7))))))"# },
+    Definition { name: "%can-grow", text: r#"(defun %can-grow (state) (or (eq (svref state 0) :console) (and (eq (svref state 0) :joint) (or (svref state 9) (%can-grow (svref state 7))))))"# },
+    Definition { name: "%grow-joint", text: r#"(defun %grow-joint (joint)
+  (let ((state (svref joint 7)))
+    (cond ((and (not (%at-seam joint)) (%more-input state)) t)
+          ((not (svref joint 9)) nil)
+          ;; The console has ended, so now its last piece can be read up to the end.
+          ((not (%at-seam joint)) (setf (svref joint 12) state) t)
+          (t
+           (%advance state (svref state 4) (svref joint 8))
+           (setf (svref joint 11) (%part (svref joint 2) (svref joint 3) (svref joint 4)))
+           t))))"# },
+    Definition { name: "%leave-joint", text: r#"(defun %leave-joint (joint place)
+  (let ((state (svref joint 7)) (before (svref joint 11)))
+    (%advance state (if before (+ (svref state 3) (max 0 (- place (%string-length before)))) place) (svref joint 8))))"# },
+    Definition { name: "%read-joint", text: r#"(defun %read-joint (stream eof-error-p eof-value keep closing)
+  (let ((before nil) (ended nil))
+    (tagbody again
+      (multiple-value-bind (state echoes follows) (%reader-of stream)
+        (let ((text (svref state 2)) (start (svref state 3)) (end (svref state 4)) (joint nil))
+          (when before
+            (setq text (%join (list (%part text start end) before)))
+            (setq start 0)
+            (setq end (%string-length text)))
+          (setq joint (vector :joint nil text start end nil 0 state echoes follows (%source-of stream) before ended))
+          (multiple-value-bind (object place is-there) (%read-text joint joint text start end keep eof-error-p closing)
+            (when (eq is-there :more) (setq before (svref joint 11)) (setq ended (svref joint 12)) (go again))
+            (%leave-joint joint place)
+            (return-from %read-joint
+              (cond ((not is-there) (values eof-value nil)) ((eq object text) (values nil t)) (t (values object nil))))))))))"# },
+
     Definition { name: "%is-ready", text: r#"(defun %is-ready (state) (or (not (eq (svref state 0) :console)) (< (svref state 3) (svref state 4)) (%get-input 1 0)))"# },
     // The stream that NIL or T stands for where a program reads.
     Definition { name: "%source-of", text: r#"(defun %source-of (stream) (cond ((null stream) *standard-input*) ((eq stream t) *terminal-io*) (t stream)))"# },
@@ -366,71 +437,148 @@ const LIBRARY: [Definition; 934] = [
           ((consp (cdr state)) (%refuse "closing a stream inside ~( of FORMAT is not supported:" stream))
           ((cdr state) nil)
           (t (%set-cdr state :closed) t))))"# },
-    Definition { name: "INTERACTIVE-STREAM-P", text: r#"(defun interactive-stream-p (stream)
-  (let ((state (%slot stream stream 0))) (if (or (eq state 0) (eq state 3)) (%get-input 2 0) nil)))"# },
-    // Text is all that a stream can have so far.
-    Definition { name: "STREAM-ELEMENT-TYPE", text: r#"(defun stream-element-type (stream) (%slot stream stream 0) 'character)"# },
+    Definition { name: "INTERACTIVE-STREAM-P", text: r#"(defun interactive-stream-p (stream) (%is-interactive stream))"# },
+    Definition { name: "%is-interactive", text: r#"(defun %is-interactive (stream)
+  (let* ((state (%slot stream stream 0)) (behind (%streams-behind stream)))
+    (cond ((or (eq state 0) (eq state 3)) (%get-input 2 0))
+          ((and behind (not (typep stream 'broadcast-stream))) (%is-interactive (car behind))))))"# },
+    Definition { name: "%stream-type", text: r#"(defun %stream-type (stream)
+  (let ((state (%slot stream stream 0)))
+    (cond ((integerp state) 'stream) ((and (simple-vector-p state) (not (eq (svref state 0) :string))) (svref state 0)) (t 'string-stream))))"# },
+    // The streams that this one is made of, those to read from first.
+    Definition { name: "%streams-behind", text: r#"(defun %streams-behind (stream)
+  (let ((state (%slot stream stream 0)))
+    (case (%stream-type stream)
+      (synonym-stream (list (symbol-value (svref state 2))))
+      ((two-way-stream echo-stream) (list (svref state 2) (svref state 3)))
+      ((concatenated-stream broadcast-stream) (svref state 2)))))"# },
+    Definition { name: "%part-of-stream", text: r#"(defun %part-of-stream (stream type place)
+  (if (and (%structure-p stream stream) (eq (%stream-type stream) type)) (svref (%slot stream stream 0) place) (let ((%expected type)) (%slot stream 0 0))))"# },
+    Definition { name: "%check-streams", text: r#"(defun %check-streams (streams for-input)
+  (dolist (stream streams streams)
+    (unless (if for-input (input-stream-p stream) (output-stream-p stream)) (if for-input (%wrong-type stream 42 0) (%wrong-type stream 43 0)))))"# },
+    Definition { name: "MAKE-SYNONYM-STREAM", text: r#"(defun make-synonym-stream (symbol)
+  (unless (symbolp symbol) (%wrong-type symbol 8 0))
+  (%make-structure stream (vector 'synonym-stream nil symbol)))"# },
+    Definition { name: "MAKE-TWO-WAY-STREAM", text: r#"(defun make-two-way-stream (input-stream output-stream)
+  (%check-streams (list input-stream) t)
+  (%check-streams (list output-stream) nil)
+  (%make-structure stream (vector 'two-way-stream nil input-stream output-stream)))"# },
+    Definition { name: "MAKE-ECHO-STREAM", text: r#"(defun make-echo-stream (input-stream output-stream)
+  (%check-streams (list input-stream) t)
+  (%check-streams (list output-stream) nil)
+  (%make-structure stream (vector 'echo-stream nil input-stream output-stream nil)))"# },
+    Definition { name: "MAKE-BROADCAST-STREAM", text: r#"(defun make-broadcast-stream (&rest streams) (%make-structure stream (vector 'broadcast-stream nil (%check-streams (copy-list streams) nil))))"# },
+    Definition { name: "MAKE-CONCATENATED-STREAM", text: r#"(defun make-concatenated-stream (&rest input-streams) (%make-structure stream (vector 'concatenated-stream nil (%check-streams (copy-list input-streams) t))))"# },
+    Definition { name: "SYNONYM-STREAM-SYMBOL", text: r#"(defun synonym-stream-symbol (synonym-stream) (%part-of-stream synonym-stream 'synonym-stream 2))"# },
+    Definition { name: "TWO-WAY-STREAM-INPUT-STREAM", text: r#"(defun two-way-stream-input-stream (two-way-stream) (%part-of-stream two-way-stream 'two-way-stream 2))"# },
+    Definition { name: "TWO-WAY-STREAM-OUTPUT-STREAM", text: r#"(defun two-way-stream-output-stream (two-way-stream) (%part-of-stream two-way-stream 'two-way-stream 3))"# },
+    Definition { name: "ECHO-STREAM-INPUT-STREAM", text: r#"(defun echo-stream-input-stream (echo-stream) (%part-of-stream echo-stream 'echo-stream 2))"# },
+    Definition { name: "ECHO-STREAM-OUTPUT-STREAM", text: r#"(defun echo-stream-output-stream (echo-stream) (%part-of-stream echo-stream 'echo-stream 3))"# },
+    Definition { name: "BROADCAST-STREAM-STREAMS", text: r#"(defun broadcast-stream-streams (broadcast-stream) (%part-of-stream broadcast-stream 'broadcast-stream 2))"# },
+    Definition { name: "CONCATENATED-STREAM-STREAMS", text: r#"(defun concatenated-stream-streams (concatenated-stream) (%part-of-stream concatenated-stream 'concatenated-stream 2))"# },
+
+    // Text is all that a stream can have so far, but a broadcast stream to nowhere has T (CLHS BROADCAST-STREAM).
+    Definition { name: "STREAM-ELEMENT-TYPE", text: r#"(defun stream-element-type (stream) (%element-type-of stream))"# },
+    Definition { name: "%element-type-of", text: r#"(defun %element-type-of (stream)
+  (let ((behind (%streams-behind stream)))
+    (case (%stream-type stream)
+      (broadcast-stream (if behind (%element-type-of (car (last behind))) t))
+      (synonym-stream (%element-type-of (car behind)))
+      (t 'character))))"# },
+
     Definition { name: "STREAMP", text: r#"(defun streamp (object) (%structure-p object stream))"# },
-    Definition { name: "INPUT-STREAM-P", text: r#"(defun input-stream-p (stream) (let ((state (%slot stream stream 0))) (or (simple-vector-p state) (eq state 0) (eq state 3))))"# },
-    Definition { name: "OUTPUT-STREAM-P", text: r#"(defun output-stream-p (stream) (let ((state (%slot stream stream 0))) (not (or (simple-vector-p state) (eq state 0)))))"# },
+    Definition { name: "INPUT-STREAM-P", text: r#"(defun input-stream-p (stream) (%can-read stream))"# },
+    Definition { name: "%can-read", text: r#"(defun %can-read (stream)
+  (let ((state (%slot stream stream 0)))
+    (case (%stream-type stream)
+      (synonym-stream (%can-read (symbol-value (svref state 2))))
+      (broadcast-stream nil)
+      (t (or (simple-vector-p state) (eq state 0) (eq state 3))))))"# },
+
+    Definition { name: "OUTPUT-STREAM-P", text: r#"(defun output-stream-p (stream) (%can-write stream))"# },
+    Definition { name: "%can-write", text: r#"(defun %can-write (stream)
+  (let ((state (%slot stream stream 0)))
+    (case (%stream-type stream)
+      (synonym-stream (%can-write (symbol-value (svref state 2))))
+      ((two-way-stream echo-stream broadcast-stream) t)
+      (t (not (or (simple-vector-p state) (eq state 0)))))))"# },
+
     Definition { name: "OPEN-STREAM-P", text: r#"(defun open-stream-p (stream)
   (let ((state (%slot stream stream 0))) (cond ((simple-vector-p state) (not (svref state 1))) ((integerp state) t) (t (listp (cdr state))))))"# },
     Definition { name: "READ-CHAR", text: r#"(defun read-char (&optional stream (eof-error-p t) eof-value recursive-p)
   (declare (ignore recursive-p))
-  (or (%next-character (%reader-of stream)) (%at-end stream eof-error-p eof-value)))"# },
+  (or (multiple-value-bind (state echoes) (%reader-of stream) (%take state echoes)) (%at-end stream eof-error-p eof-value)))"# },
+
     // A string never keeps anybody waiting.
     Definition { name: "READ-CHAR-NO-HANG", text: r#"(defun read-char-no-hang (&optional stream (eof-error-p t) eof-value recursive-p)
-  (if (%is-ready (%reader-of stream)) (read-char stream eof-error-p eof-value recursive-p) nil))"# },
+  (if (%is-ready (%reader-of stream :now)) (read-char stream eof-error-p eof-value recursive-p) nil))"# },
     Definition { name: "UNREAD-CHAR", text: r#"(defun unread-char (character &optional stream)
   (unless (%characterp character) (%wrong-type character 13 0))
-  (let* ((state (%reader-of stream)) (before (- (svref state 3) 1)))
-    (if (or (svref state 5) (< before (svref state 6)) (not (eq character (char (svref state 2) before))))
-        (error "UNREAD-CHAR of ~S, which is not the character that was read last from ~S" character stream))
-    (setf (svref state 3) before)
-    (setf (svref state 5) t)
-    nil))"# },
+  (multiple-value-bind (state echoes) (%reader-of stream :back)
+    (let ((before (- (svref state 3) 1)))
+      (if (or (svref state 5) (< before (svref state 6)) (not (eq character (char (svref state 2) before))))
+          (error "UNREAD-CHAR of ~S, which is not the character that was read last from ~S" character stream))
+      (dolist (echo echoes) (setf (svref echo 4) t))
+      (setf (svref state 3) before)
+      (setf (svref state 5) t)
+      nil)))"# },
+
     // Those that the standard readtable skips (CLHS 2.1.4).
     Definition { name: "%blankp", text: r#"(defun %blankp (character) (%memq character '(#\Space #\Newline #\Tab #\Page #\Return #\Linefeed)))"# },
     Definition { name: "PEEK-CHAR", text: r#"(defun peek-char (&optional peek-type stream (eof-error-p t) eof-value recursive-p)
   (unless (or (null peek-type) (eq peek-type t) (%characterp peek-type)) (%wrong-type peek-type 44 0))
-  (let ((state (%reader-of stream)) (next nil))
-    (tagbody again
-      (setq next (%ahead state))
-      (when (and next peek-type (if (eq peek-type t) (%blankp next) (not (eq next peek-type))))
-        (%next-character state)
-        (go again)))
+  (let ((next nil))
+    (tagbody start
+      (multiple-value-bind (state echoes follows) (%reader-of stream)
+        (tagbody again
+          (setq next (%ahead state))
+          (when (and next peek-type (if (eq peek-type t) (%blankp next) (not (eq next peek-type))))
+            (%take state echoes)
+            (go again)))
+        (if (and (null next) follows) (go start))))
     (or next (%at-end stream (or eof-error-p recursive-p) eof-value))))"# },
+
     Definition { name: "READ-LINE", text: r#"(defun read-line (&optional stream (eof-error-p t) eof-value recursive-p)
   (declare (ignore recursive-p))
-  (let* ((state (%reader-of stream)) (text nil) (from 0) (end 0) (at 0) (read 0))
-    (tagbody more
-      (setq text (svref state 2)) (setq from (svref state 3)) (setq end (svref state 4)) (setq at (+ from read))
-      (tagbody again
-        (when (and (< at end) (not (eq (char text at) #\Newline))) (setq at (+ at 1)) (go again)))
-      (setq read (- at from))
-      (if (and (= at end) (%more-input state)) (go more)))
-    (if (= from end) (return-from read-line (values (%at-end stream eof-error-p eof-value) t)))
-    (setf (svref state 3) (if (< at end) (+ at 1) at))
-    (setf (svref state 5) nil)
-    (values (%part text from at) (= at end))))"# },
+  (let ((before nil))
+    (tagbody start
+      (multiple-value-bind (state echoes follows) (%reader-of stream)
+        (let ((text nil) (from 0) (end 0) (at 0) (read 0))
+          (tagbody more
+            (setq text (svref state 2)) (setq from (svref state 3)) (setq end (svref state 4)) (setq at (+ from read))
+            (tagbody again
+              (when (and (< at end) (not (eq (char text at) #\Newline))) (setq at (+ at 1)) (go again)))
+            (setq read (- at from))
+            (if (and (= at end) (%more-input state)) (go more)))
+          (if (and (= from end) (null before)) (return-from read-line (values (%at-end stream eof-error-p eof-value) t)))
+          (%advance state (if (< at end) (+ at 1) at) echoes)
+          (setq text (%part text from at))
+          (when (and (= at end) follows) (setq before (cons text before)) (go start))
+          (return-from read-line (values (if before (%join (cons text before)) text) (= at end))))))))"# },
+
     Definition { name: "LISTEN", text: r#"(defun listen (&optional stream)
-  (let ((state (%reader-of stream))) (if (and (%is-ready state) (%ahead state)) t nil)))"# },
-    Definition { name: "CLEAR-INPUT", text: r#"(defun clear-input (&optional stream) (%reader-of stream) nil)"# },
+  (let ((state (%reader-of stream :now))) (if (and (%is-ready state) (%ahead state)) t nil)))"# },
+
+    Definition { name: "CLEAR-INPUT", text: r#"(defun clear-input (&optional stream) (%reader-of stream :back) nil)"# },
+
     Definition { name: "CLEAR-OUTPUT", text: r#"(defun clear-output (&optional stream) (%write stream "") nil)"# },
     // Reads an object with the reader. The first value is it, or EOF-VALUE; the second tells whether CLOSING came instead.
     Definition { name: "%read-object", text: r#"(defun %read-object (stream eof-error-p eof-value keep closing)
-  (let* ((state (%reader-of stream)) (text (svref state 2)))
-    (multiple-value-bind (object place is-there) (%read-text (%source-of stream) state text (svref state 3) (svref state 4) keep eof-error-p closing)
+  (multiple-value-bind (state echoes follows) (%reader-of stream)
+    (if (or echoes follows) (return-from %read-object (%read-joint stream eof-error-p eof-value keep closing)))
+    (multiple-value-bind (object place is-there) (%read-text (%source-of stream) state (svref state 2) (svref state 3) (svref state 4) keep eof-error-p closing)
       (declare (ignore place))
       (cond ((not is-there) (values eof-value nil))
             ((eq is-there :more) (%read-object stream eof-error-p eof-value keep closing))
-            ((eq object text) (values nil t))
+            ((eq object (svref state 2)) (values nil t))
             (t (values object nil))))))"# },
     // The host has found a mistake in the text of the stream %READING. What was read is gone.
     Definition { name: "%stop-reading", text: r#"(defun %stop-reading ()
-  (when %reading
-    (let ((state (%reader-of %reading))) (setf (svref state 5) nil) (setf (svref state 3) %stopped-at)))
-  (or %reading '%unknown))"# },
+  (cond ((null %reading) '%unknown)
+        ((simple-vector-p %reading) (%leave-joint %reading %stopped-at) (svref %reading 10))
+        (t (let ((state (%reader-of %reading))) (setf (svref state 5) nil) (setf (svref state 3) %stopped-at)) %reading)))"# },
+
     // In a call from a macro character the white space stays, as for the example of the page.
     Definition { name: "READ", text: r#"(defun read (&optional stream (eof-error-p t) eof-value recursive-p)
   (values (%read-object stream (or eof-error-p recursive-p) eof-value recursive-p nil)))"# },
@@ -1022,12 +1170,27 @@ const LIBRARY: [Definition; 934] = [
     Definition { name: "%write", text: r#"(defun %write (stream string)
   (let ((parts (%slot (%output stream) stream 0)))
     (cond ((integerp parts) (if (eq parts 0) (%wrong-type stream 43 0)) (%write-out parts string))
-          ((simple-vector-p parts) (%wrong-type stream 43 0))
+          ((simple-vector-p parts)
+           (setq stream (%writer-of stream))
+           (if (typep stream 'broadcast-stream) (dolist (each (broadcast-stream-streams stream)) (%write each string)) (%write stream string)))
           ((null (cdr parts)) (%add-part parts string))
           ((consp (cdr parts)) (%write (car (cdr parts)) (%cased string (cdr (cdr parts)))))
           ((eq (cdr parts) :closed) (error 'stream-error :stream stream))
           (t (%refuse "this stream is used after the WITH-OUTPUT-TO-STRING or FORMAT that made it:" stream)))
     string))"# },
+    // The stream that what is written goes to in the end: none that only passes it on to one other.
+    Definition { name: "%writer-of", text: r#"(defun %writer-of (stream)
+  (setq stream (%output stream))
+  (let ((state (%slot stream stream 0)))
+    (unless (simple-vector-p state) (return-from %writer-of stream))
+    (if (eq (svref state 0) :string) (%wrong-type stream 43 0))
+    (if (svref state 1) (error 'stream-error :stream stream))
+    (case (svref state 0)
+      (synonym-stream (%writer-of (symbol-value (svref state 2))))
+      ((two-way-stream echo-stream) (%writer-of (svref state 3)))
+      (broadcast-stream stream)
+      (t (%wrong-type stream 43 0)))))"# },
+
     // No part is empty, so the last one tells whether a line begins, however often a program asks.
     Definition { name: "%add-part", text: r#"(defun %add-part (parts string)
   (if (< 0 (%string-length string)) (%set-car parts (cons string (car parts)))))"# },
@@ -1065,15 +1228,21 @@ const LIBRARY: [Definition; 934] = [
   (%write stream (string character))
   character)"# },
     Definition { name: "TERPRI", text: r#"(defun terpri (&optional stream) (%write stream (string #\Newline)) nil)"# },
-    Definition { name: "FRESH-LINE", text: r#"(defun fresh-line (&optional stream)
-  (%write stream "")
-  (if (%begins-line stream) nil (progn (terpri stream) t)))"# },
+    Definition { name: "FRESH-LINE", text: r#"(defun fresh-line (&optional stream) (%write stream "") (%fresh-line stream))"# },
+    Definition { name: "%fresh-line", text: r#"(defun %fresh-line (stream)
+  (setq stream (%writer-of stream))
+  (cond ((typep stream 'broadcast-stream) (let ((is-new nil)) (dolist (each (broadcast-stream-streams stream) is-new) (setq is-new (%fresh-line each)))))
+        ((%begins-line stream) nil)
+        (t (terpri stream) t)))"# },
+
     // Whether what is written next begins a line.
-    Definition { name: "%begins-line", text: r#"(defun %begins-line (stream &aux (state (%slot (%output stream) stream 0)) (parts nil))
+    Definition { name: "%begins-line", text: r#"(defun %begins-line (stream &aux (state (%slot (setq stream (%writer-of stream)) stream 0)) (parts nil))
   (if (integerp state) (return-from %begins-line (%line-begins state)))
+  (if (simple-vector-p state) (return-from %begins-line (if (svref state 2) (%begins-line (car (last (svref state 2)))) t)))
   (setq parts (car state))
   (if (consp (cdr state)) (return-from %begins-line (%begins-line (car (cdr state)))))
   (if parts (eq (char (car parts) (- (%string-length (car parts)) 1)) #\Newline) t))"# },
+
     Definition { name: "PRINC", text: r#"(defun princ (object &optional stream) (%write stream "") (%show object nil (%output stream)) object)"# },
     Definition { name: "PRIN1", text: r#"(defun prin1 (object &optional stream) (%write stream (%shown object t)) object)"# },
     Definition { name: "PRINT", text: r#"(defun print (object &optional stream)
@@ -1083,7 +1252,7 @@ const LIBRARY: [Definition; 934] = [
   (%write stream " ")
   object)"# },
     Definition { name: "%stream-text", text: r#"(defun %stream-text (stream)
-  (if (or (not (%structure-p stream stream)) (integerp (%slot stream stream 0))) (%wrong-type stream 26 0))
+  (if (or (not (%structure-p stream stream)) (not (eq (%stream-type stream) 'string-stream))) (%wrong-type stream 26 0))
   (if (simple-vector-p (%slot stream stream 0)) (%wrong-type stream 43 0))
   (if (consp (cdr (%slot stream stream 0))) (%refuse "the text of a stream inside ~( of FORMAT cannot be taken:" stream))
   (%join (car (%slot stream stream 0))))"# },
@@ -2140,7 +2309,8 @@ const LIBRARY: [Definition; 934] = [
                ((eq type 'restart) (%structure-p object restart))
                ((eq type 'readtable) (%structure-p object readtable))
                ((eq type 'random-state) (random-state-p object))
-               ((eq type 'string-stream) (and (%structure-p object stream) (not (integerp (%slot object stream 0)))))
+               ((%memq type '(string-stream synonym-stream two-way-stream echo-stream broadcast-stream concatenated-stream))
+                (and (%structure-p object stream) (eq (%stream-type object) type)))
                ((eq type 'boolean) (or (null object) (eq object t)))
                ((eq type 'bit) (or (eql object 0) (eql object 1)))
                ((eq type 'unsigned-byte) (and (integerp object) (<= 0 object)))
@@ -2452,9 +2622,12 @@ const LIBRARY: [Definition; 934] = [
         ((%memq name '(package hash-table restart)) (typep object name))
         ((eq name 'structure-object) (and (%structure-name object) (not (%is-condition object (%condition-number 'condition)))))
         ((eq name 'stream) (%structure-p object stream))
-        ((eq name 'string-stream) (and (%structure-p object stream) (not (integerp (%slot object stream 0)))))
         ((%structure-p object standard-object) (dolist (class (%classes-of-class (class-of object)) nil) (if (eq (%name-of-class class) name) (return t))))
-        ((%supers-of name) (if (and (%structure-p object stream) (%memq 'stream (%supers-of name))) (if (integerp (%slot object stream 0)) (%refuse "TYPEP does not support this type for a stream:" name) nil)))
+        ;; Whether a stream of the terminal is a file stream is not said.
+        ((%supers-of name)
+         (if (and (%structure-p object stream) (%memq 'stream (%supers-of name)))
+           (if (and (eq name 'file-stream) (integerp (%slot object stream 0))) (%refuse "TYPEP does not support this type for a stream:" name) (eq (%stream-type object) name))
+           nil))
         (t (typep object name))))"# },
     // Numbers: what is left of the interval, in pieces (LOW IS-OPEN HIGH IS-OPEN); no limit is NIL.
     Definition { name: "%common", text: r#"(defun %common (a b)
@@ -2569,8 +2742,8 @@ const LIBRARY: [Definition; 934] = [
         ((%structure-p object standard-object)
          (let* ((class (class-of object)) (name (%name-of-class class))) (if (and name (eq (find-class name nil) class)) name class)))
         ((%structure-p object readtable) 'readtable)
-        ((%structure-p object stream) (if (integerp (%slot object stream 0)) 'stream 'string-stream))
         ((random-state-p object) 'random-state)
+        ((%structure-p object stream) (%stream-type object))
         (t (%refuse "TYPE-OF is not supported for" object))))"# },
     // The classes of CLHS figure 4-8 that are no conditions, by the class they belong to: each with the names after its own in its class precedence list,
     // but without T at the end. spec/classes.tsv has the same from the pages.
@@ -2638,7 +2811,7 @@ const LIBRARY: [Definition; 934] = [
                    ((packagep object) 'package)
                    ((hash-table-p object) 'hash-table)
                    (t (%refuse "CLASS-OF is not supported for" object)))))
-          ((eq type 1) (%system-class (if (integerp (%slot object stream 0)) 'stream 'string-stream)))
+          ((eq type 1) (%system-class (%stream-type object)))
           ((eq type 2) (%system-class 'restart))
           ((eq type 3) (%system-class 'readtable))
           ((eq type 5) (%system-class 'random-state))
