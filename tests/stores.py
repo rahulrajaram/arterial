@@ -25,6 +25,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('conditions','new_condition','.*','an object being made'),
  ('heap','alloc_object|alloc_string|new_function|cons|new_string|new_symbol','.*','an object being made'),
  ('ratios','ratio_object',r'at \+ RATIO_(TOP|BOTTOM)','an object being made'),
+ ('complex','pair_object',r'at \+ (REAL_PART|IMAGINARY_PART|24)','an object being made'),
  ('floats','double_object',r'at \+ 8','an object being made'),
  ('standard','fixed_double',r'at( \+ 8)?','an object being made'),
  ('structures','structure_request',r'at \+ i \* 8','an object being made'),
