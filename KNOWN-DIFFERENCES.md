@@ -34,6 +34,15 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   error is reported, and the form's result is the first. SBCL enters its debugger.
 - **An error that nobody handles ends its form, also if its report fails or leaves.** If the report function exits with
   `throw`, `return-from` or a restart, the message says "its report failed". SBCL lets that exit happen, and the program goes on.
+- **A mistake in a format control is an error when `format` gets there,** so what stands before it is written, and a mistake that is never reached does not matter. That holds for a
+  `~:^` outside `~:{` and `~:@{` too, and for `formatter`. SBCL reads the whole string first.
+- **`~:^` in the string of a `~@?` can end the `~:{` around it,** as the page of `~@?` says that the string counts as if it stood there. SBCL signals an error.
+- **What `~{` takes must be a list, and a parameter must be a number where one is needed,** also if nothing is done with it, as in `(format nil "~0{~a~}" 5)`. SBCL goes on.
+- **`~f`, `~e`, `~g` and `~$` round the exact value of the number once, and from the middle between two away from zero.** So `(format nil "~,2e" 637.5)` is `6.38e+2`, and 9.96 with one digit is
+  `1.0e+1`. SBCL sometimes rounds twice or takes the last digit away, and it writes `6.37e+2` and `10.0e+0`. A ratio is not made a float first if the number of digits is given. An integer never is.
+- **`~f` with only a width always writes a digit behind the point,** unless there is a character for what does not fit and only that digit is too much: `(format nil "~2f" 1.0)` is `1.0`. SBCL writes `1.`
+- **`~g` without a number of digits takes as many as its page says,** so `(format nil "~g" 1e10)` is `1.0000000e+10`. SBCL writes `10000000000.` with four spaces.
+- **The exponent of zero is zero in `~e`,** whatever the scale factor. A scale factor that does not fit the number of digits is an error.
 - **`~` at the end of a line in a format control skips the whitespace that follows only up to the next newline.** So
   says CLHS 22.3.9.3; SBCL also skips empty lines.
 - **A reader of a condition slot signals a `type-error` for any other object.** In SBCL it is a generic function, and the
