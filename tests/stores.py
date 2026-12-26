@@ -28,6 +28,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('image','copy_object',r'to \+ i \* 8','an object being made'),
  ('functions','make_generic','at','the header of a function just made, no value'),
  ('ratios','ratio_object',r'at \+ RATIO_(TOP|BOTTOM)','an object being made'),
+ ('complex','pair_object',r'at \+ (REAL_PART|IMAGINARY_PART|24)','an object being made'),
  ('floats','double_object',r'at \+ 8','an object being made'),
  ('standard','fixed_double',r'at( \+ 8)?','an object being made'),
  ('structures','structure_request',r'at \+ i \* 8','an object being made'),
