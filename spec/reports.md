@@ -57,6 +57,9 @@ FILE:LINE:COLUMN: error[CODE]: message
 - **An error in a cleanup**, after an error that ends the form, has a report of its own. The first error comes first, and the value line names it.
 - **A condition that the program signals** has the code `condition` (`control-error` or `program-error` if it is of exactly that type), and its message is `NAME: REPORT`. An error while that report is made is reported
   in its place, with the note `while reporting NAME`. Handlers and the value line still see NAME, and the exit status is 1.
+  If a report fails inside another, there is a note for each, the innermost first, and the value line has the outermost.
+- **ERROR with a string.** The message is the text that FORMAT makes of it. An object printed by `~A` or `~S` is cut after 200 characters; a string given to them directly, and an integer
+  printed by `~D`, `~B`, `~O`, `~X` or `~R`, are not. If FORMAT can't make the text, or it has 10,000 characters or more, the message is the string and the list of the arguments.
 - **A redefined function** that is still running keeps its old places.
 - **A refusal** has the word `refused` in place of `error[CODE]`. No handler sees it; a note says so if the program has any there. Exit status 3, even after errors.
 - **After an error** in a top-level form the program goes on with the next form. The exit status at the end is 1, and 0 only if no form ended in an error.
