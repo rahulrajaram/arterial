@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Checks tests/reports.cases against spec/reports.md. Usage: tests/reports.py [PROGRAM], after: blood build arterial.main -o arterial.
 A case marked `later` may be refused; once it gives the right report, its mark must go. Anything else is a failure."""
-import collections,json,os,re,subprocess as sp,sys,tempfile
+import collections,json,os,re,signal,subprocess as sp,sys,tempfile
 here=os.path.dirname(os.path.abspath(__file__)); program=os.path.abspath(sys.argv[1] if len(sys.argv)>1 else here+'/../arterial')
+# The limit is processor time, so that other work on the machine makes no difference. The clock only stops what waits for ever.
+LIMITED=['bash','-c','ulimit -t 20; exec "$0" "$@"',program]
 SHIFT=7
 UNREAD='nothing after this place was read$|nothing (in|of) it was run$'
 
@@ -73,7 +75,7 @@ def bad_advice(source,events):
         changed=source[:line-1]+[row[:column-1]+(new+' '+old if new=='funcall' else new)+row[end-1:]]+source[line:]
         if new==old: return f'advises what is there: {text}'
         with tempfile.TemporaryDirectory() as d:
-            open(d+'/p.lisp','w').write('\n'.join(changed)); sp.run([program,'--diagnostics','out','p.lisp'],cwd=d,capture_output=True,timeout=20)
+            open(d+'/p.lisp','w').write('\n'.join(changed)); sp.run(LIMITED+['--diagnostics','out','p.lisp'],cwd=d,capture_output=True,timeout=120)
             again=[e for e in map(json.loads,open(d+'/out')) if e.get('start')==g['start'] and e['code']==g['code'] or e.get('severity')=='refused' and not any(o.get('severity')=='refused' for o in events)]
         if again: return f'{text!r} does not help: {again[0]["message"]}'
     return ''
@@ -83,8 +85,9 @@ def report(source,printed):
     source=source+['']
     with tempfile.TemporaryDirectory() as d:
         open(d+'/p.lisp','w').write('\n'.join(source))
-        try: r=sp.run([program,'--print-values','--diagnostics','out','p.lisp'],cwd=d,capture_output=True,text=True,timeout=20)
-        except sp.TimeoutExpired: return None,'no end after 20 s'
+        try: r=sp.run(LIMITED+['--print-values','--diagnostics','out','p.lisp'],cwd=d,capture_output=True,text=True,timeout=120)
+        except sp.TimeoutExpired: return None,'no end after 120 s'
+        if r.returncode in (-signal.SIGXCPU,-signal.SIGKILL): return None,'no end after 20 s of processor time'
         events=[json.loads(l) for l in open(d+'/out')] if os.path.exists(d+'/out') else []
     printed.extend(r.stdout.splitlines())
     failed=any(l.startswith('ERROR ') for l in r.stdout.splitlines())

@@ -16,7 +16,8 @@ check() {
     bad=$((bad + 1)); echo "FAIL $1: status $code, not $2"; diff want.out out | head -5; diff want.err err | head -5
   fi
 }
-run() { : >out; : >err; timeout 20 "$program" "$@" >out 2>err; code=$?; }
+# The limit is processor time, so that other work on the machine makes no difference. The clock only stops what waits for ever.
+run() { : >out; : >err; (ulimit -t 20; exec timeout 120 "$program" "$@") >out 2>err; code=$?; }
 
 printf '%s' '(princ "a") (list 1 2) (warn "w") (car 5) (princ "b")' >p.lisp
 report='p.lisp:1:40: error[type-error/argument]: argument 1 of CAR must be a list, got 5
