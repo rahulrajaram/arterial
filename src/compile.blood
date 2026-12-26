@@ -7,10 +7,10 @@ namespace arterial
 
 /// The errors that end a form. The code of each is its place in `FAULTS`, so that no two can share one.
 @derive(Copy, Eq) enum Fault {
-    None, Type, Bignum, Heap, Arguments, Undefined, Unbound, Division, Stack, Package, Simple, Values, UnboundSlot, Condition, Control, End, Reader
+    None, Type, Bignum, Heap, Arguments, Undefined, Unbound, Division, Stack, Package, Simple, Values, UnboundSlot, Condition, Control, End, Reader, Overflow
 }
 struct FaultName { fault: Fault, name: str }
-const FAULTS: [FaultName; 17] = [
+const FAULTS: [FaultName; 18] = [
     FaultName { fault: .None, name: "" }
     FaultName { fault: .Type, name: "TYPE-ERROR" }
     FaultName { fault: .Bignum, name: "NEEDS-BIGNUM" }
@@ -29,6 +29,7 @@ const FAULTS: [FaultName; 17] = [
     // Only the host raises these.
     FaultName { fault: .End, name: "END-OF-FILE" }
     FaultName { fault: .Reader, name: "READER-ERROR" }
+    FaultName { fault: .Overflow, name: "FLOATING-POINT-OVERFLOW" }
 ]
 fn code_for(fault: Fault) -> u64 {
     let found = FAULTS.len()
@@ -49,6 +50,7 @@ const ERR_ARGUMENTS: u64 = code_for(.Arguments)
 const ERR_UNDEFINED: u64 = code_for(.Undefined)
 const ERR_UNBOUND: u64 = code_for(.Unbound)
 const ERR_DIVISION: u64 = code_for(.Division)
+const ERR_OVERFLOW: u64 = code_for(.Overflow)
 const ERR_STACK: u64 = code_for(.Stack)
 /// Only requests end in these.
 const ERR_PACKAGE: u64 = code_for(.Package)
@@ -1018,13 +1020,14 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
     f.a.alu32_imm(.And, .Rcx, marks.to_i64())
 }
 
-/// Whether an argument is known to be no integer but a fixnum.
+/// Whether an argument is known to be no number that is an object.
 fn is_no_big(t: Tree, args: List, i: u64) -> bool {
     let node = t.nodes[t.children[args.at + i]].node
     node is .Literal(_) || node is .Nil
 }
 
-/// The flags say Equal if rdx and rax are the same word. Makes that so too for two integers with the same digits.
+/// The flags say Equal if rdx and rax are the same word. Makes that so too for two integers with the same digits, and for two
+/// doubles with the same bits.
 @inline(never) fn compare_integers(mut f: Fn) {
     let done = f.a.new_label()
     f.a.jump_if(.Equal, done)
@@ -1033,8 +1036,12 @@ fn is_no_big(t: Tree, args: List, i: u64) -> bool {
     f.a.test8_imm(.Rcx, 15)
     f.a.jump_if(.NotEqual, done)
     f.a.load8(.Rcx, x64.at(.Rcx, 0))
+    let is_number = f.a.new_label()
     f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    f.a.jump_if(.Equal, is_number)
+    f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_DOUBLE << 4).to_i64())
     f.a.jump_if(.NotEqual, done)
+    f.a.bind(is_number)
     f.a.mov32(.Rcx, .Rdx)
     f.a.alu32_imm(.And, .Rcx, 15)
     f.a.alu32_imm(.Cmp, .Rcx, TAG_OBJECT.to_i64())
@@ -1064,7 +1071,7 @@ fn is_no_big(t: Tree, args: List, i: u64) -> bool {
             gen_pair(mut f, t, args)?
             pop_left(mut f)
             f.a.alu(.Cmp, .Rdx, .Rax)
-            // Only two integers that are no fixnums can be EQL without being EQ.
+            // Only two integers that are no fixnums, or two doubles, can be EQL without being EQ.
             if !is_no_big(t, args, 0) && !is_no_big(t, args, 1) { compare_integers(mut f) }
             .Equal
         }
@@ -1078,6 +1085,26 @@ fn is_no_big(t: Tree, args: List, i: u64) -> bool {
             f.a.bind(done)
             .Equal
         }
+        .Numberp | .Floatp => {
+            gen_child(mut f, t, args, 0)?
+            let done = f.a.new_label()
+            if predicate is .Numberp {
+                f.a.test8_imm(.Rax, 1)
+                f.a.jump_if(.Equal, done)
+            }
+            f.a.mov32(.Rcx, .Rax)
+            f.a.alu32_imm(.And, .Rcx, 255)
+            f.a.alu32_imm(.Cmp, .Rcx, SINGLE_FLOAT.to_i64())
+            f.a.jump_if(.Equal, done)
+            if predicate is .Numberp {
+                compare_kind(mut f, KIND_INTEGER)
+                f.a.jump_if(.Equal, done)
+            }
+            compare_kind(mut f, KIND_DOUBLE)
+            f.a.bind(done)
+            .Equal
+        }
+        .Doublep => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_DOUBLE); .Equal }
         .Evenp | .Oddp => {
             gen_child(mut f, t, args, 0)?
             let way = slow_way(mut f, t, args, 0, .LowBit, .One)
@@ -1915,7 +1942,7 @@ fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
     f.a.jump_if(.NotEqual, slow)
     f.a.mov(.R8, .Rax)
     f.a.load(.R9, slot(f.depth - 2))
-    // EQ compares any key as a word, EQL all but big integers, EQUAL and EQUALP only fixnums and symbols.
+    // EQ compares any key as a word, EQL all but big integers and doubles, EQUAL and EQUALP only fixnums and symbols.
     let is_word = f.a.new_label()
     f.a.load(.Rcx, object_cell(.R8, TABLE_TEST))
     let is_eql = f.a.new_label()
@@ -1935,6 +1962,8 @@ fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
     f.a.jump_if(.NotEqual, is_word)
     f.a.load8(.Rcx, object_cell(.R9, 0))
     f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    f.a.jump_if(.Equal, slow)
+    f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_DOUBLE << 4).to_i64())
     f.a.jump_if(.Equal, slow)
     f.a.bind(is_word)
     // The index is good if no hash depends on an address, or if nothing has moved since.
@@ -1980,7 +2009,14 @@ fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
     f.a.mov32(.Rdi, .Rdi)
     f.a.alu(.Add, .Rdi, .Rdi)
     f.a.alu_load(.Cmp, .R9, probed_cell(0))
-    f.a.jump_if(.NotEqual, next)
+    let found = f.a.new_label()
+    f.a.jump_if(.Equal, found)
+    // To EQUALP this may be a float with the value of an integer.
+    f.a.load(.Rcx, object_cell(.R8, TABLE_TEST))
+    f.a.alu_imm(.Cmp, .Rcx, 6)
+    f.a.jump_if(.Equal, slow)
+    f.a.jump(next)
+    f.a.bind(found)
 }
 
 /// The key, at 0, or the value, at 8, of the entry that `emit_probe` found.
@@ -2012,7 +2048,7 @@ fn probed_cell(part: u64) -> x64.Mem { x64.at_index(.R10, .Rdi, .Eight, (STORE_E
     f.a.load(.Rdi, object_cell(.R8, TABLE_USED))
     f.a.alu(.Cmp, .Rdi, .R11)
     f.a.jump_if(.Above, slow)
-    // Only fixnums, symbols and characters are always the same word.
+    // Only fixnums, symbols, characters and single floats are always the same word.
     let is_lasting = f.a.new_label()
     f.a.test8_imm(.R9, 1)
     f.a.jump_if(.Equal, is_lasting)
