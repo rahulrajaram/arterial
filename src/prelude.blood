@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 750] = [
+const LIBRARY: [Definition; 751] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -447,7 +447,8 @@ const LIBRARY: [Definition; 750] = [
                                     ((or (eq type 'division-by-zero) (eq type 'floating-point-overflow)) (list :operation '%unknown :operands '%unknown))
                                     ((or (eq type 'end-of-file) (eq type 'reader-error)) (list :stream '%unknown))
                                     ((eq type 'package-error) (list :package datum))
-                                    ((or (eq type 'simple-error) (and detail (eq type 'program-error))) (list :format-control "~A" :format-arguments (list detail))))))
+                                    ((eq type 'simple-error) (list :format-control "~A" :format-arguments (list detail)))
+                                    ((and detail (eq type 'program-error)) (list :text detail)))))
     (%unhandled code datum detail address frame)))"# },
     Definition { name: "HANDLER-BIND", text: r#"(defmacro handler-bind (bindings &rest forms)
   (let ((entries nil))
@@ -572,7 +573,7 @@ const LIBRARY: [Definition; 750] = [
     // FUNCALL or APPLY without the arguments that it needs.
     Definition { name: "%call-too-short", text: r#"(defun %call-too-short (name &rest arguments)
   (let ((text (format nil "~A needs at least ~A, got ~D" name (if (eq name 'apply) "2 arguments" "1 argument") (length arguments))))
-    (%fail (%make-condition 0 (list :format-control "~A" :format-arguments (list text))) "~A" text)))"# },
+    (%fail (%make-condition 0 (list :text text)) "~A" text)))"# },
     Definition { name: "%missing-setter", text: r#"(defun %missing-setter (name &rest arguments)
   (let ((setter (list 'setf name)))
     (%fail (make-condition 'undefined-function :name setter) "there is no function ~S" setter)))"# },
@@ -748,11 +749,15 @@ const LIBRARY: [Definition; 750] = [
         (setq keys (cdr keys))))
     (%new-condition type (%reverse values))))"# },
     Definition { name: "%has-report", text: r#"(defun %has-report (condition)
-  (or (%condition-part (%condition-type condition) -3) (%is-condition condition (%condition-number 'simple-condition))))"# },
+  (or (%condition-part (%condition-type condition) -3) (%told condition) (%is-condition condition (%condition-number 'simple-condition))))"# },
+    // The text of a PROGRAM-ERROR that arterial has found itself, or NIL for any other condition. It is no SIMPLE-CONDITION, as its TYPE-OF is PROGRAM-ERROR.
+    Definition { name: "%told", text: r#"(defun %told (condition)
+  (if (eql (%condition-type condition) (%condition-number 0)) (%condition-slot condition 'program-error :text) nil))"# },
     // What the condition's own report writes, or NIL if its type has none that the standard describes.
     Definition { name: "%report-text", text: r#"(defun %report-text (condition)
   (let ((report (%condition-part (%condition-type condition) -3)))
     (cond (report (let ((stream (%string-stream))) (%run-report report condition stream) (%stream-text stream)))
+          ((%told condition))
           ((%is-condition condition (%condition-number 'simple-condition))
            (%format-to-string (%condition-slot condition 'simple-condition :format-control)
                               (%condition-slot condition 'simple-condition :format-arguments)))
@@ -857,6 +862,7 @@ const LIBRARY: [Definition; 750] = [
                        ((and (not escape) (%structure-p object 2)) (%slot object 2 2)))))
     (cond ((and report is-condition) (%run-report report object stream))
           (report (%call-program report stream))
+          ((and is-condition (%told object)) (%write stream (%told object)))
           ((and is-condition (%is-condition object (%condition-number 'simple-condition)))
            (let ((arguments (%condition-slot object 'simple-condition :format-arguments)))
              (%format-run (%condition-slot object 'simple-condition :format-control) (%list* stream arguments arguments))))
@@ -1279,7 +1285,7 @@ const LIBRARY: [Definition; 750] = [
     // has what each element is: the number of a slot, or a form for one that is no slot. `type` in the functions below is a number or (KIND . LAYOUT).
     Definition { name: "DEFSTRUCT", text: r#"(defmacro defstruct (name &rest slots)
   (let* ((options (if (consp name) (%structure-options (cdr name)) nil)) (called (if (consp name) (car name) name))
-         (kind (%structure-kind options called)) (include (%find-option options :include))
+         (kind (let ((k (%structure-kind options called))) (if (consp k) (return-from defstruct k) k))) (include (%find-option options :include))
          (parent (if include (%included-structure (car (cdr include)) kind) nil)) (parts nil) (names nil) (read-only nil) (specs nil) (types nil) (typed nil) (type nil)
          (readers (car (cdr (cdr parent)))) (makers nil) (functions nil) (definitions nil) (notes nil) (values nil) (prefix nil) (copier nil) (predicate nil) (i 0))
     (if (%textp (car slots)) (setq slots (cdr slots)))
@@ -1388,18 +1394,18 @@ const LIBRARY: [Definition; 750] = [
       (when (and key (eql (car s) key))
         (if (and kind (not (eq kind (car (car (cdr (cdr (cdr s)))))))) (%malformed "an included structure must have the same :TYPE:" name))
         (return (if kind (list (car s) (car (cdr s)) (car (cdr (cdr s))) (cdr (car (cdr (cdr (cdr s)))))) s))))))"# },
-    // What the objects are: NIL, LIST, VECTOR or STRING.
+    // What the objects are: NIL, LIST, VECTOR or STRING. If two options don't go together, a form that says so: no page makes that a PROGRAM-ERROR.
     Definition { name: "%structure-kind", text: r#"(defun %structure-kind (options name)
   (let* ((option (%find-option options :type)) (type (car (cdr option))) (predicate (%find-option options :predicate)))
     (cond ((null option)
            (if (%find-option options :initial-offset) (%malformed "DEFSTRUCT allows :INITIAL-OFFSET only with :TYPE:" name))
            nil)
           (t (%check-type-name name)
-             (if (and (car (cdr predicate)) (not (%find-option options :named))) (%malformed "a structure with :TYPE and without :NAMED cannot have a predicate:" (car (cdr predicate))))
+             (if (and (car (cdr predicate)) (not (%find-option options :named))) (return-from %structure-kind (list 'error "a structure with :TYPE and without :NAMED cannot have a predicate: ~S" (list 'quote (car (cdr predicate))))))
              (cond ((eq type 'list) 'list)
                    ((eq type 'vector) 'vector)
                    ((and (consp type) (eq (car type) 'vector) (consp (cdr type)) (null (cdr (cdr type))))
-                    (if (and (%find-option options :named) (not (subtypep 'symbol (car (cdr type))))) (%malformed "the elements of this :TYPE cannot be the name of a structure:" type))
+                    (if (and (%find-option options :named) (not (subtypep 'symbol (car (cdr type))))) (return-from %structure-kind (list 'error "the elements of this :TYPE cannot be the name of a structure: ~S" (list 'quote type))))
                     (cond ((eq (%upgraded (car (cdr type))) t) 'vector)
                           (t 'string)))
                    (t (%refuse "this :TYPE of DEFSTRUCT is not supported:" type)))))))"# },
@@ -2106,10 +2112,8 @@ const LIBRARY: [Definition; 750] = [
   (and (dolist (x yes t) (unless (%is-name-under name (second x)) (return nil)))
        (dolist (x no t) (if (and (eq (car x) '%objects) (%is-name-under name (second x))) (return nil)))))"# },
     // The types that have a name but no other form here, except those a program defines and the conditions, each with all its supertypes.
-    // The first stands for our own condition type, which has no name of its own (see conditions.blood).
     Definition { name: "%object-types", text: r#"(defun %object-types ()
-  '((%program-error program-error simple-error simple-condition error serious-condition condition)
-    (function) (compiled-function function) (generic-function function) (standard-generic-function generic-function function)
+  '((function) (compiled-function function) (generic-function function) (standard-generic-function generic-function function)
     (package) (hash-table) (restart) (readtable) (random-state) (pathname) (logical-pathname pathname) (method-combination) (structure-object)
     (stream) (broadcast-stream stream) (concatenated-stream stream) (echo-stream stream) (file-stream stream) (string-stream stream) (synonym-stream stream) (two-way-stream stream)
     (standard-object) (class standard-object) (built-in-class class standard-object) (structure-class class standard-object) (standard-class class standard-object)
