@@ -491,6 +491,9 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
   "The variables that the declarations at the head of BODY make special, and so visible in it (3.3.4)."
   (loop for x in body while (or (stringp x) (and (consp x) (eq (car x) 'declare)))
         append (loop for d in (and (consp x) (cdr x)) when (eq (car d) 'special) append (cdr d))))
+(defun block-of (name)
+  "The name of the block around a function called NAME, which can be (SETF F)."
+  (if (consp name) (second name) name))
 (defun scoped-p (x blocks tags variables)
   "True if a form arterial's grammar accepts also keeps the rules about names in spec/forms.lisp."
   (labels ((all (xs) (every (lambda (y) (scoped-p y blocks tags variables)) xs))
@@ -510,16 +513,18 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
             ;; A standard name declared special is undefined (11.1.2.1.2), and refused.
             (declare (notany (lambda (n) (gethash (symbol-name n) *names*)) (declared-special (list x))))
             (locally (every (lambda (y) (scoped-p y blocks tags (append (declared-special args) variables))) args))
-            (function (or (atom (car args)) *as-supported* (function-scoped-p (cdar args) blocks tags variables)))
+            (function (or (atom (car args))
+                          (and (eq (caar args) 'setf) (not (gethash (symbol-name (cadar args)) *names*)))
+                          *as-supported* (function-scoped-p (cdar args) blocks tags variables)))
             (eval-when (or (null (intersection '(:execute eval) (car args))) (all (cdr args))))
-            (defun (or *as-supported* (function-scoped-p (cdr args) blocks tags variables (cons (car args) blocks))))
+            (defun (or *as-supported* (function-scoped-p (cdr args) blocks tags variables (cons (block-of (car args)) blocks))))
             (defmacro (or *as-supported* (macro-scoped-p (cdr args) blocks tags variables (cons (car args) blocks))))
             ((flet labels)
              (let ((names (mapcar #'car (car args))))
-               (and (= (length names) (length (remove-duplicates names)))
-                    (notany (lambda (n) (gethash (symbol-name n) *names*)) names) ; undefined (11.1.2.1.2), refused
+               (and (= (length names) (length (remove-duplicates names :test #'equal)))
+                    (notany (lambda (n) (gethash (symbol-name (block-of n)) *names*)) names) ; undefined (11.1.2.1.2), refused
                     (or *as-supported*
-                        (every (lambda (d) (function-scoped-p (cdr d) blocks tags variables (cons (car d) blocks))) (car args)))
+                        (every (lambda (d) (function-scoped-p (cdr d) blocks tags variables (cons (block-of (car d)) blocks))) (car args)))
                     (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) variables))) (cdr args)))))
             (block (every (lambda (y) (scoped-p y (cons (car args) blocks) tags variables)) (cdr args)))
             (return-from (and (member (car args) blocks) (all (cdr args))))

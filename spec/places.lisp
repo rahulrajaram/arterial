@@ -7,7 +7,7 @@
       (list cdr (list cdr box) (list cons 99 initial))
       (list nth (list nth index box) indexed)
       (list nested (list car (list cdr (list car box))) (list list (list list 99 initial)))
-      (refused (list writer (list qa-head box) (list list initial 99)))))
+      (list writer (list qa-head box) (list list initial 99))))
 (define accessor
   (seq (list defun qa-head (list xs) (list car xs))
        (list defun (list setf qa-head) (list item xs) (list setf (list car xs) item))))
@@ -47,7 +47,7 @@
       (list predicate comparison)))
 
 ;; Argument grammars for the generated subset (5.3, 12.2).
-(define target-place (or lexical (list (or car cdr) form) (refused (list qa-head form)) (list nth form form)))
+(define target-place (or lexical (list (or car cdr) form) (list own-symbol (* form)) (list nth form form)))
 (operator setf "5.3" supported (* target-place form))
 (operator push "14.2" supported (seq form target-place))
 (operator pop "14.2" supported target-place)
@@ -61,7 +61,7 @@
 ;; In CASE, T and OTHERWISE by themselves only begin the last clause. In ECASE they would be keys like any other; refused.
 (define case-keys (or case-key (list (* object))))
 (operator case "5.3" supported (seq form (* (list case-keys (* form))) (? (list (or t otherwise) (* form)))))
-(operator ecase "5.3" supported (seq form (* (list (or case-keys (refused (or t otherwise))) (* form)))))
+(operator ecase "5.3" supported (seq form (* (list (or case-keys t otherwise) (* form)))))
 ;; Functions check the number of their arguments when the call runs (CLHS 3.5.1), so any number may be compiled.
 (operator eql "5.3" supported (* form))
 (operator evenp "12.2" supported (* form))

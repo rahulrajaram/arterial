@@ -28,5 +28,5 @@
 (program evaluation "3.8" required supported (or evaluation (list definitions install)))
 
 ;; Definitions in these programs, in places.lisp and inside other forms (3.8, 5.3). Defining a standard name is undefined (11.1.2.1.2).
-(operator defun "5.3" supported (seq (or own-symbol (refused function-name)) (list ordinary) documented-body))
+(operator defun "5.3" supported (seq (or own-symbol (list setf own-symbol)) (list ordinary) documented-body))
 (operator defmacro "3.8" supported (seq (or own-symbol (refused symbol)) (list macro) documented-body))

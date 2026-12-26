@@ -539,7 +539,7 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
 
 /// DEFUN or DEFMACRO inside another form: a function like that of a LAMBDA, which the symbol gets when this runs.
 @inline(never) fn read_definition(mut rt: Rt, mut t: Tree, head: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let name = part_defined(rt, head, args)?
+    let name = function_symbol(mut rt, part_defined(rt, head, args)?)?
     let params = cons_of_part(rt, args, 1)
     let body = if params != 0 { cdr(params) } else { list_of(rt, rt.held[args.at + 2..args.at + args.len])? }
     let lowered = lower_definition(mut rt, head, name, part(rt, args, 1), body)?
@@ -549,7 +549,14 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
     t.waiting.push(t.add(.Literal(name)))
     t.waiting.push(t.add(.Closure(function)))
     let both = t.take(start)
-    t.add(.Operation { operation: if head == "DEFUN" { .SetFunction } else { .SetMacro }, args: both })
+    let node = t.add(.Operation { operation: if head == "DEFUN" { .SetFunction } else { .SetMacro }, args: both })
+    let shown_name = function_name(rt, name)
+    if shown_name == name { return node }
+    let again = t.waiting.len()
+    t.waiting.push(node)
+    t.waiting.push(t.add(.Constant(add_constant(mut rt, shown_name)?)))
+    let all = t.take(again)
+    t.add(.Sequence(all))
 }
 
 @inline(never) fn part_defined(rt: Rt, head: str, args: Parts) -> u64 needs { std.Unsafe } fails { Refused } {
@@ -563,7 +570,7 @@ fn read_function_body(mut rt: Rt, mut t: Tree, name: u64, l: Lowered, itself: u6
     if args.len == 0 { fail malformed("FLET and LABELS need a list of functions") }
     let definitions = hold(mut rt, part(rt, args, 0))?
     let scope = t.function_names.len()
-    let names = local_names(rt, mut t, definitions)?
+    let names = local_names(mut rt, mut t, definitions)?
     if is_labels { for n in names { t.function_names.push(n) } }
     let start = t.waiting.len()
     for i in 0..definitions.len {
@@ -602,13 +609,13 @@ fn check_local_name(rt: Rt, s: u64, kind: str, part: u64) needs { std.Unsafe } f
 }
 
 /// The variables that hold the functions of one FLET or LABELS.
-@inline(never) fn local_names(rt: Rt, mut t: Tree, definitions: Parts) -> Vec<Name> needs { std.Unsafe } fails { Refused } {
+@inline(never) fn local_names(mut rt: Rt, mut t: Tree, definitions: Parts) -> Vec<Name> needs { std.Unsafe } fails { Refused } {
     let names: Vec<Name> = []
     for i in 0..definitions.len {
         let x = part(rt, definitions, i)
-        if !is_cons(x) || !is_symbol(car(x)) { fail Refused { what: "FLET and LABELS need functions with a symbol for a name", is_error: !is_cons(x) || !names_function(rt, car(x)) } }
-        let s = car(x)
-        check_local_name(rt, s, "function", part_of_part(1, i))?
+        if !is_cons(x) || !names_function(rt, car(x)) { fail malformed("FLET and LABELS need functions with a symbol for a name") }
+        let s = function_symbol(mut rt, car(x))?
+        check_local_name(rt, block_name(rt, s), "function", part_of_part(1, i))?
         for n in names { if n.symbol == s { fail refuse("${shown(rt, s)} is defined twice in one FLET or LABELS") } }
         names.push(Name { symbol: s, number: t.new_variable(), function: t.current, place: rt.place })
     }
@@ -628,19 +635,22 @@ fn check_local_name(rt: Rt, s: u64, kind: str, part: u64) needs { std.Unsafe } f
 @inline(never) fn lower_local_function(mut rt: Rt, x: u64, name: u64) -> Lowered needs { std.Unsafe } fails { Refused } {
     let parts = elements(rt, x)?
     if parts.len() < 2 { fail malformed("a function in FLET or LABELS needs a lambda list") }
-    lower_function(mut rt, parts[1], cdr(cdr(x)), name)?
+    lower_function(mut rt, parts[1], cdr(cdr(x)), block_name(rt, name))?
 }
 
 @inline(never) fn read_named_function(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     arity("FUNCTION", args, 1)?
     let x = part(rt, args, 0)
     if is_lambda(rt, x) { return read_lambda(mut rt, mut t, x)? }
-    if !is_symbol(x) { fail Refused { what: "FUNCTION needs a symbol or a LAMBDA expression", is_error: !names_function(rt, x) } }
+    if !names_function(rt, x) { fail malformed("FUNCTION needs a symbol or a LAMBDA expression") }
+    let is_setter = !is_symbol(x)
+    x = function_symbol(mut rt, x)?
     if find_name(t.function_names, x) is .Some(n) {
         if n.number == MACRO_HERE { fail malformed("#'${shown(rt, x)} names no function where ${shown(rt, x)} is a macro of MACROLET") }
         t.use_variable(n.number)
         return t.add(.Variable(n.number))
     }
+    if is_setter && (flags(block_name(rt, x)) & STANDARD != 0 || is_accessor(rt, block_name(rt, x))) { fail refuse("the function ${shown(rt, x)} is not supported") }
     if is_library_function(x) { compile_library(mut rt, x)? }
     if is_undefined(rt, x) && flags(x) & STANDARD != 0 { fail refuse("#'${shown(rt, x)} is not supported") }
     note_use(mut rt, x, USE_FUNCTION)
