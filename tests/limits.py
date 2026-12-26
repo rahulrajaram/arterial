@@ -27,6 +27,7 @@ LIMITS=[
 ('about 315,650 digits','(= (ash -1 1048575) (* -2 (ash 1 1048574)) (* -2 (expt 2 1048574)))','T','(ash 1 1048575)','an integer can have at most 1048576 bits'),
 ('multiplying two half as long','(let ((x (expt 2 524287))) (= (* x x) (expt 2 1048574)))','T','(let ((x (expt 2 524288))) (* x x))','an integer can have at most 1048576 bits'),
 ('67,108,863 characters',UP+'(length (format nil "~a~a" (up 25 "x") (subseq (up 25 "x") 1)))','67108863',UP+'(length (up 26 "x"))','a string can have at most 67108863 characters'),
+('64 MiB of text for one printed object','(defvar *s* (make-string 67108859)) (length (prin1-to-string (list *s*)))','67108863',"(prin1-to-string (list (make-string 67108863)))",'takes more than 67108864 bytes'),
 ('8,388,608 entries',FILL+'(fill-it 8388608)','8388608',FILL+'(fill-it 8388609)','a hash table can have at most 8388608 entries'),
 ('1,000 nested parentheses',f"(consp '{deep(998)})",'T',f"(consp '{deep(999)})",'forms are nested more than 1000 deep'),
 ('again after macros are expanded',MACRO%499,'1',MACRO%500,'forms are nested more than 1000 deep after macro expansion'),
@@ -143,6 +144,12 @@ def refused(r,message): return r[0]==3 and message in r[2]
 for what,at,want,beyond,end in LIMITS:
     r=run(at); check(what,r[:2]==(0,want),r)
     r=run(beyond); check(what,r[:2]==(1,'ERROR '+end) if re.fullmatch('[A-Z-]+',end) else refused(r,end),r)
+# The same limit of a string, met by what makes one of something else, and names that are longer than all names together may be.
+ROW='67,108,863 characters'
+r=run('(length (prin1-to-string (make-string 67108862)))'); check(ROW,refused(r,'a string can have at most 67108863 characters'),r)
+r=run('(let ((s (make-string 33554432))) (length (symbol-name (gensym (format nil "~a~a" s (subseq s 1))))))'); check(ROW,refused(r,'a string can have at most 67108863 characters'),r)
+# The longest string has 4 bytes too few, so the number that GENSYM adds needs four digits.
+r=run('(dotimes (i 1000) (gensym)) (let ((s (make-string 33554431 :initial-element (code-char 128512)))) (gensym (format nil "~a~a~a" s s (code-char 128512))))'); check(ROW,refused(r,'the names of the symbols take too much memory'),r)
 for what,source,message in REFUSED:
     r=run(source); check(what,refused(r,message),r)
 for what,source,message in EVERYDAY:

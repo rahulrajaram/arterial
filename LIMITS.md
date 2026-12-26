@@ -26,6 +26,7 @@ top-level form, by `finish-output` and `force-output`, for each line on a termin
 | 256 MiB of compiled code: between 2 and 3 million definitions of one small function ✓ | refused | Replaced definitions are not given back yet. We mean to change that. Restart a program that redefines without end. |
 | Integers of 1,048,576 bits, about 315,650 digits ✓ | refused | Printing one that long takes about a second, and multiplying two half as long a tenth of one. |
 | 67,108,863 characters in a string ✓ | refused | A string's length has to fit its header. Each character takes 4 bytes. |
+| 64 MiB of text for one printed object ✓ | refused | Ends the printing of circular objects. With `--print-values` the value of each form is printed, too: end a form with something short. |
 | 8,388,608 entries in a hash table ✓ | refused | Split the table. |
 | 1,000 nested parentheses, in the text and again after macros are expanded ✓ | refused | The quote before a list counts as a level. Reading and compiling take stack for each. Lists made while running can be nested 1,000,000 deep. |
 | 1,000 lists inside each other in a macro's lambda list ✓ | refused | As for parentheses. Only a program that builds such a list and gives it to `eval` meets this. |
