@@ -69,7 +69,9 @@ REFUSED=[
 
 READERS='(define-condition a (error) ((m :initarg :m :reader msg))) (define-condition b (error) ((n :initarg :n :reader msg))) '
 # From the section on everyday forms: what the second column says, and a program for it.
-EVERYDAY=[
+EVERYDAY=[('reading from standard input, as `(read-line)` does','(read-line)','reading from standard input or the terminal is not supported'),
+  ('closing the terminal','(close *standard-output*)','closing the terminal is not supported'),
+  
 ('inside another form','(let () (defstruct p x))','DEFSTRUCT is supported only at top level'),
 ('inside another form','(let () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
 ('`when` or a function','(when t (defstruct p x))','DEFSTRUCT is supported only at top level'),

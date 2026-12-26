@@ -74,3 +74,9 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **`mapcar` and the others look at the function only when they call it,** so `(mapcar 0 nil)` is `nil`. SBCL signals a `type-error`.
 - **`shadowing-import` gives a symbol without a home package one,** the package it is imported into, as `import` does: the standard says it is like `import`. In SBCL the symbol stays without a home.
 - **Continuing a name conflict between packages keeps the symbol that was there** and makes it a shadowing symbol. That is the only way offered; SBCL lets the user choose either symbol.
+- **`unread-char` of another character than the last one read, or twice in a row, is an error,** as the standard calls it. SBCL goes back one place each time.
+- **`peek-char` signals `end-of-file` when RECURSIVE-P is true, even if EOF-ERROR-P is not,** as its page says. SBCL returns EOF-VALUE.
+- **`read` with a true RECURSIVE-P may be called from anywhere.** In SBCL it is a `reader-error` outside a reader macro.
+- **After a mistake in the text a stream stands behind the character or name that is wrong,** which need not be the place where SBCL stopped. In both, a loop that reads on comes to an end.
+- **A label such as `#1=` in `read-delimited-list` counts in one object of the list.** In SBCL it counts until the list ends.
+- **`input-stream-p` of a closed stream is still true,** like `output-stream-p` in the example of `close`. In SBCL it is false.
