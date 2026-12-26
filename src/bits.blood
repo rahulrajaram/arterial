@@ -1,0 +1,104 @@
+/// Bit vectors: an object with one value and raw bytes. The value is a fixnum, 16 times the number of elements plus what the elements are, so that the
+/// same layout can hold other raw elements later. Bit `i` is bit `i % 64` of word `i / 64` of the bytes, and the bits after the last one are 0, because
+/// comparing, hashing and the operations work word by word.
+namespace arterial
+
+const RAW_LENGTH: u64 = 8
+const RAW_DATA: u64 = 16
+/// What the elements are: only bits so far. Generated code needs these numbers to be below 8.
+const RAW_BITS: u64 = 0
+const MOST_BITS: u64 = (MAX_FIELD - 8) * 8
+
+fn is_bits(v: u64) -> bool needs { std.Unsafe } { has_kind(v, KIND_RAW) }
+fn bits_length(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_OBJECT + RAW_LENGTH) / 32 }
+/// The address of the word with this number.
+fn bits_word(v: u64, i: u64) -> u64 { v - TAG_OBJECT + RAW_DATA + i * 8 }
+fn bit_of(v: u64, i: u64) -> u64 needs { std.Unsafe } {
+    assert i < bits_length(v)
+    load(bits_word(v, i / 64)) >> i % 64 & 1
+}
+/// The bits of the last word that are elements of a vector with `n` of them.
+fn last_mask(n: u64) -> u64 { if n % 64 == 0 { 0xffff_ffff_ffff_ffff } else { (1 << n % 64) - 1 } }
+
+/// A new bit vector, all 0, for which there is room.
+fn alloc_bits(mut rt: Rt, n: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let at = alloc_object(mut rt, KIND_RAW, 1, (n + 63) / 64 * 8)?
+    store(at + RAW_LENGTH, (n * 16 + RAW_BITS) * 2)
+    at + TAG_OBJECT
+}
+
+/// Of these values, 0 or 1 each, for the reader: nothing is collected while it works.
+fn bits_from(mut rt: Rt, bits: [u8]) -> u64 needs { std.Unsafe } fails { Refused } {
+    if bits.len() > MOST_BITS { fail too_many_bits() }
+    let v = alloc_bits(mut rt, bits.len())?
+    for i in 0..bits.len() { if bits[i] == 1 { set_bit(v, i) } }
+    v
+}
+fn set_bit(v: u64, i: u64) needs { std.Unsafe } { store(bits_word(v, i / 64), load(bits_word(v, i / 64)) | 1 << i % 64) }
+fn too_many_bits() -> Refused { refuse("a bit vector can have at most $MOST_BITS elements") }
+
+fn is_same_bits(a: u64, b: u64) -> bool needs { std.Unsafe } {
+    let n = bits_length(a)
+    if n != bits_length(b) { return false }
+    for i in 0..(n + 63) / 64 { if load(bits_word(a, i)) != load(bits_word(b, i)) { return false } }
+    true
+}
+
+/// (%make-bits N BIT): N times this bit. (%bits-of LIST N): the N elements of LIST. (%equal-bits A B). (%bit-operation TABLE A B RESULT): stores into
+/// RESULT, which can be A or B, and returns it. All three have the same length. Bit 0 of TABLE is the answer for the bits 0 and 0, bit 1 for 0 and 1,
+/// bit 2 for 1 and 0 and bit 3 for 1 and 1.
+///
+/// N is an integer that is not negative. Making room can move everything, so the arguments are read again after it.
+fn bits_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    if r is .EqualBits { return .Value(if is_same_bits(argument(rt, 2, 0), argument(rt, 2, 1)) { rt.t } else { rt.nil }) }
+    if r is .BitOperation {
+        let table = argument(rt, 4, 0) / 2
+        let (a, b, out) = (argument(rt, 4, 1), argument(rt, 4, 2), argument(rt, 4, 3))
+        let n = bits_length(out)
+        assert bits_length(a) == n && bits_length(b) == n
+        let words = (n + 63) / 64
+        for i in 0..words {
+            let (x, y) = (load(bits_word(a, i)), load(bits_word(b, i)))
+            let w: u64 = 0
+            if table & 1 != 0 { w |= ~x & ~y }
+            if table & 2 != 0 { w |= ~x & y }
+            if table & 4 != 0 { w |= x & ~y }
+            if table & 8 != 0 { w |= x & y }
+            store(bits_word(out, i), if i + 1 == words { w & last_mask(n) } else { w })
+        }
+        return .Value(out)
+    }
+    let from_list = r is .BitsOf
+    let n = count_argument(rt, 2, if from_list { 1 } else { 0 })
+    if n > MOST_BITS { fail too_many_bits() }
+    // Checked first, so that no room is made for an error.
+    let given = argument(rt, 2, if from_list { 0 } else { 1 })
+    for i in 0..(if from_list { n } else { 1 }) {
+        let bit = if from_list { car(given) } else { given }
+        if bit != 0 && bit != 2 { return type_error(mut rt, bit, A_BIT) }
+        if from_list { given = cdr(given) }
+    }
+    if !has_room(mut rt, object_size(header(KIND_RAW, 1, (n + 63) / 64 * 8))) { return heap_error(rt) }
+    let x = argument(rt, 2, if from_list { 0 } else { 1 })
+    let v = alloc_bits(mut rt, n)?
+    if from_list {
+        for i in 0..n {
+            if car(x) == 2 { set_bit(v, i) }
+            x = cdr(x)
+        }
+    } else if x == 2 {
+        let words = (n + 63) / 64
+        for i in 0..words { store(bits_word(v, i), if i + 1 == words { last_mask(n) } else { 0xffff_ffff_ffff_ffff }) }
+    }
+    .Value(v)
+}
+
+/// Traps unless the sizes of the object at `at` agree and the bits after its last element are 0.
+fn check_bits(at: u64) needs { std.Unsafe } {
+    let h = load(at)
+    let v = at + TAG_OBJECT
+    let n = bits_length(v)
+    assert header_values(h) == 1 && load(at + RAW_LENGTH) == (n * 16 + RAW_BITS) * 2 && header_bytes(h) == (n + 63) / 64 * 8
+    if n % 64 != 0 { assert load(bits_word(v, n / 64)) & ~last_mask(n) == 0 }
+    if header_bytes(h) % 16 != 0 { assert load(at + RAW_DATA + header_bytes(h)) == 0 }
+}

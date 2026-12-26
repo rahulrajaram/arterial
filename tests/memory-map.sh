@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d); pid=
 trap '[ -z "$pid" ] || { kill -KILL "$pid"; wait "$pid"; } 2>/dev/null; rm -rf "$tmp"' EXIT
 echo '(car (quote (1))) (tagbody again (go again))' >"$tmp/loop.lisp"
-"${ARTERIAL:-./arterial}" "$tmp/loop.lisp" >"$tmp/out" 2>&1 & pid=$!
+"${ARTERIAL:-./arterial}" --print-values "$tmp/loop.lisp" >"$tmp/out" 2>&1 & pid=$!
 # The first value is printed by code already installed, so the maps are complete from then on.
 for _ in $(seq 200); do [ -s "$tmp/out" ] && break; sleep 0.05; done
 maps=$(cat "/proc/$pid/maps") || { echo "memory-map: the program ended"; exit 1; }
