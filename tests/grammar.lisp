@@ -276,25 +276,28 @@
                     (mutate valid '(&optional &rest &key &aux &allow-other-keys &body &whole &environment &other
                                     dot nil t 5 :k v0 (v0 v90) (v91 7 v92 v93) ((:k v94) 7)))))
          (standard (fits (fifth rule) items))
-         (accepted (let ((*standard* nil)) (fits (fifth rule) items))))
+         (accepted (let ((*standard* nil)) (fits (fifth rule) items)))
+         (unfit (and (not accepted) (let ((*standard* nil)) (fits (fifth rule) (flat (with-known-types (unflat items)))))))) ; see there
     ;; Operators with rules about names are judged only on their own, below; skip a default that has one.
     ;; Arterial refuses a repeated variable. The same name in a default is fine, but looks alike here, so skip both.
     (unless (or (find-if (lambda (x) (member x '(go return return-from setq psetq tagbody let dolist dotimes flet labels
                                                  multiple-value-setq multiple-value-bind))) (leaves items))
                 (> (count 'quote (leaves items)) 1) ; could be a pattern that binds QUOTE twice
                 (and accepted (not (distinct-p (unflat items)))) (malformed-dot-p items)
-                (names-marker-p items)) ; arterial refuses #'&KEY, as the function of any standard name that is none
+                (names-marker-p items)) ; arterial refuses #'&KEY, as the function of any standard name that is none, and ignores (IGNORE &KEY)
       (values (let ((*print-pretty* nil)) (format nil "(~(~a~) f ~:[()~;~:*~s~] 1)" operator (unflat items)))
-              (cond (accepted "F") (standard "refused")
+              (cond (accepted "F") (unfit "defined or rejected") (standard "refused")
                     ;; In a macro's list, or beside a repeated or unknown name, arterial may find something it lacks first.
                     ;; DEFVAR of a standard name is undefined (11.1.2.1.2), so that a refusal is right too. A misplaced DECLARE and
                     ;; a malformed argument are errors, but can stand behind a name that is refused, such as (&REST ...).
                     ((or (eq kind 'macro) (intersection '(defvar defparameter declare) (leaves items)) (calls-marker-p items) (member '&other (leaves items)) (not (distinct-p (unflat items)))) "rejected")
                     (t "ERROR PROGRAM-ERROR"))
-              (cond (accepted 'accepted) (standard 'standard-but-refused) (t 'invalid))))))
+              (cond (accepted 'accepted) (unfit 'unfit-type) (standard 'standard-but-refused) (t 'invalid))))))
+(defun marker-name-p (x) (and (symbolp x) (marker-p x)))
 (defun names-marker-p (x)
-  "True if (FUNCTION &KEY), or the same with another lambda-list keyword, is inside of X."
-  (and (consp x) (or (and (eq (car x) 'function) (consp (cdr x)) (symbolp (cadr x)) (marker-p (cadr x)))
+  "True if (FUNCTION &KEY) or (IGNORE &KEY), or the same with another lambda-list keyword, is inside of X."
+  (and (consp x) (or (and (member (car x) '(ignore ignorable dynamic-extent)) (some #'marker-name-p (flat (cdr x))))
+                     (and (eq (car x) 'function) (consp (cdr x)) (symbolp (cadr x)) (marker-p (cadr x)))
                      (names-marker-p (car x)) (names-marker-p (cdr x)))))
 (defun calls-marker-p (x)
   "True if a list inside of X begins with a lambda-list keyword, as if it were a function."
@@ -531,6 +534,8 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
                     (or *as-supported*
                         (every (lambda (d) (function-scoped-p (cdr d) blocks tags variables (cons (block-of (car d)) blocks))) (car args)))
                     (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) variables))) (cdr args)))))
+            (macrolet (and (notany (lambda (d) (gethash (symbol-name (car d)) *names*)) (car args)) ; the same
+                           (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) variables))) (cdr args))))
             (block (every (lambda (y) (scoped-p y (cons (car args) blocks) tags variables)) (cdr args)))
             (return-from (and (member (car args) blocks) (all (cdr args))))
             (return (and (member nil blocks) (all args)))
@@ -575,18 +580,36 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
 (defun names-twice-p (x)
   "True if a form in X binds a variable, a function or a macro, or has a tag, twice."
   (and (consp x)
+       ;; Without :EXECUTE nobody looks at the forms.
+       (not (and (eq (car x) 'eval-when) (consp (cdr x)) (listp (cadr x)) (not (intersection '(:execute eval) (flat (cadr x))))))
        (or (let ((names (mapcar (lambda (y) (if (consp y) (car y) y))
                                 (case (car x)
                                   (tagbody (remove-if #'consp (flat (cdr x))))
+                                  ((dolist dotimes) (and (consp (cdr x)) (remove-if #'consp (flat (cddr x))))) ; the body is a TAGBODY
                                   ((let lambda macrolet flet labels multiple-value-bind) (and (consp (cdr x)) (flat (cadr x))))
                                   ((defun defmacro) (and (consp (cdr x)) (consp (cddr x)) (flat (caddr x))))))))
              (/= (length names) (length (remove-duplicates names))))
+           (and (member (car x) '(flet labels macrolet)) (consp (cdr x)) (consp (cadr x))
+                (some (lambda (d) (and (consp d) (names-twice-p (cons 'defun d)))) (flat (cadr x))))
            (names-twice-p (car x)) (names-twice-p (cdr x)))))
+;; A type can be defined after the function whose THE names it, so arterial may define the function, and then only a call is an error.
+(defvar *unfit-types* '(nil 5 :k b0 (g w) (values b0 t) (if)))
+(defun with-known-types (x)
+  "X with T for the type in each THE that has some other than the grammar's."
+  (cond ((atom x) x)
+        ((and (eq (car x) 'the) (consp (cdr x)) (consp (cddr x)) (null (cdddr x)))
+         (list 'the (if (fits 'value-type (list (second x))) (second x) t) (with-known-types (third x))))
+        (t (cons (with-known-types (car x)) (with-known-types (cdr x))))))
+(defun calls-situation-p (x)
+  "True if a mutation has made a call of EVAL, COMPILE or LOAD from the situations of an EVAL-WHEN. Arterial has some of these."
+  (and (consp x) (or (member (car x) '(eval compile load))
+                     (let ((all (flat x))) (some #'calls-situation-p (if (eq (car x) 'eval-when) (cddr all) all))))))
 (defun operator-case (operator &optional bare)
   "A use of OPERATOR, valid or mutated; or if BARE, without any arguments."
   (let* ((form (loop (let ((*variables* '())) (catch 'retry (return (make-form 0 operator))))))
          (items (flat (cdr form)))
          (items (cond (bare '())
+                      ((and (eq operator 'the) (chance 3)) (cons (pick *unfit-types*) (cdr items)))
                       ((chance 2) items)
                       ((chance 4) (append items '(w)))
                       (t (mutate items '(nil t 5 :k w v0 b0 a0 dot (w) (w 7) (v0 7 8) (g w) (7) (if 7) (quote) (quote q)
@@ -594,17 +617,24 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
                                     (setq w) (setq w 7) (setq v0 7) (declare))))))
          (whole (cons operator (unflat items)))
          (standard (form-p whole))
-         (accepted (let ((*standard* nil)) (and (form-p whole) (scoped-p whole '(b0 nil) '(a0 5) '(w))))))
+         (exits (intersection '(go return return-from) (leaves whole))))
+    (labels ((accepted-p (x) (let ((*standard* nil)) (and (form-p x) (scoped-p x '(b0 nil) '(a0 5) '(w)))))
+             (unfit-p () (and (not (accepted-p whole)) (accepted-p (with-known-types whole)) (not (names-twice-p whole)))))
+     (let* ((accepted (accepted-p whole)) (unfit (unfit-p))
+            ;; Elsewhere it isn't known whether the call gets to the THE, and a mutation can also make a type that fits.
+            (called (and unfit (eq operator 'the) (not exits) (member (second whole) *unfit-types* :test #'equal))))
     (unless (malformed-dot-p items)
       (values (let ((*print-pretty* nil))
-                (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))" whole))
+                (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))~:[~;~%(f 1)~]" whole called))
               ;; An exit without its target and a new definition of NIL are errors by arterial's choice, so what has them may be either.
               (cond ((and accepted (not (names-twice-p whole))) "F")
-                    ((and standard (not (intersection '(go return return-from) (leaves whole)))
+                    (called "an error when called")
+                    ((or unfit (calls-situation-p whole)) "defined or rejected")
+                    ((and standard (not exits)
                           (not (defines-lisps-name-p whole)) (not (names-twice-p whole)))
                      "refused")
                     (t "rejected"))
-              (cond (accepted 'accepted) ((not standard) 'invalid) (t 'refused-or-undefined))))))
+              (cond (accepted 'accepted) (called 'called-with-unfit-type) (unfit 'unfit-type) ((not standard) 'invalid) (t 'refused-or-undefined))))))))
 (defun each-operator (names)
   "A function that makes a case for each of NAMES in turn, first without arguments."
   (let ((left names) (bare t))
