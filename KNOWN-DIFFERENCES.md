@@ -32,6 +32,10 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   signals is a `control-error` for the handlers outside of `a`.
 - **An error that nothing handles still ends its top-level form if a cleanup fails or tries to leave the form.** Every
   error is reported, and the form's result is the first. SBCL enters its debugger.
+- **A mistake in a format control is an error when `format` gets there,** so what stands before it is written, and a mistake that is never reached does not matter. That holds for a
+  `~:^` outside `~:{` and `~:@{` too, and for `formatter`. SBCL reads the whole string first.
+- **`~:^` in the string of a `~@?` can end the `~:{` around it,** as the page of `~@?` says that the string counts as if it stood there. SBCL signals an error.
+- **What `~{` takes must be a list, and a parameter must be a number where one is needed,** also if nothing is done with it, as in `(format nil "~0{~a~}" 5)`. SBCL goes on.
 - **`~` at the end of a line in a format control skips the whitespace that follows only up to the next newline.** So
   says CLHS 22.3.9.3; SBCL also skips empty lines.
 - **A reader of a condition slot signals a `type-error` for any other object.** In SBCL it is a generic function, and the

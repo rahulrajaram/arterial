@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 863] = [
+const LIBRARY: [Definition; 865] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1031,7 +1031,7 @@ const LIBRARY: [Definition; 863] = [
           (report (funcall report stream))
           ((and is-condition (%is-condition object (%condition-number 'simple-condition)))
            (let ((arguments (%condition-slot object 'simple-condition :format-arguments)))
-             (%format-run (%condition-slot object 'simple-condition :format-control) (%list* stream arguments arguments))))
+             (%format-run (%condition-slot object 'simple-condition :format-control) (%list* stream arguments nil arguments))))
           (t (%write stream (%shown object escape))))))"# },
     // The same as a string.
     Definition { name: "%shown", text: r#"(defun %shown (object escape)
@@ -1094,17 +1094,18 @@ const LIBRARY: [Definition; 863] = [
     (%stream-text stream)))"# },
     // A control string that no FORMAT can carry out. What only arterial cannot do is refused, and so is what the standard leaves open and SBCL carries out.
     Definition { name: "%format-mistake", text: r#"(defun %format-mistake (text object) (error "~A ~S" text object))"# },
-    // A state is (STREAM ARGUMENTS-LEFT . ALL-ARGUMENTS).
+    // A state is (STREAM ARGUMENTS-LEFT STEPS . ALL-ARGUMENTS). STEPS is the state of the ~:{ or ~:@{ whose current step this carries out, or NIL: ~:^ looks there
+    // for how many are to come.
     Definition { name: "FORMAT", text: r#"(defun format (destination control &rest arguments)
   (if (and (%textp destination) (not (stringp destination))) (%refuse "FORMAT to a string is not supported:" destination))
   (if (null destination)
       (%format-to-string control arguments)
       (let ((stream (if (eq destination t) *standard-output* destination)))
         (%write stream "")
-        (%format-run control (%list* stream arguments arguments))
+        (%format-run control (%list* stream arguments nil arguments))
         nil)))"# },
     Definition { name: "%format-to-string", text: r#"(defun %format-to-string (control arguments)
-  (let ((stream (%string-stream))) (%format-run control (%list* stream arguments arguments)) (%stream-text stream)))"# },
+  (let ((stream (%string-stream))) (%format-run control (%list* stream arguments nil arguments)) (%stream-text stream)))"# },
     // For what a report says. It does not depend on the program's variables for the printer.
     Definition { name: "%own-text", text: r#"(defun %own-text (control &rest arguments) (let ((%standard-text t)) (%format-to-string control arguments)))"# },
     Definition { name: "%format-run", text: r#"(defun %format-run (control state)
@@ -1128,7 +1129,7 @@ const LIBRARY: [Definition; 863] = [
   (list 'lambda '(stream &rest arguments) (list '%formatted control 'stream 'arguments)))"# },
     Definition { name: "%formatted", text: r#"(defun %formatted (control *standard-output* arguments)
   (%write *standard-output* "")
-  (let ((state (%list* *standard-output* arguments arguments)))
+  (let ((state (%list* *standard-output* arguments nil arguments)))
     (%format-run control state)
     (car (cdr state))))"# },
     Definition { name: "%format-write", text: r#"(defun %format-write (state string) (%write (car state) string))"# },
@@ -1136,10 +1137,10 @@ const LIBRARY: [Definition; 863] = [
   (let ((left (car (cdr state))))
     (unless (consp left)
       (if left (%wrong-type left 3 0))
-      (%format-mistake "FORMAT has too few arguments for a directive, it got only" (cdr (cdr state))))
+      (%format-mistake "FORMAT has too few arguments for a directive, it got only" (cdr (cdr (cdr state)))))
     (%set-car (cdr state) (cdr left))
     (car left)))"# },
-    // Carries out the control string from I to END (CLHS 22.3). The value tells whether ~^ ended it.
+    // Carries out the control string from I to END (CLHS 22.3). The value is T if ~^ ended it, :ALL if ~:^ did, or else NIL.
     Definition { name: "%format-part", text: r#"(defun %format-part (control i end state)
   (let ((from i))
     (tagbody next
@@ -1150,15 +1151,16 @@ const LIBRARY: [Definition; 863] = [
           (let ((parameters (%format-parameters control (1+ i) at state)) (c (char control at)))
             (setq i (1+ at))
             (case c
-              (#\^ (if (or parameters colon atsign) (%refuse "FORMAT supports ~^ only without parameters and modifiers:" control))
-                   (if (null (car (cdr state))) (return-from %format-part t)))
+              (#\^ (if atsign (%format-mistake "FORMAT has no ~@^:" control))
+                   (if (%format-ends control parameters colon state) (return-from %format-part (if colon :all t))))
+              (#\? (if (eq (%format-inner control parameters colon atsign state) :all) (return-from %format-part :all)))
               ((#\{ #\[ #\()
                (multiple-value-bind (clauses after once) (%format-clauses control i end c)
-                 (if (case c
+                 (let ((ended (case c
                        (#\{ (%format-iterate control (car clauses) parameters colon atsign once state))
                        (#\[ (%format-choose control clauses parameters colon atsign state))
-                       (t (%format-recase control (car clauses) parameters colon atsign state)))
-                     (return-from %format-part t))
+                       (t (%format-recase control (car clauses) parameters colon atsign state)))))
+                   (if ended (return-from %format-part ended)))
                  (setq i after)))
               (#\Newline
                (%format-check parameters 0 control)
@@ -1262,24 +1264,34 @@ const LIBRARY: [Definition; 863] = [
     (#\*
      (%format-check parameters 1 control)
      (cond ((and colon at) (%format-mistake "FORMAT has no ~:@*:" control))
-           (at (%set-car (cdr state) (cdr (cdr state))) (%format-skip state (%format-count (car parameters) 0 control)))
+           (at (%set-car (cdr state) (cdr (cdr (cdr state)))) (%format-skip state (%format-count (car parameters) 0 control)))
            (colon (%format-back state (%format-count (car parameters) 1 control) control))
            (t (%format-skip state (%format-count (car parameters) 1 control)))))
-    (#\?
-     (%format-check parameters 0 control)
-     (if colon (%format-mistake "FORMAT has no ~:?:" control))
-     (let ((inner (%format-argument state)))
-       (if at
-           (%format-run inner state)
-           (let ((arguments (%format-argument state)))
-             (%format-run inner (%list* (car state) arguments arguments))))))
     ((#\E #\e #\F #\f #\G #\g #\$ #\T #\t #\W #\w #\_ #\I #\i #\< #\/ #\|) (%refuse "FORMAT does not support this directive:" (list c control)))
     (t (%format-mistake "FORMAT has no such directive here:" (list c control)))))"# },
+    // Whether ~^ ends what it stands in (CLHS 22.3.9.2). A parameter that is NIL counts as left out.
+    Definition { name: "%format-ends", text: r#"(defun %format-ends (control parameters colon state)
+  (%format-check parameters 3 control)
+  (if (and colon (null (car (cdr (cdr state))))) (%format-mistake "~:^ stands in no ~:{ of FORMAT in" control))
+  (let ((a (car parameters)) (b (car (cdr parameters))) (c (car (cdr (cdr parameters)))))
+    (cond (c (dolist (x (list a b c)) (unless (realp x) (%wrong-type x 37 0))) (<= a b c))
+          (b (eql a b))
+          (a (eql a 0))
+          (t (null (car (cdr (if colon (car (cdr (cdr state))) state))))))))"# },
+    // ~? and ~@?. A ~^ ends no more than the string that they carry out. That of ~@? counts as if it stood here, so a ~:^ in it can end the iteration around.
+    Definition { name: "%format-inner", text: r#"(defun %format-inner (control parameters colon at state)
+  (%format-check parameters 0 control)
+  (if colon (%format-mistake "FORMAT has no ~:?:" control))
+  (let ((inner (%format-argument state)))
+    (if at
+        (%format-run inner state)
+        (let ((arguments (%format-argument state)))
+          (%format-run inner (%list* (car state) arguments nil arguments))))))"# },
     Definition { name: "%format-skip", text: r#"(defun %format-skip (state n) (dotimes (i n) (%format-argument state)))"# },
     // In a circle a place comes again and again, but FORMAT does not count the rounds. That matters only if the place to go
     // back to is before the circle.
     Definition { name: "%format-back", text: r#"(defun %format-back (state n control)
-  (let ((all (cdr (cdr state))) (left (car (cdr state))) (index (- 0 n)) (target nil))
+  (let ((all (cdr (cdr (cdr state)))) (left (car (cdr state))) (index (- 0 n)) (target nil))
     (let ((at all)) (tagbody next (unless (eq at left) (setq at (cdr at)) (setq index (1+ index)) (go next))))
     (unless (< index 0) (setq target all) (dotimes (i index) (setq target (cdr target))))
     (let ((circle (%circle left)) (has-left nil) (has-target nil))
@@ -1423,26 +1435,28 @@ const LIBRARY: [Definition; 863] = [
         (%part text start end))))"# },
     Definition { name: "%format-iterate", text: r#"(defun %format-iterate (control clause parameters colon at once state)
   (%format-check parameters 1 control)
-  (let ((n (%format-count (car parameters) nil control)) (inner state) (before nil))
+  (let ((n (%format-count (car parameters) nil control)) (inner state) (before nil) (ended nil) (steps (car (cdr (cdr state)))))
     (when (= (car clause) (car (cdr clause)))
       (setq control (%format-argument state))
       (if (%textp control) (setq control (%name control)))
       (unless (or (stringp control) (%functionp control)) (%wrong-type control 6 0))
       (setq clause (list 0 (if (stringp control) (%string-length control) 1))))
     (unless at
-      (let ((items (%format-items (%format-argument state) control))) (setq inner (%list* (car state) items items))))
+      (let ((items (%format-items (%format-argument state) control))) (setq inner (%list* (car state) items nil items))))
+    (unless colon (%set-car (cdr (cdr inner)) nil))
     (tagbody next
-      (when (and (or (car (cdr inner)) once) (not (and n (= n 0))))
+      (when (and (or (car (cdr inner)) once) (not (and n (= n 0))) (not ended))
         (setq once nil)
         (setq before (car (cdr inner)))
         (if colon
             (let ((items (%format-items (%format-argument inner) control)))
-              (%format-clause control clause (%list* (car state) items items)))
-            (if (%format-clause control clause inner) (return-from %format-iterate nil)))
+              (setq ended (eq (%format-clause control clause (%list* (car state) items inner items)) :all)))
+            (setq ended (%format-clause control clause inner)))
         (if n
             (setq n (1- n))
-            (if (and before (eq before (car (cdr inner)))) (%refuse "a ~{ of FORMAT takes no argument or goes round a circular list, so it would never end:" control)))
+            (if (and (not ended) before (eq before (car (cdr inner)))) (%refuse "a ~{ of FORMAT takes no argument or goes round a circular list, so it would never end:" control)))
         (go next)))
+    (%set-car (cdr (cdr state)) steps)
     nil))"# },
     // Structures: see structures.blood. The variables of the constructor are named so that no program can read
     // them, because CLHS keeps the names of the slots out of the scope of the forms.
