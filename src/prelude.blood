@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 462] = [
+const LIBRARY: [Definition; 464] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1075,8 +1075,7 @@ const LIBRARY: [Definition; 462] = [
         (when constructor
           (setq functions (cons constructor functions))
           (when typed
-            (setq makers (cons constructor makers))
-            (%note-maker constructor type (if (cdr (cdr o)) (car (cdr (cdr o))) t) specs))
+            (setq makers (cons (cons constructor (%note-maker type (if (cdr (cdr o)) (car (cdr (cdr o))) t) specs)) makers)))
           (setq definitions
                 (cons (if (cdr (cdr o))
                           (%positional-constructor constructor (car (cdr (cdr o))) type specs)
@@ -1120,6 +1119,7 @@ const LIBRARY: [Definition; 462] = [
     // A constructor with a lambda list of its own (CLHS 3.4.6). Its variables are the slots themselves. A slot's
     // own form is outside their scope, so one that names such a variable is refused.
     Definition { name: "%positional-constructor", text: r#"(defun %positional-constructor (name lambda-list type specs)
+  ;; A variable in `unset` has no value of its own, so NIL is right whatever the type is, unless a later form has assigned something else.
   (let ((parameters nil) (bound nil) (used nil) (section nil) (rest lambda-list) (values nil) (unset nil) (others nil) (i 0))
     (if (%circle lambda-list) (%refuse "circular lambda list in" 'defstruct))
     (tagbody next
@@ -1143,7 +1143,7 @@ const LIBRARY: [Definition; 462] = [
         (go next)))
     (if rest (%refuse "malformed lambda list in DEFSTRUCT:" lambda-list))
     (dolist (s specs)
-      (cond ((%memq (car s) unset) (setq values (cons (car s) values)))
+      (cond ((%memq (car s) unset) (setq values (cons (if %slot-types `(if ,(car s) ,(%checked-slot (car s) type i)) (car s)) values)))
             ((%memq (car s) bound) (setq values (cons (if %slot-types (%checked-slot (car s) type i) (car s)) values)))
             (t (setq used (cons (car (cdr (cdr s))) used))
                (setq others (cons (cdr s) others))
@@ -1175,9 +1175,20 @@ const LIBRARY: [Definition; 462] = [
     Definition { name: "%check-same-types", text: r#"(defun %check-same-types (name old new)
   (dolist (slot new)
     (let ((before (car old)))
-      (unless (and (equal (car (cdr before)) (car (cdr slot))) (or (car (cdr (cdr (cdr before)))) (equal (car (cdr (cdr before))) (car (cdr (cdr slot))))))
+      (unless (if (and slot before)
+                  (and (equal (car (cdr before)) (car (cdr slot))) (%is-same-type (car (cdr (cdr before))) (car (cdr (cdr slot)))))
+                  (eq slot before))
         (%refuse "defining a structure again with another type for a slot is not supported:" (list name (car (if slot slot before)))))
       (setq old (cdr old)))))"# },
+    // Whether `new` is the type that `old` was, where a name that was open then may stand for anything now.
+    Definition { name: "%is-same-type", text: r#"(defun %is-same-type (old new)
+  (cond ((equal old new) t)
+        ((not (consp old)) (%is-open-type old))
+        ((and (%memq (car old) '(or and not)) (consp new) (eq (car old) (car new)))
+         (setq new (cdr new))
+         (dolist (x (cdr old) (null new))
+           (unless (and new (%is-same-type x (car new))) (return nil))
+           (setq new (cdr new))))))"# },
     Definition { name: "%fixed-type", text: r#"(defun %fixed-type (type)
   (let ((known (%known-type type)))
     (cond ((not (consp known)) known)
@@ -1200,11 +1211,17 @@ const LIBRARY: [Definition; 462] = [
     Definition { name: "%checked", text: r#"(defmacro %checked (form number i)
   (%look-at-constant form number i nil)
   (%checked-slot form number i))"# },
-    // Warnings before the program runs. `%slot-makers` holds (NAME NUMBER PLACES FIXED) for each constructor of a structure with types. PLACES has one entry
+    // Warnings before the program runs. `%slot-makers` holds (SERIAL NUMBER READ PLACES FIXED) for each constructor of a structure with types,
+    // also where the DEFSTRUCT failed: Rt.makers has the serial numbers of those that count. PLACES has one entry
     // for each parameter in turn, until &REST: (KEY SLOT DEFAULT), where KEY is NIL if the parameter has no keyword, SLOT the number of the slot or NIL if it
     // is for none, and DEFAULT the list of the form that gives the value otherwise, or NIL. FIXED is the same for slots that no argument reaches.
-    Definition { name: "%note-maker", text: r#"(defun %note-maker (name number lambda-list specs)
-  (let ((places nil) (bound nil) (fixed nil) (section nil) (i 0))
+    Definition { name: "%note-maker", text: r#"(defun %note-maker (number lambda-list specs)
+  (let ((serial (if %slot-makers (1+ (car (car %slot-makers))) 0)))
+    (setq %slot-makers (cons (list serial number nil lambda-list specs) %slot-makers))
+    serial))"# },
+    // Most constructors are never looked at, so this waits for the first call: it replaces the lambda list and the slots by PLACES and FIXED.
+    Definition { name: "%read-maker", text: r#"(defun %read-maker (maker)
+  (let ((lambda-list (car (cdr (cdr maker)))) (specs (car (cdr (cdr (cdr maker))))) (forms nil) (places nil) (bound nil) (fixed nil) (section nil) (i 0))
     (if (eq lambda-list t)
         (dolist (s specs) (setq places (cons (list (%symbol-from t (list (car s))) i (cdr (cdr s))) places)) (setq i (1+ i)))
         (progn
@@ -1214,29 +1231,37 @@ const LIBRARY: [Definition; 462] = [
                 (let* ((named (if (consp x) (car x) x)) (variable (if (consp named) (car (cdr named)) named)) (spec (%slot-spec variable specs))
                        (default (cond ((and (consp x) (cdr x)) (list (car (cdr x)))) ((and spec (not (eq section '&aux))) (list (car (cdr (cdr spec))))) (t nil))))
                   (setq bound (cons variable bound))
+                  (when (and (consp x) (cdr x)) (setq forms (cons (car (cdr x)) forms)))
                   (cond ((eq section '&rest))
-                        ((eq section '&aux) (setq fixed (cons (list nil (%slot-index variable specs) default) fixed)))
-                        (t (setq places (cons (list (if (eq section '&key) (if (consp named) (car named) (%symbol-from t (list variable)))) (%slot-index variable specs) (if section default nil)) places)))))))
+                        ((eq section '&aux) (setq fixed (cons (list nil variable default) fixed)))
+                        (t (setq places (cons (list (if (eq section '&key) (if (consp named) (car named) (%symbol-from t (list variable)))) variable (if section default nil)) places)))))))
+          ;; A form in the lambda list may assign a variable, and then nothing is sure about its slot.
+          (dolist (p (append places fixed))
+            (%set-car (cdr p) (if (%names-any forms (list (car (cdr p)))) nil (%slot-index (car (cdr p)) specs))))
           (dolist (s specs) (unless (%memq (car s) bound) (setq fixed (cons (list nil i (cdr (cdr s))) fixed))) (setq i (1+ i)))))
-    (setq %slot-makers (cons (list name number (%reverse places) (%reverse fixed)) %slot-makers))))"# },
+    (%set-cdr maker (list t (%reverse places) (%reverse fixed)))))"# },
     Definition { name: "%slot-index", text: r#"(defun %slot-index (variable specs)
   (let ((spec (%slot-spec variable specs)) (i 0))
     (when spec (dolist (s specs) (if (eq s spec) (return i)) (setq i (1+ i))))))"# },
-    Definition { name: "%look-at-constants", text: r#"(defmacro %look-at-constants (form)
-  (let* ((maker (dolist (m %slot-makers) (if (eq (car m) (car form)) (return (cdr m))))) (arguments (cdr form)) (given nil))
-    (dolist (p (car (cdr maker)))
+    Definition { name: "%look-at-constants", text: r#"(defmacro %look-at-constants (form serial)
+  (let* ((maker (dolist (m %slot-makers) (if (eql (car m) serial) (return (cdr m))))) (arguments (cdr form)) (given nil) (unsure nil))
+    (unless (car (cdr maker)) (%read-maker maker))
+    (dolist (p (car (cdr (cdr maker))))
       (setq given nil)
+      (setq unsure nil)
       (if (car p)
           (let ((rest arguments))
             (tagbody next
               (when (and (consp rest) (consp (cdr rest)))
-                (if (eq (car rest) (car p)) (setq given (cdr rest)) (progn (setq rest (cdr (cdr rest))) (go next))))))
+                (cond ((not (%keywordp (car rest))) (setq unsure t)) ; perhaps this one, and the first counts
+                      ((eq (car rest) (car p)) (setq given (cdr rest)))
+                      (t (setq rest (cdr (cdr rest))) (go next))))))
           (when (consp arguments) (setq given arguments) (setq arguments (cdr arguments))))
-      (when (car (cdr p))
+      (when (and (car (cdr p)) (not unsure))
         (if given
             (%look-at-constant (car given) (car maker) (car (cdr p)) nil)
             (if (car (cdr (cdr p))) (%look-at-constant (car (car (cdr (cdr p)))) (car maker) (car (cdr p)) t)))))
-    (dolist (p (car (cdr (cdr maker))))
+    (dolist (p (car (cdr (cdr (cdr maker)))))
       (if (and (car (cdr p)) (car (cdr (cdr p)))) (%look-at-constant (car (car (cdr (cdr p)))) (car maker) (car (cdr p)) t)))
     nil))"# },
     // Notes a warning if `form` is a constant that does not fit slot `i`. A type that calls a function of the program, or is not known yet, is left alone.
@@ -1246,15 +1271,15 @@ const LIBRARY: [Definition; 462] = [
       (dotimes (n i) (setq slot (cdr slot)))
       (setq slot (car slot))
       (if (and slot (%is-plain-type (car (cdr (cdr slot)))) (not (typep value (car (cdr (cdr slot))))))
-          (%warn-unfit (%slot-text number i value) is-default)))))"# },
+          (%warn-unfit (%slot-text number i) value is-default)))))"# },
     Definition { name: "%is-plain-type", text: r#"(defun %is-plain-type (type)
   (cond ((not (consp type)) (not (%is-open-type type)))
         ((%memq (car type) '(or and not)) (dolist (x (cdr type) t) (unless (%is-plain-type x) (return nil))))
         (t (not (%memq (car type) '(cons satisfies))))))"# },
-    Definition { name: "%slot-text", text: r#"(defun %slot-text (number i value)
+    Definition { name: "%slot-text", text: r#"(defun %slot-text (number i)
   (let* ((all (cdr (%slot-types-of number))) (slot (cdr all)))
     (dotimes (n i) (setq slot (cdr slot)))
-    (format nil "slot ~S of ~S takes ~S, not ~S" (car (car slot)) (car all) (car (cdr (car slot))) value)))"# },
+    (format nil "slot ~S of ~S takes ~S, not " (car (car slot)) (car all) (car (cdr (car slot))))))"# },
     Definition { name: "%wrong-slot", text: r#"(defun %wrong-slot (value number i)
   (let* ((all (cdr (%slot-types-of number))) (slot (cdr all)))
     (dotimes (n i) (setq slot (cdr slot)))
