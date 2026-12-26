@@ -29,26 +29,15 @@ fn expand_place(mut rt: Rt, t: Tree, args: Parts, i: u64) needs { Sys, execmem.S
             continue
         }
         if find_name(t.function_names, car(place)) is .Some(_) { return }
-        if operator_name(rt, car(place)) == "THE" && place_arguments(rt, place) == 2 {
-            // Its second argument is a place itself (CLHS 5.1.2.4).
+        let inner = inner_place(rt, place)
+        if inner > 0 && place_arguments(rt, place) >= inner && is_cons(elements(rt, place)?[inner]) {
             let at = rt.held.len()
-            rt.held.push(car(cdr(cdr(place))))
+            rt.held.push(elements(rt, place)?[inner])
             deeper(mut rt, t)?
             expand_place(mut rt, t, Parts { at: at, len: 1 }, 0)?
-            let whole = part(rt, args, i)
-            rt.held[args.at + i] = list_of(rt, [car(whole), car(cdr(whole)), rt.held[at]])?
-            rt.held.truncate(at)
-            return
-        }
-        if operator_name(rt, car(place)) == "GETF" && is_cons(cdr(place)) && is_cons(car(cdr(place))) {
-            // Its first argument is a place itself.
-            let at = rt.held.len()
-            rt.held.push(car(cdr(place)))
-            deeper(mut rt, t)?
-            expand_place(mut rt, t, Parts { at: at, len: 1 }, 0)?
-            let whole = part(rt, args, i)
-            let rest = cons(rt, rt.held[at], cdr(cdr(whole)))?
-            rt.held[args.at + i] = cons(rt, car(whole), rest)?
+            let whole = elements(rt, part(rt, args, i))?
+            whole[inner] = rt.held[at]
+            rt.held[args.at + i] = list_of(rt, whole)?
             rt.held.truncate(at)
             return
         }
@@ -87,14 +76,20 @@ fn expand_place(mut rt: Rt, t: Tree, args: Parts, i: u64) needs { Sys, execmem.S
         deeper(mut rt, t)?
     }
 }
+
+/// Which argument of the form `place` is a place itself, or 0.
+fn inner_place(rt: Rt, place: u64) -> u64 needs { std.Unsafe } {
+    if !is_cons(place) || !is_symbol(car(place)) { return 0 }
+    match operator_name(rt, car(place)) { "GETF" => 1, "THE" | "LDB" | "MASK-FIELD" => 2, _ => 0 }
+}
+
 /// If a variable is stored into in the end, it has to be one. The forms made here use SETQ, which the program didn't write.
 fn check_inner_variable(rt: Rt, t: Tree, name: str, place: u64) needs { std.Unsafe } fails { Refused } {
     let at = place
     while is_cons(at) {
-        if !is_symbol(car(at)) || !is_cons(cdr(at)) { return }
-        let name = operator_name(rt, car(at))
-        if name == "THE" && is_cons(cdr(cdr(at))) { at = cdr(at) } else if name != "GETF" { return }
-        at = car(cdr(at))
+        let inner = inner_place(rt, at)
+        if inner == 0 || place_arguments(rt, at) < inner { return }
+        at = if inner == 1 { car(cdr(at)) } else { car(cdr(cdr(at))) }
     }
     check_assigned(rt, t, name, at)?
 }
@@ -138,14 +133,11 @@ fn BoundPlace.once(mut p: BoundPlace, mut rt: Rt, x: u64, is_still: bool) -> u64
 fn BoundPlace.simplify(mut p: BoundPlace, mut rt: Rt, place: u64, is_still: bool) -> u64 needs { std.Unsafe } fails { Refused } {
     if !is_cons(place) { return place }
     let parts = elements(rt, place)?
-    // The first argument of GETF is a place itself.
-    let name = if is_symbol(parts[0]) { operator_name(rt, parts[0]) } else { "" }
+    let inner = inner_place(rt, place)
     // The type in THE is no form.
-    if name == "THE" && parts.len() == 3 { return list_of(rt, [parts[0], parts[1], p.simplify(mut rt, parts[2], is_still)?])? }
-    let is_property = name == "GETF" && parts.len() > 1
+    let is_typed = is_symbol(parts[0]) && operator_name(rt, parts[0]) == "THE"
     let out: Vec<u64> = [parts[0]]
-    if is_property { out.push(p.simplify(mut rt, parts[1], is_still)?) }
-    for i in out.len()..parts.len() { out.push(p.once(mut rt, parts[i], is_still)?) }
+    for i in 1..parts.len() { out.push(if is_typed && i == 1 { parts[1] } else if i == inner { p.simplify(mut rt, parts[i], is_still)? } else { p.once(mut rt, parts[i], is_still)? }) }
     list_of(rt, out)?
 }
 
@@ -190,6 +182,10 @@ fn store_form(mut rt: Rt, t: Tree, place: u64, value: u64) -> u64 needs { std.Un
         if n != 2 && n != 3 { fail malformed("$name needs 2 or 3 arguments") }
         if name == "GETHASH" { return helper(mut rt, "%set-gethash", [parts[1], parts[2], if n == 3 { parts[3] } else { rt.nil }, value])? }
         return property_form(mut rt, t, parts, value)?
+    }
+    if name == "LDB" || name == "MASK-FIELD" {
+        if n != 2 { fail malformed("$name needs 2 arguments") }
+        return field_form(mut rt, t, parts, if name == "LDB" { "DPB" } else { "DEPOSIT-FIELD" }, value)?
     }
     if name == "SYMBOL-FUNCTION" || name == "FDEFINITION" {
         if n != 1 { fail malformed("$name needs 1 argument") }
@@ -249,6 +245,19 @@ fn property_form(mut rt: Rt, t: Tree, parts: [u64], value: u64) -> u64 needs { s
     p.around(mut rt, both)?
 }
 
+/// `(setf (ldb byte place) value)`, where `deposit` is the function that gives the integer with its new bits. The place is read after everything
+/// is evaluated.
+fn field_form(mut rt: Rt, t: Tree, parts: [u64], deposit: str, value: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let p = BoundPlace {}
+    let byte = p.once(mut rt, parts[1], false)?
+    let place = p.simplify(mut rt, parts[2], false)?
+    let v = p.once(mut rt, value, false)?
+    let changed = standard(mut rt, deposit, [v, byte, place])?
+    let store = any_store_form(mut rt, t, place, changed)?
+    let both = standard(mut rt, "PROGN", [store, v])?
+    p.around(mut rt, both)?
+}
+
 /// One pair of a SETF whose place is no variable: argument `i` of the ones held and the next.
 @inline(never) fn read_store(mut rt: Rt, mut t: Tree, args: Parts, i: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     rt.place_variables = 0
@@ -289,8 +298,7 @@ fn is_place_at(name: str, i: u64, n: u64) -> bool {
         if !is_place_at(name, i, args.len) { if !is_still(rt, t, x) { is_still_all = false }; continue }
         check_inner_variable(rt, t, name, x)?
         if !is_cons(x) || !is_symbol(car(x)) { is_still_all = false; continue }
-        let head = operator_name(rt, car(x))
-        if head == "THE" || head == "GETF" { is_still_all = false }
+        if inner_place(rt, x) > 0 { is_still_all = false }
         for y in elements(rt, cdr(x))? { if !is_still(rt, t, y) { is_still_all = false } }
     }
     let p = BoundPlace {}

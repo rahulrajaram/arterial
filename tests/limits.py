@@ -56,7 +56,6 @@ REFUSED=[
 ('or again with less than before','(progn (defpackage "P" (:use "CL")) (defpackage "P" (:use)))','with less than before'),
 ('`(expt 2.0 2)`','(expt 2.0 2)','EXPT with a float is not supported'),
 ('`(expt 2.0 2)`','(expt 2 0.5)','EXPT with a float is not supported'),
-('of integers beyond 63 bits','(logand 4611686018427387904 7)','this operation on an integer beyond the fixnums is not supported'),
 ('with other than one dimension',"(make-array '(2 2))",'only arrays with one dimension are supported'),
 ('`:adjustable` alone','(make-array 3 :adjustable t)','MAKE-ARRAY supports :ADJUSTABLE only with :FILL-POINTER'),
 ('as the destination of `format`',"(format (make-array 3 :element-type 'character :fill-pointer 0) \"a\")",'FORMAT to a string is not supported'),
@@ -77,6 +76,7 @@ EVERYDAY=[
 ('`when` or a function','(defun f () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
 ('`defun` of a `(setf name)`','(defun (setf f) (v x) v)','DEFUN needs a symbol'),
 ('`deftype` with parameters',"(deftype n (x) (list 'integer 0 x))",'DEFTYPE with parameters is not supported'),
+('`subtypep` for types so large that it takes too long',"(defun nest (n) (let ((x 'integer)) (dotimes (i n x) (setq x (list 'cons x t))))) (subtypep (nest 60000) (nest 60000))",'takes too long to find out'),
 ('`setf` of a part of a string','(let ((s (string-upcase "ab"))) (setf (subseq s 0 1) "b"))','SETF of a (SUBSEQ ...) place'),
 ('that another condition type or a function has',READERS,'MSG cannot be a reader of B, as it is one of A already'),
 ('that another condition type or a function has','(defun msg (x) (list x)) '+READERS,'MSG cannot be a reader of A, as it is a function already'),
@@ -111,7 +111,7 @@ WORKS=[
 ('`reduce`, `every`',"(list (length \"ab\") (subseq \"abc\" 1) (find 1 '(1)) (count 1 '(1 1)) (reduce #'+ '(1 2)) (every #'evenp '(2)))",'(2 "bc" 1 2 3 T)'),
 ('`mod`, `rem`, `min`, `max`','(list (+ 1 2) (- 1 2) (* 2 3) (mod -7 2) (rem -7 2) (min 1 2) (max 1 2))','(3 -1 6 1 -1 1 2)'),
 ('`1.5`, `1.5d0`, `float`, `coerce` to a float type',"(list 1.5 1.5d0 (float 1) (coerce 1 'double-float))",'(1.5 1.5d0 1.0 1.0d0)'),
-('`floor`, `truncate`, `round`, `abs`, `expt`, `gcd`, `lcm`, `logand`, `ash`; `/` of floats, and of integers if nothing is left over','(list (floor 7 2) (truncate -7 2) (round 7 2) (abs -1) (expt 2 3) (gcd 12 18) (lcm 4 6) (logand 6 3) (ash 1 4) (/ 6 3) (/ 1.5 2) (floor 2.5))','(3 -3 4 1 8 6 12 2 16 2 0.75 2)'),
+('`floor`, `truncate`, `round`, `abs`, `expt`, `gcd`, `lcm`, `isqrt`, `logand`, `logbitp`, `ash`; `/` of floats, and of integers if nothing is left over','(list (floor 7 2) (truncate -7 2) (round 7 2) (abs -1) (expt 2 3) (gcd 12 18) (lcm 4 6) (isqrt 17) (logand 6 3) (logbitp 1 2) (ash 1 4) (/ 6 3) (/ 1.5 2) (floor 2.5))','(3 -3 4 1 8 6 12 4 2 T 16 2 0.75 2)'),
 ('`make-array`, `vector`, `aref`, `svref`, `elt`, `fill`, `replace`, `make-string`, `#(1 2)`',"(list (make-array 1 :initial-element 0) (aref (vector 1 2) 1) (svref #(1 2) 0) (elt #(1 2) 1) (fill (vector 1) 3) (replace (vector 1 2) #(5)) (make-string 1 :initial-element #\\a))",'(#(0) 2 1 2 #(3) #(5 2) "a")'),
 ('Strings and vectors can be changed by `setf` of `aref`, `svref`, `char` and `elt`',"(let ((s (make-string 2 :initial-element #\\a)) (v (vector 1 2 1))) (setf (aref v 0) 5 (svref v 1) 6 (elt v 2) 7 (char s 1) #\\b) (list s v))",'("ab" #(5 6 7))'),
 ('and by `fill`, `replace` and `sort`','(let ((s (make-string 2)) (v (vector 1 2 1))) (fill s #\\a) (replace s "b") (replace v #(3)) (sort s #\'char<) (sort v #\'<) (list s v))','("ab" #(1 2 3))'),
@@ -172,7 +172,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defstruct','typep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','compile'}
+above={'defun','defstruct','typep','subtypep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','compile'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)
