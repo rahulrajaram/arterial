@@ -53,3 +53,10 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **Floats are printed with the fewest digits that read back as the same float, also the smallest ones:** `5.0d-324`, where SBCL writes `4.9406564584124654d-324`.
   If two such numbers are equally near, the one with the even last digit is written: `433429.12`, in SBCL `433429.13`.
 - **`max` and `min` return the argument itself, never converted, and the first of those that are equal:** `(max 1 1.0)` is `1`. The standard leaves both open.
+- **Every character is a `base-char`, and there is no `extended-char`.** CLHS 13.1.4 leaves both to the implementation. So `(subtypep 'character 'base-char)` is true, and each string is a `base-string`.
+  In SBCL only ASCII characters are base characters.
+- **`subtypep` says that two structure or condition types have no object in common until a type is defined below both.** Then the answer changes, as the page of `subtypep` allows for types
+  defined at run time. SBCL answers `nil nil` for conditions.
+- **`subtypep` tells types of floats apart exactly.** Nothing lies between neighbours, so `(single-float (1.0) (1.0000001))` is the empty type. SBCL doesn't notice.
+- **`generic-function` is not below `standard-object`,** as in the class precedence list on its page. In SBCL it is.
+- **`mapcar` and the others look at the function only when they call it,** so `(mapcar 0 nil)` is `nil`. SBCL signals a `type-error`.

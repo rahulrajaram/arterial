@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 513] = [
+const LIBRARY: [Definition; 560] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1372,6 +1372,7 @@ const LIBRARY: [Definition; 513] = [
                ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
                ((%memq type '(bignum bit signed-byte short-float single-float double-float long-float ratio complex boolean vector simple-vector array simple-array simple-string sequence)) (list 'typep '%key (list 'quote type)))
                ((%defined-type type) (list 'typep '%key (list 'quote type)))
+               ((not (eq (%name-form type) :unknown)) (list 'typep '%key (list 'quote type)))
                ((and open (%is-open-type type)) (list 'typep '%key (list 'quote type)))
                (t (%refuse "this type is not supported here, or not defined yet:" type))))
         ((not (consp type)) (%refuse "malformed type:" type))
@@ -1381,7 +1382,7 @@ const LIBRARY: [Definition; 513] = [
         ((eq (car type) 'member)
          (let ((tests nil)) (dolist (x (cdr type) (cons 'or tests)) (setq tests (cons (list 'eql '%key (list 'quote x)) tests)))))
         ((%integers-between type))
-        ((%memq (car type) '(integer real rational float short-float single-float double-float long-float complex signed-byte unsigned-byte mod cons satisfies)) (list 'typep '%key (list 'quote type)))
+        ((%memq (car type) '(integer real rational float short-float single-float double-float long-float complex signed-byte unsigned-byte mod cons satisfies array simple-array vector simple-vector string simple-string base-string simple-base-string bit-vector simple-bit-vector)) (list 'typep '%key (list 'quote type)))
         ((or (not (consp (cdr type))) (cdr (cdr type))) (%refuse "this type is not supported here:" type))
         ((eq (car type) 'not) (list 'not (%type-test (car (cdr type)) open)))
         ((eq (car type) 'eql) (list 'eql '%key (list 'quote (car (cdr type)))))
@@ -1459,7 +1460,7 @@ const LIBRARY: [Definition; 513] = [
                ((%condition-number type) (if (%is-condition object (%condition-number type)) t nil))
                ((%structure-number type nil) (eql (%structure-type object) (%structure-number type nil)))
                ((%defined-type type) (%is-of-defined-type object type))
-               (t (%refuse "this type is not supported here, or not defined yet:" type))))
+               (t (%is-in object type))))
         ((or (not (consp type)) (not (listp (cdr type)))) (%refuse "malformed type:" type))
         ((%defined-type (car type)) (%is-of-defined-type object type))
         (t (%is-of-compound-type object (car type) (cdr type) type))))"# },
@@ -1480,11 +1481,12 @@ const LIBRARY: [Definition; 513] = [
               (or (null arguments) (eq (car arguments) '*) (typep (car object) (car arguments)))
               (or (null (cdr arguments)) (eq (car (cdr arguments)) '*) (typep (cdr object) (car (cdr arguments))))))
         ((and (%memq kind '(signed-byte unsigned-byte)) (or (null arguments) (equal arguments '(*)))) (typep object kind))
-        ((or (null arguments) (cdr arguments)) (%refuse "this type is not supported here:" type))
+        ((and (or (null arguments) (cdr arguments)) (not (%memq kind '(array simple-array vector simple-vector string simple-string base-string simple-base-string bit-vector simple-bit-vector)))) (%refuse "this type is not supported here:" type))
         ((and (%memq kind '(signed-byte unsigned-byte mod)) (integerp (car arguments)) (< 0 (car arguments))) (%is-of-size object kind (car arguments)))
         ((eq kind 'not) (not (typep object (car arguments))))
         ((eq kind 'eql) (eql object (car arguments)))
         ((and (eq kind 'satisfies) (car arguments) (symbolp (car arguments))) (if (funcall (car arguments) object) t nil))
+        ((%memq kind '(array simple-array vector simple-vector string simple-string base-string simple-base-string bit-vector simple-bit-vector)) (%is-in object type))
         (t (%refuse "this type is not supported here:" type))))"# },
     // (MOD SIZE), or as many bits: (UNSIGNED-BYTE SIZE) or (SIGNED-BYTE SIZE). No integer has more than 1,048,576 bits, its sign among them.
     Definition { name: "%is-of-size", text: r#"(defun %is-of-size (object kind size)
@@ -1493,6 +1495,350 @@ const LIBRARY: [Definition; 513] = [
         ((eq kind 'unsigned-byte) (and (<= 0 object) (or (< 1048574 size) (< object (ash 1 size)))))
         ((< 1048575 size) t)
         (t (let ((limit (ash 1 (1- size)))) (and (<= (- limit) object) (< object limit))))))"# },
+    // A type is under another if (AND A (NOT B)) can hold no object. Answers here are T (it can), NIL (it can't) or :MAYBE.
+    // %TYPE-FORM takes one step: a type becomes T, NIL, (OR ...), (AND ...), (NOT x), (EQL x) or a leaf, which has objects of one kind only.
+    Definition { name: "%bound-of", text: r#"(defun %bound-of (x) (cond ((eq x '*) nil) ((consp x) (car x)) (t x)))"# },
+    Definition { name: "%check-limits", text: r#"(defun %check-limits (type arguments test)
+  (if (or (not (listp arguments)) (cdr (cdr arguments))) (%refuse "malformed type:" type))
+  (dolist (x arguments nil)
+    (unless (or (eq x '*) (typep x test) (and (consp x) (null (cdr x)) (typep (car x) test))) (%refuse "malformed type:" type))))"# },
+    Definition { name: "%fifth", text: r#"(defun %fifth (x) (car (cdr (cdr (cdr (cdr x))))))"# },
+    Definition { name: "%interval", text: r#"(defun %interval (kind arguments)
+  (let ((low (if arguments (car arguments) '*)) (high (if (cdr arguments) (car (cdr arguments)) '*)))
+    (list kind (%bound-of low) (consp low) (%bound-of high) (consp high))))"# },
+    // The integers between two limits, which become integers themselves.
+    Definition { name: "%integers", text: r#"(defun %integers (arguments)
+  (let* ((x (%interval '%integers arguments)) (low (second x)) (high (fourth x)))
+    (if low (setq low (if (third x) (1+ (floor low)) (ceiling low))))
+    (if high (setq high (if (%fifth x) (1- (ceiling high)) (floor high))))
+    (list '%integers low nil high nil)))"# },
+    Definition { name: "%floats", text: r#"(defun %floats (arguments) (list 'or (%interval '%singles arguments) (%interval '%doubles arguments)))"# },
+    Definition { name: "%rationals", text: r#"(defun %rationals (arguments) (list 'or (%integers arguments) (%interval '%ratios arguments)))"# },
+    Definition { name: "%array-form", text: r#"(defun %array-form (simple element dimensions)
+  (list '%arrays simple (if (eq element '*) '* (%upgrade element)) (if (integerp dimensions) (let ((out nil)) (dotimes (i dimensions out) (setq out (cons '* out)))) dimensions)))"# },
+    // What an array for elements of this type has for its element type.
+    Definition { name: "%upgrade", text: r#"(defun %upgrade (type)
+  (cond ((eq type t) t)
+        ((eq type 'character) type)
+        ((%is-under type nil) nil)
+        ((%is-under type 'bit) 'bit)
+        ((%is-under type 'character) 'character)
+        (t t)))"# },
+    Definition { name: "%is-under", text: r#"(defun %is-under (a b) (null (%can-hold (list a) (list b) nil nil (list 0))))"# },
+    Definition { name: "%strings", text: r#"(defun %strings (simple size)
+  (list 'or (list '%arrays simple 'character (list size)) (list '%arrays simple nil (list size))))"# },
+    Definition { name: "%type-form", text: r#"(defun %type-form (type)
+  (setq type (%known-type type))
+  (cond ((or (eq type t) (null type)) type)
+        ((symbolp type) (let ((form (%name-form type))) (if (eq form :unknown) (%refuse "this type is not supported here, or not defined yet:" type) form)))
+        ((or (not (consp type)) (not (listp (cdr type)))) (%refuse "malformed type:" type))
+        (t (%list-form (car type) (cdr type) type))))"# },
+    Definition { name: "%name-form", text: r#"(defun %name-form (type)
+  (case type
+    ((integer signed-byte) '(%integers nil nil nil nil)) (unsigned-byte '(%integers 0 nil nil nil)) (bit '(%integers 0 nil 1 nil))
+    (fixnum (list '%integers most-negative-fixnum nil most-positive-fixnum nil)) (bignum '(and integer (not fixnum)))
+    (ratio '(%ratios nil nil nil nil)) (rational (%rationals nil)) (float (%floats nil)) (real '(or rational float)) (number '(or real complex))
+    ((single-float short-float) '(%singles nil nil nil nil)) ((double-float long-float) '(%doubles nil nil nil nil))
+    (complex '(or (%complexes %singles) (%complexes %doubles) (%complexes %ratios)))
+    (null '(eql nil)) (boolean '(or (eql nil) (eql t))) (symbol '(%symbols nil)) (keyword '(%symbols t))
+    ((character base-char) '(%characters nil)) (standard-char '(%characters t)) (extended-char nil)
+    (cons '(%conses t t)) (list '(or cons null)) (atom '(not cons)) (sequence '(or list vector))
+    (array '(%arrays nil * *)) (simple-array '(%arrays t * *)) (vector '(%arrays nil * (*))) (simple-vector '(%arrays t t (*)))
+    (string (%strings nil '*)) (simple-string (%strings t '*)) (base-string '(%arrays nil character (*))) (simple-base-string '(%arrays t character (*)))
+    (bit-vector '(%arrays nil bit (*))) (simple-bit-vector '(%arrays t bit (*)))
+    (t (if (%is-object-type type) (list '%objects type) :unknown))))"# },
+    Definition { name: "%size-argument", text: r#"(defun %size-argument (type arguments)
+  (if (cdr arguments) (%refuse "malformed type:" type))
+  (let ((n (if arguments (car arguments) '*)))
+    (unless (or (eq n '*) (and (integerp n) (<= 0 n))) (%refuse "malformed type:" type))
+    n))"# },
+    Definition { name: "%array-arguments", text: r#"(defun %array-arguments (simple arguments type)
+  (let ((element (if arguments (car arguments) '*)) (dimensions (if (cdr arguments) (car (cdr arguments)) '*)))
+    (unless (and (null (cdr (cdr arguments)))
+                 (or (eq dimensions '*) (and (integerp dimensions) (<= 0 dimensions))
+                     (and (listp dimensions) (dolist (d dimensions t) (unless (or (eq d '*) (and (integerp d) (<= 0 d))) (return nil))))))
+      (%refuse "malformed type:" type))
+    (%array-form simple element dimensions)))"# },
+    Definition { name: "%list-form", text: r#"(defun %list-form (kind arguments type)
+  (case kind
+    ((%integers %ratios %singles %doubles %complexes %symbols %characters %conses %arrays %objects %functions or and) type)
+    (member (let ((out nil)) (dolist (x arguments (cons 'or out)) (setq out (cons (list 'eql x) out)))))
+    ((not eql satisfies) (if (and arguments (null (cdr arguments))) type (%refuse "malformed type:" type)))
+    (integer (%check-limits type arguments 'integer) (%integers arguments))
+    (rational (%check-limits type arguments 'rational) (%rationals arguments))
+    (real (%check-limits type arguments 'real) (list 'or (%rationals arguments) (%floats arguments)))
+    (float (%check-limits type arguments 'float) (%floats arguments))
+    ((single-float short-float) (%check-limits type arguments 'float) (%interval '%singles arguments))
+    ((double-float long-float) (%check-limits type arguments 'float) (%interval '%doubles arguments))
+    ((unsigned-byte signed-byte mod)
+     (let ((n (%size-argument type arguments)))
+       (cond ((eq kind 'mod) (if (or (eq n '*) (= n 0)) (%refuse "malformed type:" type)) (list '%integers 0 nil (1- n) nil))
+             ((eq n '*) (%name-form kind))
+             ((or (= n 0) (< 1048574 n)) (%refuse "this type is not supported here:" type))
+             ((eq kind 'unsigned-byte) (list '%integers 0 nil (1- (ash 1 n)) nil))
+             (t (list '%integers (- (ash 1 (1- n))) nil (1- (ash 1 (1- n))) nil)))))
+    (complex
+     (let ((part (if arguments (car arguments) '*)))
+       (cond ((cdr arguments) (%refuse "malformed type:" type))
+             ((eq part '*) (%name-form 'complex))
+             ((%is-under part 'real)
+              (let ((out nil))
+                (dolist (x '((single-float %complexes %singles) (double-float %complexes %doubles) (rational %complexes %ratios)) (cons 'or out))
+                  (unless (%is-under part (list 'not (car x))) (setq out (cons (cdr x) out))))))
+             (t (%refuse "malformed type:" type)))))
+    (cons
+     (if (cdr (cdr arguments)) (%refuse "malformed type:" type))
+     (let ((a (if arguments (car arguments) '*)) (b (if (cdr arguments) (car (cdr arguments)) '*)))
+       (list '%conses (if (eq a '*) t a) (if (eq b '*) t b))))
+    ((array simple-array) (%array-arguments (eq kind 'simple-array) arguments type))
+    (vector (if (cdr (cdr arguments)) (%refuse "malformed type:" type))
+     (%array-arguments nil (list (if arguments (car arguments) '*) (list (%size-argument type (cdr arguments)))) type))
+    (simple-vector (list '%arrays t t (list (%size-argument type arguments))))
+    (string (%strings nil (%size-argument type arguments)))
+    (simple-string (%strings t (%size-argument type arguments)))
+    ((base-string simple-base-string) (list '%arrays (eq kind 'simple-base-string) 'character (list (%size-argument type arguments))))
+    ((bit-vector simple-bit-vector) (list '%arrays (eq kind 'simple-bit-vector) 'bit (list (%size-argument type arguments))))
+    (function (if (cdr (cdr arguments)) (%refuse "malformed type:" type)) (if arguments (list '%functions arguments) '(%objects function)))
+    (t (%refuse "this type is not supported here:" type))))"# },
+    // Whether an object can be of all types in POS and YES and of none in NEG and NO. YES and NO hold leaves. What has to be divided comes last,
+    // and only if the rest leaves room. WORK counts the steps.
+    Definition { name: "%can-hold", text: r#"(defun %can-hold (pos neg yes no work)
+  (let ((splits nil) (type nil) (is-pos nil))
+    (tagbody
+     next
+       (%work work)
+       (cond (pos (setq is-pos t) (setq type (%type-form (car pos))) (setq pos (cdr pos)))
+             (neg (setq is-pos nil) (setq type (%type-form (car neg))) (setq neg (cdr neg)))
+             (t (go divide)))
+       (cond ((or (eq type t) (null type)) (unless (eq is-pos type) (return-from %can-hold nil)))
+             ((eq (car type) 'not) (if is-pos (setq neg (cons (second type) neg)) (setq pos (cons (second type) pos))))
+             ((eq (car type) (if is-pos 'and 'or)) (dolist (x (cdr type)) (if is-pos (setq pos (cons x pos)) (setq neg (cons x neg)))))
+             ((or (eq (car type) 'and) (eq (car type) 'or)) (setq splits (cons (cons is-pos (cdr type)) splits)))
+             (is-pos (setq yes (cons type yes)))
+             (t (setq no (cons type no))))
+       (go next)
+     divide)
+    (let ((out (%leaves-hold yes no work)))
+      (if (or (null out) (null splits)) (return-from %can-hold out)))
+    (let ((out nil) (split (car splits)))
+      (dolist (s (cdr splits)) (setq pos (cons (if (car s) (cons 'or (cdr s)) (list 'not (cons 'and (cdr s)))) pos)))
+      (dolist (x (cdr split) out)
+        (let ((one (if (car split) (%can-hold (cons x pos) nil yes no work) (%can-hold pos (list x) yes no work))))
+          (if (eq one t) (return t))
+          (if one (setq out one)))))))"# },
+    Definition { name: "%both", text: r#"(defun %both (a b) (cond ((or (null a) (null b)) nil) ((and (eq a t) (eq b t)) t) (t :maybe)))"# },
+    Definition { name: "%opposite", text: r#"(defun %opposite (a) (cond ((null a) t) ((eq a t) nil) (t a)))"# },
+    Definition { name: "%leaves-hold", text: r#"(defun %leaves-hold (yes no work)
+  (let ((unsure nil) (kinds nil) (exact nil) (out nil) (forbidden nil))
+    (dolist (x yes)
+      (cond ((eq (car x) 'eql) (setq exact x))
+            ((%unsure x)
+             (setq unsure t)
+             (dolist (y no) (if (equal x y) (return-from %leaves-hold nil)))
+             (if (eq (car x) '%functions) (setq kinds (cons '(%objects function) kinds))))
+            (t (setq kinds (cons x kinds)))))
+    (if exact
+        (progn
+          (setq out t)
+          (dolist (x yes) (setq out (%both out (%has (second exact) x))))
+          (dolist (x no) (setq out (%both out (%opposite (%has (second exact) x)))))
+          (return-from %leaves-hold out)))
+    (dolist (x (cdr kinds)) (unless (eq (car x) (car (car kinds))) (return-from %leaves-hold nil)))
+    ;; Only what is of the same kind can take something away.
+    (dolist (x no)
+      (cond ((eq (car x) 'satisfies) (setq unsure t))
+            ((eq (car x) '%functions) (if (and kinds (eq (car (car kinds)) '%objects) (%is-name-under (second (car kinds)) 'function)) (setq unsure t)))
+            ((or (eq (car x) 'eql) (and kinds (eq (car x) (car (car kinds))))) (setq forbidden (cons x forbidden)))))
+    ;; With nothing demanded there is always an object of a kind that has no name here.
+    (setq out (if kinds (%kind-holds (car (car kinds)) kinds forbidden work) t))
+    (if (and out unsure) :maybe out)))"# },
+    Definition { name: "%unsure", text: r#"(defun %unsure (x) (or (eq (car x) 'satisfies) (eq (car x) '%functions)))"# },
+    Definition { name: "%kind-holds", text: r#"(defun %kind-holds (kind yes no work)
+  (case kind
+    ((%integers %ratios %singles %doubles) (%numbers-hold kind yes no work))
+    (%complexes (dolist (x yes t) (if (or (not (eq (second x) (second (car yes)))) (%member-equal x no)) (return nil))))
+    (%symbols (let ((all (if (%member-equal '(%symbols t) yes) '(%symbols t) '(%symbols nil)))) (not (or (%member-equal '(%symbols nil) no) (%member-equal all no)))))
+    (%characters (%characters-hold yes no))
+    (%conses
+     (let ((a nil) (b nil) (others nil))
+       (dolist (x yes) (setq a (cons (second x) a)) (setq b (cons (third x) b)))
+       (dolist (x no) (if (eq (car x) '%conses) (setq others (cons x others))))
+       (%conses-hold a b others nil nil work)))
+    (%arrays (%arrays-hold yes no))
+    (%objects (%objects-hold yes no))))"# },
+    Definition { name: "%member-equal", text: r#"(defun %member-equal (x list) (dolist (y list nil) (if (equal x y) (return t))))"# },
+    // Each pair that a cons must not be is avoided by its CAR or by its CDR.
+    Definition { name: "%conses-hold", text: r#"(defun %conses-hold (a b others not-a not-b work)
+  (let ((first (%can-hold a not-a nil nil work)))
+    (if (null first) (return-from %conses-hold nil))
+    (let ((second (%can-hold b not-b nil nil work)))
+      (cond ((null second) nil)
+            ((null others) (%both first second))
+            (t (let ((one (%conses-hold a b (cdr others) (cons (second (car others)) not-a) not-b work)))
+                 (if (eq one t) t
+                     (let ((other (%conses-hold a b (cdr others) not-a (cons (third (car others)) not-b) work)))
+                       (cond ((eq other t) t) (one one) (t other))))))))))"# },
+    Definition { name: "%characters-hold", text: r#"(defun %characters-hold (yes no)
+  (if (%member-equal '(%characters nil) no) (return-from %characters-hold nil))
+  (let ((standard (%member-equal '(%characters t) yes)) (found nil))
+    (dotimes (code (if standard 128 1114112) found)
+      (let ((c (code-char code)))
+        (when (and c (or (not standard) (%standard-char c)) (dolist (x no t) (if (%has c x) (return nil)))) (return t))))))"# },
+    Definition { name: "%standard-char", text: r#"(defun %standard-char (c) (let ((n (char-code c))) (or (= n 10) (<= 32 n 126))))"# },
+    // Of what is free, that is taken which no other type can name: more dimensions, another size, not simple.
+    Definition { name: "%arrays-hold", text: r#"(defun %arrays-hold (yes no)
+  (let ((simple nil) (dimensions '*) (elements '(t character bit nil)))
+    (dolist (x yes)
+      (if (second x) (setq simple t))
+      (unless (eq (third x) '*) (setq elements (if (%memq (third x) elements) (list (third x)) (return-from %arrays-hold nil))))
+      (setq dimensions (cond ((eq (fourth x) '*) dimensions) ((eq dimensions '*) (fourth x)) (t (%same-dimensions dimensions (fourth x)))))
+      (if (eq dimensions :none) (return-from %arrays-hold nil)))
+    (dolist (element elements nil)
+      (if (dolist (x no t)
+            (if (and (eq (car x) '%arrays) (or simple (not (second x))) (or (eq (third x) '*) (eq (third x) element)) (%dimensions-cover (fourth x) dimensions)) (return nil)))
+          (return t)))))"# },
+    Definition { name: "%same-dimensions", text: r#"(defun %same-dimensions (a b)
+  (let ((out nil))
+    (tagbody next
+      (when (and a b)
+        (setq out (cons (cond ((eq (car a) '*) (car b)) ((or (eq (car b) '*) (= (car a) (car b))) (car a)) (t (return-from %same-dimensions :none))) out))
+        (setq a (cdr a)) (setq b (cdr b)) (go next)))
+    (if (or a b) :none (%reverse out))))"# },
+    Definition { name: "%dimensions-cover", text: r#"(defun %dimensions-cover (these those)
+  (cond ((eq these '*) t)
+        ((eq those '*) nil)
+        (t (tagbody next
+             (when (and these those)
+               (unless (or (eq (car these) '*) (eql (car these) (car those))) (return-from %dimensions-cover nil))
+               (setq these (cdr these)) (setq those (cdr those)) (go next)))
+           (and (null these) (null those)))))"# },
+    // Names: each type has objects that are of no type below it. Of two that aren't above one another, both can have an object only if a type is below both.
+    Definition { name: "%objects-hold", text: r#"(defun %objects-hold (yes no)
+  (if (dolist (x yes nil) (if (%fits-names (second x) yes nil) (return t))) (return-from %objects-hold (dolist (x yes nil) (if (%fits-names (second x) yes no) (return t)))))
+  (dolist (x (%object-types)) (if (%fits-names (car x) yes no) (return-from %objects-hold t)))
+  (let ((n 1) (name nil))
+    (tagbody next
+      (setq name (%type-fact n nil))
+      (cond ((eq name t) (return-from %objects-hold nil))
+            ((and name (%fits-names name yes no)) (return-from %objects-hold t)))
+      (setq n (1+ n))
+      (go next))))"# },
+    // Whether the type with this name is under all of YES and under none of NO.
+    Definition { name: "%fits-names", text: r#"(defun %fits-names (name yes no)
+  (and (dolist (x yes t) (unless (%is-name-under name (second x)) (return nil)))
+       (dolist (x no t) (if (and (eq (car x) '%objects) (%is-name-under name (second x))) (return nil)))))"# },
+    // The types that have a name but no other form here, except those a program defines and the conditions, each with all its supertypes.
+    Definition { name: "%object-types", text: r#"(defun %object-types ()
+  '((function) (compiled-function function) (generic-function function) (standard-generic-function generic-function function)
+    (package) (hash-table) (restart) (readtable) (random-state) (pathname) (logical-pathname pathname) (method-combination) (structure-object)
+    (stream) (broadcast-stream stream) (concatenated-stream stream) (echo-stream stream) (file-stream stream) (string-stream stream) (synonym-stream stream) (two-way-stream stream)
+    (standard-object) (class standard-object) (built-in-class class standard-object) (structure-class class standard-object) (standard-class class standard-object)
+    (method standard-object) (standard-method method standard-object)))"# },
+    Definition { name: "%supers-of", text: r#"(defun %supers-of (name) (dolist (x (%object-types) nil) (if (eq (car x) name) (return x))))"# },
+    Definition { name: "%is-object-type", text: r#"(defun %is-object-type (name) (or (%supers-of name) (%structure-number name nil) (%condition-number name)))"# },
+    Definition { name: "%is-name-under", text: r#"(defun %is-name-under (a b)
+  (cond ((eq a b) t)
+        ((%supers-of a) (%memq b (%supers-of a)))
+        ((eq b 'structure-object) (not (%condition-number a)))
+        (t (%type-fact a b))))"# },
+    Definition { name: "%is-object", text: r#"(defun %is-object (object name)
+  (cond ((%memq name '(function compiled-function)) (%functionp object))
+        ((%memq name '(package hash-table restart)) (typep object name))
+        ((eq name 'structure-object) (and (%structure-name object) (not (%is-condition object (%condition-number 'condition)))))
+        ((eq name 'stream) (%structure-p object 1))
+        ((%supers-of name) (if (and (%memq 'stream (%supers-of name)) (%structure-p object 1)) (%refuse "TYPEP does not support this type for a stream:" name)))
+        (t (typep object name))))"# },
+    // Numbers: what is left of the interval, in pieces (LOW IS-OPEN HIGH IS-OPEN); no limit is NIL.
+    Definition { name: "%common", text: r#"(defun %common (a b)
+  (let ((low (first a)) (low-open (second a)) (high (third a)) (high-open (fourth a)))
+    (if (and (first b) (or (null low) (< low (first b)) (and (= low (first b)) (second b)))) (progn (setq low (first b)) (setq low-open (second b))))
+    (if (and (third b) (or (null high) (< (third b) high) (and (= high (third b)) (fourth b)))) (progn (setq high (third b)) (setq high-open (fourth b))))
+    (if (and low high (or (< high low) (and (= low high) (or low-open high-open)))) nil (list low low-open high high-open))))"# },
+    Definition { name: "%numbers-hold", text: r#"(defun %numbers-hold (kind yes no work)
+  (let ((pieces '((nil nil nil nil))) (points nil) (whole (eq kind '%integers)))
+    (dolist (x yes) (setq pieces (%cut pieces (list (cdr x)))))
+    (dolist (x no)
+      (%work work)
+      (cond ((eq (car x) kind)
+             (let ((low (second x)) (high (fourth x)) (outside nil))
+               (if low (setq outside (list (if whole (list nil nil (1- low) nil) (list nil nil low (not (third x)))))))
+               (if high (setq outside (cons (if whole (list (1+ high) nil nil nil) (list high (not (%fifth x)) nil nil)) outside)))
+               (setq pieces (%cut pieces outside))))
+            ((eq (car x) 'eql)
+             (let ((n (second x)))
+               (if (integerp n) (if whole (setq pieces (%cut pieces (list (list nil nil (1- n) nil) (list (1+ n) nil nil nil))))) (setq points (cons n points)))))))
+    (dolist (p pieces nil)
+      (if (cond (whole t)
+                ((eq kind '%ratios)
+                 (or (null (first p)) (null (third p)) (< (first p) (third p))
+                     (and (/= (first p) (floor (first p))) (dolist (n points t) (if (and (typep n 'ratio) (= n (first p))) (return nil))))))
+                (t (%float-in p points (eq kind '%doubles))))
+          (return t)))))"# },
+    Definition { name: "%cut", text: r#"(defun %cut (pieces others)
+  (let ((out nil))
+    (dolist (p pieces out) (dolist (q others) (let ((c (%common p q))) (if c (setq out (cons c out))))))))"# },
+    // A float in the piece, beside the points. The limits become floats of this kind first.
+    Definition { name: "%float-in", text: r#"(defun %float-in (p points double)
+  (let* ((most (if double 1.7976931348623157d308 3.4028235e38)) (zero (if double 0.0d0 0.0))
+         (p (%common p (list (- most) nil most nil))))
+    (if (null p) (return-from %float-in nil))
+    (let* ((low (float (first p) zero)) (high (float (third p) zero))
+           (low-open (or (< low (first p)) (and (= low (first p)) (second p)))) (high-open (or (< (third p) high) (and (= high (third p)) (fourth p)))))
+      (cond ((or (< high low) (and (= low high) (or low-open high-open))) nil)
+            ((and (not low-open) (%is-new low points)))
+            ((and (not high-open) (%is-new high points)))
+            ;; Zero is two objects.
+            ((and (or (< low 0) (and (= low 0) (not low-open))) (or (< 0 high) (and (= high 0) (not high-open)))
+                  (or (%is-new zero points) (%is-new (- zero) points))))
+            (t (%float-between low high points))))))"# },
+    Definition { name: "%is-new", text: r#"(defun %is-new (x points) (dolist (y points t) (if (eql x y) (return nil))))"# },
+    Definition { name: "%float-between", text: r#"(defun %float-between (low high points)
+  (let ((middle (if (and (< -1 low) (< high 1)) (/ (+ low high) 2) (+ (/ low 2) (/ high 2)))))
+    (cond ((not (and (< low middle) (< middle high))) nil)
+          ((%is-new middle points) t)
+          (t (or (%float-between low middle points) (%float-between middle high points))))))"# },
+    // Whether the object is of the type: T, NIL or :MAYBE.
+    Definition { name: "%is-in", text: r#"(defun %is-in (object type)
+  (setq type (%type-form type))
+  (cond ((or (eq type t) (null type)) type)
+        ((eq (car type) 'not) (%opposite (%is-in object (second type))))
+        ((eq (car type) 'and) (let ((out t)) (dolist (x (cdr type) out) (setq out (%both out (%is-in object x))))))
+        ((eq (car type) 'or) (let ((out t)) (dolist (x (cdr type) (%opposite out)) (setq out (%both out (%opposite (%is-in object x)))))))
+        (t (%has object type))))"# },
+    Definition { name: "%within", text: r#"(defun %within (x leaf)
+  (and (or (null (second leaf)) (if (third leaf) (< (second leaf) x) (<= (second leaf) x)))
+       (or (null (fourth leaf)) (if (%fifth leaf) (< x (fourth leaf)) (<= x (fourth leaf))))))"# },
+    Definition { name: "%has", text: r#"(defun %has (object leaf)
+  (case (car leaf)
+    (eql (eql object (second leaf)))
+    (%integers (and (integerp object) (%within object leaf)))
+    (%ratios (and (typep object 'ratio) (%within object leaf)))
+    (%singles (and (typep object 'single-float) (%within object leaf)))
+    (%doubles (and (typep object 'double-float) (%within object leaf)))
+    (%complexes (if (typep object 'complex) :maybe nil))
+    (%symbols (if (second leaf) (if (keywordp object) t nil) (symbolp object)))
+    (%characters (and (characterp object) (or (not (second leaf)) (%standard-char object))))
+    (%conses (if (consp object) (%both (%is-in (car object) (second leaf)) (%is-in (cdr object) (third leaf))) nil))
+    (%arrays (and (vectorp object) (or (not (second leaf)) (stringp object) (simple-vector-p object))
+                  (or (eq (third leaf) '*) (eq (third leaf) (if (%textp object) 'character t)))
+                  (%dimensions-cover (fourth leaf) (list (%type-fact object nil)))))
+    (%objects (if (%is-object object (second leaf)) t nil))
+    (%functions (if (functionp object) :maybe nil))
+    (t :maybe)))"# },
+    Definition { name: "SUBTYPEP", text: r#"(defun subtypep (a b &optional environment)
+  (if environment (%refuse "SUBTYPEP with an environment is not supported:" environment))
+  (let ((out (catch '%work (%can-hold (list a) (list b) nil nil (list 0)))))
+    (cond ((null out) (values t t))
+          ((eq out t) (values nil t))
+          ((and (eq out :work) (not (or (%may-be-unsure a) (%may-be-unsure b)))) (%refuse "whether one type is a subtype of the other takes too long to find out:" (list a b)))
+          (t (values nil nil)))))"# },
+    // Whether the page of SUBTYPEP allows not to know, as one of its operators takes part.
+    Definition { name: "%may-be-unsure", text: r#"(defun %may-be-unsure (type)
+  (setq type (%known-type type))
+  (and (consp type)
+       (or (%memq (car type) '(and eql function member not or satisfies values))
+           (and (eq (car type) 'cons) (dolist (x (cdr type) nil) (if (%may-be-unsure x) (return t)))))))"# },
+    Definition { name: "%work", text: r#"(defun %work (work) (if (< 200000 (%set-car work (1+ (car work)))) (throw '%work :work)))"# },
     Definition { name: "TYPE-OF", text: r#"(defun type-of (object)
   (cond ((null object) 'null)
         ((eq object t) 'boolean)
@@ -2073,13 +2419,7 @@ const LIBRARY: [Definition; 513] = [
     Definition { name: "%upgraded", text: r#"(defun %upgraded (type)
   (cond ((eq type t) t)
         ((eq type 'character) type)
-        (t (%upgraded-known (%known-type type)))))"# },
-    Definition { name: "%upgraded-known", text: r#"(defun %upgraded-known (type)
-  (cond ((eq type t) t)
-        ((%memq type '(character base-char standard-char extended-char)) 'character)
-        ((%memq type '(fixnum bignum integer number real rational symbol keyword cons list atom function package hash-table string vector simple-vector simple-string sequence)) t)
-        ((and type (symbolp type) (%structure-number type nil)) t)
-        (t (%refuse "an array with this element type is not supported:" type))))"# },
+        (t (let ((element (%upgrade type))) (if (%memq element '(t character)) element (%refuse "an array with this element type is not supported:" type))))))"# },
     Definition { name: "MAKE-ARRAY", text: r#"(defun make-array (dimensions &key (element-type t) (initial-element nil given) (initial-contents nil listed) adjustable fill-pointer displaced-to displaced-index-offset)
   (if (or displaced-to displaced-index-offset) (%refuse "MAKE-ARRAY does not support" '(:displaced-to :displaced-index-offset)))
   (if (and adjustable (not fill-pointer)) (%refuse "MAKE-ARRAY supports :ADJUSTABLE only with :FILL-POINTER, not alone:" adjustable))
