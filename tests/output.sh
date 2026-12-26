@@ -252,6 +252,9 @@ echo '(print (list (handler-case (read-char) (stream-error () :error))))' >i.lis
 run i.lisp </; check "standard input that cannot be read" 0 '\n(:ERROR) ' ''
 run i.lisp </dev/null; check "no standard input" 0 '\n(:ERROR) ' ''
 printf '\377a' >i.txt; run i.lisp <i.txt; [ $code = 3 ] || { bad=$((bad + 1)); echo "FAIL standard input that is not UTF-8: $code"; }; count=$((count + 1))
+# Nothing has come yet, but it may: only reading waits.
+echo '(print (list (listen) (read-char-no-hang) (clear-input))) (finish-output) (print (read-char))' >i.lisp
+run i.lisp < <(sleep 0.5; printf 'a'); check "standard input that is late" 0 '\n(NIL NIL NIL) \n#\\a ' ''
 # What waits is seen before the program waits.
 echo '(princ "name? ") (princ (read-line))' >i.lisp
 count=$((count + 1)); python3 - "$program" <<'P' || bad=$((bad + 1))
