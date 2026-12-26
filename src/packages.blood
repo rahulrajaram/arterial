@@ -227,7 +227,7 @@ fn new_name(v: u64) -> str needs { std.Unsafe } fails { Refused, NoPackage } {
 }
 
 /// An error of a package operation. `what` is for the report, `row` for what was needed instead.
-struct NoPackage { code: u64, datum: u64, what: str, row: Option<u64> = .None }
+struct NoPackage { code: u64, datum: u64, what: str, row: Option<u64> = .None, can_settle: bool = false }
 
 fn twice(datum: u64, name: str) -> NoPackage { NoPackage { code: ERR_ARGUMENTS, datum: datum, what: "$name is in two options of DEFPACKAGE that exclude each other" } }
 fn conflict(datum: u64, what: str) -> NoPackage { NoPackage { code: ERR_PACKAGE, datum: datum, what: what.clone() } }
@@ -246,7 +246,8 @@ fn designated_package(rt: Rt, v: u64) -> u64 needs { std.Unsafe } fails { NoPack
 /// Runs a package operation as the answer to a request.
 fn package_answer(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     try { .Value(package_request(mut rt, r)?) } catch {
-        NoPackage { code, datum, what, row: known } => {
+        NoPackage { code, datum, what, row: known, can_settle } => {
+            if can_settle && argument(rt, 3, 2) / 2 % 2 == 0 { return .Value(0) }
             let row = if known is .Some(k) { k } else if r is .SymbolPackage { A_SYMBOL } else if (r is .Intern || r is .FindStatus) && datum == argument(rt, 2, 0) { A_STRING }
                 // The standard has only a name for these two.
                 else if r is .InPackage || r is .DefinePackage { A_NAME } else { A_PACKAGE_OR_ITS_NAME }
@@ -258,7 +259,7 @@ fn package_answer(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } f
 
 fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fails { Refused, NoPackage } {
     if r is .DefinePackage {
-        let p = define_package(mut rt, argument(rt, 2, 0), argument(rt, 2, 1))?
+        let p = define_package(mut rt, argument(rt, 3, 0), argument(rt, 3, 1), argument(rt, 3, 2) / 4)?
         return rt.packages[p].object
     }
     if r is .CurrentPackage { return rt.packages[known_package(rt)?].object }
@@ -311,6 +312,8 @@ fn make_if_standard(mut rt: Rt, name: str) needs { std.Unsafe } fails { Refused 
 struct Plan {
     entries: Map<str, u64> = Map.new()
     uses: Vec<u64> = []
+    /// How many more conflicts are to be settled: see `settle`.
+    to_settle: u64 = 0
 }
 
 /// The symbol that a used package exports as `name`.
@@ -330,7 +333,9 @@ fn names_in(options: [(str, Vec<u64>)], kind: str) -> Vec<str> needs { std.Unsaf
 
 /// DEFPACKAGE (CLHS 11.2). Everything is checked before anything changes. Defining a package again may add to it;
 /// what the standard leaves undefined, leaving something out, is refused.
-fn define_package(mut rt: Rt, name_given: u64, options_given: u64) -> u64 needs { std.Unsafe } fails { Refused, NoPackage } {
+/// (%defpackage NAME OPTIONS HOW). As many name conflicts and missing symbols as half of HOW says are settled, in the order in which they are
+/// found. For the next one this gives 0, or signals the error if HOW is odd.
+fn define_package(mut rt: Rt, name_given: u64, options_given: u64, settled: u64) -> u64 needs { std.Unsafe } fails { Refused, NoPackage } {
     let name = new_name(name_given)?
     let options: Vec<(str, Vec<u64>)> = []
     for o in elements(rt, options_given)? {
@@ -347,7 +352,7 @@ fn define_package(mut rt: Rt, name_given: u64, options_given: u64) -> u64 needs 
     let old = find_package(rt, name)
     if old is .Some(p) && (p <= INTERNAL_PACKAGE || rt.packages[p].name != name) { fail refuse("DEFPACKAGE of $name, which is a standard package or the nickname of one that exists") }
 
-    let plan = Plan {}
+    let plan = Plan { to_settle: settled }
     if old is .Some(p) { plan.entries = rt.packages[p].names.clone() }
     for (kind, values) in options {
         if kind != "USE" { continue }
@@ -360,7 +365,7 @@ fn define_package(mut rt: Rt, name_given: u64, options_given: u64) -> u64 needs 
     let nicknames: Vec<str> = []
     for n in names_in(options, "NICKNAMES")? {
         if n == name || nicknames.contains(n) { continue }
-        if find_package(rt, n) is .Some(other) && old != .Some(other) { fail conflict(name_given, "another package is already called $n") }
+        if find_package(rt, n) is .Some(other) && old != .Some(other) { settle(mut plan, name_given, "another package is already called $n")?; continue }
         nicknames.push(n.clone())
     }
 
@@ -379,7 +384,11 @@ fn define_package(mut rt: Rt, name_given: u64, options_given: u64) -> u64 needs 
         for i in 1..values.len() {
             let n = new_name(values[i])?
             make_if_standard(mut rt, n)?
-            let e = find_entry(rt, from, n) ?? fail conflict(values[0], "there is no symbol $n in ${rt.packages[from].name}")
+            let .Some(e) = find_entry(rt, from, n) else {
+                settle(mut plan, values[0], "there is no symbol $n in ${rt.packages[from].name}")?
+                imported.push((n, 0, kind != "IMPORT-FROM"))
+                continue
+            }
             imported.push((n, made(mut rt, e, n)? & ~ENTRY_BITS, kind != "IMPORT-FROM"))
         }
     }
@@ -388,8 +397,10 @@ fn define_package(mut rt: Rt, name_given: u64, options_given: u64) -> u64 needs 
 
     for n in shadowed { let e = plan.entries.get(n) ?? 0; plan.entries.insert(n.clone(), e | SHADOWING) }
     for (n, symbol, shadowing) in imported {
+        // One that was not found is made here, unless the name has a symbol already.
+        if symbol == 0 && !shadowing && !plan.entries.contains(n) && inherited(rt, plan.uses, n) is .Some(_) { continue }
         let e = plan.entries.get(n) ?? symbol
-        if e & ~ENTRY_BITS != symbol { fail conflict(name_given, "two symbols called $n would be in $name") }
+        if symbol != 0 && e & ~ENTRY_BITS != symbol { settle(mut plan, name_given, "two symbols called $n would be in $name")? }
         plan.entries.insert(n.clone(), if shadowing { e | SHADOWING } else { e })
     }
     for n in interned { if !plan.entries.contains(n) && inherited(rt, plan.uses, n) is .None { plan.entries.insert(n.clone(), 0) } }
@@ -406,9 +417,10 @@ fn define_package(mut rt: Rt, name_given: u64, options_given: u64) -> u64 needs 
         for (n, e) in entries(before.names) { if e & EXPORTED != 0 && !exported.contains(n) || e & SHADOWING != 0 && !shadowed.contains(n) { less = true } }
         if less { fail refuse("DEFPACKAGE of $name again, with less than before") }
     }
-    check_conflicts(rt, name_given, name, plan)?
+    check_conflicts(mut rt, name_given, name, mut plan)?
+    let kept: Vec<(u64, str, u64)> = []
     if old is .Some(p) {
-        for q in 1..rt.packages.len() { if rt.packages[q].uses.contains(p) { check_user(rt, name_given, q, p, plan)? } }
+        for q in 1..rt.packages.len() { if rt.packages[q].uses.contains(p) { check_user(mut rt, name_given, q, p, mut plan, mut kept)? } }
     }
 
     let p = old ?? add_package(mut rt, Package { name: name.clone() })?
@@ -417,15 +429,26 @@ fn define_package(mut rt: Rt, name_given: u64, options_given: u64) -> u64 needs 
     for (n, e) in entries(plan.entries) {
         if e & ~ENTRY_BITS != 0 { rt.packages[p].names.insert(n.clone(), e) } else { let _ = add_symbol(mut rt, p, n, 0, e)? }
     }
+    for (q, n, e) in kept { rt.packages[q].names.insert(n.clone(), e | SHADOWING) }
     p
 }
 
-/// No two symbols may be accessible by one name, unless the package shadows it (CLHS 11.1.1.2.5).
-fn check_conflicts(rt: Rt, datum: u64, name: str, plan: Plan) fails { NoPackage } {
+/// Any name conflict is an error that can be corrected (CLHS 11.1.1.2.5). Fails unless this one is to be settled.
+fn settle(mut plan: Plan, datum: u64, what: str) fails { NoPackage } {
+    if plan.to_settle == 0 { fail NoPackage { code: ERR_PACKAGE, datum: datum, what: what.clone(), can_settle: true } }
+    plan.to_settle -= 1
+}
+
+/// No two symbols may be accessible by one name, unless the package shadows it (CLHS 11.1.1.2.5). To settle that, it keeps its own or the first.
+fn check_conflicts(mut rt: Rt, datum: u64, name: str, mut plan: Plan) needs { std.Unsafe } fails { Refused, NoPackage } {
     for (n, e) in entries(plan.entries) {
         if e & SHADOWING != 0 { continue }
         for u in plan.uses {
-            if inherited(rt, [u], n) is .Some(i) && !is_symbol_of(i, entry_symbol(e)) { fail conflict(datum, "two symbols called $n would be accessible in $name") }
+            if inherited(rt, [u], n) is .Some(i) && !is_symbol_of(i, entry_symbol(e)) {
+                settle(mut plan, datum, "two symbols called $n would be accessible in $name")?
+                plan.entries.insert(n.clone(), e | SHADOWING)
+                break
+            }
         }
     }
     for u in plan.uses {
@@ -434,20 +457,33 @@ fn check_conflicts(rt: Rt, datum: u64, name: str, plan: Plan) fails { NoPackage 
         for (n, e) in entries(rt.packages[u].names) {
             if e & EXPORTED == 0 || plan.entries.contains(n) { continue }
             for v in plan.uses {
-                if inherited(rt, [v], n) is .Some(i) && !is_symbol_of(i, entry_symbol(e)) { fail conflict(datum, "two symbols called $n would be accessible in $name") }
+                if inherited(rt, [v], n) is .Some(i) && !is_symbol_of(i, entry_symbol(e)) {
+                    settle(mut plan, datum, "two symbols called $n would be accessible in $name")?
+                    plan.entries.insert(n.clone(), made(mut rt, inherited(rt, plan.uses, n) ?? i, n)? & ~ENTRY_BITS | SHADOWING)
+                    break
+                }
             }
         }
     }
 }
 
-/// The same for package `q`, which uses `p`, about what `p` is going to export.
-fn check_user(rt: Rt, datum: u64, q: u64, p: u64, plan: Plan) fails { NoPackage } {
+/// The same for package `q`, which uses `p`, about what `p` is going to export. `kept` gets the symbols that `q` keeps, as shadowing symbols.
+fn check_user(mut rt: Rt, datum: u64, q: u64, p: u64, mut plan: Plan, mut kept: Vec<(u64, str, u64)>) needs { std.Unsafe } fails { Refused, NoPackage } {
     for (n, e) in entries(plan.entries) {
         if e & EXPORTED == 0 { continue }
         let symbol = e & ~ENTRY_BITS
-        let clash = if rt.packages[q].names.lookup_str(n) is .Some(own) { own & SHADOWING == 0 && own & ~ENTRY_BITS != symbol }
-            else { rt.packages[q].uses.any(|u| u != p && inherited(rt, [u], n) is .Some(i) && !is_symbol_of(i, entry_symbol(symbol))) }
-        if clash { fail conflict(datum, "two symbols called $n would be accessible in ${rt.packages[q].name}") }
+        let what = "two symbols called $n would be accessible in ${rt.packages[q].name}"
+        if rt.packages[q].names.lookup_str(n) is .Some(own) {
+            if own & SHADOWING == 0 && own & ~ENTRY_BITS != symbol { settle(mut plan, datum, what)?; kept.push((q, n.clone(), own)) }
+            continue
+        }
+        for u in rt.packages[q].uses {
+            if u != p && inherited(rt, [u], n) is .Some(i) && !is_symbol_of(i, entry_symbol(symbol)) {
+                settle(mut plan, datum, what)?
+                kept.push((q, n.clone(), made(mut rt, i, n)? & ~ENTRY_BITS))
+                break
+            }
+        }
     }
 }
 
