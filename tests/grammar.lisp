@@ -563,6 +563,17 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
   (and (consp x)
        (or (and (member (car x) '(defun defmacro)) (consp (cdr x)) (member (cadr x) '(nil t)))
            (defines-lisps-name-p (car x)) (defines-lisps-name-p (cdr x)))))
+;; A name given twice is undefined, and an error in some of these places.
+(defun names-twice-p (x)
+  "True if a form in X binds a variable or has a tag twice."
+  (and (consp x)
+       (or (let ((names (mapcar (lambda (y) (if (consp y) (car y) y))
+                                (case (car x)
+                                  (tagbody (remove-if #'consp (flat (cdr x))))
+                                  ((let lambda) (and (consp (cdr x)) (flat (cadr x))))
+                                  ((defun defmacro) (and (consp (cdr x)) (consp (cddr x)) (flat (caddr x))))))))
+             (/= (length names) (length (remove-duplicates names))))
+           (names-twice-p (car x)) (names-twice-p (cdr x)))))
 (defun operator-case (operator &optional bare)
   "A use of OPERATOR, valid or mutated; or if BARE, without any arguments."
   (let* ((form (loop (let ((*variables* '())) (catch 'retry (return (make-form 0 operator))))))
@@ -581,7 +592,9 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
                 (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))" whole))
               ;; An exit without its target and a new definition of NIL are errors by arterial's choice, so what has them may be either.
               (cond (accepted "F")
-                    ((and standard (not (intersection '(go return return-from) (leaves whole))) (not (defines-lisps-name-p whole))) "refused")
+                    ((and standard (not (intersection '(go return return-from) (leaves whole)))
+                          (not (defines-lisps-name-p whole)) (not (names-twice-p whole)))
+                     "refused")
                     (t "rejected"))
               (cond (accepted 'accepted) ((not standard) 'invalid) (t 'refused-or-undefined))))))
 (defun each-operator (names)
@@ -649,10 +662,10 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
          (n (if negative (- n) n))
          (digits (format nil "~a~a" (cond (negative "-") ((chance 4) "+") (t ""))
                          (let ((s (write-to-string (abs n) :base radix :radix nil))) (if (chance 2) (string-downcase s) s))))
-         (digits (cond (wrong (format nil "~a~a" digits (if (< radix 36) (char-downcase (code-char (if (< radix 10) (+ 48 radix) (+ 55 radix)))) "."))) (ratio (format nil "~a/~a" digits 1)) (t digits)))
+         (digits (cond (wrong (format nil "~a~a" digits (if (< radix 36) (char-downcase (code-char (if (< radix 10) (+ 48 radix) (+ 55 radix)))) "+"))) (ratio (format nil "~a/~a" digits 1)) (t digits)))
          (mark (or (case radix (2 (pick '("#b" "#B" nil))) (8 (pick '("#o" "#O" nil))) (16 (pick '("#x" "#X" nil)))) (format nil "#~d~a" radix (pick '("r" "R"))))))
     (values (format nil "~a~a" mark digits)
-            (if (or wrong ratio) "refused" (format nil "~d" n))
+            (cond (wrong "ERROR READER-ERROR") (ratio "refused") (t (format nil "~d" n)))
             (cond (wrong 'no-number) (ratio 'ratio) ((not (<= (- limit) n (1- limit))) 'bignum) (t 'fixnum)))))
 
 (destructuring-bind (directory seed count) (cdr sb-ext:*posix-argv*)

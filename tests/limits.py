@@ -72,11 +72,9 @@ EVERYDAY=[
 ('`when` or a function','(defun f () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
 ('`defun` of a `(setf name)`','(defun (setf f) (v x) v)','DEFUN needs a symbol'),
 ('without `:include`','(defstruct a) (defstruct (b (:include a)))','this option of DEFSTRUCT is not supported'),
-('such as `pathname` or `(vector t)`','(defstruct p (x 1 :type pathname))','not supported here, or not defined yet: PATHNAME'),
+('such as `pathname` or `(vector t)`','(defstruct p (x 1 :type pathname))','this type is not supported here: PATHNAME'),
 ('such as `pathname` or `(vector t)`','(defstruct p (x 1 :type (vector t)))','this type is not supported here: (VECTOR T)'),
 ('`deftype` with parameters',"(deftype n (x) (list 'integer 0 x))",'DEFTYPE with parameters is not supported'),
-('that only the same form defines',"(let ((x 1)) (deftype n () 'integer) (typecase x (n 1)))",'not supported here, or not defined yet: N'),
-('that only the same form defines',"(let ((x 1)) (deftype n () 'integer) (check-type x n))",'not supported here, or not defined yet: N'),
 ('`setf` of a part of a string','(let ((s (string-upcase "ab"))) (setf (subseq s 0 1) "b"))','SETF of a (SUBSEQ ...) place'),
 ('that another condition type or a function has',READERS,'MSG cannot be a reader of B, as it is one of A already'),
 ('that another condition type or a function has','(defun msg (x) (list x)) '+READERS,'MSG cannot be a reader of A, as it is a function already'),
@@ -87,6 +85,9 @@ EVERYDAY=[
 ('that comes before the first round','(loop for x in nil for y in (list x) collect y)','uses its variable X before the first round'),
 ('`loop-finish`','(loop (loop-finish))','LOOP-FINISH is not supported'),
 ('`#.` before anything but a variable, a literal or a quoted object','(list #.(+ 1 2))','#. before a form other than a variable'),
+('names with characters outside ASCII',"(list 'é)",'only printable ASCII text is supported'),
+('`&environment` in the lambda list of a macro','(defmacro ev (&environment e x) x)','this lambda list is not supported: &ENVIRONMENT'),
+('`&environment` in the lambda list of a macro','(macrolet ((ev (x &environment e) x)) (ev 1))','this lambda list is not supported: &ENVIRONMENT'),
 ('`~f`','(format nil "~f" 1)','FORMAT does not support this directive'),('`~t`','(format nil "~t")','FORMAT does not support this directive'),
 ('`~<`','(format nil "~<a~>")','FORMAT does not support this directive'),('`~r` without a base','(format nil "~r" 1)','only with a base'),
 ('`*print-array*`','(let ((*print-array* nil)) (prin1-to-string (vector 1)))','do not support this value of this variable: (*PRINT-ARRAY* '),
@@ -136,7 +137,7 @@ WORKS=[
 ('Your own special variables','(defvar *v* 1) (defun g () *v*) (let ((*v* 2)) (g))','2'),
 ('`multiple-value-bind`',"(list (eval '(+ 1 2)) (funcall #'car '(1)) (apply #'+ '(1 2)) (multiple-value-bind (a b) (values 1 2) (list b a)))",'(3 1 3 (2 1))'),
 ('`fboundp`, `fdefinition`',"(list (fboundp 'no-such) (funcall (fdefinition 'car) '(1)))",'(NIL 1)'),
-('comments in `#|...|#`, also in each other',"'(1 #| 2 #| 3 |# 4 |# . 5 #| 6 |#)",'(1 . 5)'),
+('comments in `#\\|...\\|#`, also in each other',"'(1 #| 2 #| 3 |# 4 |# . 5 #| 6 |#)",'(1 . 5)'),
 ('`#+`, `#-`, `#x`','(list #+arterial 1 #-arterial 2 #xff)','(1 255)'),
 ('`macrolet`',"(let ((l (list 1 2))) (macrolet ((head (x) `(car ,x))) (setf (head l) 5) (list (head l) l)))",'(5 (5 2))'),
 ('backquote, also in another one',"(let ((x 'y)) (eval `(let ((y 5)) `(1 ,,x ,',x . ,y))))",'(1 5 Y . 5)'),
@@ -193,6 +194,8 @@ r=run("(let ((a (list 1)) (b (list 1)) (h (make-hash-table :test 'equal))) (setf
 r=run('(defun k (n) (let ((l nil)) (dotimes (i n) (setq l (list l))) l)) (equal (k 1000000) (k 1000000))'); check('nested 1,000,000 deep',r[:2]==(0,'T'),r)
 r=run(DOWN+'(down 9000000)'); check('show 3 calls',r[2].count('  in (DOWN ')==3 and ' more' in r[2],r)
 r=run(DOWN+'(down 9000000)','--diagnostics','out'); check('or 50 in the file that `--diagnostics` writes',r[2].count('"call":"(DOWN ')==50,r)
+r=run("(let ((l (list 1 2))) (setf (cdr (cdr l)) l) (print (length (list (find 2 l) (subseq '(1 2 3) 0 2)))) (subseq l 0 3))"); check('`every`, `some` and `subseq` with an end signal a `type-error`',r[:2]==(1,'ERROR TYPE-ERROR'),r)
+for form in ['(every (function identity) l)','(some (function null) l)']: r=run("(let ((l (list 1 2))) (setf (cdr (cdr l)) l) %s)"%form); check('`every`, `some` and `subseq` with an end signal a `type-error`',r[:2]==(1,'ERROR TYPE-ERROR'),r)
 r=run('(car 1) 2'); check('The exit status at the end is 1',r[:2]==(1,'2'),r)
 r=run('(car (format nil "~300a" 1))'); check('200 characters of each value',re.search('1 {190,199}\\.\\.\\.',r[2]) is not None,r)
 ASKS="(defpackage p (:use cl)) (defun f () (helper)) "

@@ -6,6 +6,15 @@ fn with_special(program: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
     result_of("(defvar *v* 1) (defun v () *v*) (defun two () (values 'a 'b)) $program")
 }
 
+test "PROCLAIM with a mistake in it proclaims nothing" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let used = "(let ((x 1)) (declare (foo x)) x)"
+        for form in ["(proclaim '(declaration foo 42))", "(proclaim '(declaration foo integer))"] { assert "$form ${result_of("(ignore-errors $form) $used")}" == "$form NIL\n${result_of(used)}" }
+        assert result_of(used) != "1\n" && result_of("(proclaim '(declaration foo bar)) $used") == "NIL\n1\n"
+        assert result_of("(ignore-errors (proclaim '(special foo 42))) (defun f () foo) (let ((foo 1)) (ignore-errors (f)))") == "NIL\nF\nNIL\n"
+    } }
+}
+
 test "every way out of a binding puts the old value back" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         for (form, value) in [
@@ -144,10 +153,15 @@ test "declarations keep to the names that are the program's own" {
                 assert result_with(p, Memory {}).starts_with("refused: ")
             }
         }
-        // These break the syntax, which is an error. A proclamation is data, so there it is refused.
-        for d in ["(special :k)", "(inline (setq v0 7) nil)", "(optimize 5)", "(optimize (speed 4))"] {
+        // These break the syntax, which is an error. A proclamation is data, so there it is one of the call.
+        for d in ["(special :k)", "(inline (setq v0 7) nil)", "(optimize (speed))"] {
             assert result_with("(let ((x 1)) (declare $d) x)", Memory {}) == "ERROR PROGRAM-ERROR\n"
-            assert result_with("(declaim $d)", Memory {}).starts_with("refused: ")
+            assert result_with("(declaim $d)", Memory {}) == "ERROR PROGRAM-ERROR\n"
+        }
+        // Other Lisps pass over these.
+        for d in ["(optimize 5)", "(optimize (speed 4))", "(optimize (speed -1))", "(optimize (speed a))", "(optimize (7 1))"] {
+            assert result_of("(let () (declare $d) 1)").starts_with("refused: OPTIMIZE ")
+            assert result_of("(declaim $d)").starts_with("refused: OPTIMIZE ")
         }
         assert result_of("(defconstant +c+ 5) (let () (declare (special +c+)) +c+)") == "+C+\n5\n"
         for name in ["nil", "t", ":k"] {
@@ -168,12 +182,12 @@ test "declarations are allowed at the head of a body, and only there" {
         }
         assert result_of("(defun g (x) $all x) (g 1) (defmacro m (x) $all x) (m 1) (defstruct thing a) (let ((x 1)) (declare (thing x) (type thing x)) x)") == "G\n1\nM\n1\nTHING\n1\n"
         assert result_of("(declaim (declaration hint) (inline f)) (let () (declare (hint 1 2)) 1)").ends_with("\n1\n")
-        for form in ["(declare (ignore x))", "(progn (declare) 1)", "(if t (declare) 1)", "(let (x) (declare (hint x)) x)", "(let (x) x (declare (ignore x)))"] { assert result_of(form).starts_with("refused: ") }
-        for form in ["(let (x) (declare ignore) x)", "(let (x) (declare (special 5)) x)", "(let (x) (declare (type)) x)", "(locally . 5)",
+        assert result_of("(let (x) (declare (hint x)) x)").starts_with("refused: ")
+        for form in ["(declare (ignore x))", "(progn (declare) 1)", "(if t (declare) 1)", "(let (x) x (declare (ignore x)))", "(let (x) (declare ignore) x)", "(let (x) (declare (special 5)) x)", "(let (x) (declare (type)) x)", "(locally . 5)",
             "(let (x) (declare (ignorable (go a))) x)", "(let (x) (declare (ignore 5)) x)", "(let (x) (declare (ignore (function f g))) x)"] { assert result_of(form) == "ERROR PROGRAM-ERROR\n" }
-        for d in ["(inline (7))", "(inline \"x\")", "(notinline 5)", "(inline (setf))", "(inline (setf f g))", "(inline (go f))", "(ftype)", "(ftype function 5)", "(optimize 5)", "(optimize (speed))", "(optimize (speed 4))", "(optimize (speed -1))", "(optimize (speed 1 2))", "(optimize (7 1))"] {
+        for d in ["(inline (7))", "(inline \"x\")", "(notinline 5)", "(inline (setf))", "(inline (setf f g))", "(inline (go f))", "(ftype)", "(ftype function 5)", "(optimize (speed))", "(optimize (speed 1 2))"] {
             assert result_of("(let () (declare $d) 1)") == "ERROR PROGRAM-ERROR\n"
-            assert result_of("(declaim $d)").starts_with("refused: ")
+            assert result_of("(declaim $d)") == "ERROR PROGRAM-ERROR\n"
         }
     } }
 }
@@ -189,11 +203,18 @@ test "FTYPE is about types of functions" {
 
 test "a definition of a name that belongs to the standard is refused where it is written, not where it runs" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        for name in ["&body", "&mine", "list", "*terminal-io*", "nil", ":k"] {
+        for name in ["&mine", "list", "*terminal-io*", "nil"] {
             for form in ["(defvar $name 1)", "(defparameter $name 1)", "(defconstant $name 1)", "(declaim (special v0 $name))"] {
                 for p in [form.clone(), "(defun f () $form)", "(let ((x 1)) (if (eql x 2) $form) x)"] {
                     assert "$p ${result_with(p, Memory {})}".starts_with("$p refused: ")
                 }
+            }
+        }
+        // No Lisp allows these. The error comes when the definition runs.
+        for name in ["&body", ":k"] {
+            for form in ["(defvar $name 1)", "(defparameter $name 1)", "(defconstant $name 1)", "(declaim (special v0 $name))"] {
+                if name == ":k" && !form.starts_with("(declaim") { continue }
+                assert "$form ${result_with("$form (defun f () $form) (f)", Memory {})}" == "$form ERROR PROGRAM-ERROR\nF\nERROR PROGRAM-ERROR\n"
             }
         }
         // What is announced and used in one form is known only when that runs.
@@ -204,7 +225,7 @@ test "a definition of a name that belongs to the standard is refused where it is
 
 test "the result of DOLIST and DOTIMES is a form, not a declaration" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        for p in ["(dolist (i nil (declare (special i))))", "(dolist (i nil (declare (special i))) (declare (special i)))", "(dotimes (i 2 (declare (special i))))"] { assert result_of(p).starts_with("refused: ") }
+        for p in ["(dolist (i nil (declare (special i))))", "(dolist (i nil (declare (special i))) (declare (special i)))", "(dotimes (i 2 (declare (special i))))"] { assert result_of(p) == "ERROR PROGRAM-ERROR\n" }
         assert result_of("(multiple-value-list (dolist (i '(1 2) (values i 3)) (declare (ignorable i))))") == "(NIL 3)\n"
     } }
 }
@@ -215,7 +236,7 @@ test "no declaration about variables takes a keyword, NIL or T for one" {
             for (name, want) in [(":k", "ERROR PROGRAM-ERROR\n"), ("nil", "refused: "), ("t", "refused: ")] {
                 for p in ["(let ((x 1)) (declare ($d x $name)) x)", "(defun f (x) (declare ($d $name)) x)"] { assert "$p ${result_with(p, Memory {})}".starts_with("$p $want") }
                 let all = "(declaim ($d $name))"
-                if !d.starts_with("ignor") && !d.starts_with("dyn") { assert "$all ${result_with(all, Memory {})}".starts_with("$all refused: ") }
+                if !d.starts_with("ignor") && !d.starts_with("dyn") { assert "$all ${result_with(all, Memory {})}".starts_with("$all $want") }
             }
         }
         assert result_of("(let ((x 1)) (declare (ignorable x) (ignore) (dynamic-extent x (function car)) (integer)) x)") == "1\n"

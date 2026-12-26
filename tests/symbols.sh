@@ -46,8 +46,9 @@ check() { # one table row
 redefine() {
   ask redefine "$1" "(defun $1 () 1)" "ERROR PROGRAM-ERROR"
   case $1 in NIL|T) return ;; esac # constants that arterial has: DEFVAR and DEFCONSTANT do not change them
-  ask redefine "$1" "(defvar $1)" refused
-  ask redefine "$1" "(defconstant $1 1)" refused
+  local want=refused; case $1 in "&"*) want="ERROR PROGRAM-ERROR" ;; esac # no variable can have the name of a lambda list keyword
+  ask redefine "$1" "(defvar $1)" "$want"
+  ask redefine "$1" "(defconstant $1 1)" "$want"
 }
 by_name() { # a variable that arterial lacks
   local form

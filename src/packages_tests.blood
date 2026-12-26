@@ -167,7 +167,7 @@ test "DEFPACKAGE finds every conflict before it changes anything" {
             ("(defpackage c (:export cddr)) (defpackage d (:use c cl))", "ERROR PACKAGE-ERROR"),
             ("(multiple-value-list (find-symbol \"CDDR\"))", "(CDDR :INHERITED)"),
             ("(multiple-value-list (find-symbol \"CDDR\" 'cl))", "(CDDR :EXTERNAL)"),
-            ("(defpackage cl)", "refused"), ("(defpackage common-lisp-user (:use cl) (:nicknames cl-user))", "refused"), ("(error 'type-error)", "ERROR TYPE-ERROR"), ("(defpackage c (:use keyword))", "refused"), ("(defpackage c (:size 3))", "refused"), ("(defpackage c x)", "refused"),
+            ("(defpackage cl)", "refused"), ("(defpackage common-lisp-user (:use cl) (:nicknames cl-user))", "refused"), ("(error 'type-error)", "ERROR TYPE-ERROR"), ("(defpackage c (:use keyword))", "refused"), ("(defpackage c (:size 3))", "refused"), ("(defpackage c x)", "ERROR PROGRAM-ERROR"),
             // A failed one leaves nothing behind.
             ("(defpackage c (:use a b) (:nicknames d)) (list (find-package 'c) (find-package 'd))", "(NIL NIL)"),
             ("(defpackage a (:export x y v) (:import-from b x)) (package-name (defpackage c (:use a) (:export v)))", "\"C\""),
@@ -197,5 +197,62 @@ test "a value of *PACKAGE* that is no package is refused where a name depends on
         let form = "(let ((*package* (find-package \"KEYWORD\"))) (list (string-upcase \"a\") (format nil \"~D\" 5) (sort (list 3 1) #'<) (assert t) (package-name *package*))) (package-name *package*)"
         assert "$form ${all_lines(form, Memory {})}" == "$form  (\"A\" \"5\" (1 3) NIL \"KEYWORD\") \"COMMON-LISP-USER\""
         assert all_lines(form, STRESS) == all_lines(form, Memory {})
+    } }
+}
+
+test "a program can take the names of a template's functions out of it, but not define, bind or miscall them" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let after = "(list (append '(1) '(2)) (subseq '(1 2) 0) (let ((b '(1)) (c '(2))) `(,@b a ,b ,@c . ,c)) `(,(+ 1 1) ,@(list 3) 4))"
+        let answer = "((1 2) (1 2) (1 A (1) 2 2) (2 3 4))"
+        for template in ["'`(a ,b)", "'`(,@a ,@b)", "(read-from-string \"`(,@a ,@b)\")"] {
+            let given = "(defvar op (car $template)) (defun try (form) (handler-case (progn (eval form) 'done) (program-error () 'program-error) (type-error () 'type-error))) (defun again () $after)"
+            // To define one is as wrong as to define CAR.
+            for form in [
+                "(try (list 'defun op '(a b) 5))",
+                "(try (list 'defmacro op '(a b) 5))",
+                "(try (list 'defstruct (list 's (list :constructor op '(a b))) 'a 'b))",
+                "(try (list 'defstruct (list 's (list :predicate op)) 'a))",
+                "(try (list 'defstruct (list 's (list :copier op)) 'a))",
+                "(try (list 'defstruct (list 's (list :conc-name nil)) op))",
+                "(try (list 'define-condition 'c '(error) (list (list 'x :reader op))))",
+                "(try (list 'defstruct op 'a))",
+                "(try (list 'define-condition op '(error) '()))",
+                "(try (list 'deftype op '() ''integer))",
+                "(try (list 'flet (list (list op '(a b) 5)) '`(1 ,@(list 2) 3)))",
+                "(try (list 'labels (list (list op '(a b) 5)) 1))",
+                "(try (list 'macrolet (list (list op '(a b) 5)) 1))",
+                "(handler-case (setf (symbol-function op) #'car) (program-error () 1))",
+                "(handler-case (setf (fdefinition op) #'car) (program-error () 1))",
+                "(handler-case (fmakunbound op) (program-error () 1))"
+            ] {
+                let got = last_line("$given $form")
+                assert "$template $form $got" == "$template $form ${last_line("${given.replace("(defvar op (car $template))", "(defvar op 'car)")} $form")}"
+                assert got == "refused" || got == "PROGRAM-ERROR" || got == "1"
+                if got != "refused" { assert "$template $form ${last_line("$given $form (again)")}" == "$template $form $answer" }
+            }
+            for (form, want) in [
+                ("(try (list 'let (list (list op 1)) op))", "PROGRAM-ERROR"), ("(try (list 'lambda (list op) 1))", "PROGRAM-ERROR"), ("(try (list 'setq op 1))", "PROGRAM-ERROR"), ("(try (list 'multiple-value-bind (list op) 1 1))", "PROGRAM-ERROR"), ("(try (list 'defvar op 1))", "refused"),
+                ("(try (list 'defconstant op 1))", "refused"), ("(set op 1)", "refused"), ("(progv (list op) '(1) 1)", "refused"), ("(makunbound op)", "refused"),
+                ("(try (list op))", "PROGRAM-ERROR"), ("(try (list 'progn '(cons 7 8) (list op)))", "PROGRAM-ERROR"), ("(handler-case (funcall op) (program-error () 1))", "1"), ("(handler-case (apply op nil) (program-error () 1))", "1"), ("(functionp (symbol-function op))", "T"),
+            ] {
+                assert "$template $form ${last_line("$given $form")}" == "$template $form $want"
+                if want != "refused" { assert "$template $form ${last_line("$given $form (again)")}" == "$template $form $answer" }
+            }
+            // What a program may do with such a form.
+            for (form, want) in [("(eval (list op 1 ''(2)))", if template == "'`(a ,b)" { "(1 2)" } else { "ERROR TYPE-ERROR" }), ("(symbolp op)", "T"), ("(let ((b 2)) (eval '`(a ,b)))", "ERROR UNBOUND-VARIABLE B"), ("(progn (defvar b 2) (eval '`(a ,b)))", "(A 2)")] {
+                assert "$template $form ${last_line("$given $form")}" == "$template $form $want"
+            }
+        }
+        assert last_line("(defvar op (car '`(a ,b))) (list (funcall op 1) (funcall op 1 2) (apply op '(1 2 3 (4))) (mapcar op '(1 2) '((3) (4))))") == "(1 (1 . 2) (1 2 3 4) ((1 3) (2 4)))"
+        // Every function of the library is safe like that, whatever a later version shows of it.
+        let Session { rt, .. } = Session.new("") catch { _ => { assert false; return } }
+        let own: u64 = 0
+        for d in LIBRARY {
+            if !d.name.starts_with("%") { continue }
+            let s = internal(mut rt, d.name) catch { _ => 0 }
+            assert "${d.name} ${is_lisps_name(rt, s)}" == "${d.name} true"
+            own += 1
+        }
+        assert own > 100
     } }
 }
