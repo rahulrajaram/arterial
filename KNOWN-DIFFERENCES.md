@@ -91,7 +91,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **`subtypep` tells types of floats apart exactly.** Nothing lies between neighbours, so `(single-float (1.0) (1.0000001))` is the empty type. SBCL doesn't notice.
 - **`call-next-method` with other arguments is an error if other methods would apply to them, or the same ones in another order.** Its page says that this should be signaled; SBCL goes on.
 - **Keywords are checked in each call of a generic function if it or any of its methods has `&key`,** as CLHS 7.6.5 says. SBCL looks only at the generic function's own lambda list, and lets an unknown
-  keyword pass where a `:before` or `:after` method applies.
+  keyword pass where a `:before` or `:after` method applies. A method with `&rest` and no `&key` adds no keyword to those that are accepted, also if it is the only one that applies. If another
+  method of the function has `&key`, such a call is an error unless it passes `:allow-other-keys t`; SBCL lets it pass.
 - **`defgeneric` for a name with an ordinary function or a macro is a `program-error`, `defmethod` for it another `error`,** as their pages say.
 - **A class does not stand for a condition in `error`, `signal`, `warn` and `cerror`.** It is a `type-error`, because the standard lets a symbol, a string, a function or a condition do so. SBCL makes a condition of the class. As a type a class is taken everywhere.
 - **`coerce` to a type such as `(cons integer)` checks the elements of what it made.** SBCL gives a list that is not of the type.
