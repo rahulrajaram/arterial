@@ -114,6 +114,6 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Binding the printer's and reader's variables | `*print-base*`, `*standard-input*` and the others of the standard | Your own special variables; `*standard-output*`, `*error-output*`, `*trace-output*` ✓; `*package*` ✓ |
 | Values and functions | `prog1`, `prog2`, `the`, `documentation`, `compile` | `eval`, `funcall`, `apply`, `multiple-value-bind`, `complement`, `constantly`, `fboundp`, `fdefinition` |
 | Files and tools | `load`, `require`, `compile-file`, `use-package`, `trace`, `time`, `sleep`, `get-universal-time` | |
-| Reader | `#.` before anything but a variable, a literal or a quoted object; `#p` | `#'`, `#\a`, `#+`, `#-`, `#x`, backquote; `#.` before a variable ✓ |
+| Reader | `#.` before anything but a variable, a literal or a quoted object; `#p` | `#'`, `#\a`, `#+`, `#-`, `#x`; backquote, also in another one; `#.` before a variable ✓ |
 
 No threads. Strings and vectors can be changed only by `fill`, `replace` and `sort` ✓. Lists can be, by `setf`, `push` and the like, and by `nreverse`, `nconc`, `mapcan` and `sort` ✓; `rplaca` and `rplacd` are missing ✓. A structure can't be redefined with other slots ✓.

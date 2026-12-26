@@ -3,9 +3,11 @@ namespace arterial
 
 /// `internal` lets the prelude write arterial's own names, which start with `%` and keep their case.
 ///
-/// `form_at` is where the top-level form began.
+/// `quasi` counts the backquotes around what is being read, less the commas. `form_at` is where the top-level form began.
 struct Reader {
-    text: Vec<u8>, at: u64 = 0, quasi: bool = false, in_vector: bool = false, internal: bool = false, nesting: u64 = 0
+    text: Vec<u8>, at: u64 = 0, quasi: u64 = 0, in_vector: bool = false, internal: bool = false, nesting: u64 = 0
+    /// The template being read has another one in it, which has been expanded already.
+    holds_template: bool = false
     form_at: u64 = 0
     /// Where the innermost list begins that is being read, or that form if there is none.
     list_at: u64 = 0
@@ -109,7 +111,7 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
         r.at += 1
         let x = read_list(mut rt, mut r)?
         // Nothing in quoted data has a place: as code it can only be what a macro returned.
-        if is_cons(x) && car(x) == rt.quote && !r.quasi { forget_notes(mut rt, lists, symbols) }
+        if is_cons(x) && car(x) == rt.quote && r.quasi == 0 { forget_notes(mut rt, lists, symbols) }
         // The lists of a template are not those of the form it makes.
         if notes_symbols(r) { note(mut rt, x, start) }
         return x
@@ -119,7 +121,7 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
         r.at += 1
         // In a template there can be code in it, after a comma.
         let is_quoted = r.is_quoted
-        r.is_quoted = is_quoted || !r.quasi
+        r.is_quoted = is_quoted || r.quasi == 0
         let x = read_datum(mut rt, mut r)?
         r.is_quoted = is_quoted
         let form = wrap(mut rt, "QUOTE", x)?
@@ -138,18 +140,20 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
         return form
     }
     if c == 96 {
-        if r.quasi { fail refuse_at(r, "nested backquote is not supported") }
         let start = r.at + 1
         r.at += 1
-        r.quasi = true
+        r.quasi += 1
+        let around = r.holds_template
+        r.holds_template = false
         let x = read_datum(mut rt, mut r)?
-        r.quasi = false
-        let form = expand_quasi(mut rt, x)?
-        if notes_places(r) { note(mut rt, form, start) }
+        r.quasi -= 1
+        let form = expand_quasi(mut rt, x, r.holds_template)?
+        r.holds_template = around || r.quasi > 0
+        if r.quasi == 0 && notes_places(r) { note(mut rt, form, start) }
         return form
     }
     if c == 44 {
-        if !r.quasi {
+        if r.quasi == 0 {
             let at = r.at
             fail wrong(mut r, "a comma outside a backquote", Unread { from: at, to: at + 1, code: "reader-error/comma", help: "a comma belongs in a template, which begins with a backquote; in ordinary code write the form without it" })
         }
@@ -157,12 +161,12 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
         // `,.` may reuse the list it splices; treating it as `,@` is allowed (CLHS 2.4.6).
         let splice = r.at < r.text.len() && (r.text[r.at] == 64 || r.text[r.at] == 46)
         if splice { r.at += 1 }
-        // The unquoted form is ordinary code, so a comma directly inside it is an error.
-        r.quasi = false
+        // The unquoted form is ordinary code, or part of the template around this one, whose commas can stand in it.
+        r.quasi -= 1
         let x = read_datum(mut rt, mut r)?
         // Where a symbol is written goes along, as `expand_quasi` makes its cons.
         let start = start_of_symbol(r, x)
-        r.quasi = true
+        r.quasi += 1
         return helper(mut rt, if splice { "%splice" } else { "%unquote" }, [x, start * 2])?
     }
     read_atom(mut rt, mut r)?
@@ -173,7 +177,7 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
     r.at += 2
     // Its elements are data, in a template too, and have no places.
     let around = (r.quasi, r.in_vector, r.is_quoted)
-    r.quasi = false
+    r.quasi = 0
     r.in_vector = true
     r.is_quoted = true
     let items = read_list(mut rt, mut r)?
@@ -189,7 +193,7 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
 @inline(always) fn notes_places(r: Reader) -> bool { !r.internal && !r.is_data && !r.is_quoted }
 
 /// The symbols of a template are data.
-@inline(always) fn notes_symbols(r: Reader) -> bool { notes_places(r) && !r.quasi }
+@inline(always) fn notes_symbols(r: Reader) -> bool { notes_places(r) && r.quasi == 0 }
 
 /// Whether a message can be about this symbol alone. One about a standard operator marks its whole form.
 @inline(always) fn may_be_open(rt: Rt, s: u64, is_head: bool) -> bool needs { std.Unsafe } { s != rt.nil && s != rt.t && flags(s) & (if is_head { KEYWORD | STANDARD } else { KEYWORD }) == 0 }
@@ -228,10 +232,11 @@ fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
         if c == 46 && next == r.text.len() { fail ended(mut r, "inside a list", from) }
         if c == 46 && next < r.text.len() && is_delimiter(r.text[next]) {
             if r.items.len() == first { fail wrong_at(mut r, "nothing before the dot") }
-            if r.quasi { fail refuse_at(r, "dotted backquote is not supported") }
             r.at += 1
             skip_blank(mut rt, mut r)?
             if r.at < r.text.len() && r.text[r.at] == 41 { fail wrong_at(mut r, "nothing after the dot") }
+            // CLHS 2.4.6 leaves `(a . ,@b)` undefined.
+            if r.quasi > 0 && r.at + 1 < r.text.len() && r.text[r.at] == 44 && (r.text[r.at + 1] == 64 || r.text[r.at + 1] == 46) { fail wrong_at(mut r, "`,@` cannot stand after a dot") }
             tail = read_datum(mut rt, mut r)?
             skip_blank(mut rt, mut r)?
             if r.at >= r.text.len() { fail ended(mut r, "inside a list", from) }
@@ -422,7 +427,7 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     r.at += 2
     // The form is ordinary code, wherever it stands: a comma directly inside it is an error, and its names are no keywords.
     let (quasi, is_test, is_quoted) = (r.quasi, r.is_test, r.is_quoted)
-    r.quasi = false
+    r.quasi = 0
     r.is_quoted = true
     r.is_test = false
     let x = read_datum(mut rt, mut r)?
@@ -439,7 +444,8 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
         v = car(cdr(x))
     }
     // A template takes lists apart, but this one is an object and no part of the template.
-    if quasi && is_cons(v) { let quoted = wrap(mut rt, "QUOTE", v)?; return helper(mut rt, "%unquote", [quoted, 0])? }
+    if quasi > 1 && is_cons(v) { r.at = from; fail refuse_at(r, "a list from #. in a backquote inside another one is not supported") }
+    if quasi > 0 && is_cons(v) { let quoted = wrap(mut rt, "QUOTE", v)?; return helper(mut rt, "%unquote", [quoted, 0])? }
     // If it is a symbol, that is written nowhere.
     r.token_at = NOWHERE
     v
@@ -584,7 +590,10 @@ fn read_integer(mut rt: Rt, text: str, radix: u64) -> u64 needs { std.Unsafe } f
 
 /// Rewrites a backquoted datum into calls that build it. A final `,@` form becomes the tail as it is.
 /// The cons of an unquoted symbol is made here, so it is noted here.
-fn expand_quasi(mut rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+///
+/// A template in another one is rewritten first (CLHS 2.4.6). Its commas are gone then, but in what stood after them there can be commas of the
+/// template around it. `is_outer` says that `x` has such calls in it.
+fn expand_quasi(mut rt: Rt, x: u64, is_outer: bool) -> u64 needs { std.Unsafe } fails { Refused } {
     if !is_cons(x) {
         if is_fixnum(x) || x == rt.nil || x == rt.t { return x }
         return wrap(mut rt, "QUOTE", x)?
@@ -593,9 +602,17 @@ fn expand_quasi(mut rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused 
     let splice = internal(mut rt, "%splice")?
     if car(x) == unquote { return car(cdr(x)) }
     if car(x) == splice { fail Refused { what: "splice outside a list" } }
-    let items = elements(rt, x)?
-    let built = rt.nil
-    let built_start: u64 = 0
+    // Without this, each level of templates would make the calls of those in it several times as long.
+    if is_outer && is_made_call(mut rt, x)? && !holds_comma(x, unquote, splice) { return wrap(mut rt, "QUOTE", x)? }
+    let items: Vec<u64> = []
+    let rest = x
+    // `(a . ,b)` is the list (a %unquote b START).
+    while is_cons(rest) && car(rest) != unquote {
+        items.push(car(rest))
+        rest = cdr(rest)
+    }
+    let built = expand_quasi(mut rt, rest, is_outer)?
+    let built_start = if is_cons(rest) { unquoted_start(rest) } else { 0 }
     let pending: Vec<u64> = [] // elements before `built`, last first
     let starts: Vec<Start> = [] // which of these are symbols of the program's code
     let i = items.len()
@@ -608,7 +625,15 @@ fn expand_quasi(mut rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused 
             }
             let form = car(cdr(items[i]))
             let start = unquoted_start(items[i])
-            if built != rt.nil {
+            if is_cons(form) && car(form) == splice {
+                // `,@,@a`: the template around this one puts any number of forms here, each for a list.
+                let tail = if built == rt.nil { rt.nil } else { cons(rt, built, rt.nil)? }
+                note_symbol(mut rt, tail, if built == rt.nil { 0 } else { built_start })
+                let append = standard_symbol(mut rt, "APPEND")?
+                tail = cons(rt, form, tail)?
+                form = cons(rt, append, tail)?
+                start = 0
+            } else if built != rt.nil {
                 let tail = cons(rt, built, rt.nil)?
                 note_symbol(mut rt, tail, built_start)
                 tail = cons(rt, form, tail)?
@@ -621,10 +646,29 @@ fn expand_quasi(mut rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused 
             built_start = start
         } else {
             if is_cons(items[i]) && car(items[i]) == unquote && unquoted_start(items[i]) != 0 { starts.push(Start { index: pending.len(), start: unquoted_start(items[i]) }) }
-            pending.push(expand_quasi(mut rt, items[i])?)
+            pending.push(expand_quasi(mut rt, items[i], is_outer)?)
         }
     }
     if pending.len() == 0 { built } else { prepend(mut rt, mut pending, mut starts, built, built_start)? }
+}
+
+/// Whether `x` is a form that `expand_quasi` can have made, and no list that the program will get as data of its own.
+fn is_made_call(mut rt: Rt, x: u64) -> bool needs { std.Unsafe } fails { Refused } {
+    car(x) == rt.quote || car(x) == internal(mut rt, "%list*")? || car(x) == internal(mut rt, "%append2")?
+}
+
+/// Whether a comma of the template being rewritten is anywhere in `x`.
+fn holds_comma(x: u64, unquote: u64, splice: u64) -> bool needs { std.Unsafe } {
+    let open: Vec<u64> = [x]
+    while open.len() > 0 {
+        let at = open.pop() catch { _ => { return false } }
+        while is_cons(at) {
+            if car(at) == unquote || car(at) == splice { return true }
+            if is_cons(car(at)) { open.push(car(at)) }
+            at = cdr(at)
+        }
+    }
+    false
 }
 
 /// The reader puts it into `(%unquote FORM START)`.
