@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 516] = [
+const LIBRARY: [Definition; 518] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -744,9 +744,11 @@ const LIBRARY: [Definition; 516] = [
                ((%slot object 2 0) (%shown (%slot object 2 0) nil))
                (t (%print object nil))))
         (t (%print object nil))))"# },
+    // A control string that no FORMAT can carry out. What only arterial cannot do is refused, and so is what the standard leaves open and SBCL carries out.
+    Definition { name: "%format-mistake", text: r#"(defun %format-mistake (text object) (error "~A ~S" text object))"# },
     // A state is (STREAM ARGUMENTS-LEFT . ALL-ARGUMENTS).
     Definition { name: "FORMAT", text: r#"(defun format (destination control &rest arguments)
-  (if (%textp destination) (%refuse "FORMAT to a string is not supported:" destination))
+  (if (and (%textp destination) (not (stringp destination))) (%refuse "FORMAT to a string is not supported:" destination))
   (if (null destination)
       (%format-to-string control arguments)
       (let ((stream (if (eq destination t) *standard-output* destination)))
@@ -757,12 +759,16 @@ const LIBRARY: [Definition; 516] = [
   (let ((stream (%string-stream))) (%format-run control (%list* stream arguments arguments)) (%stream-text stream)))"# },
     Definition { name: "%format-run", text: r#"(defun %format-run (control state)
   (if (%textp control) (setq control (%name control)))
-  (unless (stringp control) (%refuse "a format control is supported only if it is a string, not" control))
+  (unless (stringp control)
+    (if (%functionp control) (%refuse "a format control is supported only if it is a string, not" control))
+    (%wrong-type control 6 0))
   (%format-part control 0 (%string-length control) state))"# },
     Definition { name: "%format-write", text: r#"(defun %format-write (state string) (%write (car state) string))"# },
     Definition { name: "%format-argument", text: r#"(defun %format-argument (state)
   (let ((left (car (cdr state))))
-    (unless (consp left) (%refuse "FORMAT has too few arguments for" (cdr (cdr state))))
+    (unless (consp left)
+      (if left (%wrong-type left 3 0))
+      (%format-mistake "FORMAT has too few arguments for a directive, it got only" (cdr (cdr state))))
     (%set-car (cdr state) (cdr left))
     (car left)))"# },
     // Carries out the control string from I to END (CLHS 22.3). The value tells whether ~^ ended it.
@@ -788,7 +794,7 @@ const LIBRARY: [Definition; 516] = [
                  (setq i after)))
               (#\Newline
                (%format-check parameters 0 control)
-               (if (and colon atsign) (%refuse "~ at the end of a line cannot have both : and @ in FORMAT:" control))
+               (if (and colon atsign) (%format-mistake "~ at the end of a line cannot have both : and @ in FORMAT:" control))
                (if atsign (%format-write state (string #\Newline)))
                (unless colon
                  (tagbody blank
@@ -802,15 +808,15 @@ const LIBRARY: [Definition; 516] = [
     Definition { name: "%format-prefix", text: r#"(defun %format-prefix (control i end)
   (let ((colon nil) (at nil))
     (tagbody next
-      (if (not (< i end)) (%refuse "a format control ends in the middle of a directive:" control))
+      (if (not (< i end)) (%format-mistake "a format control ends in the middle of a directive:" control))
       (case (char control i)
         (#\' (setq i (+ i 2)) (go next))
         ((#\0 #\1 #\2 #\3 #\4 #\5 #\6 #\7 #\8 #\9 #\- #\+ #\, #\V #\v #\#)
-         (if (or colon at) (%refuse "a directive of FORMAT has a parameter after : or @ in" control))
+         (if (or colon at) (%format-mistake "a directive of FORMAT has a parameter after : or @ in" control))
          (setq i (1+ i))
          (go next))
-        (#\: (if colon (%refuse "a directive of FORMAT has : twice in" control)) (setq colon t) (setq i (1+ i)) (go next))
-        (#\@ (if at (%refuse "a directive of FORMAT has @ twice in" control)) (setq at t) (setq i (1+ i)) (go next))))
+        (#\: (if colon (%format-mistake "a directive of FORMAT has : twice in" control)) (setq colon t) (setq i (1+ i)) (go next))
+        (#\@ (if at (%format-mistake "a directive of FORMAT has @ twice in" control)) (setq at t) (setq i (1+ i)) (go next))))
     (values i colon at)))"# },
     // The values of the parameters from I to END; one left out is NIL.
     Definition { name: "%format-parameters", text: r#"(defun %format-parameters (control i end state)
@@ -823,7 +829,7 @@ const LIBRARY: [Definition; 516] = [
             (if (eq c #\,)
                 (progn (setq out (cons x out)) (setq x nil) (setq full nil) (setq i (1+ i)))
                 (progn
-                  (if full (%refuse "two parameters without a comma in the format control" control))
+                  (if full (%format-mistake "two parameters without a comma in the format control" control))
                   (setq full t)
                   (case c
                     (#\' (setq x (char control (1+ i))) (setq i (+ i 2)))
@@ -845,14 +851,18 @@ const LIBRARY: [Definition; 516] = [
     Definition { name: "%position", text: r#"(defun %position (x list)
   (let ((i 0)) (dolist (y list nil) (if (eq x y) (return i)) (setq i (1+ i)))))"# },
     Definition { name: "%format-check", text: r#"(defun %format-check (parameters most control)
-  (if (< most (length parameters)) (%refuse "a directive of FORMAT has too many parameters in" control)))"# },
+  (if (< most (length parameters)) (%format-mistake "a directive of FORMAT has too many parameters in" control)))"# },
     // A parameter that must be a number, or what holds without one.
     Definition { name: "%format-count", text: r#"(defun %format-count (x otherwise control)
   (cond ((null x) otherwise)
         ((and (integerp x) (<= 0 x 100000)) x)
+        ((not (integerp x)) (%wrong-type x 2 0))
         (t (%refuse "FORMAT supports numbers from 0 to 100000 as parameters here, not" (list x control)))))"# },
+    // A width or a step below 0 is a mistake. For other parameters SBCL takes such a number as 0.
+    Definition { name: "%format-width", text: r#"(defun %format-width (x control)
+  (if (and (integerp x) (< x 0)) (%format-mistake "a width in FORMAT cannot be negative:" control)))"# },
     Definition { name: "%format-fill", text: r#"(defun %format-fill (x control)
-  (cond ((null x) #\Space) ((%characterp x) x) (t (%refuse "FORMAT needs a character as a parameter here, not" (list x control)))))"# },
+  (cond ((null x) #\Space) ((%characterp x) x) (t (%wrong-type x 13 0))))"# },
     Definition { name: "%repeated", text: r#"(defun %repeated (character count)
   (let ((out nil) (one (string character))) (dotimes (i count (%join out)) (setq out (cons one out)))))"# },
     // The directives without a text of their own between two parts.
@@ -865,7 +875,9 @@ const LIBRARY: [Definition; 516] = [
     ((#\O #\o) (%format-integer control (%format-argument state) 8 parameters colon at state))
     ((#\X #\x) (%format-integer control (%format-argument state) 16 parameters colon at state))
     ((#\R #\r)
-     (unless (and (integerp (car parameters)) (<= 2 (car parameters) 36)) (%refuse "FORMAT supports ~R only with a base from 2 to 36:" control))
+     (unless (car parameters) (%refuse "FORMAT supports ~R only with a base:" control))
+     (unless (integerp (car parameters)) (%wrong-type (car parameters) 2 0))
+     (unless (<= 2 (car parameters) 36) (%format-mistake "~R of FORMAT takes a base from 2 to 36:" control))
      (%format-integer control (%format-argument state) (car parameters) (cdr parameters) colon at state))
     ((#\C #\c) (%format-check parameters 0 control) (%format-character control (%format-argument state) colon at state))
     ((#\P #\p)
@@ -875,25 +887,26 @@ const LIBRARY: [Definition; 516] = [
        (%format-write state (if at (if one "y" "ies") (if one "" "s")))))
     ((#\% #\~ #\&)
      (%format-check parameters 1 control)
-     (if (or colon at) (%refuse "this directive of FORMAT takes no : or @:" (list c control)))
+     (if (or colon at) (%format-mistake "this directive of FORMAT takes no : or @:" (list c control)))
      (let ((n (%format-count (car parameters) 1 control)))
        (if (and (eq c #\&) (< 0 n) (%begins-line (car state))) (setq n (1- n)))
        (%format-write state (%repeated (if (eq c #\~) c #\Newline) n))))
     (#\*
      (%format-check parameters 1 control)
-     (cond ((and colon at) (%refuse "FORMAT does not support ~:@*:" control))
+     (cond ((and colon at) (%format-mistake "FORMAT has no ~:@*:" control))
            (at (%set-car (cdr state) (cdr (cdr state))) (%format-skip state (%format-count (car parameters) 0 control)))
            (colon (%format-back state (%format-count (car parameters) 1 control) control))
            (t (%format-skip state (%format-count (car parameters) 1 control)))))
     (#\?
      (%format-check parameters 0 control)
-     (if colon (%refuse "FORMAT does not support ~:?:" control))
+     (if colon (%format-mistake "FORMAT has no ~:?:" control))
      (let ((inner (%format-argument state)))
        (if at
            (%format-run inner state)
-           (let ((arguments (%format-items (%format-argument state) control)))
+           (let ((arguments (%format-argument state)))
              (%format-run inner (%list* (car state) arguments arguments))))))
-    (t (%refuse "FORMAT does not support this directive:" (list c control)))))"# },
+    ((#\E #\e #\F #\f #\G #\g #\$ #\T #\t #\W #\w #\_ #\I #\i #\< #\/ #\|) (%refuse "FORMAT does not support this directive:" (list c control)))
+    (t (%format-mistake "FORMAT has no such directive here:" (list c control)))))"# },
     Definition { name: "%format-skip", text: r#"(defun %format-skip (state n) (dotimes (i n) (%format-argument state)))"# },
     // In a circle a place comes again and again, but FORMAT does not count the rounds. That matters only if the place to go
     // back to is before the circle.
@@ -910,7 +923,7 @@ const LIBRARY: [Definition; 516] = [
             (setq at (cdr at))
             (unless (eq at circle) (go next))))
         (if (and has-left (not has-target)) (%refuse "FORMAT cannot go back this far in a circular list of arguments:" control))))
-    (if (< index 0) (%refuse "FORMAT goes back to before the first argument in" control))
+    (if (< index 0) (%format-mistake "FORMAT goes back to before the first argument in" control))
     (%set-car (cdr state) target)))"# },
     // The arguments that a directive takes from a list.
     // BEHIND takes one step where REST takes two, so they meet in a circular list, which is fine here.
@@ -921,18 +934,20 @@ const LIBRARY: [Definition; 516] = [
         (setq rest (cdr rest))
         (setq behind (cdr behind))
         (unless (eq rest behind) (go next))))
-    (if (and rest (not (consp rest))) (%refuse "a directive of FORMAT needs a list, not" (list list control)))
+    (if (and rest (not (consp rest))) (%wrong-type list (if (consp list) 4 3) 0))
     list))"# },
     Definition { name: "%format-object", text: r#"(defun %format-object (control object escape parameters colon at state)
   (%format-check parameters 4 control)
   (unless (or parameters (and colon (null object))) (%show object escape (car state)) (return-from %format-object nil))
+  (%format-width (car parameters) control)
+  (%format-width (car (cdr parameters)) control)
   (let ((text (if (and colon (null object)) "()" (%shown object escape))))
     (if parameters
         (let ((least (%format-count (car parameters) 0 control))
               (step (%format-count (car (cdr parameters)) 1 control))
               (pad (%format-count (car (cdr (cdr parameters))) 0 control))
               (fill (%format-fill (car (cdr (cdr (cdr parameters)))) control)))
-          (if (= step 0) (%refuse "FORMAT cannot pad in steps of 0:" control))
+          (if (= step 0) (%format-mistake "FORMAT cannot pad in steps of 0:" control))
           (tagbody next
             (when (< (+ (%string-length text) pad) least) (setq pad (+ pad step)) (go next)))
           (if at (%format-write state (%repeated fill pad)))
@@ -941,6 +956,7 @@ const LIBRARY: [Definition; 516] = [
         (%format-write state text))))"# },
     Definition { name: "%format-integer", text: r#"(defun %format-integer (control x base parameters colon at state)
   (%format-check parameters 4 control)
+  (%format-width (car parameters) control)
   (if (not (integerp x))
       (progn
         (if (or parameters (not (= base 10))) (%refuse "FORMAT supports an object that is no integer only for a plain ~D, not" (list x control)))
@@ -950,7 +966,7 @@ const LIBRARY: [Definition; 516] = [
               (fill (%format-fill (car (cdr parameters)) control))
               (comma (car (cdr (cdr parameters))))
               (group (%format-count (car (cdr (cdr (cdr parameters)))) 3 control)))
-          (if (= group 0) (%refuse "FORMAT cannot make groups of 0 digits:" control))
+          (if (= group 0) (%format-mistake "FORMAT cannot make groups of 0 digits:" control))
           (if colon (setq text (%grouped text group (string (if comma (%format-fill comma control) #\,)))))
           (setq text (%join (list text sign)))
           (if (< (%string-length text) least) (%format-write state (%repeated fill (- least (%string-length text)))))
@@ -977,7 +993,7 @@ const LIBRARY: [Definition; 516] = [
     Definition { name: "%format-clauses", text: r#"(defun %format-clauses (control i end open)
   (let ((depth 0) (from i) (clauses nil) (is-default nil) (close (case open (#\{ #\}) (#\[ #\]) (t #\)))))
     (tagbody next
-      (if (not (< i end)) (%refuse "a directive of FORMAT is not closed in" control))
+      (if (not (< i end)) (%format-mistake "a directive of FORMAT is not closed in" control))
       (unless (eq (char control i) #\~) (setq i (1+ i)) (go next))
       (multiple-value-bind (at colon atsign) (%format-prefix control (1+ i) end)
         (let ((c (char control at)))
@@ -988,11 +1004,12 @@ const LIBRARY: [Definition; 516] = [
              (when (= depth 0)
                (if (or atsign (< (1+ i) (if colon (1- at) at))) (%refuse "FORMAT does not support parameters or @ at the end of a clause:" control))
                (cond ((eq c #\;)
-                      (if (or (not (eq open #\[)) is-default) (%refuse "a ~; stands where FORMAT does not allow it in" control))
+                      (unless (eq open #\[) (%format-mistake "a ~; stands where FORMAT does not allow it in" control))
+                      (if is-default (%refuse "a clause of ~[ after the one for all other numbers is not supported in FORMAT:" control))
                       (setq clauses (cons (%list* from i is-default) clauses))
                       (setq is-default colon)
                       (setq from (1+ at)))
-                     ((not (eq c close)) (%refuse "directives of FORMAT are not nested properly in" control))
+                     ((not (eq c close)) (%format-mistake "directives of FORMAT are not nested properly in" control))
                      ((and colon (not (eq open #\{))) (%refuse "FORMAT does not support a colon at this end of a clause:" control))
                      (t (setq clauses (cons (%list* from i is-default) clauses))
                         (return-from %format-clauses (values (%reverse clauses) (1+ at) colon)))))
@@ -1003,19 +1020,20 @@ const LIBRARY: [Definition; 516] = [
   (if clause (%format-part control (car clause) (car (cdr clause)) state) nil))"# },
     Definition { name: "%format-choose", text: r#"(defun %format-choose (control clauses parameters colon at state)
   (%format-check parameters 1 control)
-  (cond ((and colon at) (%refuse "FORMAT does not support ~:@[:" control))
-        ((and (or colon at) parameters) (%refuse "FORMAT does not support a parameter for ~:[ or ~@[:" control))
+  (cond ((and colon at) (%format-mistake "FORMAT has no ~:@[:" control))
+        ((and (or colon at) parameters) (%format-mistake "~:[ and ~@[ of FORMAT take no parameter:" control))
         (colon
-         (unless (and (= (length clauses) 2) (null (cdr (cdr (car (cdr clauses)))))) (%refuse "~:[ needs two clauses in FORMAT:" control))
+         (unless (= (length clauses) 2) (%format-mistake "~:[ needs two clauses in FORMAT:" control))
+         (if (cdr (cdr (car (cdr clauses)))) (%refuse "~:; in ~:[ is not supported in FORMAT:" control))
          (%format-clause control (if (%format-argument state) (car (cdr clauses)) (car clauses)) state))
         (at
-         (unless (null (cdr clauses)) (%refuse "~@[ needs one clause in FORMAT:" control))
+         (unless (null (cdr clauses)) (%format-mistake "~@[ needs one clause in FORMAT:" control))
          (when (%format-argument state)
            (%format-back state 1 control)
            (%format-clause control (car clauses) state)))
         (t
          (let ((n (if (car parameters) (car parameters) (%format-argument state))) (chosen nil))
-           (unless (integerp n) (%refuse "FORMAT needs an integer for ~[, not" (list n control)))
+           (unless (integerp n) (%wrong-type n 2 0))
            (dolist (clause clauses)
              (if (or (= n 0) (cdr (cdr clause))) (if (null chosen) (setq chosen clause)))
              (setq n (1- n)))
@@ -1040,7 +1058,10 @@ const LIBRARY: [Definition; 516] = [
   (let ((n (%format-count (car parameters) nil control)) (inner state) (before nil))
     (when (= (car clause) (car (cdr clause)))
       (setq control (%format-argument state))
-      (unless (stringp control) (%refuse "~{~} of FORMAT needs a string for what it repeats, not" control))
+      (if (%textp control) (setq control (%name control)))
+      (unless (stringp control)
+        (if (%functionp control) (%refuse "~{~} of FORMAT supports only a string for what it repeats, not" control))
+        (%wrong-type control 6 0))
       (setq clause (list 0 (%string-length control))))
     (unless at
       (let ((items (%format-items (%format-argument state) control))) (setq inner (%list* (car state) items items))))
