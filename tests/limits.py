@@ -46,8 +46,6 @@ LIMITS=[
 # What the document says, and a program that is refused, with a part of the message.
 REFUSED=[
 ('a handler that would take it is refused',DOWN+'(handler-case (down 9000000) (storage-condition () 1))','a handler that would take this is not supported'),
-('ratios, so `(/ 1 3)` is refused, never rounded to a float','1/2','ratios are not supported'),
-('ratios, so `(/ 1 3)` is refused, never rounded to a float','(/ 1 3)','a quotient that is no integer is not supported'),
 ('a change of the packages COMMON-LISP and KEYWORD','(shadow "NEW" "CL")','a change of the package COMMON-LISP is not supported'),
 ('deleting or renaming these two and COMMON-LISP-USER','(delete-package "CL")','DELETE-PACKAGE of COMMON-LISP is not supported'),
 ('deleting or renaming these two and COMMON-LISP-USER','(rename-package "CL-USER" "ME")','another name for the package COMMON-LISP-USER is not supported'),
@@ -55,13 +53,16 @@ REFUSED=[
 ('a DEFPACKAGE form with `:size`, or again','(defpackage "P" (:use) (:size 10))','DEFPACKAGE option :SIZE is not supported'),
 ('or again with less than before','(progn (defpackage "P" (:use "CL")) (defpackage "P" (:use)))','with less than before'),
 ('`(expt 2.0 2)`','(expt 2.0 2)','EXPT with a float is not supported'),
+('`(expt 4 1/2)`','(expt 4 1/2)','EXPT with a ratio for the power is not supported'),
 ('`(expt 2.0 2)`','(expt 2 0.5)','EXPT with a float is not supported'),
 ('with other than one dimension',"(make-array '(2 2))",'only arrays with one dimension are supported'),
 ('`:adjustable` alone','(make-array 3 :adjustable t)','MAKE-ARRAY supports :ADJUSTABLE only with :FILL-POINTER'),
 ('as the destination of `format`',"(format (make-array 3 :element-type 'character :fill-pointer 0) \"a\")",'FORMAT to a string is not supported'),
 ('first argument of a function that signals',"(error (make-array 3 :element-type 'character :fill-pointer 0))",'this operation on an array with a fill pointer is not supported'),
 ('Classes','(defclass a () ())','DEFCLASS is not supported'),
-('`defgeneric`','(defgeneric g (x))','DEFGENERIC is not supported'),
+('a method combination other than `standard`','(defgeneric g (x) (:method-combination list))','this method combination is not supported'),
+('functions of Lisp such as `print-object`','(defmethod print-object ((x integer) s) x)','methods for PRINT-OBJECT are not supported'),
+('a class of its own for the function','(defgeneric g (x) (:generic-function-class foo))','this class of generic functions is not supported'),
 ('`open`','(open "x")','OPEN is not supported'),
 ('`compile-file`','(compile-file "x")','COMPILE-FILE is not supported'),
 ("A structure can't be redefined with other slots",'(defstruct s a) (defstruct s a b)','structure'),
@@ -75,25 +76,23 @@ EVERYDAY=[('closing the terminal','(close *standard-output*)','closing the termi
 ('inside another form','(let () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
 ('`when` or a function','(when t (defstruct p x))','DEFSTRUCT is supported only at top level'),
 ('`when` or a function','(defun f () (define-condition c (error) ()))','DEFINE-CONDITION is supported only at top level'),
-('`defun` of a `(setf name)`','(defun (setf f) (v x) v)','DEFUN needs a symbol'),
 ('`deftype` with parameters',"(deftype n (x) (list 'integer 0 x))",'DEFTYPE with parameters is not supported'),
 ('`subtypep` for types so large that it takes too long',"(defun nest (n) (let ((x 'integer)) (dotimes (i n x) (setq x (list 'cons x t))))) (subtypep (nest 60000) (nest 60000))",'takes too long to find out'),
 ('`setf` of a part of a string','(let ((s (string-upcase "ab"))) (setf (subseq s 0 1) "b"))','SETF of a (SUBSEQ ...) place'),
 ('that another condition type or a function has',READERS,'MSG cannot be a reader of B, as it is one of A already'),
 ('that another condition type or a function has','(defun msg (x) (list x)) '+READERS,'MSG cannot be a reader of A, as it is a function already'),
+('a global symbol macro with a standard name','(define-symbol-macro car 1)','the standard name CAR cannot be a symbol macro'),
+('a symbol macro twice in one form','(symbol-macrolet ((a 1) (a 2)) a)','A is defined twice in one SYMBOL-MACROLET'),
 ('`being`','(loop for x being the hash-keys of (make-hash-table) collect x)','LOOP does not support FOR with BEING'),
 ('`and` between variables','(loop with x = 1 and y = 2 return y)','this clause of LOOP is not supported: AND'),
 ('that comes before the first round','(loop for x in nil for y in (list x) collect y)','uses its variable X before the first round'),
 ('`loop-finish`','(loop (loop-finish))','LOOP-FINISH is not supported'),
-('`#.` before anything but a variable, a literal or a quoted object','(list #.(+ 1 2))','#. before a form other than a variable'),
+('`#.` before anything but a variable, a literal or a quoted object','(list #+#.(car (list :a)) 1)','#. before a form other than a variable'),
 ('names with characters outside ASCII',"(list 'é)",'only printable ASCII text is supported'),
-('`&environment` in the lambda list of a macro','(defmacro ev (&environment e x) x)','this lambda list is not supported: &ENVIRONMENT'),
-('`&environment` in the lambda list of a macro','(macrolet ((ev (x &environment e) x)) (ev 1))','this lambda list is not supported: &ENVIRONMENT'),
-('`compile` with the name of a macro and a new definition for it',"(progn (defmacro m () 1) (compile 'm '(lambda (form environment) 2)))",'COMPILE cannot replace a macro yet'),
 ('`~f`','(format nil "~f" 1)','FORMAT does not support this directive'),('`~t`','(format nil "~t")','FORMAT does not support this directive'),
 ('`~<`','(format nil "~<a~>")','FORMAT does not support this directive'),('`~r` without a base','(format nil "~r" 1)','only with a base'),
 ('`*print-pretty*`',"(let ((*print-pretty* t)) (prin1-to-string '(1)))",'do not support this value of this variable: (*PRINT-PRETTY* '),
-('`*random-state*`','(let ((*random-state* 1)) 1)','binding the standard variable'),
+('`*modules*`','(let ((*modules* 1)) 1)','binding the standard variable'),
 *[('`%s`'%m,m+' 1','reader macro starting with #') for m in ('#p',)],
 ]
 # What the third column says works, one program for each row that has it.
@@ -110,7 +109,7 @@ WORKS=[
 ('`reduce`, `every`',"(list (length \"ab\") (subseq \"abc\" 1) (find 1 '(1)) (count 1 '(1 1)) (reduce #'+ '(1 2)) (every #'evenp '(2)))",'(2 "bc" 1 2 3 T)'),
 ('`mod`, `rem`, `min`, `max`','(list (+ 1 2) (- 1 2) (* 2 3) (mod -7 2) (rem -7 2) (min 1 2) (max 1 2))','(3 -1 6 1 -1 1 2)'),
 ('`1.5`, `1.5d0`, `float`, `coerce` to a float type',"(list 1.5 1.5d0 (float 1) (coerce 1 'double-float))",'(1.5 1.5d0 1.0 1.0d0)'),
-('`floor`, `truncate`, `round`, `abs`, `expt`, `gcd`, `lcm`, `isqrt`, `logand`, `logbitp`, `ash`; `/` of floats, and of integers if nothing is left over','(list (floor 7 2) (truncate -7 2) (round 7 2) (abs -1) (expt 2 3) (gcd 12 18) (lcm 4 6) (isqrt 17) (logand 6 3) (logbitp 1 2) (ash 1 4) (/ 6 3) (/ 1.5 2) (floor 2.5))','(3 -3 4 1 8 6 12 4 2 T 16 2 0.75 2)'),
+('`floor`, `truncate`, `round`, `abs`, `expt`, `gcd`, `lcm`, `isqrt`, `logand`, `logbitp`, `ash`; `/`, which gives a ratio if something is left over: `(/ 1 3)`; `1/2`, `numerator`, `denominator`, `rational`, `rationalize`, `signum`','(list (floor 7 2) (truncate -7 2) (round 7 2) (abs -1) (expt 2 3) (gcd 12 18) (lcm 4 6) (isqrt 17) (logand 6 3) (logbitp 1 2) (ash 1 4) (/ 6 3) (/ 1.5 2) (floor 2.5) (/ 1 3) 1/2 (numerator 2/3) (denominator 2/3) (rational 0.5) (rationalize 0.1) (signum -5))','(3 -3 4 1 8 6 12 4 2 T 16 2 0.75 2 1/3 1/2 2 3 1/2 1/10 -1)'),
 ('`make-array`, `vector`, `aref`, `svref`, `elt`, `fill`, `replace`, `make-string`, `#(1 2)`',"(list (make-array 1 :initial-element 0) (aref (vector 1 2) 1) (svref #(1 2) 0) (elt #(1 2) 1) (fill (vector 1) 3) (replace (vector 1 2) #(5)) (make-string 1 :initial-element #\\a))",'(#(0) 2 1 2 #(3) #(5 2) "a")'),
 ('Strings and vectors can be changed by `setf` of `aref`, `svref`, `char` and `elt`',"(let ((s (make-string 2 :initial-element #\\a)) (v (vector 1 2 1))) (setf (aref v 0) 5 (svref v 1) 6 (elt v 2) 7 (char s 1) #\\b) (list s v))",'("ab" #(5 6 7))'),
 ('and by `fill`, `replace` and `sort`','(let ((s (make-string 2)) (v (vector 1 2 1))) (fill s #\\a) (replace s "b") (replace v #(3)) (sort s #\'char<) (sort v #\'<) (list s v))','("ab" #(1 2 3))'),
@@ -131,6 +130,8 @@ WORKS=[
 ('Your own special variables','(defvar *v* 1) (defun g () *v*) (let ((*v* 2)) (g))','2'),
 ('`multiple-value-bind`',"(list (eval '(+ 1 2)) (funcall #'car '(1)) (apply #'+ '(1 2)) (multiple-value-bind (a b) (values 1 2) (list b a)))",'(3 1 3 (2 1))'),
 ('`compile` of a lambda expression or a name',"(progn (compile 'f '(lambda (x) (* x 2))) (list (funcall (compile nil '(lambda (x) (+ x 1))) 1) (f 4) (compile 'f)))",'(2 8 F)'),
+('`&environment` in the lambda list of a macro',"(macrolet ((m () 1)) (macrolet ((ev (x &environment e) (macroexpand x e))) (ev (m))))",'1'),
+('`macro-function`',"(progn (defmacro m (x) (list 'quote x)) (setf (macro-function 'n) (macro-function 'm)) (eval '(n a)))",'A'),
 ('`fboundp`, `fdefinition`',"(list (fboundp 'no-such) (funcall (fdefinition 'car) '(1)))",'(NIL 1)'),
 ('comments in `#\\|...\\|#`, also in each other',"'(1 #| 2 #| 3 |# 4 |# . 5 #| 6 |#)",'(1 . 5)'),
 ('`#+`, `#-`, `#x`','(list #+arterial 1 #-arterial 2 #xff)','(1 255)'),
@@ -171,7 +172,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defstruct','typep','subtypep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','compile'}
+above={'defun','defgeneric','defmethod','defstruct','typep','find-class','subtypep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','compile','macroexpand'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)

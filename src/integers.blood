@@ -43,8 +43,8 @@ fn is_same_integer(a: u64, b: u64) -> bool needs { std.Unsafe } {
     true
 }
 
-/// The integer that `text` gives in base `radix`: a sign perhaps, digits, and perhaps a point at the end.
-fn integer_from(mut rt: Rt, text: str, radix: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+/// The words of the integer that `text` gives in base `radix`: a sign perhaps, digits, and perhaps a point at the end.
+fn words_from(text: str, radix: u64) -> Vec<u64> fails { Refused } {
     let digits = std.bytes.of_str(text)
     let n = digits.len()
     if n > 0 && digits[n - 1] == 46 { n -= 1 }
@@ -52,8 +52,11 @@ fn integer_from(mut rt: Rt, text: str, radix: u64) -> u64 needs { std.Unsafe } f
     if n > MAX_WORDS * (if radix < 10 { 64 } else { 20 }) { fail too_large() }
     let words = zeros(bignum.read_room(n, radix))
     let used = bignum.read(digits[0..n], radix, mut words) catch { _ => fail refuse("reader: malformed integer $text") }
-    integer_of(mut rt, words[0..used])?
+    words.truncate(used)
+    words
 }
+
+fn integer_from(mut rt: Rt, text: str, radix: u64) -> u64 needs { std.Unsafe } fails { Refused } { integer_of(mut rt, words_from(text, radix)?)? }
 
 /// The digits in base `radix`, behind a minus if it is negative.
 fn number_text(words: [u64], radix: u64) -> Vec<u8> {
@@ -69,17 +72,17 @@ fn print_integer(v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
 }
 
 /// What compiled code leaves to the host when fixnums don't suffice. `Order` says how two numbers compare, `LowBit`
-/// whether one is odd, and `Chain` whether each of any number compares so with the next.
-@derive(Copy, Eq) enum Calculation { Add, Subtract, Multiply, Increment, Decrement, Quotient, Remainder, Modulo, Maximum, Minimum, Order, LowBit, Chain(x64.Cond), Bits(x64.Alu) }
+/// whether one is odd, `Same` whether two objects are EQL, and `Chain` whether each of any number compares so with the next.
+@derive(Copy, Eq) enum Calculation { Add, Subtract, Multiply, Increment, Decrement, Quotient, Remainder, Modulo, Maximum, Minimum, Order, LowBit, Chain(x64.Cond), Bits(x64.Alu), Same }
 
-const CALCULATIONS: [Calculation; 20] = [.Add, .Subtract, .Multiply, .Increment, .Decrement, .Quotient, .Remainder, .Modulo, .Maximum, .Minimum, .Order, .LowBit, .Chain(.Equal), .Chain(.Less), .Chain(.LessEqual), .Chain(.Greater), .Chain(.GreaterEqual), .Bits(.And), .Bits(.Or), .Bits(.Xor)]
+const CALCULATIONS: [Calculation; 21] = [.Add, .Subtract, .Multiply, .Increment, .Decrement, .Quotient, .Remainder, .Modulo, .Maximum, .Minimum, .Order, .LowBit, .Chain(.Equal), .Chain(.Less), .Chain(.LessEqual), .Chain(.Greater), .Chain(.GreaterEqual), .Bits(.And), .Bits(.Or), .Bits(.Xor), .Same]
 /// The place of a calculation in the list. Written out, because the compiler asks for it at each place with arithmetic.
 fn Calculation.number(c: Calculation) -> u64 {
     match c {
         .Add => 0, .Subtract => 1, .Multiply => 2, .Increment => 3, .Decrement => 4, .Quotient => 5, .Remainder => 6, .Modulo => 7
         .Maximum => 8, .Minimum => 9, .Order => 10, .LowBit => 11
         .Chain(.Equal) => 12, .Chain(.Less) => 13, .Chain(.LessEqual) => 14, .Chain(.Greater) => 15, .Chain(_) => 16
-        .Bits(.And) => 17, .Bits(.Or) => 18, .Bits(_) => 19
+        .Bits(.And) => 17, .Bits(.Or) => 18, .Bits(_) => 19, .Same => 20
     }
 }
 
@@ -108,7 +111,12 @@ fn combined(a: [u64], b: [u64], c: Calculation) -> Vec<u64> fails { Refused } {
     let room = if c is .Multiply { bignum.multiply_room(a.len(), b.len()) } else { bignum.add_room(a.len(), b.len()) }
     // A product has at most two words less than there is room for, so this one is too large. What is less is seen at the end.
     if room > MAX_WORDS + 2 { fail too_large() }
-    let out = zeros(room)
+    exactly(a, b, c)
+}
+
+/// The same without a limit, for numbers that are not the result yet.
+fn exactly(a: [u64], b: [u64], c: Calculation) -> Vec<u64> {
+    let out = zeros(if c is .Multiply { bignum.multiply_room(a.len(), b.len()) } else { bignum.add_room(a.len(), b.len()) })
     out.truncate(match c {
         .Multiply => bignum.multiply(a, b, mut out)
         .Subtract => bignum.subtract(a, b, mut out)
@@ -146,18 +154,20 @@ fn calculate(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } 
 
 /// The result of a calculation with the `n` arguments on the stack. The numbers that they have in reports are at `numbers`.
 fn calculated(mut rt: Rt, c: Calculation, n: u64, numbers: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
-    let has_float = false
+    if c is .Same { return .Value(if is_same_number(argument(rt, 2, 0), argument(rt, 2, 1)) { 0 } else { 2 }) }
+    let is_whole = true
     for i in 0..n {
         let x = argument(rt, n, i)
         if is_fixnum(x) || is_big(x) { continue }
-        if is_float(x) && !(c is .LowBit | .Bits(_)) { has_float = true; continue }
+        if is_number(x) && !(c is .LowBit | .Bits(_)) { is_whole = false; continue }
         rt.wanted = .Some(Want { row: if c is .LowBit | .Bits(_) { AN_INTEGER } else { A_NUMBER }, argument: byte_at(numbers + i) })
         return .Error { code: ERR_TYPE, datum: x }
     }
-    if has_float { return float_calculated(mut rt, c, n)? }
+    if !is_whole { return general_calculated(mut rt, c, n)? }
     let first = argument(rt, n, 0)
     let value = words_of(first)
     match c {
+        .Same => { assert false }
         .LowBit => return .Value((value[0] & 1) << 1)
         .Order => return .Value(match bignum.compare(value, words_of(argument(rt, n, 1))) { .Less => MINUS_ONE, .Equal => 0, .Greater => 2 })
         .Maximum | .Minimum => {
@@ -232,13 +242,17 @@ fn common_divisor(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refus
     let first = argument(rt, 2, 0)
     let second = argument(rt, 2, 1)
     if is_fixnum(first) && is_fixnum(second) { return new_integer(mut rt, [bignum.gcd_words(size_of_fixnum(first), size_of_fixnum(second))])? }
-    let a = words_of(first)
-    let b = words_of(second)
+    new_integer(mut rt, greatest_divisor(words_of(first), words_of(second)))?
+}
+
+/// The greatest common divisor, never negative. That of 0 and a number is its size.
+fn greatest_divisor(a: [u64], b: [u64]) -> Vec<u64> {
+    if is_one(a) || is_one(b) { return one_word(1) }
     let out = zeros(bignum.gcd_room(a.len(), b.len()))
     let x = zeros(a.len() + 1)
     let y = zeros(b.len() + 1)
     out.truncate(bignum.gcd(a, b, mut out, mut x, mut y))
-    new_integer(mut rt, out)?
+    out
 }
 
 fn is_integer(x: u64) -> bool needs { std.Unsafe } { is_fixnum(x) || is_big(x) }

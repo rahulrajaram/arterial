@@ -14,6 +14,7 @@ def cell(n, _): return n % 8 == 0 and n > 0
 FAMILIES = {
     'tags': (r'TAG_\w+|CHARACTER', lambda n, _: n < 16 and n % 2),
     'kinds of objects': (r'KIND_\w+', below(16)),
+    'cells of a ratio': (r'RATIO_(TOP|BOTTOM)', cell),
     'cells of a function': (r'FUNCTION_(ENTRY|CAPTURES)', cell),
     'cells of a symbol': (r'SYMBOL_(NAME|FUNCTION|MACRO|FLAGS|VALUE)', lambda n, all: cell(n, all) and n <= all['SYMBOL_VALUES'] * 8),
     'cells of a structure': (r'STRUCTURE_(TYPE|SLOTS)', cell),
@@ -21,18 +22,17 @@ FAMILIES = {
     'cells of an array with a fill pointer': (r'FILLED_(STORAGE|COUNT)', lambda n, all: cell(n, all) and n <= 16),
     'cells of a record': (r'RECORD_(KIND|FIRST|SECOND)', lambda n, all: cell(n, all) and n < all['RECORD_WORDS'] * 8),
     'kinds of records': (r'RECORD_(?!KIND$|FIRST$|SECOND$|WORDS$)\w+', lambda n, _: n % 2 == 0),
-    'flags of a symbol': (r'STANDARD|STANDARD_VARIABLE|KEYWORD|INTERNAL|LIBRARY_(FUNCTION|MACRO)|CALLS_\w+|ASKS_BY_NAME|SPECIAL|CONSTANT|HAS_GRAMMAR',
+    'flags of a symbol': (r'STANDARD|STANDARD_VARIABLE|KEYWORD|INTERNAL|LIBRARY_(FUNCTION|MACRO)|CALLS_\w+|ASKS_BY_NAME|SPECIAL|CONSTANT|HAS_GRAMMAR|NAMES_A_FORM',
                           lambda n, all: n & (n - 1) == 0 and 1 < n < 1 << all['OPERATOR_SHIFT']),
     'flags of a name in a package': (r'EXPORTED|SHADOWING', lambda n, all: n & (n - 1) == 0 and n <= all['ENTRY_BITS']),
     'packages': (r'COMMON_LISP|COMMON_LISP_USER|(?!THE_)\w+_PACKAGE', below(4096)),
-    'structure types': (r'(STREAM|RESTART|READTABLE|DISPATCH)_TYPE', lambda n, all: n <= all['LAST_OWN_TYPE']),
     'uses': (r'USE_(?!KIND$)\w+', lambda n, all: n <= all['USE_KIND']),
-    'fixed constants': (r'CALLED_MACRO|CALLED_FORM|FAILING_DATUM', lambda n, all: n < all['FIXED_CONSTANTS']),
+    'fixed constants': (r'CALLED_MACRO|CALLED_FORM|CALLED_IN|FAILING_DATUM', lambda n, all: n < all['FIXED_CONSTANTS']),
     'lists of a package': (r'(INTERNAL|EXTERNAL|INHERITED|SHADOWING|ALL)_SYMBOLS|(USED|USING|ALL|THE)_PACKAGES?|NICKNAMES', lambda n, _: n > 0 and n & (n - 1) == 0),
     'changes to a package': (r'USE|UNUSE|EXPORT|UNEXPORT|IMPORT|SHADOWING_IMPORT|SHADOW|UNINTERN|DELETE|RENAME|MAKE', below(11)),
     "places in SETTINGS": (r'PRINT_(ARRAY|BASE|CASE|CIRCLE|GENSYM|LENGTH|LEVEL|PRETTY|RADIX|READABLY)|READ_(BASE|EVAL|SUPPRESS)|READTABLE', below(19)),
     'system calls': (r'\w+_CALL', below(512)),
-    'names without a number': (r'(SPECIAL|UNSET|MACRO)_HERE', lambda n, _: n > 1 << 63),
+    'names without a number': (r'(SPECIAL|UNSET|MACRO|SYMBOL_MACRO|VARIABLE)_HERE', lambda n, _: n > 1 << 63),
     'outputs': (r'STANDARD_INPUT|STANDARD_OUTPUT|ERROR_OUTPUT|TERMINAL', lambda n, _: n in (0, 1, 2, 3)),
     'reasons to stop': (r'WANTS_\w+', below(256)),
 }
@@ -40,7 +40,7 @@ FAMILIES = {
 ALONE = r'''NOWHERE | COMPARED_CLOSELY | MINUS_ONE | SMALLEST_FIXNUM | PUSHED_HERE | MAX_\w+ | MOST_\w+ | FEWEST_\w+ | LARGEST_\w+ | DEEPEST_\w+ | HASHED_PARTS | \w+_BYTES | \w+_MARGIN | \w+_SHIFT | \w+_BITS | \w+_VALUES
     | LIBRARY_STACK | OUTPUT_BUFFER | PARENTS | POLL_OUT | POLL_IN | OUTPUT_FAILED | ACTION_FLAGS | HANDLER_FLAGS | SIGNAL_IGNORED | INTERRUPTED | WOULD_WAIT | PATIENCE | HANDLER_DATA | POLL_REQUEST | TIMER_\w+ | KILL_SIGNAL | BACKGROUND_WRITE | LIBRARY_HEAP | COLLECT_AFTER | STRESS_\w+ | PAGE | PROT_\w+ | MADV_\w+ | NEAR_EXITS | FAR_EXITS | FIXED_CONSTANTS | RECORD_WORDS | USE_KIND
     | BOX_VALUE | EXIT_TARGET | STORE_ENTRIES | NO_\w+ | VALUES_LOST | ONE_VALUE | NOT_ASCII | SLOTS_APART | POSITION_STEP | TEXT_FRAMES
-    | EXPANDER_NESTING | UNMADE | SINGLE_FLOAT | LAST_OWN_TYPE | LIBRARY_SLOTS | TEN | NUMBERED | READ_ARGUMENTS | FIRST_PART | NOT_WHOLE'''.replace('\n', '').replace(' ', '')
+    | EXPANDER_NESTING | UNMADE | SINGLE_FLOAT | LAST_OWN_TYPE | LIBRARY_SLOTS | TEN | RANDOM_HALVES | NUMBERED | READ_ARGUMENTS | FIRST_PART | NOT_WHOLE'''.replace('\n', '').replace(' ', '')
 
 directory = sys.argv[1] if len(sys.argv) > 1 else sys.path[0] + '/../src'
 numbers, where, wrong = {}, {}, []

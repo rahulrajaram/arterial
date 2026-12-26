@@ -5,7 +5,7 @@ test "FBOUNDP knows functions, macros and special operators, and refuses what ar
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         assert result_of("(defun f (x) x) (defmacro m (x) x) (mapcar #'fboundp '(f m car reverse when if nope nil :k))") == "F\nM\n(T T T T T T NIL NIL NIL)\n"
         for name in ["nstring-upcase", "fixnum", "*terminal-io*"] { assert result_of("(fboundp '$name)").starts_with("refused: FBOUNDP cannot tell") }
-        for form in ["(fboundp '(setf car))", "(fdefinition '(setf f))", "(fmakunbound '(setf f))", "(setf (fdefinition '(setf f)) #'car)", "(symbol-function 'when)", "(symbol-function 'if)", "(symbol-function 'nstring-upcase)"] { assert "$form ${result_of(form).starts_with("refused: ")}" == "$form true" }
+        for form in ["(fboundp '(setf car))", "(symbol-function 'when)", "(symbol-function 'if)", "(symbol-function 'nstring-upcase)"] { assert "$form ${result_of(form).starts_with("refused: ")}" == "$form true" }
     } }
 }
 
@@ -36,5 +36,40 @@ test "the functions of Lisp stay as they are, and other mistakes are errors" {
 test "a library function is compiled when SYMBOL-FUNCTION asks for it, also with a collection in between" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         assert result_of("(let ((keep (list 1 2 3)) (all nil)) (dolist (name '(reverse append nth mapcar getf member assoc) (list (length all) keep)) (push (symbol-function name) all) (dotimes (i 200) (setq keep (list 1 2 3)))))") == "(7 (1 2 3))\n"
+    } }
+}
+
+test "functions named (SETF F)" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let before = "(defvar *l* nil) (defun note (x) (push x *l*) x) (defun (setf f) (v x) (list 'set v x))"
+        for (form, want) in [
+            // The new value comes first, and is evaluated last. SETF gives what the function gives.
+            ("(setf (f 1) 2)", "(SET 2 1)"), ("(list (setf (f (note 1)) (note 2)) (reverse *l*))", "((SET 2 1) (1 2))"), ("(let ((x 1)) (setf (f x) (setq x 5)))", "(SET 5 1)"), ("(let ((x 1)) (list (setf (f (setq x 2)) x) x))", "((SET 2 2) 2)"),
+            ("(defun (setf f) (v &optional x) (values x v))", "(SETF F)"), ("(progn (defun (setf f) (v &optional x) (values x v)) (multiple-value-list (setf (f 1) 2)))", "(1 2)"),
+            ("(list (funcall #'(setf f) 1 2) (apply #'(setf f) 1 '(2)) (funcall (fdefinition '(setf f)) 1 2))", "((SET 1 2) (SET 1 2) (SET 1 2))"),
+            // F and (SETF F) are two names, and each package has its own.
+            ("(list (fboundp '(setf f)) (fboundp 'f) (fboundp '(setf note)) (fboundp 'note))", "(T NIL NIL T)"), ("(progn (defun f (x) (list 'get x)) (list (f 1) (setf (f 1) 2)))", "((GET 1) (SET 2 1))"),
+            ("(progn (fmakunbound 'f) (setf (f 1) 2))", "(SET 2 1)"), ("(progn (defun f () 1) (list (fmakunbound '(setf f)) (fboundp '(setf f)) (f)))", "((SETF F) NIL 1)"),
+            ("(progn (defpackage \"O\" (:use \"CL\")) (eval (read-from-string \"(list (defun (setf o::f) (v) (list 'o v)) (setf (o::f) 1) (setf (f 1) 2))\")))", "((SETF O::F) (O 1) (SET 2 1))"),
+            // Local ones.
+            ("(flet (((setf f) (v x) (list 'local v x))) (list (setf (f 1) 2) (funcall #'(setf f) 3 4) (funcall 'note 5)))", "((LOCAL 2 1) (LOCAL 3 4) 5)"), ("(flet (((setf f) (v x) (setf (f x) (list v)))) (setf (f 1) 2))", "(SET (2) 1)"),
+            ("(labels (((setf f) (v x) (if (= x 0) v (setf (f (- x 1)) (list v))))) (setf (f 2) 'a))", "((A))"), ("(flet ((f (x) (list x))) (list (f 1) (setf (f 1) 2)))", "((1) (SET 2 1))"), ("(flet (((setf f) (v) (return-from f (list v)))) (setf (f) 1))", "(1)"),
+            // A macro F is expanded, and its (SETF F) can only be called.
+            ("(progn (defmacro m (x) (list 'car x)) (defun (setf m) (v x) (list 'never v x)) (let ((l (list 1 2))) (setf (m l) 5) (list l (funcall #'(setf m) 1 2))))", "((5 2) (NEVER 1 2))"),
+            // Redefinition reaches what is compiled, and what the value does comes before the call.
+            ("(progn (defun g () (setf (f 1) 2)) (list (g) (defun (setf f) (v x) (list 'new v x)) (g)))", "((SET 2 1) (SETF F) (NEW 2 1))"), ("(setf (f 1) (progn (defun (setf f) (v x) (list 'new v x)) 9))", "(NEW 9 1)"),
+            ("(progn (setf (fdefinition '(setf f)) (lambda (v x) (cons v x))) (setf (f 1) 2))", "(2 . 1)"), ("(let ((n 1)) (defun (setf c) (v) (setq n v)) (defun c () n) (list (incf (c) 5) (push 0 (c)) (c)))", "(6 (0 . 6) (0 . 6))"),
+            // Errors, with the name that the program knows.
+            ("(setf (nope 1) 2)", "ERROR UNDEFINED-FUNCTION (SETF NOPE)"), ("(handler-case (setf (nope 1) 2) (undefined-function (c) (cell-error-name c)))", "(SETF NOPE)"), ("(handler-case (fdefinition '(setf nope)) (undefined-function (c) (cell-error-name c)))", "(SETF NOPE)"),
+            ("(let ((l nil)) (handler-case (setf (nope (push 1 l)) (push 2 l)) (undefined-function () l)))", "(2 1)"), ("(setf (f 1 2 3) 4)", "ERROR PROGRAM-ERROR"), ("(defun (setf car) (v x) v)", "ERROR PROGRAM-ERROR"), ("(flet (((setf car) (v x) v)) 1)", "ERROR PROGRAM-ERROR"),
+            ("(fmakunbound '(setf car))", "ERROR PROGRAM-ERROR"), ("(defun (setf) (v) v)", "ERROR PROGRAM-ERROR"), ("(defun (setf f g) (v) v)", "ERROR PROGRAM-ERROR"), ("(defmacro (setf f) (v) v)", "ERROR PROGRAM-ERROR"), ("(symbol-function '(setf f))", "ERROR TYPE-ERROR"), ("(fboundp '(car f))", "ERROR TYPE-ERROR"),
+            // Lisp's own places stay as they are.
+            ("(let ((l (list 1))) (setf (car l) 5) l)", "(5)"),
+        ] { assert "$form ${result_of("$before (setq *l* nil) $form")}" == "$form *L*\nNOTE\n(SETF F)\nNIL\n$want\n" }
+        for form in ["(fboundp '(setf car))", "(funcall #'(setf car) 1 (list 2))", "(fdefinition '(setf car))"] { assert result_of(form).starts_with("refused: the function (SETF CAR) is not supported") }
+        // The slots of a structure are stored into without a function, so there is none to define or ask for.
+        for form in ["(defun (setf s-a) (v x) v)", "(funcall #'(setf s-a) 1 (make-s))", "(fboundp '(setf s-a))", "(fmakunbound '(setf s-a))"] { assert result_of("(defstruct s a) $form").starts_with("S\nrefused: ") }
+        // A closure that only the hidden symbol holds lives through collections.
+        assert result_with("(let ((n (list 1))) (defun (setf c) (v) (push v n))) (dotimes (i 50) (list i)) (setf (c) 2) (setf (c) 3)", STRESS) == "(SETF C)\nNIL\n(2 1)\n(3 2 1)\n"
     } }
 }

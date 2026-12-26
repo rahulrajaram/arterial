@@ -34,7 +34,7 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - `if`, `cond`, `and`, `or`, `when`, `unless`, `let`, `let*`, `setq` on lexical variables, `progn`,
   `block`, `return-from`, `tagbody`, `go`, `dotimes`, `dolist`.
 - `defun` and `defmacro` with full lambda lists (`&optional`, `&rest`, `&key`, `&aux`, and nested patterns
-  in macros; not `&environment`), and live redefinition.
+  in macros; `&environment` too), and live redefinition.
 - Type, arity, undefined-name and division errors, plus heap and stack exhaustion.
 - An error or a refusal is reported on standard error with its file, line and column, the source line, the calls that led to it and their arguments.
   `--diagnostics OUT` also writes it to a file as JSON, and `arterial --explain CODE` says what a code means. See `spec/reports.md`.
@@ -44,7 +44,7 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - `defstruct` with the options `:constructor`, `:copier`, `:predicate` and `:conc-name`; a slot takes only what its `:type` allows. `typecase` and `etypecase`.
 - `first`, `rest`, `equal`, `mapcar`, `reduce`, and `error`.
 - `eval`, with exits, handlers and all values through it. Macro functions can do anything other functions can.
-- `compile` of a lambda expression, or of a name with or without a new definition, but not a new one for a macro.
+- `compile` of a lambda expression, or of a name with or without a new definition, also for a macro. `macro-function`, also with `setf`.
 - `read-from-string`, for the syntax that a file can have. A mistake in the text is a `reader-error` or an `end-of-file`.
 - `#+` and `#-` with `*features*`, which holds `:arterial`, `:common-lisp`, `:x86-64`, `:linux` and `:unix` at first. It has no `:ansi-cl`, as much of
   the standard is missing. Comments in `#|...|#`, which nest. Integers in other bases: `#b`, `#o`, `#x` and `#36r`.
@@ -58,7 +58,7 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - Hash tables, conditions (`define-condition`, `handler-case`, `handler-bind`, `restart-case`), `setf`,
   `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format`, `intern`, `eval-when`, and `loop`.
 
-Not yet: ratios, arrays with other than one dimension, CLOS, input, files, `load`,
+Not yet: arrays with other than one dimension, CLOS, input, files, `load`,
 threads and compiled files. `spec/symbols.tsv` lists every standard name.
 
 ## Test
@@ -72,6 +72,7 @@ threads and compiled files. `spec/symbols.tsv` lists every standard name.
     tests/grammar.sh          # tokens, lambda lists and operators from spec/; SBCL only runs the generator
     tests/stress.sh PROGRAM   # all of the above with a collection at every allocation, each one checked;
                               # PROGRAM comes from: blood build arterial_stress.main -o PROGRAM --lto full
+    tests/classes.sh          # the standard classes and what each is below, from spec/classes.tsv; no SBCL needed
     tests/values.sh           # which forms pass on multiple values, from spec/values.tsv; no SBCL needed
     tests/output.sh           # what the program writes, where, and its exit status
     tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
@@ -107,6 +108,7 @@ changed; write `v[i].x = 1` to change the element.
 | `src/conditionals.blood` | `#+` and `#-`, reading over what they leave out, and comments in `#|...|#` |
 | `src/functions.blood` | The function of a symbol as a value |
 | `src/reading.blood` | `read-from-string` |
+| `src/read_structure.blood` | `#S(...)` in the reader |
 | `src/lambda_list.blood` | Lambda lists, and the core forms they turn into |
 | `src/standard.blood` | The names Common Lisp defines |
 | `src/tree.blood` | Lisp data to a tree, with macros expanded and names resolved |

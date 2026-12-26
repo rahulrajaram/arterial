@@ -1,0 +1,88 @@
+/// `#S(...)` in the reader (CLHS 2.4.8.13).
+namespace arterial
+
+const READ_STRUCTURES: str = "(defstruct p (a 1) (b (list 1 2) :type list)) (defstruct (q (:include p) (:constructor new-q)) c) (defstruct (two (:constructor two (x)) (:constructor) (:constructor other)) x) (defstruct (by-place (:constructor by-place (x))) x) (defstruct (none (:constructor nil)) x) (defstruct (row (:type list) :named) x) (define-condition trouble (error) ()) "
+
+/// What the last of the forms gives, or which error reading the string `text` signals.
+fn structure_read(text: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let string = text.replace("\\", "\\\\").replace("\"", "\\\"")
+    let lines = result_of("$READ_STRUCTURES(handler-case (multiple-value-list (read-from-string \"$string\")) (reader-error () 'reader) (end-of-file () 'end) (type-error () 'type) (program-error () 'program))").split("\n")
+    lines[lines.len() - 2].clone()
+}
+
+test "#S calls the constructor with the slots as keywords and the values as they stand" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (text, want) in [
+            // A slot that is not given has its default. The package of its name says nothing, and a string is a name too.
+            ("#S(p :a 5)", "(#S(P :A 5 :B (1 2)) 10)"), ("#s(p)", "(#S(P :A 1 :B (1 2)) 5)"), ("#S(p a 5 #:b nil)", "(#S(P :A 5 :B NIL) 17)"), ("#S(p \"A\" 5)", "(#S(P :A 5 :B (1 2)) 11)"), ("#S(p \"a\" 5)", "PROGRAM"),
+            // The values are not evaluated.
+            ("#S(p :a (car x) :b (quote y))", "(#S(P :A (CAR X) :B (QUOTE Y)) 29)"), ("#S(p :a 1 :a 2)", "(#S(P :A 1 :B (1 2)) 15)"), ("#S(p :a . (3))", "(#S(P :A 3 :B (1 2)) 14)"),
+            ("#S(p :a #S(q :c #S(p :b nil)))", "(#S(P :A #S(Q :A 1 :B (1 2) :C #S(P :A 1 :B NIL)) :B (1 2)) 30)"), ("(#S(p) #(#S(p :a 2)) . #S(p :a 3))", "((#S(P :A 1 :B (1 2)) #(#S(P :A 2 :B (1 2))) . #S(P :A 3 :B (1 2))) 34)"),
+            // The first constructor without a lambda list of its own.
+            ("#S(two :x 1)", "(#S(TWO :X 1) 12)"), ("#S(q :a 2 :c 3)", "(#S(Q :A 2 :B (1 2) :C 3) 15)")
+        ] { assert "$text => ${structure_read(text)}" == "$text => $want" }
+    } }
+}
+
+test "a wrong #S is an error of the reader or of the constructor, and one that is left out can be of any kind" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (text, want) in [
+            // Errors of the constructor are those of a call, and those of the text are the reader's.
+            ("#S(p :z 1)", "PROGRAM"), ("#S(p :z 1 :allow-other-keys t)", "(#S(P :A 1 :B (1 2)) 30)"), ("#S(p :b 5)", "TYPE"),
+            ("#S(none :x 1)", "READER"), ("#S(by-place :x 1)", "READER"), ("#S(row :x 1)", "READER"), ("#S(trouble)", "READER"), ("#S(nosuch :x 1)", "READER"), ("#S(integer)", "READER"), ("#S(nil)", "READER"), ("#S(5)", "READER"), ("#S()", "READER"),
+            ("#S(p :a)", "READER"), ("#S(p :a 1 . 2)", "READER"), ("#S(p . 1)", "READER"), ("#S(p 5 1)", "READER"), ("#S(p (a) 1)", "READER"), ("#S p", "READER"), ("#S (p)", "READER"), ("#S\"p\"", "READER"), ("#S)", "READER"), ("`#S(p :a ,x)", "READER"),
+            ("#S", "END"), ("#S(", "END"), ("#S(p :a 1", "END"), ("(#S(p)", "END"),
+            // Left out, it can be of any kind.
+            ("(1 #+nosuch #S(nosuch 5) #-nosuch #S(p :a 2))", "((1 #S(P :A 2 :B (1 2))) 45)")
+        ] { assert "$text => ${structure_read(text)}" == "$text => $want" }
+    } }
+}
+
+test "#S in a program is the structure itself, made once" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("#S(p :a 5)", "#S(P :A 5 :B (1 2))"), ("(list (p-a #S(p :a (x))) '#S(p))", "((X) #S(P :A 1 :B (1 2)))"), ("(progn (defun f () #S(p)) (eq (f) (f)))", "T"), ("(eq #S(p) #S(p))", "NIL"),
+            // In a template it is data, and the commas around it are not touched.
+            ("`(1 ,(+ 1 1) #S(p :a (+ 1 1)) ,@(list 3) #(#S(p)))", "(1 2 #S(P :A (+ 1 1) :B (1 2)) 3 #(#S(P :A 1 :B (1 2))))"), ("(let ((x 1)) (eval ``(,1 ,,x #S(p))))", "(1 1 #S(P :A 1 :B (1 2)))"),
+            // What `#.` gives can hold itself, and stays the same object.
+            ("(progn (defvar *c* (list 1 2)) (setf (cdr (cdr *c*)) *c*) nil) (let ((l '(#.*c* #S(p)))) (list (eq (car l) *c*) (p-a (car (cdr l)))))", "(T 1)"),
+            // Whatever function the constructor has now is called, from the inside out.
+            ("(defvar *l* nil) (defun make-p (&rest r) (push r *l*) (length *l*)) (list '#S(p :a #S(p) :b 7) #S(p :a 1) *l*)", "(2 3 ((:A 1) (:A 1 :B 7) NIL))"),
+            ("(fmakunbound 'make-p) (handler-case (read-from-string \"#S(p)\") (undefined-function (e) (cell-error-name e)))", "MAKE-P"),
+            ("(let ((x (new-q :a '(#\\a \"b\") :c (list (make-p) 'd)))) (let ((y (read-from-string (prin1-to-string x)))) (list (equalp x y) (eq x y) (q-p y))))", "(T NIL T)"),
+            // The newest definition counts.
+            ("(defstruct (none) x) #S(none :x 1)", "#S(NONE :X 1)"), ("(defmacro m (x) `(list ,x ',x)) (m #S(p))", "(#S(P :A 1 :B (1 2)) #S(P :A 1 :B (1 2)))"),
+            ("#S(p :b 1)", "ERROR SIMPLE-TYPE-ERROR"), ("#S(p :z 1)", "ERROR PROGRAM-ERROR"), ("#S(nosuch)", "ERROR READER-ERROR"), ("(list 1 #S(p)", "ERROR END-OF-FILE"), ("(car #S(p))", "ERROR TYPE-ERROR")
+        ] {
+            for memory in [Memory {}, STRESS] {
+                let lines = result_with("$READ_STRUCTURES$program", memory).split("\n")
+                let last = if lines[lines.len() - 1] == "" { lines[lines.len() - 2] } else { lines[lines.len() - 1] }
+                assert "$program => $last" == "$program => $want"
+            }
+        }
+    } }
+}
+
+test "#. puts the value of a form in its place, from left to right and from the inside out" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("(list #.(+ 1 2) '#.(list 1 'b) '(a #.(car '(c)) . #.(+ 1 1)) '#(1 #.(+ 1 1)))", "(3 (1 B) (A C . 2) #(1 2))"),
+            ("(let ((v '(#.(note 1) (#.(note (list 2 #.(note 3)))) #.(note 4)))) (list v *l*))", "((1 ((2 3)) 4) (4 (2 3) 3 1))"),
+            // What is left out by `#+` does not run, and what stands before a variable does.
+            ("(list #+nosuch #.(note 1) #-nosuch #.(note 2) *l*)", "(2 (2))"), ("(list #.*x* #.(setq *x* 2) #.*x*)", "(1 2 2)"),
+            // The value is an object: code where code stands, no part of a template, and never looked at for `#.` again.
+            ("(#.(car '(list)) 1 #.(list '+ 1 2))", "(1 3)"), ("(#.'car '(1))", "1"), ("(let ((x 5)) `(1 ,x #.(list 'quote 'x) #.(list 1 2) ,@#.(list 'list 3)))", "(1 5 (QUOTE X) (1 2) 3)"),
+            ("(let ((v '#.(vector '%make-read 'list '(1)))) (list v (length v)))", "(#(%MAKE-READ LIST (1)) 3)"), ("(let ((l '#.(identity *c*))) (eq l *c*))", "T"), ("(list '#.(progn nil) 1)", "(NIL 1)"), ("(list '#S(p :a #.(+ 1 1)))", "(#S(P :A 2 :B (1 2)))"),
+            ("(progn (defun f () '#.(list 1)) (eq (f) (f)))", "T"), ("#.(list 'defun 'made '() 7) (made)", "7"), ("(multiple-value-list (read-from-string \"(1 #.(note 2)) 3\"))", "((1 2) 15)"),
+            ("(handler-case (read-from-string \"#.(car 5)\") (type-error (e) (type-error-datum e)))", "5"), ("(handler-case (read-from-string \"(1 #.(+ 1 2)\") (end-of-file () (list 'end *l*)))", "(END NIL)"),
+            // In a program it runs before the form around it, so that no handler there sees its error.
+            ("(handler-case #.(car 5) (error () 1))", "ERROR TYPE-ERROR"), ("(list #.(error \"no\"))", "ERROR SIMPLE-ERROR"), ("(list #.)", "ERROR READER-ERROR"), ("(list #.nosuch)", "ERROR READER-ERROR"), ("`(#.(list ,*x*))", "ERROR READER-ERROR")
+        ] {
+            for memory in [Memory {}, STRESS] {
+                let lines = result_with("$READ_STRUCTURES(defvar *l* nil) (defun note (x) (setq *l* (cons x *l*)) x) (defvar *x* 1) (defvar *c* (list 1 2)) (progn (setf (cdr (cdr *c*)) *c*) nil) $program", memory).split("\n")
+                assert "$program => ${lines[lines.len() - 2]}" == "$program => $want"
+            }
+        }
+        for program in ["(list #+#.(car (list :a)) 1)", "``(a ,,#.(list 1) #.(list 1))"] { assert "$program ${result_of(program)}".starts_with("$program refused: ") }
+    } }
+}

@@ -31,6 +31,8 @@ check() { # one table row
   IFS=$'\x1f' read -r name role section status works lacks <<<"${1//$'\t'/$'\x1f'}"
   case $status in
     supported|partial)
+      # A program that doesn't use the name shows nothing about it. FUNCTION and QUOTE are written #' and '.
+      case ${works^^} in *"$name"*) ;; *) case $name in FUNCTION|QUOTE) ;; *) echo "the program for $name does not use it" >>"$tmp/bad" ;; esac ;; esac
       if [ -n "$works" ]; then ask works "$name" "${works% => *}" "${works##* => }"; else ask works "$name" "" "no works program"; fi
       if [ -n "$lacks" ]; then ask lacks "$name" "$lacks" refused; elif [ "$status" = partial ]; then ask lacks "$name" "" "no lacks program"; fi ;;
     refused)

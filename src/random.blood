@@ -1,0 +1,156 @@
+/// Random numbers (CLHS 12.1.7).
+///
+/// The generator is xoshiro256** by D. Blackman and S. Vigna. Its state is four words of 64 bits. A random state is a structure with their halves in
+/// eight slots, the low half of each first, so that all of them are fixnums and the object can be copied and printed.
+namespace arterial
+
+const RANDOM_HALVES: u64 = 8
+const HALF_BITS: u64 = 32
+
+struct Generator { words: Vec<u64> }
+
+/// The next 64 bits.
+@overflow(wrap) fn Generator.next(mut g: Generator) -> u64 {
+    let w = [g.words[0], g.words[1], g.words[2], g.words[3]]
+    let out = rotated(w[1] * 5, 7) * 9
+    let c = w[2] ^ w[0]
+    let d = w[3] ^ w[1]
+    g.words[0] = w[0] ^ d
+    g.words[1] = w[1] ^ c
+    g.words[2] = c ^ w[1] << 17
+    g.words[3] = rotated(d, 45)
+    out
+}
+
+fn rotated(x: u64, by: u64) -> u64 { x << by | x >> (64 - by) }
+
+/// The halves of the state that belongs to `seed`: four numbers of the generator splitmix64, as the authors advise.
+@overflow(wrap) fn seeded(seed: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let x = seed
+    for _ in 0..4 {
+        x += 0x9e37_79b9_7f4a_7c15
+        let a = (x ^ x >> 30) * 0xbf58_476d_1ce4_e5b9
+        let b = (a ^ a >> 27) * 0x94d0_49bb_1331_11eb
+        let word = b ^ b >> 31
+        out.push(word % (1 << HALF_BITS) * 2)
+        out.push((word >> HALF_BITS) * 2)
+    }
+    out
+}
+
+/// A state that is the same in each run, so that a program that fails can be repeated.
+fn first_random_state(mut rt: Rt) -> u64 needs { std.Unsafe } fails { Refused } {
+    begin_random_states(mut rt)?
+    fixed_structure(mut rt, RANDOM_TYPE, seeded(0))?
+}
+
+/// Whatever makes the first random state calls this, so that it can be printed.
+fn begin_random_states(mut rt: Rt) needs { std.Unsafe } fails { Refused } {
+    if rt.random_name == 0 { rt.random_name = standard_symbol(mut rt, "RANDOM-STATE")? }
+}
+
+fn is_random_state(v: u64) -> bool needs { std.Unsafe } { is_structure(v) && structure_type(v) == RANDOM_TYPE }
+
+fn generator_of(state: u64) -> Generator needs { std.Unsafe } {
+    let words: Vec<u64> = []
+    for i in 0..4 { words.push(slot_of(state, i * 2) / 2 | slot_of(state, i * 2 + 1) / 2 << HALF_BITS) }
+    Generator { words: words }
+}
+
+fn keep_generator(state: u64, g: Generator) needs { std.Unsafe } {
+    let at = state - TAG_OBJECT + STRUCTURE_SLOTS
+    for i in 0..4 {
+        store(at + i * 16, g.words[i] % (1 << HALF_BITS) * 2)
+        store(at + i * 16 + 8, (g.words[i] >> HALF_BITS) * 2)
+    }
+}
+
+/// An integer from 0 up to `limit`, which is above 0 and does not belong to them. A remainder would come out small too often, so whatever is
+/// too large is drawn again.
+fn integer_below(mut g: Generator, limit: [u64]) -> Vec<u64> {
+    let last = exactly(limit, [1u64], .Subtract)
+    let top = last.len() - 1
+    // The highest word is 0 if it is there for the sign only.
+    let mask = 0u64
+    let high = if last[top] == 0 && top > 0 { top - 1 } else { top }
+    while mask < last[high] { mask = mask << 1 | 1 }
+    while true {
+        let words: Vec<u64> = []
+        for _ in 0..high { words.push(g.next()) }
+        words.push(if mask == 0 { 0 } else { g.next() & mask })
+        words.push(0)
+        while !bignum.is_shortest(words) { words.truncate(words.len() - 1) }
+        if bignum.compare(words, limit) is .Less { return words }
+    }
+    [0u64]
+}
+
+/// A float from 0 up to `limit`, which is above 0: a fraction of as many random bits as the format has, times the limit, rounded once.
+fn double_below(mut g: Generator, limit: f64) -> f64 {
+    while true {
+        let x = (g.next() >> 11).to_f64() * two_to(-53) * limit
+        if x < limit { return x }
+    }
+    0.0
+}
+
+fn single_below(mut g: Generator, limit: f32) -> f32 {
+    while true {
+        // Exact as a double.
+        let x = ((g.next() >> 40).to_f64() * two_to(-24) * limit.to_f64()).to_f32()
+        if x < limit { return x }
+    }
+    0.0
+}
+
+/// (%random LIMIT STATE), for an integer or a float above 0.
+fn random_request(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let state = argument(rt, 2, 1)
+    assert is_random_state(state)
+    let g = generator_of(state)
+    let n: Number = match number_of(argument(rt, 2, 0)) {
+        .Whole(limit) => .Whole(integer_below(mut g, limit))
+        .Single(limit) => .Single(single_below(mut g, limit))
+        .Double(limit) => .Double(double_below(mut g, limit))
+        .Ratio(_) => { assert false; .Whole([0u64]) }
+    }
+    keep_generator(state, g)
+    number_answer(mut rt, .Some(move n))?
+}
+
+/// (%new-random-state): one that differs in each run, with what the system gives.
+fn new_random_state(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let bytes = RANDOM_HALVES * HALF_BITS / 8
+    // It is written behind the buffer of an output, where the request of `poll` lies too.
+    let from = rt.ctx + PAGE + OUTPUT_BUFFER
+    let count = try { Sys.random(from, bytes, 0)? } catch { std.os.Errno { .. } => 0 }
+    if count.to_u64() != bytes { fail refuse("the system gives no random numbers") }
+    let halves: Vec<u64> = []
+    for i in 0..RANDOM_HALVES { halves.push((load(from + i / 2 * 8) >> i % 2 * HALF_BITS) % (1 << HALF_BITS) * 2) }
+    if !has_room(mut rt, object_size(header(KIND_STRUCTURE, RANDOM_HALVES + 1, 0))) { return heap_error(rt) }
+    .Value(random_state(mut rt, halves)?)
+}
+
+/// A random state with these halves in the heap.
+fn random_state(mut rt: Rt, halves: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
+    begin_random_states(mut rt)?
+    let at = alloc_object(mut rt, KIND_STRUCTURE, RANDOM_HALVES + 1, 0)?
+    store(at + STRUCTURE_TYPE, RANDOM_TYPE * 2)
+    for i in 0..RANDOM_HALVES { store(at + STRUCTURE_SLOTS + i * 8, halves[i]) }
+    at + TAG_OBJECT
+}
+
+/// CLHS 22.1.3.10: READ makes a copy of it from this.
+fn print_random_state(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    out.push_str("#S(")
+    print_symbol(rt, rt.random_name, mut out)
+    out.push_str(" :")
+    push_styled(rt, "STATE", mut out)
+    out.push_str(" (")
+    for i in 0..RANDOM_HALVES {
+        if i > 0 { out.push_str(" ") }
+        print_atom(rt, slot_of(v, i), mut out)
+    }
+    out.push_str("))")
+}
