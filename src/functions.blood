@@ -1,14 +1,64 @@
 /// The global function of a symbol, for code that has its name as a value (CLHS 5.3 and SYMBOL-FUNCTION).
 namespace arterial
 
-/// Each request has a name, and whether it may also be a list (SETF NAME), as for FDEFINITION. Arterial has no functions with
-/// such a name yet. `%set-function` has the function as a third argument.
-fn function_request(mut rt: Rt, r: Request) -> Outcome needs { std.Unsafe } fails { Refused } {
-    let n: u64 = if r is .SetFunction { 3 } else { 2 }
+/// The symbol whose function is (SETF F), where `name` is that list. No program can have it: it is in no package, and what a program gets for it
+/// is its value, a list like `name`. It is kept by the address of F and not by the text, as two packages can each have an F.
+fn setter_of(mut rt: Rt, name: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let f = car(cdr(name))
+    if rt.setters.lookup(f) is .Some(s) { return s }
+    let s = new_symbol(mut rt, "(SETF ${symbol_name(f)})", 0)?
+    set_cell(value_cell_of(s), list_of(rt, [car(name), f])?)
+    rt.setters.insert(f, s)
+    rt.set_by.insert(s, f)
+    s
+}
+
+/// The symbol that has the function `name`, for which `names_function` is true.
+fn function_symbol(mut rt: Rt, name: u64) -> u64 needs { std.Unsafe } fails { Refused } { if is_symbol(name) { name } else { setter_of(mut rt, name)? } }
+
+/// The name of the function of `s`, as a program knows it.
+fn function_name(rt: Rt, s: u64) -> u64 needs { std.Unsafe } { if rt.set_by.contains(s) { load(value_cell_of(s)) } else { s } }
+
+/// The name of the block around the body of the function of `s` (CLHS DEFUN).
+fn block_name(rt: Rt, s: u64) -> u64 { rt.set_by.get(s) ?? s }
+
+/// Whether SETF of a form that begins with `f` stores into a slot, so that no function (SETF F) is asked.
+fn is_accessor(rt: Rt, f: u64) -> bool { rt.readers.contains(f) || rt.typed_readers.contains(f) }
+
+/// Fails unless a program may define (SETF F).
+fn check_setter(rt: Rt, f: u64, cannot: str) needs { std.Unsafe } fails { Refused } {
+    if is_lisps_name(rt, f) { fail is_lisps_own("(SETF ${shown(rt, f)}) belongs to Lisp itself and cannot $cannot", 1) }
+    if is_accessor(rt, f) { fail refuse("a function (SETF ${shown(rt, f)}) is not supported where ${shown(rt, f)} is an accessor of a structure") }
+}
+
+/// Makes a generic function of `function`, a closure with one captured value, and returns it. Its zero word becomes 8 raw bytes, which no other
+/// function has, so that its size stays the same and the header alone tells what it is. The captured value is its state: see `%shape` in prelude.blood.
+fn make_generic(function: u64) -> u64 needs { std.Unsafe } {
+    let at = function - TAG_FUNCTION
+    assert load(at) == header(KIND_FUNCTION, 2, 0)
+    store(at, header(KIND_FUNCTION, 2, 8))
+    function
+}
+
+fn is_generic(function: u64) -> bool needs { std.Unsafe } { is_function(function) && load(function - TAG_FUNCTION) == header(KIND_FUNCTION, 2, 8) }
+fn generic_state(function: u64) -> u64 needs { std.Unsafe } { load(function - TAG_FUNCTION + FUNCTION_CAPTURES) }
+
+/// Each request has a name, and whether it may also be a list (SETF NAME), as for FDEFINITION. `%set-function` has the function as a third argument.
+fn function_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let n: u64 = if r is .SetFunction { 3 } else if r is .MacroFunction { 1 } else { 2 }
     let s = argument(rt, n, 0)
+    // The state of a generic function, or NIL for any other object.
+    if r is .GenericState && argument(rt, n, 1) == rt.nil { return .Value(if is_generic(s) { generic_state(s) } else { rt.nil }) }
     if !is_symbol(s) {
-        if argument(rt, n, 1) != rt.nil && names_function(rt, s) { fail refuse("functions with a name like (SETF CAR) are not supported") }
-        return type_error(mut rt, s, A_SYMBOL)
+        if !(r is .MacroFunction) && !(r is .SetMacroFunction) && argument(rt, n, 1) == rt.nil || !names_function(rt, s) { return type_error(mut rt, s, A_SYMBOL) }
+        let f = car(cdr(s))
+        if r is .FunctionOf || r is .IsFbound || r is .GenericState {
+            // Lisp's own places and those of a structure have no such function here, but may have one in another Lisp.
+            if flags(f) & STANDARD != 0 || is_accessor(rt, f) { fail refuse("the function (SETF ${shown(rt, f)}) is not supported") }
+        } else { check_setter(rt, f, "be redefined")? }
+        if !has_room(mut rt, 64) { return heap_error(rt) }
+        s = setter_of(mut rt, argument(rt, n, 0))?
+        give_back_room(mut rt)
     }
     match r {
         .FunctionOf => {
@@ -19,8 +69,27 @@ fn function_request(mut rt: Rt, r: Request) -> Outcome needs { std.Unsafe } fail
             if names_operator(s) { fail refuse("${shown(rt, s)} is a macro or special operator, and what stands for it as a function is not supported") }
             .Error { code: ERR_UNDEFINED, datum: s }
         }
+        .MacroFunction => {
+            if macro_of(s) != 0 && flags(s) & STANDARD == 0 { return .Value(macro_of(s)) }
+            if flags(s) & STANDARD != 0 && LOCAL_MACROS.any(|m| m == symbol_name(s)) { fail refuse("MACRO-FUNCTION of ${shown(rt, s)} is not supported") }
+            .Value(if flags(s) & STANDARD != 0 && is_standard_macro(symbol_name(s)) { rt.t } else { rt.nil })
+        }
+        .SetMacroFunction => {
+            let function = argument(rt, n, 1)
+            if !is_function(function) { return type_error(mut rt, function, A_FUNCTION) }
+            if is_lisps_name(rt, s) { return is_not_for_programs(mut rt, s) }
+            set_function(s, rt.undefined)
+            set_macro(s, function)
+            .Value(function)
+        }
         .IsFbound => {
             if is_undefined(rt, s) && !is_library_function(s) && may_lack_function(s) { fail refuse("FBOUNDP cannot tell about ${shown(rt, s)}, which is not supported") }
+            .Value(if !is_undefined(rt, s) || is_library_function(s) || names_operator(s) { rt.t } else { rt.nil })
+        }
+        // The same for the function of a name: NIL if it has none, T if it is an ordinary one or a macro.
+        .GenericState => {
+            if is_undefined(rt, s) && !is_library_function(s) && may_lack_function(s) { fail refuse("methods for ${shown(rt, s)} are not supported") }
+            if !is_undefined(rt, s) && is_generic(function_of(s)) { return .Value(generic_state(function_of(s))) }
             .Value(if !is_undefined(rt, s) || is_library_function(s) || names_operator(s) { rt.t } else { rt.nil })
         }
         .SetFunction => {
@@ -37,7 +106,7 @@ fn function_request(mut rt: Rt, r: Request) -> Outcome needs { std.Unsafe } fail
             if is_function_known(rt, s) { let _ = rt.failed.remove(name_key(s, true)) }
             set_function(s, rt.undefined)
             set_macro(s, 0)
-            .Value(s)
+            .Value(function_name(rt, s))
         }
     }
 }
@@ -46,6 +115,26 @@ fn function_request(mut rt: Rt, r: Request) -> Outcome needs { std.Unsafe } fail
 fn is_special_operator(name: str) -> bool {
     for x in ["BLOCK", "CATCH", "EVAL-WHEN", "FLET", "FUNCTION", "GO", "IF", "LABELS", "LET", "LET*", "LOAD-TIME-VALUE", "LOCALLY", "MACROLET", "MULTIPLE-VALUE-CALL",
         "MULTIPLE-VALUE-PROG1", "PROGN", "PROGV", "QUOTE", "RETURN-FROM", "SETQ", "SYMBOL-MACROLET", "TAGBODY", "THE", "THROW", "UNWIND-PROTECT"] { if name == x { return true } }
+    false
+}
+
+/// The macros of the standard, those that arterial lacks too.
+const STANDARD_MACROS: str = r#"
+AND ASSERT CASE CCASE CHECK-TYPE COND CTYPECASE DECF DECLAIM DEFCLASS DEFCONSTANT DEFGENERIC DEFINE-COMPILER-MACRO DEFINE-CONDITION
+DEFINE-METHOD-COMBINATION DEFINE-MODIFY-MACRO DEFINE-SETF-EXPANDER DEFINE-SYMBOL-MACRO DEFMACRO DEFMETHOD DEFPACKAGE DEFPARAMETER DEFSETF
+DEFSTRUCT DEFTYPE DEFUN DEFVAR DESTRUCTURING-BIND DO DO* DO-ALL-SYMBOLS DO-EXTERNAL-SYMBOLS DO-SYMBOLS DOLIST DOTIMES ECASE ETYPECASE
+FORMATTER HANDLER-BIND HANDLER-CASE IGNORE-ERRORS IN-PACKAGE INCF LAMBDA LOOP MULTIPLE-VALUE-BIND MULTIPLE-VALUE-LIST MULTIPLE-VALUE-SETQ
+NTH-VALUE OR POP PPRINT-LOGICAL-BLOCK PRINT-UNREADABLE-OBJECT PROG PROG* PROG1 PROG2 PSETF PSETQ PUSH PUSHNEW REMF RESTART-BIND RESTART-CASE
+RETURN ROTATEF SETF SHIFTF STEP TIME TRACE TYPECASE UNLESS UNTRACE WHEN WITH-ACCESSORS WITH-COMPILATION-UNIT WITH-CONDITION-RESTARTS
+WITH-HASH-TABLE-ITERATOR WITH-INPUT-FROM-STRING WITH-OPEN-FILE WITH-OPEN-STREAM WITH-OUTPUT-TO-STRING WITH-PACKAGE-ITERATOR
+WITH-SIMPLE-RESTART WITH-SLOTS WITH-STANDARD-IO-SYNTAX
+"#
+
+/// What the standard makes a macro only inside of LOOP, PPRINT-LOGICAL-BLOCK or a method. As arterial lacks them, NIL would be a wrong answer there.
+const LOCAL_MACROS: [str; 4] = ["CALL-METHOD", "LOOP-FINISH", "PPRINT-EXIT-IF-LIST-EXHAUSTED", "PPRINT-POP"]
+
+fn is_standard_macro(name: str) -> bool {
+    for x in std.text.split_whitespace(STANDARD_MACROS) { if name == x { return true } }
     false
 }
 

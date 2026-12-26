@@ -32,8 +32,8 @@ fn begin_setting(mut rt: Rt, s: u64, name: str) needs { std.Unsafe } fails { Ref
         if SETTINGS[i] != name { continue }
         let value = if name == "*PRINT-BASE*" || name == "*READ-BASE*" { TEN }
             else if name == "*PRINT-CASE*" { intern_keyword(mut rt, "UPCASE")? }
-            else if name == "*READTABLE*" { fixed_structure(mut rt, READTABLE_TYPE, rt.nil)? }
-            else if name == "*PRINT-PPRINT-DISPATCH*" { fixed_structure(mut rt, DISPATCH_TYPE, rt.nil)? }
+            else if name == "*READTABLE*" { fixed_structure(mut rt, READTABLE_TYPE, [rt.nil])? }
+            else if name == "*PRINT-PPRINT-DISPATCH*" { fixed_structure(mut rt, DISPATCH_TYPE, [rt.nil])? }
             else if name == "*PRINT-ARRAY*" || name == "*PRINT-ESCAPE*" || name == "*PRINT-GENSYM*" || name == "*READ-EVAL*" { rt.t }
             else { rt.nil }
         set_flags(s, flags(s) | SPECIAL)
@@ -62,6 +62,7 @@ const NO_LIMIT: u64 = 0xffff_ffff_ffff_ffff
     length: u64 = 0xffff_ffff_ffff_ffff
     level: u64 = 0xffff_ffff_ffff_ffff
     hides_vectors: bool = false
+    labels: bool = false
     hides_homelessness: bool = false
 }
 @derive(Copy, Eq) enum Letters { Upper, Lower, Capital }
@@ -73,6 +74,7 @@ fn style_of(rt: Rt, is_plain: bool) -> Style needs { std.Unsafe } {
     style.base = base_from(rt, PRINT_BASE) ?? 10
     style.shows_radix = is_other(rt, PRINT_RADIX, rt.nil)
     style.letters = letters_from(rt) ?? .Upper
+    style.labels = is_other(rt, PRINT_CIRCLE, rt.nil)
     if !is_plain && is_other(rt, PRINT_READABLY, rt.nil) { return style }
     style.length = limit_from(rt, PRINT_LENGTH) ?? NO_LIMIT
     style.level = limit_from(rt, PRINT_LEVEL) ?? NO_LIMIT
@@ -115,24 +117,26 @@ fn is_negative(v: u64) -> bool needs { std.Unsafe } { number_text(words_of(v), 1
 /// `.None` if it can.
 fn print_obstacle(rt: Rt, x: u64, is_plain: bool) -> Option<u64> needs { std.Unsafe } {
     let is_readably = !is_plain && is_other(rt, PRINT_READABLY, rt.nil)
-    if is_readably { if part_like(rt, x, .Unreadable, MAX_PRINTED, Style {}) is .Found(part) { return .Some(part) } }
+    let whole = Style { labels: is_other(rt, PRINT_CIRCLE, rt.nil) }
+    if is_readably { if part_like(rt, x, .Unreadable, MAX_PRINTED, whole) is .Found(part) { return .Some(part) } }
     let about: Vec<(u64, Sought)> = []
-    if is_other(rt, PRINT_CIRCLE, rt.nil) { about.push((PRINT_CIRCLE, .Compounds)) }
     if is_other(rt, PRINT_PRETTY, rt.nil) { about.push((PRINT_PRETTY, .Compounds)) }
     if base_from(rt, PRINT_BASE) is .None { about.push((PRINT_BASE, .Integers)) }
     if letters_from(rt) is .None { about.push((PRINT_CASE, .Symbols)) }
     if limit_from(rt, PRINT_LENGTH) is .None { about.push((PRINT_LENGTH, .Compounds)) }
     if limit_from(rt, PRINT_LEVEL) is .None { about.push((PRINT_LEVEL, .Compounds)) }
-    for (which, sought) in about { if part_like(rt, x, sought, MAX_PRINTED, Style {}) is .Found(_) { return .Some(setting(rt, which)) } }
+    for (which, sought) in about { if part_like(rt, x, sought, MAX_PRINTED, whole) is .Found(_) { return .Some(setting(rt, which)) } }
     .None
 }
 fn is_false(rt: Rt, which: u64) -> bool needs { std.Unsafe } { let s = setting(rt, which); s != 0 && load(value_cell_of(s)) == rt.nil }
+
+/// Whether *READ-SUPPRESS* is true, so that what is read gives NIL.
+fn reads_over(rt: Rt) -> bool needs { std.Unsafe } { rt.settings.len() > 0 && is_other(rt, READ_SUPPRESS, rt.nil) }
 
 /// The variable with a value that the reader does not obey, or 0.
 fn read_obstacle(rt: Rt) -> u64 needs { std.Unsafe } {
     if rt.settings.len() == 0 { return 0 }
     if base_from(rt, READ_BASE) is .None { return setting(rt, READ_BASE) }
-    if is_other(rt, READ_SUPPRESS, rt.nil) { return setting(rt, READ_SUPPRESS) }
     let s = setting(rt, READTABLE)
     if s == 0 { return 0 }
     let v = load(value_cell_of(s))
@@ -147,7 +151,7 @@ fn is_like(rt: Rt, x: u64, sought: Sought) -> bool needs { std.Unsafe } {
         // The name of a structure and those of its slots are symbols.
         .Symbols => is_symbol(x) || is_open
         .Compounds => is_cons(x) || is_row(x) || is_open
-        .Unreadable => is_table(x) || is_package(x) || is_function(x) || is_structure(x) && is_opaque(rt, x)
+        .Unreadable => is_table(x) || is_package(x) || is_function(x) || is_structure(x) && is_opaque(rt, x) && !is_random_state(x)
     }
 }
 
@@ -165,12 +169,15 @@ fn part_like(rt: Rt, x: u64, sought: Sought, limit: u64, style: Style) -> Part n
     let places: Vec<(u64, u64)> = []
     if is_limited { places.push((0, 0)) }
     let steps: u64 = 0
+    // With labels each object is printed once, so also one without an end has an answer.
+    let seen: Set<u64> = Set.new()
     while open.len() > 0 {
         if steps > limit || open.len() > limit / 2 + 1 { return .Endless }
         steps += 1
         let at = open.pop() ?? rt.nil
         let (level, before): (u64, u64) = if is_limited { places.pop() ?? (0u64, 0u64) } else { (0u64, 0u64) }
         if level >= style.level { continue }
+        if style.labels && !seen.insert(at) { continue }
         let parts: Vec<u64> = []
         let has_rest = false
         if is_cons(at) {
@@ -192,6 +199,12 @@ fn part_like(rt: Rt, x: u64, sought: Sought, limit: u64, style: Style) -> Part n
             let part = parts[i]
             let is_rest = has_rest && i == 0
             if is_like(rt, part, sought) && !(is_rest && is_cons(part)) { return .Found(part) }
+        }
+        // The part that is printed first is taken first, as with labels only there its parts are shown.
+        for k in 0..parts.len() {
+            let i = if is_cons(at) { k } else { parts.len() - 1 - k }
+            let part = parts[i]
+            let is_rest = has_rest && i == 0
             if is_cons(part) || is_structure(part) || is_row(part) {
                 open.push(part)
                 if is_limited { places.push(if is_rest && is_cons(part) { (level, before + 1) } else { (level + 1, 0) }) }

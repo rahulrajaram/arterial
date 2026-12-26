@@ -232,6 +232,9 @@
               ((reader-error end-of-file) (values (format nil "'~a" text) (format nil "ERROR ~a" status) rule))
               (integer (values (format nil "(list '~a)" text)
                                (format nil "(~d)" (parse-integer (coerce (remove #\. name) 'string))) rule))
+              (ratio (let* ((text (coerce name 'string)) (slash (position #\/ text)) (bottom (parse-integer text :start (1+ slash))))
+                       (if (zerop bottom) (values (format nil "'~a" text) "ERROR READER-ERROR" rule)
+                           (values (format nil "(list '~a)" text) (format nil "(~d)" (/ (parse-integer text :end slash) bottom)) rule))))
               (float (let ((x (float-of name)))
                        (when x (if (eq x :error) (values (format nil "'~a" text) "ERROR READER-ERROR" rule) (values (format nil "(list '~a)" text) (format nil "(~s)" x) rule)))))
               (symbol (values (same "" name) "(T NIL)" rule))
@@ -496,6 +499,9 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
   "The variables that the declarations at the head of BODY make special, and so visible in it (3.3.4)."
   (loop for x in body while (or (stringp x) (and (consp x) (eq (car x) 'declare)))
         append (loop for d in (and (consp x) (cdr x)) when (eq (car d) 'special) append (cdr d))))
+(defun block-of (name)
+  "The name of the block around a function called NAME, which can be (SETF F)."
+  (if (consp name) (second name) name))
 (defun scoped-p (x blocks tags variables)
   "True if a form arterial's grammar accepts also keeps the rules about names in spec/forms.lisp."
   (labels ((all (xs) (every (lambda (y) (scoped-p y blocks tags variables)) xs))
@@ -515,18 +521,25 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
             ;; A standard name declared special is undefined (11.1.2.1.2), and refused.
             (declare (notany (lambda (n) (gethash (symbol-name n) *names*)) (declared-special (list x))))
             (locally (every (lambda (y) (scoped-p y blocks tags (append (declared-special args) variables))) args))
-            (function (or (atom (car args)) *as-supported* (function-scoped-p (cdar args) blocks tags variables)))
+            (function (or (atom (car args))
+                          (and (eq (caar args) 'setf) (not (gethash (symbol-name (cadar args)) *names*)))
+                          *as-supported* (function-scoped-p (cdar args) blocks tags variables)))
+            (symbol-macrolet (let ((variables (append (mapcar #'car (car args)) variables)))
+                               (and (every (lambda (b) (scoped-p (second b) blocks tags variables)) (car args))
+                                    (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) variables))) (cdr args)))))
             (eval-when (or (null (intersection '(:execute eval) (car args))) (all (cdr args))))
-            (defun (or *as-supported* (function-scoped-p (cdr args) blocks tags variables (cons (car args) blocks))))
+            (defun (or *as-supported* (function-scoped-p (cdr args) blocks tags variables (cons (block-of (car args)) blocks))))
             (defmacro (or *as-supported* (macro-scoped-p (cdr args) blocks tags variables (cons (car args) blocks))))
             ((flet labels)
              (let ((names (mapcar #'car (car args))))
-               (and (= (length names) (length (remove-duplicates names)))
-                    (notany (lambda (n) (gethash (symbol-name n) *names*)) names) ; undefined (11.1.2.1.2), refused
+               (and (= (length names) (length (remove-duplicates names :test #'equal)))
+                    (notany (lambda (n) (gethash (symbol-name (block-of n)) *names*)) names) ; undefined (11.1.2.1.2), refused
                     (or *as-supported*
-                        (every (lambda (d) (function-scoped-p (cdr d) blocks tags variables (cons (car d) blocks))) (car args)))
+                        (every (lambda (d) (function-scoped-p (cdr d) blocks tags variables (cons (block-of (car d)) blocks))) (car args)))
                     (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) variables))) (cdr args)))))
             (macrolet (and (notany (lambda (d) (gethash (symbol-name (car d)) *names*)) (car args)) ; the same
+                           ;; The function of a macro is made before the form around it runs, so it sees no block, tag or variable of that.
+                           (or *as-supported* (every (lambda (d) (macro-scoped-p (cdr d) '() '() '() (list (car d)))) (car args)))
                            (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) variables))) (cdr args))))
             (block (every (lambda (y) (scoped-p y (cons (car args) blocks) tags variables)) (cdr args)))
             (return-from (and (member (car args) blocks) (all (cdr args))))
@@ -569,6 +582,9 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
        (or (and (member (car x) '(defun defmacro)) (consp (cdr x)) (member (cadr x) '(nil t)))
            (defines-lisps-name-p (car x)) (defines-lisps-name-p (cdr x)))))
 ;; A name given twice is undefined, and an error in some of these places.
+(defun parameters-and-flags (x)
+  "The elements of the lambda list X, and the variables in it that say whether an argument was given."
+  (loop for y in (flat x) collect y when (and (consp y) (= (length (flat y)) 3)) collect (third (flat y))))
 (defun names-twice-p (x)
   "True if a form in X binds a variable, a function or a macro, or has a tag, twice."
   (and (consp x)
@@ -578,9 +594,10 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
                                 (case (car x)
                                   (tagbody (remove-if #'consp (flat (cdr x))))
                                   ((dolist dotimes) (and (consp (cdr x)) (remove-if #'consp (flat (cddr x))))) ; the body is a TAGBODY
-                                  ((let lambda macrolet flet labels multiple-value-bind) (and (consp (cdr x)) (flat (cadr x))))
-                                  ((defun defmacro) (and (consp (cdr x)) (consp (cddr x)) (flat (caddr x))))))))
-             (/= (length names) (length (remove-duplicates names))))
+                                  (lambda (and (consp (cdr x)) (parameters-and-flags (cadr x))))
+                                  ((let macrolet symbol-macrolet flet labels multiple-value-bind) (and (consp (cdr x)) (flat (cadr x))))
+                                  ((defun defmacro) (and (consp (cdr x)) (consp (cddr x)) (parameters-and-flags (caddr x))))))))
+             (/= (count-if-not #'marker-name-p names) (length (remove-duplicates (remove-if #'marker-name-p names)))))
            (and (member (car x) '(flet labels macrolet)) (consp (cdr x)) (consp (cadr x))
                 (some (lambda (d) (and (consp d) (names-twice-p (cons 'defun d)))) (flat (cadr x))))
            (names-twice-p (car x)) (names-twice-p (cdr x)))))
@@ -592,6 +609,16 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
         ((and (eq (car x) 'the) (consp (cdr x)) (consp (cddr x)) (null (cdddr x)))
          (list 'the (if (fits 'value-type (list (second x))) (second x) t) (with-known-types (third x))))
         (t (cons (with-known-types (car x)) (with-known-types (cdr x))))))
+;; Arterial says so when it expands one, and nobody may.
+(defun endless-p (x)
+  "True if a symbol macro in X stands for itself, perhaps by way of others."
+  (and (consp x)
+       (or (and (eq (car x) 'symbol-macrolet) (consp (cdr x))
+                (let ((left (remove-if #'atom (flat (cadr x)))))
+                  (loop (let ((more (remove-if-not (lambda (b) (intersection (mapcar #'car left) (leaves (cdr b)))) left)))
+                          (when (= (length more) (length left)) (return left))
+                          (setf left more)))))
+           (endless-p (car x)) (endless-p (cdr x)))))
 (defun calls-situation-p (x)
   "True if a mutation has made a call of EVAL, COMPILE or LOAD from the situations of an EVAL-WHEN. Arterial has some of these."
   (and (consp x) (or (member (car x) '(eval compile load))
@@ -614,12 +641,13 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
              (unfit-p () (and (not (accepted-p whole)) (accepted-p (with-known-types whole)) (not (names-twice-p whole)))))
      (let* ((accepted (accepted-p whole)) (unfit (unfit-p))
             ;; Elsewhere it isn't known whether the call gets to the THE, and a mutation can also make a type that fits.
-            (called (and unfit (eq operator 'the) (not exits) (member (second whole) *unfit-types* :test #'equal))))
+            (called (and unfit (eq operator 'the) (not exits) (not (endless-p whole)) (member (second whole) *unfit-types* :test #'equal))))
     (unless (malformed-dot-p items)
       (values (let ((*print-pretty* nil))
                 (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))~:[~;~%(f 1)~]" whole called))
               ;; An exit without its target and a new definition of NIL are errors by arterial's choice, so what has them may be either.
-              (cond ((and accepted (not (names-twice-p whole))) "F")
+              (cond ((endless-p whole) "defined or rejected")
+                    ((and accepted (not (names-twice-p whole))) "F")
                     (called "an error when called")
                     ((or unfit (calls-situation-p whole)) "defined or rejected")
                     ((and standard (not exits)
@@ -688,14 +716,14 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
          (limit (expt 2 62))
          (size (pick '(0 1 2 3 4)))
          (n (case size (0 (random radix)) (1 (random 100000)) (2 (random limit)) (3 (+ limit (random 3) -2)) (t (random (expt 2 (+ 63 (random 400)))))))
-         (negative (chance 3)) (wrong (chance 10)) (ratio (chance 10))
+         (negative (chance 3)) (wrong (chance 10)) (ratio (chance 10)) (bottom (1+ (random 100)))
          (n (if negative (- n) n))
          (digits (format nil "~a~a" (cond (negative "-") ((chance 4) "+") (t ""))
                          (let ((s (write-to-string (abs n) :base radix :radix nil))) (if (chance 2) (string-downcase s) s))))
-         (digits (cond (wrong (format nil "~a~a" digits (if (< radix 36) (char-downcase (code-char (if (< radix 10) (+ 48 radix) (+ 55 radix)))) "+"))) (ratio (format nil "~a/~a" digits 1)) (t digits)))
+         (digits (cond (wrong (format nil "~a~a" digits (if (< radix 36) (char-downcase (code-char (if (< radix 10) (+ 48 radix) (+ 55 radix)))) "+"))) (ratio (format nil "~vr/~vr" radix n radix bottom)) (t digits)))
          (mark (or (case radix (2 (pick '("#b" "#B" nil))) (8 (pick '("#o" "#O" nil))) (16 (pick '("#x" "#X" nil)))) (format nil "#~d~a" radix (pick '("r" "R"))))))
     (values (format nil "~a~a" mark digits)
-            (cond (wrong "ERROR READER-ERROR") (ratio "refused") (t (format nil "~d" n)))
+            (cond (wrong "ERROR READER-ERROR") (ratio (format nil "~d" (/ n bottom))) (t (format nil "~d" n)))
             (cond (wrong 'no-number) (ratio 'ratio) ((not (<= (- limit) n (1- limit))) 'bignum) (t 'fixnum)))))
 
 (destructuring-bind (directory seed count) (cdr sb-ext:*posix-argv*)

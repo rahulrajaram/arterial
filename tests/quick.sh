@@ -74,6 +74,7 @@ while [ ${#name[@]} -gt 0 ]; do
       run standard tests/standard.sh
       run status tests/status.sh
       run values tests/values.sh
+      run classes tests/classes.sh
       EVERY=4 run symbols tests/symbols.sh
       run memory-map tests/memory-map.sh
       run output tests/output.sh

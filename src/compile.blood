@@ -388,8 +388,8 @@ fn unless_fixnum(mut f: Fn, way: Slow) {
         f.a.raw([(way.calculation.number() | (if is_pushed { PUSHED_HERE } else { 0u64 })).to_u8(), (way.count & 255).to_u8(), (way.count >> 8).to_u8()])
         f.a.raw(f.arguments[way.first..way.first + way.count])
         f.records.add(Record { offset: f.a.len(), place: way.place, ready: way.ready })
-        // The host says how the first compares with the second as a number below, equal to or above 0.
-        if way.calculation is .Order { f.a.alu_imm(.Cmp, .Rax, 0) }
+        // For `Same` the host says 0 if they are, and else how the first compares with the second as a number below, equal to or above 0.
+        if way.calculation is .Order | .Same { f.a.alu_imm(.Cmp, .Rax, 0) }
         f.a.jump(way.back)
     }
 }
@@ -410,6 +410,18 @@ fn compare_kind(mut f: Fn, kind: u64) {
     f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | kind << 4).to_i64())
     f.a.bind(done)
 }
+
+/// The same for an object whose header has this lower half: what kind it is, and how many values it has.
+fn compare_shape(mut f: Fn, shape: u64) {
+    let done = f.a.new_label()
+    compare_tag(mut f, TAG_OBJECT)
+    f.a.jump_if(.NotEqual, done)
+    f.a.load32(.Rcx, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+    f.a.alu32_imm(.Cmp, .Rcx, shape.to_i64())
+    f.a.bind(done)
+}
+const DOUBLE_SHAPE: u64 = TAG_HEADER | KIND_NUMBER << 4
+const RATIO_SHAPE: u64 = TAG_HEADER | KIND_NUMBER << 4 | 2 << 8
 
 /// The same for this kind or the one that has the bit `other` as well.
 fn compare_kinds(mut f: Fn, kind: u64, other: u64) {
@@ -1050,19 +1062,22 @@ fn is_no_big(t: Tree, args: List, i: u64) -> bool {
 }
 
 /// The flags say Equal if rdx and rax are the same word. Makes that so too for two integers with the same digits, and for two
-/// doubles with the same bits.
-@inline(never) fn compare_integers(mut f: Fn) {
+/// doubles with the same bits. Of a ratio the parts can be such integers, so the host looks at those.
+@inline(never) fn compare_numbers_inline(mut f: Fn, way: Slow) {
     let done = f.a.new_label()
     f.a.jump_if(.Equal, done)
     // The tag, in the fewest instructions: most values that differ end here.
     f.a.lea(.Rcx, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
     f.a.test8_imm(.Rcx, 15)
     f.a.jump_if(.NotEqual, done)
-    f.a.load8(.Rcx, x64.at(.Rcx, 0))
+    f.a.load32(.Rcx, x64.at(.Rcx, 0))
     let is_number = f.a.new_label()
-    f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    f.a.alu32_imm(.Cmp, .Rcx, RATIO_SHAPE.to_i64())
+    f.a.jump_if(.Equal, way.entry)
+    f.a.alu32_imm(.Cmp, .Rcx, DOUBLE_SHAPE.to_i64())
     f.a.jump_if(.Equal, is_number)
-    f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_DOUBLE << 4).to_i64())
+    f.a.alu32_imm(.And, .Rcx, 255)
+    f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
     f.a.jump_if(.NotEqual, done)
     f.a.bind(is_number)
     f.a.mov32(.Rcx, .Rdx)
@@ -1071,6 +1086,7 @@ fn is_no_big(t: Tree, args: List, i: u64) -> bool {
     f.a.jump_if(.NotEqual, done)
     compare_words(mut f, done)
     f.a.bind(done)
+    f.a.bind(way.back)
 }
 
 /// Leaves the answer in the flags and returns the condition for true.
@@ -1094,17 +1110,18 @@ fn is_no_big(t: Tree, args: List, i: u64) -> bool {
             gen_pair(mut f, t, args)?
             pop_left(mut f)
             f.a.alu(.Cmp, .Rdx, .Rax)
-            // Only two integers that are no fixnums, or two doubles, can be EQL without being EQ.
-            if !is_no_big(t, args, 0) && !is_no_big(t, args, 1) { compare_integers(mut f) }
+            // Only two integers that are no fixnums, two doubles or two ratios can be EQL without being EQ.
+            if !is_no_big(t, args, 0) && !is_no_big(t, args, 1) { let way = slow_way(mut f, t, args, 0, .Same, .Two); compare_numbers_inline(mut f, way) }
             .Equal
         }
         .Fixnump => { gen_child(mut f, t, args, 0)?; f.a.test8_imm(.Rax, 1); .Equal }
-        .Integerp => {
+        .Integerp | .Rationalp => {
             gen_child(mut f, t, args, 0)?
             let done = f.a.new_label()
             f.a.test8_imm(.Rax, 1)
             f.a.jump_if(.Equal, done)
             compare_kind(mut f, KIND_INTEGER)
+            if predicate is .Rationalp { f.a.jump_if(.Equal, done); compare_shape(mut f, RATIO_SHAPE) }
             f.a.bind(done)
             .Equal
         }
@@ -1123,11 +1140,12 @@ fn is_no_big(t: Tree, args: List, i: u64) -> bool {
                 compare_kind(mut f, KIND_INTEGER)
                 f.a.jump_if(.Equal, done)
             }
-            compare_kind(mut f, KIND_DOUBLE)
+            if predicate is .Numberp { compare_kind(mut f, KIND_NUMBER) } else { compare_shape(mut f, DOUBLE_SHAPE) }
             f.a.bind(done)
             .Equal
         }
-        .Doublep => { gen_child(mut f, t, args, 0)?; compare_kind(mut f, KIND_DOUBLE); .Equal }
+        .Doublep => { gen_child(mut f, t, args, 0)?; compare_shape(mut f, DOUBLE_SHAPE); .Equal }
+        .Ratiop => { gen_child(mut f, t, args, 0)?; compare_shape(mut f, RATIO_SHAPE); .Equal }
         .Evenp | .Oddp => {
             gen_child(mut f, t, args, 0)?
             let way = slow_way(mut f, t, args, 0, .LowBit, .One)
@@ -2034,7 +2052,7 @@ fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
     f.a.load8(.Rcx, object_cell(.R9, 0))
     f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
     f.a.jump_if(.Equal, slow)
-    f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_DOUBLE << 4).to_i64())
+    f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_NUMBER << 4).to_i64())
     f.a.jump_if(.Equal, slow)
     f.a.bind(is_word)
     // The index is good if no hash depends on an address, or if nothing has moved since.
@@ -2269,7 +2287,9 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execm
     let constants = rt.constants
     let start_of_uses = rt.using.len()
     let t = Tree { place: rt.place, is_library: rt.loading, is_form: name == 0, macros: rt.macros }
-    t.see_macros(rt, 0)
+    t.made = rt.held.len()
+    for _ in 0..2 { rt.held.push(rt.nil) }
+    t.see_macros(mut rt, 0)?
     let _ = read_function_body(mut rt, mut t, name, l, NO_BODY)?
     // From the inside out, as each function needs the addresses of those in it.
     let n = t.functions.len()
@@ -2284,6 +2304,8 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execm
         }
     }
     share_uses(mut rt, t.functions.len())
+    // The caller may count on what it holds itself being the last.
+    rt.held.truncate(t.made)
     t.functions[0].entry
 }
 
