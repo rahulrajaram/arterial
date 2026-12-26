@@ -14,6 +14,7 @@ def cell(n, _): return n % 8 == 0 and n > 0
 FAMILIES = {
     'tags': (r'TAG_\w+|CHARACTER', lambda n, _: n < 16 and n % 2),
     'kinds of objects': (r'KIND_\w+', below(16)),
+    'cells of a ratio': (r'RATIO_(TOP|BOTTOM)', cell),
     'cells of a function': (r'FUNCTION_(ENTRY|CAPTURES)', cell),
     'cells of a symbol': (r'SYMBOL_(NAME|FUNCTION|MACRO|FLAGS|VALUE)', lambda n, all: cell(n, all) and n <= all['SYMBOL_VALUES'] * 8),
     'cells of a structure': (r'STRUCTURE_(TYPE|SLOTS)', cell),
@@ -25,7 +26,7 @@ FAMILIES = {
                           lambda n, all: n & (n - 1) == 0 and 1 < n < 1 << all['OPERATOR_SHIFT']),
     'flags of a name in a package': (r'EXPORTED|SHADOWING', lambda n, all: n & (n - 1) == 0 and n <= all['ENTRY_BITS']),
     'packages': (r'COMMON_LISP|COMMON_LISP_USER|(?!THE_)\w+_PACKAGE', below(4096)),
-    'structure types': (r'(STREAM|RESTART|READTABLE|DISPATCH|INSTANCE)_TYPE', lambda n, all: n <= all['LAST_OWN_TYPE']),
+    'structure types': (r'(STREAM|RESTART|READTABLE|DISPATCH|RANDOM|INSTANCE)_TYPE', lambda n, all: n <= all['LAST_OWN_TYPE']),
     'uses': (r'USE_(?!KIND$)\w+', lambda n, all: n <= all['USE_KIND']),
     'fixed constants': (r'CALLED_MACRO|CALLED_FORM|FAILING_DATUM', lambda n, all: n < all['FIXED_CONSTANTS']),
     'lists of a package': (r'(INTERNAL|EXTERNAL|INHERITED|SHADOWING|ALL)_SYMBOLS|(USED|USING|ALL|THE)_PACKAGES?|NICKNAMES', lambda n, _: n > 0 and n & (n - 1) == 0),
@@ -40,7 +41,7 @@ FAMILIES = {
 ALONE = r'''NOWHERE | COMPARED_CLOSELY | MINUS_ONE | SMALLEST_FIXNUM | PUSHED_HERE | MAX_\w+ | MOST_\w+ | FEWEST_\w+ | LARGEST_\w+ | DEEPEST_\w+ | HASHED_PARTS | \w+_BYTES | \w+_MARGIN | \w+_SHIFT | \w+_BITS | \w+_VALUES
     | LIBRARY_STACK | OUTPUT_BUFFER | PARENTS | POLL_OUT | OUTPUT_FAILED | ACTION_FLAGS | HANDLER_FLAGS | SIGNAL_IGNORED | INTERRUPTED | WOULD_WAIT | PATIENCE | HANDLER_DATA | POLL_REQUEST | TIMER_\w+ | KILL_SIGNAL | BACKGROUND_WRITE | LIBRARY_HEAP | COLLECT_AFTER | STRESS_\w+ | PAGE | PROT_\w+ | MADV_\w+ | NEAR_EXITS | FAR_EXITS | FIXED_CONSTANTS | RECORD_WORDS | USE_KIND
     | BOX_VALUE | EXIT_TARGET | STORE_ENTRIES | NO_\w+ | VALUES_LOST | ONE_VALUE | NOT_ASCII | SLOTS_APART | POSITION_STEP | TEXT_FRAMES
-    | EXPANDER_NESTING | UNMADE | SINGLE_FLOAT | LAST_OWN_TYPE | LIBRARY_SLOTS | TEN'''.replace('\n', '').replace(' ', '')
+    | EXPANDER_NESTING | UNMADE | SINGLE_FLOAT | LAST_OWN_TYPE | LIBRARY_SLOTS | TEN | RANDOM_HALVES'''.replace('\n', '').replace(' ', '')
 
 directory = sys.argv[1] if len(sys.argv) > 1 else sys.path[0] + '/../src'
 numbers, where, wrong = {}, {}, []

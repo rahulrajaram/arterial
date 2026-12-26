@@ -16,6 +16,12 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   must be of that type and names no error. SBCL signals a `type-error`.
 - **A declaration that can mean nothing is refused.** That is one with a list that is no type, an `optimize` quality
   other than the five standard ones, or a standard name as a special variable. The standard leaves these undefined.
+- **`(float-sign 2d0 3.0)` is `3.0`, a single float.** The standard asks for the absolute value of the second argument. SBCL gives a double.
+- **`(decode-float -0.0)` gives the sign `-1.0`, and `(integer-decode-float -0.0)` gives `-1`.** One sentence of the standard asks for `1.0` if
+  the float is greater than or equal to zero, as a negative zero is. But the significand of a negative zero counts as a positive zero, so the
+  sign would be lost, and `(float-sign -0.0)` is `-1.0`. SBCL gives `-1.0` and `-1` too.
+- **`integer-decode-float` gives zero the smallest exponent of its format.** The standard allows any integer. SBCL gives 0.
+- **`(/ 0 -0.0)` is a `division-by-zero`,** as with any other zero for the divisor. SBCL signals `floating-point-invalid-operation`.
 - **`continue` after a symbol that `defpackage` was to import and that is missing makes it in the new package.** SBCL makes it in the other one.
   The standard says that no symbol is made in any package but the one being defined.
 - **`defconstant` with another value is an error without a way to continue.** The report names both values. SBCL
@@ -75,6 +81,7 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **Keywords are checked in each call of a generic function if it or any of its methods has `&key`,** as CLHS 7.6.5 says. SBCL looks only at the generic function's own lambda list, and lets an unknown
   keyword pass where a `:before` or `:after` method applies.
 - **`defgeneric` for a name with an ordinary function or a macro is a `program-error`, `defmethod` for it another `error`,** as their pages say.
+- **A hash table is no `structure-object`,** so a method for that class doesn't apply to one. In SBCL hash tables are structures.
 - **`generic-function` is not below `standard-object`,** as in the class precedence list on its page. In SBCL it is.
 - **`mapcar` and the others look at the function only when they call it,** so `(mapcar 0 nil)` is `nil`. SBCL signals a `type-error`.
 - **`shadowing-import` gives a symbol without a home package one,** the package it is imported into, as `import` does: the standard says it is like `import`. In SBCL the symbol stays without a home.

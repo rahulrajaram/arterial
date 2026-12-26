@@ -26,7 +26,7 @@
 
 ;; (token NAME SECTION LEVEL ARTERIAL GRAMMAR)
 (token integer "2.3.2.1.1" required integer integer)
-(token ratio "2.3.2.1.2" required refused ratio)
+(token ratio "2.3.2.1.2" required ratio ratio)
 (token float "2.3.2.2" required float float)
 (token dot "2.3.3" required reader-error ".")   ; except inside a dotted list, which is not a token's meaning
 (token dots "2.3.3" required reader-error (+ "."))

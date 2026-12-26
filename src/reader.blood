@@ -180,7 +180,12 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
 /// Reads #(...). A function of its own, because its variables would take host stack at every level of nested forms.
 @inline(never) fn read_vector(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
     r.at += 2
-    // Its elements are data, in a template too, and have no places.
+    let items = read_parts(mut rt, mut r)?
+    vector_from(mut rt, items)?
+}
+
+/// The objects up to the closing parenthesis. They are data, in a template too, and have no places.
+fn read_parts(mut rt: Rt, mut r: Reader) -> Vec<u64> needs { std.Unsafe } fails { Refused } {
     let around = (r.quasi, r.in_vector, r.is_quoted)
     r.quasi = 0
     r.in_vector = true
@@ -192,7 +197,23 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
     let at = items
     while is_cons(at) { at = cdr(at) }
     if at != rt.nil { fail wrong_at(mut r, "a dot is not allowed in a vector") }
-    vector_from(mut rt, elements(rt, items)?)?
+    elements(rt, items)?
+}
+
+/// The random state that `print_random_state` wrote, for the list after its `#S`.
+@inline(never) fn read_random_state(mut rt: Rt, mut r: Reader, x: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let halves: Vec<u64> = []
+    let parts = elements(rt, x)?
+    begin_random_states(mut rt)?
+    let slot = intern_keyword(mut rt, "STATE")?
+    if parts.len() == 3 && parts[0] == rt.random_name && parts[1] == slot {
+        let at = parts[2]
+        while is_cons(at) { halves.push(car(at)); at = cdr(at) }
+    }
+    if halves.len() != RANDOM_HALVES || !halves.all(|v| is_fixnum(v) && v < 2 << HALF_BITS) || halves.all(|v| v == 0) {
+        fail refuse_at(r, "a random state in #S(...) other than as it was printed is not supported")
+    }
+    random_state(mut rt, halves)?
 }
 
 @inline(always) fn notes_places(r: Reader) -> bool { !r.internal && !r.is_data && !r.is_quoted }
@@ -439,7 +460,7 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     if base != 10 && !is_decimal(t.text) {
         match rational_syntax(t.text, base) {
             .Integer => return read_integer(mut rt, text, base)?,
-            .Ratio => { fail refuse_at(r, "ratios are not supported") }
+            .Ratio => return read_ratio(mut rt, mut r, text, base)?,
             _ => {}
         }
         // The standard leaves a token open that is a number only in base ten.
@@ -447,7 +468,7 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     }
     match numeric_syntax(t.text) {
         .Integer => return read_integer(mut rt, text, 10)?,
-        .Ratio => { fail refuse_at(r, "ratios are not supported") }
+        .Ratio => return read_ratio(mut rt, mut r, text, 10)?,
         .Float => return read_float(mut rt, mut r, t.text)?,
         .None => {}
     }
@@ -524,10 +545,14 @@ fn read_rational(mut rt: Rt, mut r: Reader, radix: u64) -> u64 needs { std.Unsaf
     if !t.escaped && t.colons == 0 && (t.text.len() == 0 || is_decimal(t.text)) { fail refuse_at(r, "a space after the radix, or a dot after the digits, is not supported") }
     match if t.escaped || t.colons > 0 { Numeric.None } else { rational_syntax(t.text, radix) } {
         .None => { fail wrong_token(mut r, "this is no number of radix $radix", "", "") }
-        .Ratio | .Float => { fail refuse_at(r, "ratios are not supported") }
-        .Integer => {}
+        .Ratio => return read_ratio(mut rt, mut r, t.text.to_str() ?? "?", radix)?,
+        .Integer | .Float => {}
     }
     read_integer(mut rt, t.text.to_str() ?? "?", radix)?
+}
+
+fn read_ratio(mut rt: Rt, mut r: Reader, text: str, radix: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    ratio_from(mut rt, text, radix)? ?? { fail wrong_token(mut r, "the denominator of a ratio cannot be 0", "", "") }
 }
 
 fn rational_syntax(b: [u8], radix: u64) -> Numeric {
