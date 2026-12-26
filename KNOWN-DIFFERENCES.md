@@ -15,7 +15,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   signals an error that offers to keep the old value or take the new one.
 - **An exit to something that is already being left is a `control-error`.** In
   `(block a (block b (unwind-protect (return-from a 1) (return-from b 2))))` the second exit has no target any more.
-  The standard leaves this undefined; SBCL lets the second exit win.
+  The standard leaves this undefined; SBCL lets the second exit win. A `handler-case` between the two is passed over in the same way: an error that the cleanup
+  signals is a `control-error` for the handlers outside of `a`.
 - **An error that nothing handles still ends its top-level form if a cleanup fails or tries to leave the form.** Every
   error is reported, and the form's result is the first. SBCL enters its debugger.
 - **`~` at the end of a line in a format control skips the whitespace that follows only up to the next newline.** So
@@ -36,6 +37,7 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   it when it is compiled. The innermost wrong form is replaced; one with a wrong list of variables or parameters is so as a whole. If that is the whole form that `eval` or
   the file gives, or a definition itself, as in `(defun f (x x) 1)`, evaluating it is the error, and nothing is defined. In a clause of `handler-case` or `restart-case` a
   wrong form counts only if the clause is chosen, as in SBCL. So does a name that no variable can have, `(error (5) 1)`, where SBCL signals an error for the whole `handler-case`.
+- **A `setq` with a wrong pair sets nothing:** `(setq x 5 5 6)` leaves `x` as it was. SBCL sets `x` first. The standard leaves open what has happened before such an error.
 - **An error that a macro function signals inside a form is signalled again, as it was, where the call stands.** No handler from outside the macro function sees it earlier. SBCL makes
   it a `program-error`. One that it only passes to `signal`, and then goes on, is seen by no handler outside; in SBCL it is. If the call is the whole form that is evaluated, its error is one of evaluating it, and handlers see it while the macro function runs.
 - **A definition whose evaluation is left by a macro function,** with `throw` for example, leaves nothing behind: no type, function, reader or special variable, and what had the name before stays.
