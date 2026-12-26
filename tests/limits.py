@@ -79,7 +79,7 @@ EVERYDAY=[
 ('`and` between variables','(loop with x = 1 and y = 2 return y)','this clause of LOOP is not supported: AND'),
 ('that comes before the first round','(loop for x in nil for y in (list x) collect y)','uses its variable X before the first round'),
 ('`loop-finish`','(loop (loop-finish))','LOOP-FINISH is not supported'),
-('`#.` before anything but a variable, a literal or a quoted object','(list #.(+ 1 2))','#. before a form other than a variable'),
+('`#.` before anything but a variable, a literal or a quoted object','(list #+#.(car (list :a)) 1)','#. before a form other than a variable'),
 ('names with characters outside ASCII',"(list 'é)",'only printable ASCII text is supported'),
 ('`&environment` in the lambda list of a macro','(defmacro ev (&environment e x) x)','this lambda list is not supported: &ENVIRONMENT'),
 ('`&environment` in the lambda list of a macro','(macrolet ((ev (x &environment e) x)) (ev 1))','this lambda list is not supported: &ENVIRONMENT'),
