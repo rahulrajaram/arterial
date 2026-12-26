@@ -34,13 +34,17 @@ FAMILIES = {
     'system calls': (r'\w+_CALL', below(512)),
     'names without a number': (r'(SPECIAL|UNSET|MACRO|SYMBOL_MACRO|VARIABLE)_HERE', lambda n, _: n > 1 << 63),
     'outputs': (r'STANDARD_INPUT|STANDARD_OUTPUT|ERROR_OUTPUT|TERMINAL', lambda n, _: n in (0, 1, 2, 3)),
+    'first words of an image': (r'IMAGE_(?!END$)\w+', lambda n, all: n <= all['IMAGE_RECORDS']),
+    'first words of a definition in an image': (r'READY_\w+', lambda n, all: n <= all['READY_START']),
+    'names in an image': (r'NAME_(STANDARD|INTERNAL|VARIABLE|KEYWORD)', below(4)),
+    'places in an image': (r'PLACE_(SYMBOL|CONSTANT|UNIT)', below(16)),
     'reasons to stop': (r'WANTS_\w+', below(256)),
 }
 # Sizes, limits, shifts, masks, and values that stand alone.
 ALONE = r'''NOWHERE | COMPARED_CLOSELY | MINUS_ONE | SMALLEST_FIXNUM | PUSHED_HERE | MAX_\w+ | MOST_\w+ | FEWEST_\w+ | LARGEST_\w+ | DEEPEST_\w+ | HASHED_PARTS | \w+_BYTES | \w+_MARGIN | \w+_SHIFT | \w+_BITS | \w+_VALUES
     | LIBRARY_STACK | OUTPUT_BUFFER | PARENTS | POLL_OUT | POLL_IN | OUTPUT_FAILED | ACTION_FLAGS | HANDLER_FLAGS | SIGNAL_IGNORED | INTERRUPTED | WOULD_WAIT | PATIENCE | HANDLER_DATA | POLL_REQUEST | TIMER_\w+ | KILL_SIGNAL | BACKGROUND_WRITE | LIBRARY_HEAP | COLLECT_AFTER | STRESS_\w+ | PAGE | PROT_\w+ | MADV_\w+ | NEAR_EXITS | FAR_EXITS | FIXED_CONSTANTS | RECORD_WORDS | USE_KIND
     | BOX_VALUE | EXIT_TARGET | STORE_ENTRIES | NO_\w+ | VALUES_LOST | ONE_VALUE | NOT_ASCII | SLOTS_APART | POSITION_STEP | TEXT_FRAMES
-    | EXPANDER_NESTING | UNMADE | SINGLE_FLOAT | LAST_OWN_TYPE | LIBRARY_SLOTS | TEN | RANDOM_HALVES | NUMBERED | READ_ARGUMENTS | FIRST_PART | NOT_WHOLE'''.replace('\n', '').replace(' ', '')
+    | EXPANDER_NESTING | UNMADE | SINGLE_FLOAT | LAST_OWN_TYPE | LIBRARY_SLOTS | TEN | RANDOM_HALVES | NUMBERED | READ_ARGUMENTS | FIRST_PART | NOT_WHOLE | IMAGE_END | SHAPE_WORDS | UNIT_WORDS'''.replace('\n', '').replace(' ', '')
 
 directory = sys.argv[1] if len(sys.argv) > 1 else sys.path[0] + '/../src'
 numbers, where, wrong = {}, {}, []

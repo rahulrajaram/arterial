@@ -1,0 +1,417 @@
+/// The library ready-made. A definition that a program needs is installed from an image instead of being compiled from its text, which takes some
+/// thousand instructions instead of some hundred thousand. An image never changes an answer: without one, and for a definition that is not in it,
+/// the text is compiled, and both give the same code, constants and marks.
+///
+/// `arterial --precompile OUT` writes a copy of the program with the image behind it: words, and at the very end how many there are and `IMAGE_END`.
+/// The first `IMAGE_RECORDS` words are below. Then comes one for each definition of LIBRARY, in that order: where its record begins and, in
+/// the upper half, how many words it has, or 0. The names and the records follow. All of it has checksums: a damaged image is refused.
+///
+/// A record has counts first (see `READY_CHECK` and those after it), then the definitions that must be there before (their places in LIBRARY), the symbols (their places in the list of
+/// names), four words for each unit, the objects, the constants, and for each unit its places and its code. A value is as in memory, but a symbol, an
+/// object and the address of code are the number in the record, shifted left by 4, with the tag of a symbol, an object or a function. Every object comes
+/// after those in it. A place is one word: the offset of a distance in the code, above it 0 for a symbol, 1 for a constant or 2 for a unit, and in the
+/// upper half which one. Nothing in an image depends on where the memory of a session lies.
+namespace arterial
+
+const IMAGE_END: u64 = 0x4547_414d_4954_5241
+/// How many bytes the program has that the image was made by, padded, and a hash of the start of its file, which says where everything in it is.
+const IMAGE_PROGRAM: u64 = 0
+const IMAGE_SHAPE: u64 = 1
+/// How many names there are and where the list begins that says where each is. A name is its length, what kind it is, and its bytes.
+const IMAGE_NAMES: u64 = 2
+const IMAGE_NAME_LIST: u64 = 3
+/// A hash of everything from here to the first record. Each record has its own, so that only what is used is read.
+const IMAGE_CHECK: u64 = 4
+const IMAGE_RECORDS: u64 = 5
+/// How much of the program's file `IMAGE_SHAPE` is about.
+const SHAPE_WORDS: u64 = 64
+
+/// What `rt.image` is: not looked for yet, not there, or at this address.
+@derive(Copy) enum Image { Unread, Absent, At(u64) }
+
+/// What is noted of code while it is generated, if `is_on`: where it has a distance to something outside it, with the address of that, and the symbols
+/// whose functions it takes without a check.
+struct Noted { is_on: bool = false, distances: Vec<(u64, u64)> = [], functions: Vec<u64> = [] }
+
+// The kinds of names: a standard symbol, one that `internal` makes, another internal one, and a keyword.
+const NAME_STANDARD: u64 = 0
+const NAME_INTERNAL: u64 = 1
+const NAME_VARIABLE: u64 = 2
+const NAME_KEYWORD: u64 = 3
+
+/// The first words of a record.
+const READY_CHECK: u64 = 0
+const READY_TEXT: u64 = 1
+const READY_BEFORE: u64 = 2
+const READY_SYMBOLS: u64 = 3
+const READY_UNITS: u64 = 4
+const READY_OBJECTS: u64 = 5
+const READY_CONSTANTS: u64 = 6
+/// 1 if its code can take away the value of a variable: see `Rt.can_unbind`.
+const READY_UNBINDS: u64 = 7
+const READY_START: u64 = 8
+
+const PLACE_SYMBOL: u64 = 0
+const PLACE_CONSTANT: u64 = 1
+const PLACE_UNIT: u64 = 2
+
+@inline fn mixed(h: u64, word: u64) -> u64 { let x = (h ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15); x ^ x >> 29 }
+
+fn definition_hash(text: str) -> u64 {
+    let h = text.len()
+    let word: u64 = 0
+    for i in 0..text.len() {
+        word = word << 8 | text.byte(i).to_u64()
+        if i % 8 == 7 { h = mixed(h, word); word = 0 }
+    }
+    mixed(h, word)
+}
+
+/// The `length` words at `at` but for the first, as one.
+fn words_hash(at: u64, length: u64) -> u64 needs { std.Unsafe } {
+    let h: u64 = 1
+    for i in 1..length { h = mixed(h, load(at + i * 8)) }
+    h
+}
+
+/// The same for words that are not in an image yet.
+fn new_words_hash(words: [u64]) -> u64 {
+    let h: u64 = 1
+    for i in 1..words.len() { h = mixed(h, words[i]) }
+    h
+}
+
+/// Installs definition `d` of LIBRARY, whose symbol is `s`, and returns whether it was in the image. Nothing is collected meanwhile.
+fn install_definition(mut rt: Rt, d: u64, s: u64) -> bool needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if rt.image is .Unread { rt.image = find_image()? }
+    let .At(image) = rt.image else { return false }
+    let entry = load(image + (IMAGE_RECORDS + d) * 8)
+    if entry == 0 { return false }
+    let record = image + (entry & 0xffff_ffff) * 8
+    let length = entry >> 32
+    if load(record + READY_CHECK * 8) != words_hash(record, length) || load(record + READY_TEXT * 8) != definition_hash(LIBRARY[d].text) { fail wrong_image() }
+    let at = record + READY_START * 8
+    for _ in 0..load(record + READY_BEFORE * 8) {
+        let before = library_symbol(mut rt, LIBRARY[load(at)])?
+        if is_library_function(before) { compile_library(mut rt, before)? }
+        at += 8
+    }
+    let symbols: Vec<u64> = []
+    for _ in 0..load(record + READY_SYMBOLS * 8) { symbols.push(named_by(mut rt, image, load(at))?); at += 8 }
+    let units = at
+    let count = load(record + READY_UNITS * 8)
+    // Where each will be.
+    let entries: Vec<u64> = []
+    let next = rt.code.next()
+    for i in 0..count { entries.push(next); next += load(units + i * UNIT_WORDS * 8) }
+    at += count * UNIT_WORDS * 8
+    let objects: Vec<u64> = []
+    for _ in 0..load(record + READY_OBJECTS * 8) { objects.push(copy_object(mut rt, mut at, symbols, objects, entries)?) }
+    let first = rt.constants
+    for _ in 0..load(record + READY_CONSTANTS * 8) { let _ = add_constant(mut rt, value_from(load(at), symbols, objects, entries))?; at += 8 }
+    for i in 0..count {
+        let unit = units + i * UNIT_WORDS * 8
+        let distances: Vec<(u64, u64)> = []
+        for _ in 0..load(unit + 8) {
+            let place = load(at)
+            let n = place >> 32
+            let kind = place >> 28 & 15
+            distances.push((place & 0xfff_ffff, if kind == PLACE_SYMBOL { symbols[n] } else if kind == PLACE_CONSTANT { constant_at(rt, first + n) } else { entries[n] }))
+            at += 8
+        }
+        let size = load(unit)
+        let entry = try { rt.code.install_from(at, size, distances)? } catch { _ => { fail Refused { what: "code memory exhausted" } } }
+        assert entry == entries[i]
+        at += size
+        let range = load(unit + 16)
+        rt.units.push(Unit {
+            name: if load(unit + 24) == 0 { 0 } else { symbols[load(unit + 24) - 1] }, code: entry, code_end: rt.code.next(), constants: first + (range & 0xffff_ffff), constants_end: first + (range >> 32)
+            table: rt.table.len(), table_end: rt.table.len(), uses: rt.uses.len(), uses_end: rt.uses.len(), place: 0, is_library: true
+        })
+    }
+    assert at == record + length * 8
+    if load(record + READY_UNBINDS * 8) != 0 { rt.can_unbind = true }
+    let function = new_function(mut rt, entries[count - 1])?
+    set_definition(rt, if LIBRARY[d].text.starts_with("(defmacro") { "DEFMACRO" } else { "DEFUN" }, s, function)
+    true
+}
+
+/// The words for a unit: the bytes of its code, the number of its places, the first of its constants and above it the end, and
+/// one more than the number of the symbol it defines, or 0.
+const UNIT_WORDS: u64 = 4
+
+fn value_from(word: u64, symbols: [u64], objects: [u64], entries: [u64]) -> u64 {
+    let n = word >> 4
+    let tag = word & 15
+    if tag == TAG_SYMBOL { symbols[n] } else if tag == TAG_OBJECT { objects[n] } else if tag == TAG_FUNCTION { entries[n] } else { word }
+}
+
+/// Makes the object at `at` in an image: a header, its values and its raw words. The header of a cons is 0.
+fn copy_object(mut rt: Rt, mut at: u64, symbols: [u64], objects: [u64], entries: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
+    let h = load(at)
+    at += 8
+    if h == 0 {
+        let x = cons(rt, value_from(load(at), symbols, objects, entries), value_from(load(at + 8), symbols, objects, entries))?
+        at += 16
+        return x
+    }
+    let to = alloc_object(mut rt, header_kind(h), header_values(h), header_bytes(h))?
+    let raw = header_values(h) + 1
+    for i in 1..raw { store(to + i * 8, value_from(load(at), symbols, objects, entries)); at += 8 }
+    for i in raw..raw + (header_bytes(h) + 7) / 8 { store(to + i * 8, load(at)); at += 8 }
+    to + (if header_kind(h) == KIND_FUNCTION { TAG_FUNCTION } else { TAG_OBJECT })
+}
+
+/// The symbol with name `n` of an image, made as the reader does when it meets the name in the library's text.
+fn named_by(mut rt: Rt, image: u64, n: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let at = image + load(image + (load(image + IMAGE_NAME_LIST * 8) + n) * 8) * 8
+    let length = load(at) & 0xffff_ffff
+    let kind = load(at) >> 32
+    let bytes = std.bytes.Bytes.with_capacity(length + 8)
+    for i in 0..(length + 7) / 8 { bytes.push_u64_le(load(at + 8 + i * 8)) }
+    bytes.truncate(length)
+    let name = bytes.to_str() ?? "?"
+    if kind == NAME_STANDARD { standard_symbol(mut rt, name)? }
+    else if kind == NAME_INTERNAL { internal(mut rt, name)? }
+    else { intern_in(mut rt, if kind == NAME_KEYWORD { KEYWORD_PACKAGE } else { INTERNAL_PACKAGE }, name)? }
+}
+
+fn wrong_image() -> Refused { refuse("the ready-made library in this program is damaged or belongs to another one: build it again") }
+
+/// Looks behind the program that is running. The file stays mapped, for reading only.
+fn find_image() -> Image needs { Sys, std.Unsafe } fails { Refused } {
+    let fd = Sys.open(c"/proc/self/exe", 0x80000) // O_CLOEXEC
+    if fd < 0 { return .Absent }
+    let size = Sys.seek(fd, 0, 2)
+    let at = if size > 0 { Sys.map(0, size.to_u64(), 1, 2, fd, 0) } else { std.u64.MAX } // PROT_READ, MAP_PRIVATE
+    let _ = Sys.close(fd)
+    if at == std.u64.MAX { return .Absent }
+    image_in(at, size.to_u64())?
+}
+
+/// The image at the end of the file of `size` bytes that lies at `at`.
+fn image_in(at: u64, size: u64) -> Image needs { std.Unsafe } fails { Refused } {
+    if size % 16 != 0 || size < (SHAPE_WORDS + 2) * 8 || load(at + size - 8) != IMAGE_END { return .Absent }
+    let bytes = load(at + size - 16) * 8
+    if bytes > size - 16 || bytes < (IMAGE_RECORDS + LIBRARY.len()) * 8 { fail wrong_image() }
+    let image = at + size - 16 - bytes
+    if load(image + IMAGE_PROGRAM * 8) != image - at || load(image + IMAGE_SHAPE * 8) != shape_of(at) { fail wrong_image() }
+    // The records begin behind the list of names, at the latest at the end.
+    let head = load(image + IMAGE_NAME_LIST * 8) + load(image + IMAGE_NAMES * 8)
+    if head > bytes / 8 || head < IMAGE_RECORDS || load(image + IMAGE_CHECK * 8) != words_hash(image + IMAGE_CHECK * 8, head - IMAGE_CHECK) { fail wrong_image() }
+    .At(image)
+}
+
+fn shape_of(program: u64) -> u64 needs { std.Unsafe } {
+    let h: u64 = 2
+    for i in 0..SHAPE_WORDS { h = mixed(h, load(program + i * 8)) }
+    h
+}
+
+/// An image being written.
+struct ImageWriter {
+    names: Map<str, u64> = Map.new()
+    name_words: Vec<u64> = []
+    name_starts: Vec<u64> = []
+    /// The definitions that are left out.
+    left_out: Vec<str> = []
+}
+
+/// The same for one record.
+struct RecordWriter { symbols: Vec<u64> = [], numbers: Map<u64, u64> = Map.new(), objects: Vec<u64> = [], object_numbers: Map<u64, u64> = Map.new(), entries: Vec<u64> = [] }
+
+/// The words of an image of the whole library for the program whose file has `program` bytes and this `shape`.
+///
+/// Code can have a number in it that depends on what the session did before, such as that of a condition type. So the library is compiled in two
+/// sessions, one of which has types of its own, and what differs is left out.
+fn make_image(memory: Memory, mut w: ImageWriter, program: u64, shape: u64) -> Vec<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let new = Session.with("", memory)?
+    let records = all_records(mut new.rt, mut w)?
+    let used = Session.with("(defstruct a b) (defstruct c) (define-condition d () ())", memory)?
+    while used.next()? is .Some(_) {}
+    let other = ImageWriter {}
+    let again = all_records(mut used.rt, mut other)?
+    for d in 0..records.len() {
+        if records[d] != again[d] { records[d] = [] }
+        if records[d].len() == 0 { w.left_out.push(LIBRARY[d].name.clone()) }
+    }
+    let names = IMAGE_RECORDS + records.len()
+    let list = names + w.name_words.len()
+    let out: Vec<u64> = [program, shape, w.name_starts.len(), list, 0]
+    let next = list + w.name_starts.len()
+    for r in records { out.push(if r.len() == 0 { 0 } else { next | r.len() << 32 }); next += r.len() }
+    for word in w.name_words { out.push(word) }
+    for at in w.name_starts { out.push(names + at) }
+    out[IMAGE_CHECK] = new_words_hash(out[IMAGE_CHECK..])
+    for r in records { for word in r { out.push(word) } }
+    // Two more words stand at the end.
+    if out.len() % 2 != 0 { out.push(0) }
+    out
+}
+
+/// The record of each definition, or nothing for one that can't have any.
+fn all_records(mut rt: Rt, mut w: ImageWriter) -> Vec<Vec<u64>> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    for d in LIBRARY {
+        let s = library_symbol(mut rt, d)?
+        if is_library_function(s) || is_library_macro(s) { compile_library(mut rt, s)? }
+    }
+    // Compiled again now, a definition needs no other one meanwhile, and what it adds is its own.
+    let records: Vec<Vec<u64>> = []
+    rt.noted.is_on = true
+    for d in 0..LIBRARY.len() { records.push(write_record(mut rt, mut w, d)?) }
+    rt.noted.is_on = false
+    records
+}
+
+/// The record of definition `d`, or nothing if it has something that an image can't have.
+fn write_record(mut rt: Rt, mut w: ImageWriter, d: u64) -> Vec<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let s = library_symbol(mut rt, LIBRARY[d])?
+    let first_unit = rt.units.len()
+    let first = rt.constants
+    rt.noted.distances.clear()
+    rt.noted.functions.clear()
+    rt.can_unbind = false
+    compile_library(mut rt, s)?
+    let r = RecordWriter {}
+    for i in first_unit..rt.units.len() { r.entries.push(rt.units[i].code) }
+    let count = r.entries.len()
+    if count == 0 || rt.units[rt.units.len() - 1].name != s { return [] }
+    let units: Vec<u64> = []
+    let codes: Vec<u64> = []
+    let n: u64 = 0
+    for i in first_unit..rt.units.len() {
+        let u = rt.units[i]
+        if u.is_inner || u.place != 0 || u.constants < first { return [] }
+        let places: Vec<(u64, u64)> = []
+        while n < rt.noted.distances.len() && rt.noted.distances[n].0 < u.code_end {
+            let (at, address) = rt.noted.distances[n]
+            let place = reached_at(rt, mut w, mut r, first, address) ?? return []
+            codes.push(at - u.code | place)
+            places.push((at - u.code, 0))
+            n += 1
+        }
+        units.push(u.code_end - u.code)
+        units.push(places.len())
+        units.push(u.constants - first | u.constants_end - first << 32)
+        units.push(if u.name == 0 { 0 } else { (symbol_in(rt, mut w, mut r, u.name) ?? return []) + 1 })
+        // The distances are blank, as they depend on where the code lies.
+        let bytes: Vec<u8> = []
+        for at in u.code..u.code_end { bytes.push((load(at / 8 * 8) >> at % 8 * 8 & 255).to_u8()) }
+        for (at, _) in places { for k in 0..4u64 { bytes[at + k] = 0 } }
+        for at in 0..bytes.len() / 8 {
+            let word: u64 = 0
+            for k in 0..8u64 { word |= bytes[at * 8 + k].to_u64() << k * 8 }
+            codes.push(word)
+        }
+    }
+    assert n == rt.noted.distances.len()
+    let constants: Vec<u64> = []
+    for i in first..rt.constants { constants.push(written_value(rt, mut w, mut r, load(constant_at(rt, i))) ?? return []) }
+    let before: Vec<u64> = []
+    for f in rt.noted.functions {
+        let k = library_number(symbol_name(f))
+        if k < LIBRARY.len() && k != d && !before.contains(k) { before.push(k) }
+    }
+    let out: Vec<u64> = [0, definition_hash(LIBRARY[d].text), before.len(), r.symbols.len(), count, r.object_numbers.len(), constants.len(), if rt.can_unbind { 1 } else { 0 }]
+    for part in [before, r.symbols, units, r.objects, constants, codes] { for word in part { out.push(word) } }
+    out[READY_CHECK] = new_words_hash(out)
+    out
+}
+
+/// What the code reaches at `address`, as the upper part of a place.
+fn reached_at(rt: Rt, mut w: ImageWriter, mut r: RecordWriter, first: u64, address: u64) -> Option<u64> needs { std.Unsafe } {
+    if address >= rt.symbol_space && address < rt.symbol_space + rt.symbol_bytes_used { return .Some(PLACE_SYMBOL << 28 | symbol_in(rt, mut w, mut r, address)? << 32) }
+    if address >= constant_at(rt, first) && address < constant_at(rt, rt.constants) { return .Some(PLACE_CONSTANT << 28 | (address - constant_at(rt, first)) / 8 << 32) }
+    for i in 0..r.entries.len() { if r.entries[i] == address { return .Some(PLACE_UNIT << 28 | i << 32) } }
+    .None
+}
+
+/// The number of symbol `s` in a record, if its name is enough to find it.
+fn symbol_in(rt: Rt, mut w: ImageWriter, mut r: RecordWriter, s: u64) -> Option<u64> needs { std.Unsafe } {
+    if r.numbers.lookup(s) is .Some(n) { return .Some(n) }
+    if !is_symbol(s) || home_of(s) == 0 { return .None }
+    let name = symbol_name(s)
+    if rt.packages[home_of(s)].names.lookup_str(name) is .Some(e) { if entry_symbol(e) != s { return .None } } else { return .None }
+    let kind = if home_of(s) == COMMON_LISP { NAME_STANDARD } else if home_of(s) == KEYWORD_PACKAGE { NAME_KEYWORD }
+        else if home_of(s) != INTERNAL_PACKAGE { return .None } else if operator_name(rt, s) != "" { NAME_INTERNAL } else { NAME_VARIABLE }
+    let key = "$kind$name"
+    let n = w.name_starts.len()
+    if w.names.lookup_str(key) is .Some(old) { n = old } else {
+        w.names.insert(key, n)
+        w.name_starts.push(w.name_words.len())
+        w.name_words.push(name.len() | kind << 32)
+        let word: u64 = 0
+        for i in 0..name.len() {
+            word |= name.byte(i).to_u64() << i % 8 * 8
+            if i % 8 == 7 || i + 1 == name.len() { w.name_words.push(word); word = 0 }
+        }
+    }
+    r.symbols.push(n)
+    r.numbers.insert(s, r.symbols.len() - 1)
+    .Some(r.symbols.len() - 1)
+}
+
+/// `v` as a record has it, with the objects in it before it.
+fn written_value(rt: Rt, mut w: ImageWriter, mut r: RecordWriter, v: u64) -> Option<u64> needs { std.Unsafe } {
+    if is_fixnum(v) || is_character(v) || is_single(v) { return .Some(v) }
+    if is_symbol(v) { return .Some(symbol_in(rt, mut w, mut r, v)? << 4 | TAG_SYMBOL) }
+    if r.object_numbers.lookup(v) is .Some(n) { return .Some(n << 4 | TAG_OBJECT) }
+    if !is_in_heap(rt, v / 16 * 16) { return .None }
+    let words: Vec<u64> = []
+    if is_cons(v) {
+        words.push(0)
+        words.push(written_value(rt, mut w, mut r, car(v))?)
+        words.push(written_value(rt, mut w, mut r, cdr(v))?)
+    } else {
+        let at = v / 16 * 16
+        let h = load(at)
+        let kind = header_kind(h)
+        words.push(h)
+        if kind == KIND_FUNCTION {
+            // Those that capture nothing.
+            let n = r.entries.len()
+            for i in 0..r.entries.len() { if r.entries[i] == entry_of(v) { n = i } }
+            if n == r.entries.len() || header_values(h) != 1 || header_bytes(h) != 0 { return .None }
+            words.push(n << 4 | TAG_FUNCTION)
+        } else {
+            if kind != KIND_STRING && kind != KIND_INTEGER && kind != KIND_NUMBER && kind != KIND_VECTOR { return .None }
+            for i in 1..header_values(h) + 1 { words.push(written_value(rt, mut w, mut r, load(at + i * 8))?) }
+            for i in 0..(header_bytes(h) + 7) / 8 { words.push(load(at + (header_values(h) + 1 + i) * 8)) }
+        }
+    }
+    for word in words { r.objects.push(word) }
+    r.object_numbers.insert(v, r.object_numbers.len())
+    .Some((r.object_numbers.len() - 1) << 4 | TAG_OBJECT)
+}
+
+/// Writes a copy of the running program with an image of its library to `out`, and returns what kept it from doing so, or "".
+pub fn precompile(memory: Memory, out: str) -> str needs { Sys, execmem.Sys, std.Unsafe, std.sys.Fs } {
+    let own = "/proc/self/exe"
+    let file = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(own, mut file)? } catch { _ => { return "cannot read $own" } }
+    let bytes = file.into_vec()
+    // Without the image that it may have already.
+    let n = bytes.len()
+    if n >= 16 && word_in(bytes, n - 8) == IMAGE_END { bytes.truncate(n - 16 - std.num.min(word_in(bytes, n - 16) * 8, n - 16)) }
+    while bytes.len() % 16 != 0 { bytes.push(0) }
+    if bytes.len() < SHAPE_WORDS * 8 { return "$own is no program" }
+    let shape: u64 = 2
+    for i in 0..SHAPE_WORDS { shape = mixed(shape, word_in(bytes, i * 8)) }
+    let words = try { let w = ImageWriter {}; make_image(memory, mut w, bytes.len(), shape)? } catch { Refused { what, .. } => { return what } }
+    words.push(words.len())
+    words.push(IMAGE_END)
+    for word in words { for k in 0..8u64 { bytes.push((word >> k * 8 & 255).to_u8()) } }
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(out), .Truncate, 0o755)?
+        let written = try std.sys.Fs.write_all(fd, bytes)
+        std.sys.Fs.close(move fd)?
+        written?
+    } catch { _ => { return "cannot write $out" } }
+    ""
+}
+
+fn word_in(bytes: [u8], at: u64) -> u64 {
+    let word: u64 = 0
+    for k in 0..8u64 { word |= bytes[at + k].to_u64() << k * 8 }
+    word
+}
