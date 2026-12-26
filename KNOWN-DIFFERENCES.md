@@ -31,6 +31,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   combining vowel sign do not end a word. In SBCL they do.
 - **`prin1` of a character outside ASCII writes the character itself,** as in `#\é`. SBCL writes its Unicode name.
   The control characters 128 to 159 are written by number, as `#\U+0085`.
+- **A symbol of decimal digits has bars under any `*print-base*`,** so `|19|` has them in base 2. SBCL writes `19` there.
+- **`*print-level*` counts a structure without slots as an object with components,** so at the limit it is `#`. SBCL writes it in full.
 - **`eval` compiles each part of a form just before it runs it.** What the compiler can't do ends the program where the
   form is evaluated, and no handler sees it. SBCL evaluates simple calls without its compiler.
 - **A malformed form ends the whole top-level form that contains it,** before any of that runs, with a `program-error`:
