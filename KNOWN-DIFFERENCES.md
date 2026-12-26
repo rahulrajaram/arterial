@@ -10,7 +10,7 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   go when it doesn't know how many values there are: with `(defun two () (values 'a 1))`, `(multiple-value-list (the character (two)))` is `(a 1)` there. A type that `typep` doesn't know here is refused, except that one like `(function (t) t)` asks only for a function.
 - **The `:type` of a structure's slot is checked, and stays what it was at the `defstruct`.** What a constructor or `setf` puts into the slot has that type,
   or there is a `type-error` and the slot keeps its value; a constant that cannot fit is also a warning. The standard leaves the check to the implementation. If a name of `deftype` in it is defined again,
-  the slot keeps the old type, except inside `(cons ...)` or if the name was not defined yet at the `defstruct`: then each use looks it up; in SBCL a `setf` that is compiled later takes the new one. The error names the type as the program wrote it.
+  the slot keeps the old type, except inside `(cons ...)` or if the name was not defined yet at the `defstruct`: then each use looks it up; in SBCL a `setf` that is compiled later takes the new one. The error names the type as the program wrote it. If a structure narrows the type of a slot that it includes, `setf` with the accessor of the included structure checks only the wider type, so the slot can get a value that its own type excludes.
 - **A slot that a constructor leaves unset with `&aux` is `nil`, whatever its type.** The standard leaves reading it undefined; SBCL signals a `type-error`.
 - **`make-array` takes an `:initial-element` that is not of the `:element-type`,** as in `(make-array 3 :element-type 'fixnum :initial-element nil)`. The page says that it
   must be of that type and names no error. SBCL signals a `type-error`.
@@ -32,6 +32,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   signals is a `control-error` for the handlers outside of `a`.
 - **An error that nothing handles still ends its top-level form if a cleanup fails or tries to leave the form.** Every
   error is reported, and the form's result is the first. SBCL enters its debugger.
+- **An error that nobody handles ends its form, also if its report fails or leaves.** If the report function exits with
+  `throw`, `return-from` or a restart, the message says "its report failed". SBCL lets that exit happen, and the program goes on.
 - **`~` at the end of a line in a format control skips the whitespace that follows only up to the next newline.** So
   says CLHS 22.3.9.3; SBCL also skips empty lines.
 - **A reader of a condition slot signals a `type-error` for any other object.** In SBCL it is a generic function, and the

@@ -291,12 +291,11 @@ test "TYPEP and TYPECASE agree on every type and every kind of object" {
     } }
 }
 
-test "IGNORE-ERRORS returns the condition too, and a report runs with the handlers of the program" {
+test "IGNORE-ERRORS returns the condition too, and a report runs without the handlers that did not take it" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         for (program, want) in [
             ("(multiple-value-bind (a b) (ignore-errors (car 1)) (list a (typecase b (type-error t))))", " (NIL T)"),
-            ("(define-condition a (error) () (:report (lambda (c s) (car 1)))) (handler-case (error 'a) (type-error () 'seen))", " A SEEN"),
-            ("(define-condition a (error) () (:report (lambda (c s) (car 1)))) (let ((n 0)) (handler-bind ((error (lambda (c) (setq n (+ n 1))))) (catch 'out (unwind-protect (error 'a) (throw 'out n)))))", " A ERROR A"),
+            ("(define-condition a (error) () (:report (lambda (c s) (car 1)))) (handler-case (error 'a) (type-error () 'seen))", " A ERROR A"),
         ] {
             assert "$program${all_lines(program, Memory {})}" == "$program$want"
             assert "$program${all_lines(program, STRESS)}" == "$program$want"
@@ -355,16 +354,17 @@ test "*DEBUGGER-HOOK* is called for an error that no handler took, and is NIL th
     } }
 }
 
-test "a PROGRAM-ERROR with a text is a SIMPLE-ERROR too, and only that" {
+test "a PROGRAM-ERROR with a text is no SIMPLE-ERROR, but its report has the text" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let before = "(defun f (form) (handler-case (eval form) (error (c) (list (type-of c) (typep c 'simple-error) (typep c 'program-error) (typep c 'type-error)))))"
         for (form, want) in [
-            ("(if)", "(PROGRAM-ERROR T T NIL)"), ("(defstruct foo a a)", "(PROGRAM-ERROR T T NIL)"), ("(funcall)", "(PROGRAM-ERROR T T NIL)"),
+            ("(if)", "(PROGRAM-ERROR NIL T NIL)"), ("(defstruct foo a a)", "(PROGRAM-ERROR NIL T NIL)"), ("(funcall)", "(PROGRAM-ERROR NIL T NIL)"),
             ("(car)", "(PROGRAM-ERROR NIL T NIL)"), ("(error 'program-error)", "(PROGRAM-ERROR NIL T NIL)"), ("(error \"x\")", "(SIMPLE-ERROR T NIL NIL)"), ("(car 1)", "(TYPE-ERROR NIL NIL T)"),
         ] { assert "$form ${result_of("$before (f '$form)")}" == "$form F\n$want\n" }
-        assert result_of("(handler-case (eval '(if)) (simple-error (c) (list (princ-to-string c) (apply #'format nil (simple-condition-format-control c) (simple-condition-format-arguments c)))))") == "(\"IF needs a test and one or two forms\" \"IF needs a test and one or two forms\")\n"
-        // The standard types stay as they were, except that there is something under both.
-        assert result_of("(list (subtypep 'program-error 'simple-error) (subtypep 'simple-error 'program-error) (subtypep '(and simple-error program-error) nil) (subtypep '(and type-error program-error) nil))") == "(NIL NIL NIL T)\n"
+        assert result_of("(handler-case (eval '(if)) (simple-condition () 'simple) (error (c) (list (princ-to-string c) (format nil \"~A\" c))))") == "(\"IF needs a test and one or two forms\" \"IF needs a test and one or two forms\")\n"
+        // Nothing is under both unless the program has such a type.
+        assert result_of("(list (subtypep 'program-error 'simple-error) (subtypep 'simple-error 'program-error) (subtypep '(and simple-error program-error) nil) (subtypep '(and type-error program-error) nil))") == "(NIL NIL T T)\n"
+        assert result_of("(define-condition both (simple-error program-error) ()) (list (subtypep '(and simple-error program-error) nil) (typep (make-condition 'both) 'simple-error))") == "BOTH\n(NIL T)\n"
         assert result_of("(define-condition mine (program-error) ()) (typep (make-condition 'mine) 'simple-error)") == "MINE\nNIL\n"
     } }
 }
@@ -382,5 +382,43 @@ test "CTYPECASE and CCASE take a new value from STORE-VALUE and look again" {
             ("(list (ctypecase 5 (symbol 1) (integer 2)) (ccase 'a ((a b) 3)))", "(2 3)"),
             ("(let ((n 0)) (flet ((f () (setq n (+ n 1)))) (ctypecase (car (list (f))) (integer n))))", "1"),
         ] { assert "$form ${result_of(form)}" == "$form $want\n" }
+    } }
+}
+
+test "an error that nobody took ends the form, whatever its report does: fail, leave, warn or handle an error of its own" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for report in ["(error \"in report\")", "(car 5)", "(progn (warn \"inner\") (princ 1 s))", "(throw 'out :left)", "(funcall *leave*)", "(invoke-restart 'away)", "(abort)",
+            "(princ (handler-case (error \"x\") (error () 1)) s)", "(princ (restart-case (invoke-restart 'in) (in () 1)) s)", "(unwind-protect (throw 'out :left) (setq *n* 0))"] {
+            for around in ["(handler-case CALL (undefined-function () :went-on) (type-error () :went-on))", "(handler-bind ((type-error (lambda (c) (throw 'out :left))) (warning #'muffle-warning)) CALL)",
+                "(let ((*debugger-hook* (lambda (c hook) (setq *n* 0)))) CALL)"] {
+                for (call, name) in [("(error 'bad)", "BAD"), ("(error \"a ~a\" (make-condition 'bad))", "SIMPLE-ERROR"), ("(invoke-debugger (make-condition 'bad))", "BAD")] {
+                    let program = "(defvar *n* 0) (defvar *leave* nil) (define-condition bad (error) () (:report (lambda (c s) $report)))
+                        (catch 'out (block outer (setq *leave* (lambda () (return-from outer :left))) (restart-case ${around.replace("CALL", call)} (away () :left)))) (list :after *n*)"
+                    let want = " *N* *LEAVE* BAD ERROR $name (AFTER 0)".replace("(AFTER", "(:AFTER")
+                    assert "$program${all_lines(program, Memory {})}" == "$program$want"
+                }
+            }
+        }
+    } }
+}
+
+test "code of the program that runs while arterial makes a text prints as the program says" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let given = "(define-condition note (condition) ()) (define-condition bad (error) () (:report (lambda (c s) (signal 'note) (car (eval 5))))) (define-condition leaves (warning) () (:report (lambda (c s) (throw 'k (try))))) (defmacro m () (warn \"~d\"))"
+        let wrong = "(warn \"~d\")"
+        for (own, want) in [("(let ((*print-readably* t)) (handler-case (prin1-to-string #'car) (print-not-readable () 1)))", "1"), ("(let ((*print-base* 99)) (handler-case (prin1-to-string 12) (error () 2)))", "2"),
+            ("(let ((*print-base* 16) (*print-length* 1)) (prin1-to-string '(255 2)))", "\"(FF ...)\"")] {
+            for code in ["(handler-bind ((error (lambda (c) (throw 'k (try))))) $wrong)", "(handler-case $wrong (error () (try)))", "(let ((*debugger-hook* (lambda (c hook) (throw 'k (try))))) $wrong)",
+                "(let ((*debugger-hook* (lambda (c hook) (throw 'k (try))))) (error 'simple-error :format-control \"~d\"))",
+                "(handler-bind ((type-error (lambda (c) (throw 'k (try))))) (princ-to-string (make-condition 'bad)))", "(handler-bind ((note (lambda (c) (throw 'k (try))))) (princ-to-string (make-condition 'bad)))",
+                "(restart-bind ((r (lambda () (throw 'k (try))))) (handler-bind ((error (lambda (c) (invoke-restart 'r)))) $wrong))",
+                "(restart-bind ((r #'car :report-function (lambda (s) (throw 'k (try))))) (handler-bind ((error (lambda (c) (princ-to-string (find-restart 'r))))) $wrong))",
+                "(warn 'leaves)", "(warn (lambda (s &rest a) (throw 'k (try))))", "(handler-bind ((error (lambda (c) (throw 'k (try))))) (eval '(list (m))))"] {
+                let program = "$given (defun try () $own) (catch 'k $code)"
+                let shown = " NOTE BAD LEAVES M TRY $want"
+                assert "$program${all_lines(program, Memory {})}" == "$program$shown"
+                assert "$program${all_lines(program, STRESS)}" == "$program$shown"
+            }
+        }
     } }
 }
