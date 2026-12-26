@@ -502,6 +502,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
 (defun block-of (name)
   "The name of the block around a function called NAME, which can be (SETF F)."
   (if (consp name) (second name) name))
+(defvar *constants-as-places* nil "True if a symbol macro for a constant may be stored in. That is a mistake, and nothing else is wrong with such a program.")
 (defun scoped-p (x blocks tags variables)
   "True if a form arterial's grammar accepts also keeps the rules about names in spec/forms.lisp."
   (labels ((all (xs) (every (lambda (y) (scoped-p y blocks tags variables)) xs))
@@ -524,7 +525,9 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
             (function (or (atom (car args))
                           (and (eq (caar args) 'setf) (not (gethash (symbol-name (cadar args)) *names*)))
                           *as-supported* (function-scoped-p (cdar args) blocks tags variables)))
-            (symbol-macrolet (let ((variables (append (mapcar #'car (car args)) variables)))
+            ;; A constant is no place, so nothing can be stored in a symbol that stands for one.
+            (symbol-macrolet (let* ((fixed (unless *constants-as-places* (loop for (v form) in (car args) when (if (symbolp form) (or (null form) (eq form t) (keywordp form)) (atom form)) collect v)))
+                                    (variables (set-difference (append (mapcar #'car (car args)) variables) fixed)))
                                (and (every (lambda (b) (scoped-p (second b) blocks tags variables)) (car args))
                                     (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) variables))) (cdr args)))))
             (eval-when (or (null (intersection '(:execute eval) (car args))) (all (cdr args))))
@@ -609,6 +612,36 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
         ((and (eq (car x) 'the) (consp (cdr x)) (consp (cddr x)) (null (cdddr x)))
          (list 'the (if (fits 'value-type (list (second x))) (second x) t) (with-known-types (third x))))
         (t (cons (with-known-types (car x)) (with-known-types (cdr x))))))
+;; CLHS 5.1.2.9: any other compound form is a place that calls (SETF F), whether or not there is such a function. So the definition is right with a standard
+;; function or special operator as well, and only a call is an error. The other parts of the place are arguments. All but SETF also read the place, with a variable for
+;; each part (5.1.1.1), and that has to be a right form.
+(defvar *tags-as-constants* nil "True if a tag that is a number needs no variable. Nobody has to say so, and nobody has to deny it.")
+(defun with-known-places (x)
+  "X with G for each function or special operator that a mutation has put at the head of a place, if the program is right with it."
+  (flet ((known (place read)
+           (if (and (consp place)
+                    (let ((n (length (flat (cdr place)))) (role (and (symbolp (car place)) (gethash (symbol-name (car place)) *names*))))
+                      (cond ((equal role "function") t)
+                            ((and (not (equal role "special-operator")) (not (eq (car place) 'declare))) nil)
+                            ((not read) t)
+                            (t (case (car place)
+                                 (quote (= n 1))
+                                 (if (<= 2 n 3))
+                                 (setq (evenp n))
+                                 (go (and *tags-as-constants* (= n 1) (integerp (second place))))
+                                 (progn t)
+                                 ((catch multiple-value-call multiple-value-prog1 unwind-protect) (<= 1 n))
+                                 (progv (<= 2 n))
+                                 (throw (= n 2)))))))
+               (cons 'g (cdr place))
+               place)))
+    (if (atom x) x
+        (let ((x (cons (with-known-places (car x)) (with-known-places (cdr x)))))
+          (case (and (consp (cdr x)) (car x))
+            (setf (cons 'setf (loop for rest on (flat (cdr x)) for i from 0 collect (if (evenp i) (known (car rest) nil) (car rest)))))
+            (push (if (consp (cddr x)) (list* 'push (second x) (known (third x) t) (cdddr x)) x))
+            ((pop incf decf) (list* (car x) (known (second x) t) (cddr x)))
+            (t x))))))
 ;; Arterial says so when it expands one, and nobody may.
 (defun endless-p (x)
   "True if a symbol macro in X stands for itself, perhaps by way of others."
@@ -639,7 +672,9 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
          (exits (intersection '(go return return-from) (leaves whole))))
     (labels ((accepted-p (x) (let ((*standard* nil)) (and (form-p x) (scoped-p x '(b0 nil) '(a0 5) '(w)))))
              (unfit-p () (and (not (accepted-p whole)) (accepted-p (with-known-types whole)) (not (names-twice-p whole)))))
-     (let* ((accepted (accepted-p whole)) (unfit (unfit-p))
+     (let* ((accepted (or (accepted-p whole) (accepted-p (with-known-places whole)))) (unfit (unfit-p))
+            (stores (and (not accepted) (let ((*constants-as-places* t)) (accepted-p whole))))
+            (maybe (and (not accepted) (let ((*tags-as-constants* t)) (accepted-p (with-known-places whole)))))
             ;; Elsewhere it isn't known whether the call gets to the THE, and a mutation can also make a type that fits.
             (called (and unfit (eq operator 'the) (not exits) (not (endless-p whole)) (member (second whole) *unfit-types* :test #'equal))))
     (unless (malformed-dot-p items)
@@ -649,7 +684,8 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
               (cond ((endless-p whole) "defined or rejected")
                     ((and accepted (not (names-twice-p whole))) "F")
                     (called "an error when called")
-                    ((or unfit (calls-situation-p whole)) "defined or rejected")
+                    ((or unfit maybe (calls-situation-p whole)) "defined or rejected")
+                    (stores "rejected")
                     ((and standard (not exits)
                           (not (defines-lisps-name-p whole)) (not (names-twice-p whole)))
                      "refused")
@@ -667,7 +703,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
     (loop for line = (read-line in nil) while line
           do (destructuring-bind (name &optional role section status &rest more) (fields line)
                (declare (ignore more))
-               (when role (setf (gethash name *names*) t))
+               (when role (setf (gethash name *names*) role))
                (let ((entry (gethash (intern name :grammar) *operators*)))
                  (when (or (equal role "special-operator") (and entry (equal role "macro")))
                    (unless (and entry (equal (first entry) section)
