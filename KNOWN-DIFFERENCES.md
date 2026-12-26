@@ -16,6 +16,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   must be of that type and names no error. SBCL signals a `type-error`.
 - **A declaration that can mean nothing is refused.** That is one with a list that is no type, an `optimize` quality
   other than the five standard ones, or a standard name as a special variable. The standard leaves these undefined.
+- **`continue` after a symbol that `defpackage` was to import and that is missing makes it in the new package.** SBCL makes it in the other one.
+  The standard says that no symbol is made in any package but the one being defined.
 - **`defconstant` with another value is an error without a way to continue.** The report names both values. SBCL
   signals an error that offers to keep the old value or take the new one.
 - **An exit to something that is already being left is a `control-error`.** In
