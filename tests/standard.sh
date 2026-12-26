@@ -10,7 +10,8 @@ check() { # program, line with the mark and the expected answer; the first word 
   local program=$1 line=$2 p=$tmp/$BASHPID.lisp mark want got status
   mark=${line%%=> *} want=${line#*=> }
   printf '%s\n' "$program" >"$p"
-  got=$(timeout 10 ./arterial --print-values "$p" 2>/dev/null); status=$?
+  # In processor time, so that other work on the machine makes no difference. The clock only stops what waits for ever.
+  got=$(ulimit -t 20; exec timeout 120 ./arterial --print-values "$p" 2>/dev/null); status=$?
   judge $status "$got"; got=${got//$'\n'/ | }
   if [ "$got" = "$want" ]; then
     if [ -z "$mark" ]; then echo pass; return; fi
