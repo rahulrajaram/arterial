@@ -1,0 +1,125 @@
+/// What a generic function keeps from one call to the next must never be seen: CLHS 7.6.4 to 7.6.6. Each group has the case where the answer stays beside the one
+/// where it changes. Each function is called twice before a change, so that the change meets a call whose methods are known.
+namespace arterial
+
+fn call_result(form: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let given = "(defmacro try (x) `(handler-case ,x (program-error () :program) (error () :no))) (defclass a () ()) (defclass b (a) ()) (defclass c () ()) (defvar *a* (make-instance 'a)) (defvar *b* (make-instance 'b)) (defvar *c* (make-instance 'c)) (defstruct s) (defmacro twice (x) `(progn ,x ,x))"
+    // Twice, once with a collection at every allocation.
+    let lines = result_of("$given $form").split("\n")
+    lines[lines.len() - 2].clone()
+}
+
+test "a method that is added, removed or replaced counts from the next call on" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, want) in [
+            ("(defmethod f ((x t)) :t) (list (twice (f *a*)) (progn (defmethod f ((x a)) :a) (twice (f *a*))) (f *b*) (progn (defmethod f ((x b)) :b) (f *b*)) (f *a*) (f *c*))", "(:T :A :A :B :A :T)"),
+            ("(defmethod f ((x t)) :t) (let ((m (defmethod f ((x a)) :a))) (list (twice (f *a*)) (progn (remove-method #'f m) (twice (f *a*))) (progn (add-method #'f m) (f *a*)) (f *c*)))", "(:A :T :A :T)"),
+            ("(defmethod f ((x a)) :old) (list (twice (f *a*)) (progn (defmethod f ((x a)) :new) (f *a*)) (progn (defmethod f ((x c)) :c) (f *a*)))", "(:OLD :NEW :NEW)"),
+            // The one that goes was the only one.
+            ("(let ((m (defmethod f ((x a)) :a))) (list (twice (f *a*)) (progn (remove-method #'f m) (try (f *a*)))))", "(:A :NO)"),
+            ("(defmethod f ((x a)) :a) (list (twice (f *a*)) (progn (defmethod f :around ((x a)) (list :around (call-next-method))) (f *a*)) (progn (remove-method #'f (find-method #'f '(:around) (list (find-class 'a)))) (f *a*)))", "(:A (:AROUND :A) :A)"),
+            // From inside of a method: this call goes on with the methods it began with.
+            ("(defmethod f ((x t)) :t) (defmethod f ((x a)) (defmethod f ((x b)) :b) (list :a (call-next-method))) (list (f *b*) (f *b*) (f *a*))", "((:A :T) :B (:A :T))"),
+            ("(defmethod f ((x t)) :t) (defmethod f ((x a)) (defmethod f ((x a)) :new) (list :a (call-next-method))) (list (f *a*) (f *a*) (f *c*))", "((:A :T) :NEW :T)"),
+            ("(defmethod f ((x t)) :t) (defmethod f ((x a)) (remove-method #'f (find-method #'f nil (list (find-class t)))) (list :a (call-next-method))) (list (try (f *a*)) (try (f *c*)))", "((:A :T) :NO)"),
+            // The function stays the same object, whatever it takes.
+            ("(ensure-generic-function 'f) (let ((old #'f)) (defmethod f (x y) (list y x)) (list (eq old #'f) (twice (funcall old 1 2)) (try (funcall old 1))))", "(T (2 1) :PROGRAM)"),
+            ("(defgeneric f (x) (:method (x) x)) (let ((old #'f)) (list (twice (funcall old 1)) (progn (defgeneric f (x y) (:method (x y) (list y x))) (twice (funcall old 1 2))) (try (f 1)) (progn (defgeneric f (&rest r) (:method (&rest r) r)) (funcall old 1 2 3))))", "(1 (2 1) :PROGRAM (1 2 3))"),
+            ("(defgeneric f (x) (:method (x) (defgeneric f (x y) (:method (x y) (list y x))) (list x (f 1 2) (f 3 4)))) (list (f 0) (try (f 0)))", "((0 (2 1) (4 3)) :PROGRAM)"),
+            // More classes than are kept.
+            ("(defmethod f ((x t)) :t) (let ((all nil)) (dotimes (i 70) (let ((name (make-symbol \"C\"))) (eval `(defclass ,name (a) ())) (if (evenp i) (eval `(defmethod f ((x ,name)) ,i))) (push (make-instance name) all))) (setq all (reverse all)) (list (equal (mapcar #'f all) (mapcar #'f all)) (count :t (mapcar #'f all)) (f (nth 0 all)) (f (nth 1 all)) (f (nth 68 all))))", "(T 35 0 :T 68)")
+        ] { assert "$form ${call_result(form)}" == "$form $want" }
+    } }
+}
+
+test "a class that is defined again, or by another class of its name, does not keep what was found for the old one" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, want) in [
+            // The methods of accessors that the new definition lacks are gone (4.3.6), those that it has stay.
+            ("(defclass p () ((v :initform 1 :reader v :reader w))) (let ((o (make-instance 'p))) (list (twice (v o)) (twice (w o)) (progn (defclass p () ((v :initform 1 :reader w))) (try (v o))) (w o)))", "(1 1 :NO 1)"),
+            ("(defclass p (a) ()) (defmethod f ((x a)) :a) (defmethod f ((x c)) :c) (f *a*) (defclass p (c) ()) (let ((o (make-instance 'p))) (list (twice (f o)) (twice (f *a*))))", "(:C :A)"),
+            ("(defclass p () ()) (defmethod f ((x t)) :t) (defmethod f ((x p)) :p) (let ((o (make-instance 'p))) (list (twice (f o)) (progn (setf (find-class 'p) nil) (defclass p () ()) (twice (f (make-instance 'p)))) (f o)))", "(:P :T :P)")
+        ] { assert "$form ${call_result(form)}" == "$form $want" }
+    } }
+}
+
+test "what is found for some arguments is not used for others: each place, EQL beside a class, and NIL" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, want) in [
+            ("(defmethod f ((x a) (y c)) 1) (defmethod f ((x c) (y a)) 2) (list (twice (f *a* *c*)) (twice (f *c* *a*)) (f *a* *c*) (try (f *a* *a*)) (try (f *c* *c*)) (f *b* *c*))", "(1 2 1 :NO :NO 1)"),
+            ("(defmethod f ((x a) y) (list 1 y)) (defmethod f ((x c) y) (list 2 y)) (list (twice (f *a* 3)) (f *c* 4) (f *a* 'q))", "((1 3) (2 4) (1 Q))"),
+            ("(defmethod f (x (y a)) (list x 1)) (defmethod f (x (y c)) (list x 2)) (list (twice (f 3 *a*)) (f 4 *c*) (f 'q *a*))", "((3 1) (4 2) (Q 1))"),
+            ("(defmethod f ((x a) y (z c)) (list 1 y)) (defmethod f ((x a) y (z a)) (list 2 y)) (defmethod f ((x c) y (z c)) (list 3 y)) (list (twice (f *a* 7 *c*)) (twice (f *a* 8 *a*)) (f *c* 9 *c*) (f *a* 7 *c*) (try (f *c* 7 *a*)))", "((1 7) (2 8) (3 9) (1 7) :NO)"),
+            ("(defmethod f (a b c d) (list a b c d)) (defmethod f ((a a) b c (d c)) (list (call-next-method) 1)) (list (twice (f 1 2 3 4)) (null (cdr (f *a* 2 3 *c*))) (f 5 6 7 8))", "((1 2 3 4) NIL (5 6 7 8))"),
+            ("(defmethod f ((x integer)) :i) (list (twice (f 5)) (progn (defmethod f ((x (eql 5))) (list :five (call-next-method))) (twice (f 5))) (twice (f 6)) (f 5) (progn (remove-method #'f (find-method #'f nil '((eql 5)))) (f 5)))", "(:I (:FIVE :I) :I (:FIVE :I) :I)"),
+            // EQL, not EQ, and the same number of another type is another object.
+            ("(defmethod f ((x t)) :t) (defmethod f ((x (eql 1.5d0))) :double) (defmethod f ((x (eql (expt 2 70)))) :big) (list (f (+ 1d0 0.5d0)) (f (* 2 (expt 2 69))) (f 1.5) (f 2.5d0) (f (1+ (expt 2 70))) (f 1.5d0))", "(:DOUBLE :BIG :T :T :T :DOUBLE)"),
+            ("(defmethod f ((x a) (y (eql 1))) 1) (defmethod f ((x a) (y (eql 2))) 2) (defmethod f ((x a) (y integer)) :i) (defmethod f ((x (eql *b*)) y) :b) (list (f *a* 1) (f *a* 2) (f *a* 3) (f *a* 1) (f *b* 1) (f (make-instance 'b) 1) (f *a* 2))", "(1 2 :I 1 :B 1 2)"),
+            // An argument that is NIL is given, and has a class.
+            ("(defmethod f ((x null)) :null) (defmethod f ((x symbol)) :symbol) (defmethod f ((x cons)) :cons) (list (twice (f nil)) (f 'a) (f '(1)) (f nil) (try (f)))", "(:NULL :SYMBOL :CONS :NULL :PROGRAM)"),
+            ("(defmethod f (x) (list x)) (defmethod g (x y) (list x y)) (list (twice (f nil)) (twice (g nil nil)) (try (f)) (try (g nil)))", "((NIL) (NIL NIL) :PROGRAM :PROGRAM)"),
+            ("(defmethod f ((x t)) (class-name (class-of x))) (defmethod f ((x number)) (list :n (call-next-method))) (defmethod f ((x array)) (list :a (call-next-method))) (mapcar #'f (list 1 1/2 1.5 1d0 (expt 2 70) \"s\" (vector 1) #\\a nil 'a '(1) *package* (make-hash-table) #'car #'f (make-s) (find-class 'a) (make-condition 'error)))",
+                "((:N INTEGER) (:N RATIO) (:N FLOAT) (:N FLOAT) (:N INTEGER) (:A STRING) (:A VECTOR) CHARACTER NULL SYMBOL CONS PACKAGE HASH-TABLE FUNCTION STANDARD-GENERIC-FUNCTION S STANDARD-CLASS ERROR)")
+        ] { assert "$form ${call_result(form)}" == "$form $want" }
+    } }
+}
+
+test "CALL-NEXT-METHOD gives on the arguments that the method got, or others, and is a function as long as somebody has it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, want) in [
+            ("(defmethod f ((x t) y) (list x y)) (defmethod f ((x integer) y) (setq x 7 y 8) (list x y (call-next-method) (call-next-method 3 4))) (list (twice (f 1 2)) (f 5 6))", "((7 8 (1 2) (3 4)) (7 8 (5 6) (3 4)))"),
+            ("(defmethod f ((x t)) (list :t x)) (defmethod f ((x integer)) (let ((add (lambda () (setq x (1+ x))))) (funcall add) (list x (funcall (lambda () (call-next-method))) (funcall add)))) (list (f 1) (f 5))", "((2 (:T 1) 3) (6 (:T 5) 7))"),
+            ("(defmethod f ((x t) &optional (y :none)) (list x y)) (defmethod f ((x integer) &optional (y 9)) (list y (call-next-method) (call-next-method x) (call-next-method x 5))) (list (twice (f 1)) (f 1 2))", "((9 (1 :NONE) (1 :NONE) (1 5)) (2 (1 2) (1 :NONE) (1 5)))"),
+            ("(defmethod f ((x t) &rest r) (list x r)) (defmethod f ((x integer) &rest r) (setq r :gone) (list r (call-next-method) (call-next-method x) (call-next-method x 5 6))) (list (twice (f 1)) (f 1 2 3))", "((:GONE (1 NIL) (1 NIL) (1 (5 6))) (:GONE (1 (2 3)) (1 NIL) (1 (5 6))))"),
+            ("(defmethod f ((x t) &key (k :none) l) (list k l)) (defmethod f ((x integer) &key (k 0 p)) (list k p (call-next-method) (call-next-method x :k 3 :l 4))) (list (twice (f 1)) (f 1 :k 5) (f 1 :l 6) (try (f 1 :m 6)))", "((0 NIL (:NONE NIL) (3 4)) (5 T (5 NIL) (3 4)) (0 NIL (:NONE 6) (3 4)) :PROGRAM)"),
+            // After the method has returned, for its own call, and with the methods of then.
+            ("(defmethod f ((x t)) (list :t x)) (defmethod f ((x integer)) #'call-next-method) (let ((one (f 1)) (two (f 2))) (defmethod f ((x t)) :new) (list (funcall one) (funcall two) (funcall one 3) (apply one '(4)) (funcall (f 5))))", "((:T 1) (:T 2) (:T 3) (:T 4) :NEW)"),
+            ("(defmethod f ((x t)) x) (defmethod f ((x integer)) (lambda () (list (next-method-p) (call-next-method)))) (defmethod g ((x t)) (lambda () (next-method-p))) (list (funcall (f 1)) (funcall (g 1)))", "((T 1) NIL)"),
+            ("(defmethod f ((x t)) x) (defmethod f ((x integer)) (list (eq #'call-next-method #'call-next-method) (mapcar #'call-next-method '(2 3)) (funcall #'next-method-p))) (f 1)", "(T (2 3) T)"),
+            // Each call has its own.
+            ("(defmethod f ((x t)) (list :t x)) (defmethod f ((x integer)) (if (< 0 x) (list x (f (1- x)) (call-next-method)) (call-next-method))) (f 2)", "(2 (1 (:T 0) (:T 1)) (:T 2))"),
+            // A method inside of a method has its own, and what stands before its body belongs to the outer one.
+            ("(defmethod f ((x t)) (list :f x)) (defmethod g ((x t)) (list :g x)) (defmethod f ((x integer)) (defmethod g ((x integer)) (list x (call-next-method))) (list (g 5) (call-next-method))) (list (f 1) (g 6))", "(((5 (:G 5)) (:F 1)) (6 (:G 6)))"),
+            ("(defmethod f ((x t)) (list :f x)) (defmethod f ((x integer)) (defmethod g (y &optional (z (call-next-method))) (list y z (next-method-p))) (g 5)) (f 1)", "(5 (:F 1) NIL)"),
+            // :AROUND goes on to the others, :BEFORE and :AFTER have nothing to go on to.
+            ("(defvar *l* nil) (defmethod f ((x t)) (push :p *l*) x) (defmethod f :before ((x t)) (push :b *l*)) (defmethod f :after ((x t)) (push :a *l*)) (defmethod f :around ((x integer)) (list (call-next-method) (call-next-method 2))) (list (twice (f 1)) (reverse *l*))", "((1 2) (:B :P :A :B :P :A :B :P :A :B :P :A))"),
+            ("(defmethod f ((x t)) x) (defmethod f :before ((x integer)) (call-next-method)) (defmethod f :after ((x symbol)) (if (next-method-p) (error \"no\"))) (list (try (f 1)) (try (f 1)) (f 'a) (f 1.5))", "(:NO :NO A 1.5)"),
+            // Leaving a method leaves nothing behind.
+            ("(defmethod f ((x t)) (throw 'out (list :t x))) (defmethod f ((x integer)) (unwind-protect (call-next-method) (setq x 0))) (list (catch 'out (f 1)) (catch 'out (f 2)) (block b (defmethod g ((x t)) (return-from b x)) (g 3) :never))", "((:T 1) (:T 2) 3)")
+        ] { assert "$form ${call_result(form)}" == "$form $want" }
+    } }
+}
+
+test "all values come back, a wrong number of arguments and a call without a method are errors each time" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, want) in [
+            ("(defmethod f ((x t)) (values x 2 3)) (defmethod f ((x integer)) (call-next-method)) (defmethod f ((x symbol)) (values)) (defmethod f ((x a)) (values (call-next-method))) (mapcar (lambda (x) (list (multiple-value-list (f x)) (multiple-value-list (f x)))) '(1 \"s\" b))", "(((1 2 3) (1 2 3)) ((\"s\" 2 3) (\"s\" 2 3)) (NIL NIL))"),
+            ("(defmethod f ((x t) y) (values y x)) (defmethod f :before ((x t) y) (values 1 2 3)) (defmethod f :around ((x integer) y) (call-next-method)) (list (multiple-value-list (f 1 2)) (multiple-value-list (f 1 2)) (multiple-value-list (f 'a 'b)))", "((2 1) (2 1) (B A))"),
+            ("(defmethod f ((x t)) x) (list (try (f 1 2)) (twice (f 1)) (try (f 1 2)) (try (f)) (try (funcall #'f 1 2 3)) (try (apply #'f nil)) (f 2))", "(:PROGRAM 1 :PROGRAM :PROGRAM :PROGRAM :PROGRAM 2)"),
+            ("(defmethod f ((x t) y) y) (list (try (f 1)) (twice (f 1 2)) (try (f 1)) (try (f)) (try (f 1 2 3)) (f 1 3))", "(:PROGRAM 2 :PROGRAM :PROGRAM :PROGRAM 3)"),
+            ("(defmethod f (x y z) z) (list (try (f 1 2)) (twice (f 1 2 3)) (try (f 1)) (try (f)) (try (f 1 2)) (try (f 1 2 3 4)) (f 1 2 4))", "(:PROGRAM 3 :PROGRAM :PROGRAM :PROGRAM :PROGRAM 4)"),
+            ("(defmethod f ((x t)) x) (defmethod f ((x integer)) (call-next-method x 2)) (list (try (f 1)) (try (f 1)) (f 'a))", "(:PROGRAM :PROGRAM A)"),
+            ("(defmethod f ((x a)) :a) (list (try (f 1)) (twice (f *a*)) (try (f 1)) (try (f *c*)) (f *b*) (try (f *c*)))", "(:NO :A :NO :NO :A :NO)"),
+            ("(defmethod f ((x a)) (call-next-method)) (defmethod f ((x t)) :t) (defmethod g ((x a)) (if (next-method-p) (call-next-method) :last)) (list (f *a*) (progn (remove-method #'f (find-method #'f nil (list (find-class t)))) (try (f *a*))) (try (f *a*)) (twice (g *a*)) (progn (defmethod g ((x t)) :t) (g *a*)))", "(:T :NO :NO :LAST :T)")
+        ] { assert "$form ${call_result(form)}" == "$form $want" }
+    } }
+}
+
+test "a call whose methods are known makes no object, and one that needs a list does" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let given = "(defclass a () ()) (defclass b (a) ()) (defvar *a* (make-instance 'a)) (defvar *b* (make-instance 'b)) (defmethod f ((x a)) x) (defmethod f ((x b)) (call-next-method)) (defmethod g ((x a) (y b)) (next-method-p)) (defmethod h ((x a) y (z b)) y) (defmethod r ((x a) &rest r) r) (defun run (n) (dotimes (i n) FORM))"
+        for (form, is_free) in [("(f *a*)", true), ("(progn (f *a*) (f *b*))", true), ("(g *a* *b*)", true), ("(h *a* i *b*)", true), ("(funcall #'g *b* *b*)", true), ("(r *a* i)", false)] {
+            let s = Session.with("${given.replace("FORM", form)} (run 5) (run 1000) (run 3000)", Memory {}) catch { _ => { assert false; return } }
+            // How many bytes there have been after each form.
+            let made: Vec<u64> = []
+            while true {
+                let r = s.next() catch { _ => .None }
+                if r is .None { break }
+                made.push(s.rt.allocated + ctx_get(s.rt, CTX_ALLOC) - s.rt.kept_end)
+            }
+            let n = made.len()
+            assert "$form $n" == "$form 13"
+            assert "$form ${made[n - 1] - made[n - 2] == made[n - 2] - made[n - 3]}" == "$form $is_free"
+        }
+    } }
+}
