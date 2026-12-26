@@ -34,10 +34,10 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   form is evaluated, and no handler sees it. SBCL evaluates simple calls without its compiler.
 - **A malformed form is an error when the program comes to it,** as in SBCL, and the forms around it work: `(list (if nil (if) 2))` is `(2)`. A line on standard error tells of
   it when it is compiled. The innermost wrong form is replaced; one with a wrong list of variables or parameters is so as a whole. If that is the whole form that `eval` or
-  the file gives, or a definition itself, as in `(defun f (x x) 1)`, evaluating it is the error, and nothing is defined. In `handler-case` and `restart-case` a wrong clause
-  counts only if it is chosen; SBCL signals an error for the whole form.
+  the file gives, or a definition itself, as in `(defun f (x x) 1)`, evaluating it is the error, and nothing is defined. In a clause of `handler-case` or `restart-case` a
+  wrong form counts only if the clause is chosen, as in SBCL. So does a name that no variable can have, `(error (5) 1)`, where SBCL signals an error for the whole `handler-case`.
 - **An error that a macro function signals inside a form is signalled again, as it was, where the call stands.** No handler from outside the macro function sees it earlier. SBCL makes
-  it a `program-error`. If the call is the whole form that is evaluated, its error is one of evaluating it, and handlers see it while the macro function runs.
+  it a `program-error`. One that it only passes to `signal`, and then goes on, is seen by no handler outside; in SBCL it is. If the call is the whole form that is evaluated, its error is one of evaluating it, and handlers see it while the macro function runs.
 - **A definition whose evaluation is left by a macro function,** with `throw` for example, leaves nothing behind: no type, function, reader or special variable, and what had the name before stays.
   What a macro called in it defines for itself stays. A condition type that it defines below the one that was left keeps that type as its parent:
   once the outer one is defined, a handler for it doesn't get conditions of the other, and defining the other again is refused.
