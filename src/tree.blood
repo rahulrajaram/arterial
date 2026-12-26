@@ -69,6 +69,8 @@ namespace arterial
     CallWithValues { function: u64, form: u64 }
     /// Gives the variables, of which there are at least two, the values of `form`, and NIL to those left over.
     BindValues { variables: List, form: u64, body: u64 }
+    /// THE: the values of `form`, after `check` has looked at the first one, in `variable`. What `check` returns is not used.
+    Checked { variable: u64, form: u64, check: u64 }
     /// PROGV: `old` makes a list of symbols and their values, which come back at the end, and `set` gives the new ones.
     Rebind { old: u64, set: u64, body: u64 }
 }
@@ -208,8 +210,69 @@ struct Tree {
     macros: u64 = 0
     /// Whether this is a definition of the library.
     is_library: bool = false
+    /// Whether this is a form to run, and no definition.
+    is_form: bool = false
     nesting: u64 = 0
+    /// What there was before each of the calls that are being read, the innermost last. They are not in the frames of `read_form`, which can be 1000s deep.
+    extents: Vec<Extent> = []
 }
+
+/// How much there is of a tree, and the state of the compiler, before a form is read.
+@derive(Copy) struct Extent {
+    functions: u64, current: u64, nodes: u64, children: u64, waiting: u64, variables: u64, types: u64, blocks: u64, tagbodies: u64, protects: u64, tags: u64
+    variable_names: u64, block_names: u64, tag_names: u64, function_names: u64, macros: u64, tree_nesting: u64
+    held: u64, nesting: u64, handling: u64, is_doubtful: bool, is_rewritten: bool, is_inner: bool
+}
+
+@inline(never) fn Tree.keep_extent(mut t: Tree, rt: Rt) {
+    t.extents.push(Extent {
+        functions: t.functions.len(), current: t.current, nodes: t.nodes.len(), children: t.children.len(), waiting: t.waiting.len(), variables: t.variables.len(), types: t.types.len()
+        blocks: t.blocks.len(), tagbodies: t.tagbodies.len(), protects: t.protects, tags: t.tags, variable_names: t.variable_names.len(), block_names: t.block_names.len()
+        tag_names: t.tag_names.len(), function_names: t.function_names.len(), macros: t.macros, tree_nesting: t.nesting
+        held: rt.held.len(), nesting: rt.nesting, handling: rt.handling, is_doubtful: rt.is_doubtful, is_rewritten: rt.is_rewritten, is_inner: rt.is_inner
+    })
+}
+
+/// Forgets what was read of a form that turned out to be wrong. That variables further out are captured or assigned, or blocks are left early,
+/// stays: it only makes their code more careful. But what leaves a block or a tagbody from another function is a variable that was new in this form, so nothing may keep its number.
+fn Tree.go_back(mut t: Tree, mut rt: Rt, extent: u64) {
+    let e = t.extents[extent]
+    t.functions.truncate(e.functions)
+    t.current = e.current
+    t.nodes.truncate(e.nodes)
+    t.children.truncate(e.children)
+    t.waiting.truncate(e.waiting)
+    t.variables.truncate(e.variables)
+    t.types.truncate(e.types)
+    t.blocks.truncate(e.blocks)
+    t.tagbodies.truncate(e.tagbodies)
+    for i in 0..t.blocks.len() { if t.blocks[i].exit != NO_EXIT && t.blocks[i].exit >= e.variables { t.blocks[i].exit = NO_EXIT } }
+    for i in 0..t.tagbodies.len() { if t.tagbodies[i].exit != NO_EXIT && t.tagbodies[i].exit >= e.variables { t.tagbodies[i].exit = NO_EXIT } }
+    // Only the functions around the form can have got new ones.
+    let around = t.current
+    while true {
+        t.functions[around].captures.retain(|v| v < e.variables)
+        if t.functions[around].parent == around { break }
+        around = t.functions[around].parent
+    }
+    t.protects = e.protects
+    t.tags = e.tags
+    t.variable_names.truncate(e.variable_names)
+    t.block_names.truncate(e.block_names)
+    t.tag_names.truncate(e.tag_names)
+    t.function_names.truncate(e.function_names)
+    t.macros = e.macros
+    t.nesting = e.tree_nesting
+    rt.held.truncate(e.held)
+    rt.nesting = e.nesting
+    rt.handling = e.handling
+    rt.is_doubtful = e.is_doubtful
+    rt.is_rewritten = e.is_rewritten
+    rt.is_inner = e.is_inner
+}
+
+/// Whether the form being read is the whole one that EVAL or the file gave. An error in that is one of evaluating it.
+fn Tree.is_outermost(t: Tree) -> bool { t.is_form && t.nesting == 1 && t.functions.len() == 1 }
 
 fn Tree.add(mut t: Tree, n: Node) -> u64 {
     t.nodes.push(Placed { node: n, place: t.place })
@@ -366,6 +429,10 @@ fn check_binding_name(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
     if lacks_variable(s) { fail refuse("binding the standard variable ${shown(rt, s)} is not supported") }
     if flags(s) & KEYWORD != 0 { fail malformed("a keyword cannot be a variable") }
     if flags(s) & CONSTANT != 0 { fail malformed("${shown(rt, s)} is a constant") }
+}
+
+/// In a lambda list, and for a special variable. LET and the like can bind any such name (CLHS 11.1.2.1.2).
+fn check_no_marker(rt: Rt, s: u64) needs { std.Unsafe } fails { Refused } {
     // Only those of COMMON-LISP mean something, but another one is more likely a misspelling than a variable.
     if symbol_name(s).starts_with("&") { fail Refused { what: "${shown(rt, s)} is not allowed here", is_error: flags(s) & STANDARD != 0 } }
 }
@@ -377,7 +444,13 @@ fn read_form(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     t.nesting += 1
     let before = enter_form(mut rt, x)
     t.place = rt.place
-    let node = if is_cons(x) { read_call(mut rt, mut t, x)? } else if is_symbol(x) { read_symbol(mut rt, mut t, x, 0)? } else { read_literal(mut rt, mut t, x)? }
+    let node = if is_cons(x) {
+        let depth = t.extents.len()
+        t.keep_extent(rt)
+        let call = read_call(mut rt, mut t, x) catch { wrong => read_wrong(mut rt, mut t, wrong, depth)? }
+        t.extents.truncate(depth)
+        call
+    } else if is_symbol(x) { read_symbol(mut rt, mut t, x, 0)? } else { read_literal(mut rt, mut t, x)? }
     t.nesting -= 1
     rt.place = before
     t.place = before
@@ -422,7 +495,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
         // Not only the program is compiled while a macro is at work, but also what it calls of the library.
         let was_inner = rt.is_inner
         rt.is_inner = true
-        let expansion = expand(mut rt, x, macro, t.nesting)?
+        let expansion = expand(mut rt, x, macro, t.nesting, !t.is_outermost())?
         rt.is_inner = was_inner
         rt.place = made_by(rt, rt.place, head)
         let was_doubtful = rt.is_doubtful
@@ -461,7 +534,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     if code != entry_of(function_of(car(x))) { return }
     let form = helper(mut rt, "%look-at-constants", [x, serial])?
     let macro = macro_function(mut rt, car(form))?
-    let _ = expand(mut rt, form, macro, nesting)?
+    let _ = expand(mut rt, form, macro, nesting, false)?
 }
 
 fn not_a_function(rt: Rt, head: u64) -> Refused needs { std.Unsafe } {
@@ -731,9 +804,9 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
     for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "MACROLET", "LOCALLY", "PROGV", "EVAL-WHEN", "%flet-next"] { if name == x { return .Scope } }
     for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO", "CATCH", "THROW", "UNWIND-PROTECT"] { if name == x { return .Control } }
-    for x in ["PUSH", "PUSHNEW", "POP", "INCF", "DECF"] { if name == x { return .Composed } }
+    for x in ["PUSH", "PUSHNEW", "POP", "INCF", "DECF", "PSETF", "ROTATEF", "SHIFTF", "REMF"] { if name == x { return .Composed } }
     if name == "DESTRUCTURING-BIND" || name == "DEFUN" || name == "DEFMACRO" || name == "%handling" || name == "%associating" || name == "%together" || name == "%before-loop" || name == "%given" || name == "%argument" || name == "%arguments-from" || name == "%key-place" || name == "%keys-known" || name == "%keys-paired" { return .Composed }
-    if name == "VALUES" || name == "NTH-VALUE" || name == "%values-list" || name == "%eval" { return .Values }
+    if name == "VALUES" || name == "THE" || name == "NTH-VALUE" || name == "%values-list" || name == "%eval" { return .Values }
     for x in ["MULTIPLE-VALUE-LIST", "MULTIPLE-VALUE-BIND", "MULTIPLE-VALUE-SETQ", "MULTIPLE-VALUE-CALL", "MULTIPLE-VALUE-PROG1"] { if name == x { return .Values } }
     .Other
 }
@@ -790,6 +863,8 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         else if name == "DEFUN" || name == "DEFMACRO" { read_definition(mut rt, mut t, name, args)? }
         else if name == "%together" { read_together(rt, args)? }
         else if name == "%given" || name == "%argument" || name == "%arguments-from" || name == "%key-place" || name == "%keys-known" || name == "%keys-paired" { read_arguments(rt, mut t, name, args) }
+        else if name == "PSETF" || name == "ROTATEF" || name == "SHIFTF" { read_exchange(mut rt, mut t, name, args)? }
+        else if name == "REMF" { read_removal(mut rt, mut t, args)? }
         else { read_modification(mut rt, mut t, name, args)? })
 }
 
@@ -919,7 +994,7 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%xor" { return .Some(.Bits(.Xor)) }
     if name == "CONS" { return .Some(.Cons) }
     if name == "LIST" { return .Some(.List) }
-    if name == "%list*" { return .Some(.ListStar) }
+    if name == "LIST*" || name == "%list*" { return .Some(.ListStar) }
     if name == "CAR" || name == "FIRST" { return .Some(.Car) }
     if name == "CDR" || name == "REST" { return .Some(.Cdr) }
     if name == "SECOND" || name == "CADR" { return .Some(.Second) }
@@ -1012,7 +1087,10 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%unhandled" { return .Some(.Ask(.Unhandled)) }
     if name == "%digits" { return .Some(.Ask(.Digits)) }
     if name == "%shift" { return .Some(.Ask(.Shift)) }
+    if name == "%bits" { return .Some(.Ask(.Bits)) }
     if name == "%gcd" { return .Some(.Ask(.Gcd)) }
+    if name == "%signal-wrong" { return .Some(.Ask(.SignalWrong)) }
+    if name == "%unknown-names" { return .Some(.Ask(.UnknownNames)) }
     if name == "%to-float" { return .Some(.Ask(.ToFloat)) }
     if name == "%divide" { return .Some(.Ask(.Divide)) }
     if name == "%equal-folded" { return .Some(.Ask(.EqualFolded)) }
@@ -1028,6 +1106,8 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%current-package" { return .Some(.Ask(.CurrentPackage)) }
     if name == "%intern" { return .Some(.Ask(.Intern)) }
     if name == "%find-status" { return .Some(.Ask(.FindStatus)) }
+    if name == "%package-list" { return .Some(.Ask(.PackageList)) }
+    if name == "%change-package" { return .Some(.Ask(.ChangePackage)) }
     if name == "%error" { return .Some(.Ask(.SignalError)) }
     if name == "%defpackage" { return .Some(.Ask(.DefinePackage)) }
     if name == "%in-package" { return .Some(.Ask(.InPackage)) }
@@ -1091,7 +1171,7 @@ fn operator_of(name: str) -> Option<Operator> {
     if macro == 0 { return read_form(mut rt, mut t, form)? }
     let around = enter_form(mut rt, form)
     if local == 0 { note_use(mut rt, head, USE_MACRO) }
-    let expansion = expand(mut rt, form, macro, t.nesting)?
+    let expansion = expand(mut rt, form, macro, t.nesting, !t.is_outermost())?
     rt.place = made_by(rt, rt.place, head)
     let was_rewritten = rt.is_rewritten
     rt.is_rewritten = true
@@ -1267,6 +1347,7 @@ fn Tree.bind_late(mut t: Tree, late: Vec<Name>) {
         else if name == "MULTIPLE-VALUE-PROG1" { read_keep_values(mut rt, mut t, args)? }
         else if name == "MULTIPLE-VALUE-LIST" { read_list_of_values(mut rt, mut t, args)? }
         else if name == "NTH-VALUE" { read_nth_value(mut rt, mut t, args)? }
+        else if name == "THE" { read_the(mut rt, mut t, args)? }
         else if name == "%eval" { let form = read_part(mut rt, mut t, args, 0)?; t.add(.Eval(form)) }
         else { read_values_list(mut rt, mut t, args)? })
 }
@@ -1386,6 +1467,26 @@ fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
 @inline(never) fn read_values_list(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let list = read_body(mut rt, mut t, args)?
     t.add(.ValuesList(list))
+}
+
+/// The library knows the types. A type with VALUES needs all the values in a list, any other only the first.
+@inline(never) fn read_the(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    arity("THE", args, 2)?
+    let type_ = part(rt, args, 0)
+    if (is_any(rt, type_) || !is_result_type(rt, type_, 0)) && !may_become_type(rt, type_, 0) { fail malformed_part("what follows THE is no type", 1) }
+    if is_cons(type_) && is_symbol(car(type_)) && operator_name(rt, car(type_)) == "VALUES" {
+        let all = helper(mut rt, "%the-values", [type_, part(rt, args, 1)])?
+        return read_form(mut rt, mut t, all)?
+    }
+    let form = read_part(mut rt, mut t, args, 1)?
+    if part(rt, args, 0) == rt.t { return form }
+    let scope = t.variable_names.len()
+    let key = internal(mut rt, "%key")?
+    let variable = t.bind(mut rt, key, false)
+    let test_form = helper(mut rt, "%the-test", [part(rt, args, 0)])?
+    let check = read_form(mut rt, mut t, test_form)?
+    t.variable_names.truncate(scope)
+    t.add(.Checked { variable: variable, form: form, check: check })
 }
 
 @inline(never) fn read_bind_values(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {

@@ -394,15 +394,6 @@ fn unless_fixnum(mut f: Fn, way: Slow) {
     }
 }
 
-/// Pops the left operand into rdx and requires fixnums in rdx and rax.
-@inline(never) fn fixnum_pair(mut f: Fn, t: Tree, args: List) {
-    pop_left(mut f)
-    check_fixnum(mut f, t, args, 1, AN_INTEGER)
-    f.a.test8_imm(.Rdx, 1)
-    let l = stub(mut f, ERR_TYPE, true, packed_want(AN_INTEGER, argument_of(f, t, args, 0), 0))
-    f.a.jump_if(.NotEqual, l)
-}
-
 /// Sets the flags so that Equal means rax has this tag. Clobbers rcx.
 fn compare_tag(mut f: Fn, tag: u64) {
     f.a.mov32(.Rcx, .Rax)
@@ -709,7 +700,7 @@ fn gen_as(mut f: Fn, t: Tree, n: u64, all: bool) fails { Refused } {
 /// The code after an exit is never reached.
 fn hands_on(n: Node) -> bool {
     match n {
-        .Sequence(_) | .If { .. } | .Cond(_) | .And(_) | .Or(_) | .Let { .. } | .Block { .. } | .Labels { .. } | .BindValues { .. } => true
+        .Sequence(_) | .If { .. } | .Cond(_) | .And(_) | .Or(_) | .Let { .. } | .Block { .. } | .Labels { .. } | .BindValues { .. } | .Checked { .. } => true
         .Call { .. } | .CallValue { .. } | .Apply { .. } | .CallLocal { .. } | .Eval(_) | .Values(_) | .ValuesList(_) | .CallWithValues { .. } => true
         .Rebind { .. } | .Leave { .. } | .Go(_) | .LeaveOut { .. } | .GoOut { .. } | .Throw { .. } | .Catch { .. } | .Protect { .. } => true
         _ => false
@@ -733,7 +724,7 @@ enum NodeKind { Leaf, Call, Values, Other }
     match n {
         .Nil | .Literal(_) | .Constant(_) | .Variable(_) | .SymbolValue(_) | .Function(_) | .Closure(_) | .Go(_) | .Tag(_) => .Leaf
         .Call { .. } | .CallValue { .. } | .CallLocal { .. } | .Apply { .. } => .Call
-        .Eval(_) | .Values(_) | .ValuesList(_) | .ListOfValues(_) | .NthValue { .. } | .CallWithValues { .. } | .BindValues { .. } => .Values
+        .Eval(_) | .Values(_) | .ValuesList(_) | .ListOfValues(_) | .NthValue { .. } | .CallWithValues { .. } | .BindValues { .. } | .Checked { .. } => .Values
         _ => .Other
     }
 }
@@ -802,6 +793,7 @@ fn parameter_number(t: Tree, f: Fn, v: u64) -> u64 {
         .NthValue { index, form } => gen_nth_value(mut f, t, index, form)?
         .CallWithValues { function, form } => gen_call_with_values(mut f, t, function, form)?
         .BindValues { variables, form, body } => gen_bind_values(mut f, t, variables, form, body, wants_all)?
+        .Checked { variable, form, check } => gen_checked(mut f, t, variable, form, check, wants_all)?
         _ => assert false
     }
 }
@@ -1590,6 +1582,48 @@ fn emit_pop_list(mut f: Fn) {
     reset_depth(mut f, depth)
 }
 
+/// The check can run anything, so the values wait on the stack: the first, and a list of all if there is not one.
+@inline(never) fn gen_checked(mut f: Fn, t: Tree, variable: u64, form: u64, check: u64, wants_all: bool) fails { Refused } {
+    assert !t.is_boxed(variable)
+    let depth = f.depth
+    gen_as(mut f, t, form, wants_all)?
+    if wants_all { emit_count(mut f) }
+    push_value(mut f)?
+    set_slot(mut f, t, variable, 0 - f.depth.to_i64() * 8)
+    let value = slot(depth + 1)
+    if !wants_all {
+        gen(mut f, t, check)?
+        f.a.load(.Rax, value)
+        reset_depth(mut f, depth)
+        return
+    }
+    if f.depth + 1 > MAX_DEPTH { fail refuse("a function needs too large a frame") }
+    f.a.mov_imm(.Rdx, ONE_VALUE)
+    f.a.push(.Rdx)
+    f.depth += 1
+    let saved = f.a.new_label()
+    f.a.alu32_imm(.Cmp, .Rcx, 1)
+    f.a.jump_if(.Equal, saved)
+    emit_push_values(mut f)
+    emit_pop_list(mut f)
+    f.a.store(slot(depth + 2), .Rax)
+    f.a.bind(saved)
+    gen(mut f, t, check)?
+    let one = f.a.new_label()
+    let back = f.a.new_label()
+    f.a.load(.Rax, slot(depth + 2))
+    f.a.alu_imm(.Cmp, .Rax, ONE_VALUE.to_i64())
+    f.a.jump_if(.Equal, one)
+    emit_spread(mut f, true)
+    f.a.set_carry()
+    f.a.jump(back)
+    f.a.bind(one)
+    f.a.load(.Rax, value)
+    f.a.clear_carry()
+    f.a.bind(back)
+    reset_depth(mut f, depth)
+}
+
 @inline(never) fn gen_tagbody(mut f: Fn, t: Tree, all: List, home: Tagbody) fails { Refused } {
     let start = f.depth
     let bound = f.bound.len()
@@ -1689,7 +1723,12 @@ fn emit_pop_list(mut f: Fn) {
             f.a.bind(way.back)
         }
         .Remainder | .Modulo | .Quotient => { gen_pair(mut f, t, args)?; emit_division(mut f, t, args, operation) }
-        .Bits(op) => { gen_pair(mut f, t, args)?; fixnum_pair(mut f, t, args); f.a.alu(op, .Rax, .Rdx) }
+        .Bits(op) => {
+            gen_pair(mut f, t, args)?
+            let way = integer_pair(mut f, t, args, .Bits(op))
+            f.a.alu(op, .Rax, .Rdx)
+            f.a.bind(way.back)
+        }
         .Cons => {
             gen_pair(mut f, t, args)?
             pop_left(mut f)
@@ -2229,7 +2268,7 @@ fn gen_chain(mut f: Fn, t: Tree, args: List, c: x64.Cond) fails { Refused } {
 fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let constants = rt.constants
     let start_of_uses = rt.using.len()
-    let t = Tree { place: rt.place, is_library: rt.loading, macros: rt.macros }
+    let t = Tree { place: rt.place, is_library: rt.loading, is_form: name == 0, macros: rt.macros }
     t.see_macros(rt, 0)
     let _ = read_function_body(mut rt, mut t, name, l, NO_BODY)?
     // From the inside out, as each function needs the addresses of those in it.

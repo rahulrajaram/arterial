@@ -24,10 +24,13 @@ FAMILIES = {
     'flags of a symbol': (r'STANDARD|STANDARD_VARIABLE|KEYWORD|INTERNAL|LIBRARY_(FUNCTION|MACRO)|CALLS_\w+|ASKS_BY_NAME|SPECIAL|CONSTANT|HAS_GRAMMAR',
                           lambda n, all: n & (n - 1) == 0 and 1 < n < 1 << all['OPERATOR_SHIFT']),
     'flags of a name in a package': (r'EXPORTED|SHADOWING', lambda n, all: n & (n - 1) == 0 and n <= all['ENTRY_BITS']),
-    'packages': (r'COMMON_LISP|COMMON_LISP_USER|\w+_PACKAGE', below(4096)),
-    'structure types': (r'STREAM_TYPE|RESTART_TYPE|INSTANCE_TYPE|LAST_OWN_TYPE', below(1000)),
+    'packages': (r'COMMON_LISP|COMMON_LISP_USER|(?!THE_)\w+_PACKAGE', below(4096)),
+    'structure types': (r'(STREAM|RESTART|READTABLE|DISPATCH|INSTANCE)_TYPE', lambda n, all: n <= all['LAST_OWN_TYPE']),
     'uses': (r'USE_(?!KIND$)\w+', lambda n, all: n <= all['USE_KIND']),
     'fixed constants': (r'CALLED_MACRO|CALLED_FORM|FAILING_DATUM', lambda n, all: n < all['FIXED_CONSTANTS']),
+    'lists of a package': (r'(INTERNAL|EXTERNAL|INHERITED|SHADOWING|ALL)_SYMBOLS|(USED|USING|ALL|THE)_PACKAGES?|NICKNAMES', lambda n, _: n > 0 and n & (n - 1) == 0),
+    'changes to a package': (r'USE|UNUSE|EXPORT|UNEXPORT|IMPORT|SHADOWING_IMPORT|SHADOW|UNINTERN|DELETE|RENAME|MAKE', below(11)),
+    "places in SETTINGS": (r'PRINT_(ARRAY|BASE|CASE|CIRCLE|GENSYM|LENGTH|LEVEL|PRETTY|RADIX|READABLY)|READ_(BASE|EVAL|SUPPRESS)|READTABLE', below(19)),
     'system calls': (r'\w+_CALL', below(512)),
     'names without a number': (r'(SPECIAL|UNSET|MACRO)_HERE', lambda n, _: n > 1 << 63),
     'outputs': (r'STANDARD_OUTPUT|ERROR_OUTPUT', lambda n, _: n in (1, 2)),
@@ -37,7 +40,7 @@ FAMILIES = {
 ALONE = r'''NOWHERE | COMPARED_CLOSELY | MINUS_ONE | SMALLEST_FIXNUM | PUSHED_HERE | MAX_\w+ | MOST_\w+ | FEWEST_\w+ | LARGEST_\w+ | DEEPEST_\w+ | HASHED_PARTS | \w+_BYTES | \w+_MARGIN | \w+_SHIFT | \w+_BITS | \w+_VALUES
     | LIBRARY_STACK | OUTPUT_BUFFER | PARENTS | POLL_OUT | OUTPUT_FAILED | ACTION_FLAGS | HANDLER_FLAGS | SIGNAL_IGNORED | INTERRUPTED | WOULD_WAIT | PATIENCE | HANDLER_DATA | POLL_REQUEST | TIMER_\w+ | KILL_SIGNAL | BACKGROUND_WRITE | LIBRARY_HEAP | COLLECT_AFTER | STRESS_\w+ | PAGE | PROT_\w+ | MADV_\w+ | NEAR_EXITS | FAR_EXITS | FIXED_CONSTANTS | RECORD_WORDS | USE_KIND
     | BOX_VALUE | EXIT_TARGET | STORE_ENTRIES | NO_\w+ | VALUES_LOST | ONE_VALUE | NOT_ASCII | SLOTS_APART | POSITION_STEP | TEXT_FRAMES
-    | EXPANDER_NESTING | UNMADE | SINGLE_FLOAT'''.replace('\n', '').replace(' ', '')
+    | EXPANDER_NESTING | UNMADE | SINGLE_FLOAT | LAST_OWN_TYPE | LIBRARY_SLOTS | TEN'''.replace('\n', '').replace(' ', '')
 
 directory = sys.argv[1] if len(sys.argv) > 1 else sys.path[0] + '/../src'
 numbers, where, wrong = {}, {}, []

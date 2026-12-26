@@ -41,13 +41,14 @@ run r.lisp; check "refusal" 3 'a' "r.lisp:1:13: refused: DISASSEMBLE is not supp
     |             ^^^^^^^^^^^^^^^^\n"
 # So do the lines about a definition that failed, and the warnings at the end.
 printf '%s\n' '(defun g () (if))' '(princ "x" *error-output*)' '(g)' '(defun h () (nowhere))' '(princ "y" *error-output*)' >g.lisp
-run g.lisp; check "later errors and warnings" 1 '' 'g.lisp:1:13: error[program-error]: IF needs a test and one or two forms
+run g.lisp; check "later errors and warnings" 1 '' 'g.lisp:1:13: warning[program-error]: IF needs a test and one or two forms
+x
+g.lisp:1:13: error[program-error]: IF needs a test and one or two forms
   1 | (defun g () (if))
     |             ^^^^
   note: syntax: (if TEST-FORM THEN-FORM [ELSE-FORM])
-  note: so G is not defined
-xy
-g.lisp: 1 later form failed only because G is not defined (see 1:13): line 3
+  in (G), called at 3:1
+y
 g.lisp:4:14: warning[undefined-function]: there is no function NOWHERE
   4 | (defun h () (nowhere))
     |              ^^^^^^^\n'

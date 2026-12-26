@@ -59,6 +59,7 @@
     ((tag go-tag) (or (symbolp item) (integerp item)))
     (lexical (variable-p item))
     (object t)
+    (value-type (member item '(t (values) (values &rest t)) :test #'equal))
     (case-key (and (atom item) (not (member item '(t otherwise)))))
     (string (stringp item))
     (form (form-p item))
@@ -126,6 +127,7 @@
                (go-tag (pick '(a0 5 5 3)))
                (lexical (pick (list* 'w 'w *variables*)))
                (object (pick '(nil 7 (a . b) (if) integer)))
+               (value-type (pick '(t (values) (values &rest t))))
                (case-key (pick '(nil 7 b0 :k)))
                (string "text")
                (specializer 'integer)
@@ -274,7 +276,7 @@
          (accepted (let ((*standard* nil)) (fits (fifth rule) items))))
     ;; Operators with rules about names are judged only on their own, below; skip a default that has one.
     ;; Arterial refuses a repeated variable. The same name in a default is fine, but looks alike here, so skip both.
-    (unless (or (find-if (lambda (x) (member x '(go return return-from setq tagbody let dolist dotimes flet labels
+    (unless (or (find-if (lambda (x) (member x '(go return return-from setq psetq tagbody let dolist dotimes flet labels
                                                  multiple-value-setq multiple-value-bind))) (leaves items))
                 (> (count 'quote (leaves items)) 1) ; could be a pattern that binds QUOTE twice
                 (and accepted (not (distinct-p (unflat items)))) (malformed-dot-p items)
@@ -531,7 +533,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
             (return (and (member nil blocks) (all args)))
             (tagbody (tagged args blocks variables))
             (go (member (car args) tags))
-            (setq
+            ((setq psetq)
              (loop for (v form) on args by #'cddr
                    always (and (member v variables) (scoped-p form blocks tags variables))))
             (setf (loop for (place form) on args by #'cddr
@@ -568,12 +570,12 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
            (defines-lisps-name-p (car x)) (defines-lisps-name-p (cdr x)))))
 ;; A name given twice is undefined, and an error in some of these places.
 (defun names-twice-p (x)
-  "True if a form in X binds a variable or has a tag twice."
+  "True if a form in X binds a variable, a function or a macro, or has a tag, twice."
   (and (consp x)
        (or (let ((names (mapcar (lambda (y) (if (consp y) (car y) y))
                                 (case (car x)
                                   (tagbody (remove-if #'consp (flat (cdr x))))
-                                  ((let lambda) (and (consp (cdr x)) (flat (cadr x))))
+                                  ((let lambda macrolet flet labels multiple-value-bind) (and (consp (cdr x)) (flat (cadr x))))
                                   ((defun defmacro) (and (consp (cdr x)) (consp (cddr x)) (flat (caddr x))))))))
              (/= (length names) (length (remove-duplicates names))))
            (names-twice-p (car x)) (names-twice-p (cdr x)))))
@@ -594,7 +596,7 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
       (values (let ((*print-pretty* nil))
                 (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))" whole))
               ;; An exit without its target and a new definition of NIL are errors by arterial's choice, so what has them may be either.
-              (cond (accepted "F")
+              (cond ((and accepted (not (names-twice-p whole))) "F")
                     ((and standard (not (intersection '(go return return-from) (leaves whole)))
                           (not (defines-lisps-name-p whole)) (not (names-twice-p whole)))
                      "refused")

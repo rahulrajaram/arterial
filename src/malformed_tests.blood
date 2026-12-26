@@ -26,11 +26,11 @@ test "a malformed form in a cleanup or while an error is reported does not hide 
     } }
 }
 
-test "at top level nothing of a form with a malformed part runs, and the report has the place of that part" {
+test "what comes before a malformed part of a form runs, and the report has the place of that part" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let (out, reports) = results_and_reports("(defvar *v* 1)\n(list (setq *v* 2)\n  (let ((:k 1)) 2))\n*v* (defun f () 1) (defun f () (quote)) (f) (progn (setq *v* 3) (if)) *v*", Memory {})
-        assert out == "*V*\nERROR PROGRAM-ERROR\n1\nF\nERROR PROGRAM-ERROR\n1\nERROR PROGRAM-ERROR\n3\n"
-        assert reports.contains("3:9: error[program-error]: a keyword cannot be a variable") && reports.contains("the older definition of F still stands")
+        assert out == "*V*\nERROR PROGRAM-ERROR\n2\nF\nF\nERROR PROGRAM-ERROR\nERROR PROGRAM-ERROR\n3\n"
+        assert reports.contains("3:9: error[program-error]: a keyword cannot be a variable") && !reports.contains("the older definition")
         let (_, expanded) = results_and_reports("(defmacro m () '(if))\n (m)", Memory {})
         assert expanded.contains("2:2: error[program-error]: IF needs a test and one or two forms") && expanded.contains("found in the expansion of M")
     } }
@@ -60,12 +60,17 @@ test "a standard macro without a grammar may be at fault itself, so what it make
             assert "$form ${result_of("(ignore-errors (eval '$form))")}".starts_with("$form refused: ")
         }
         // What the program wrote inside is the program's. These macros check their own parts, so whatever else is wrong is the program's too.
-        for form in ["(with-output-to-string (5) 1)", "(handler-case 1 (error (5) 1))", "(progn (handler-case 1 (error (:c) 1)))", "(handler-case (let ((a 1) (a 2)) a) (error () 1))", "(ignore-errors (if))", "(handler-bind ((error #'list)) (if))", "(restart-case (if) (r () 1))", "(restart-bind ((r #'list)) (if))", "(with-simple-restart (r \"a\") (if))", "(with-simple-restart r 1)",
-            "(with-output-to-string (s) (if))", "(typecase 1 (string (if)) (t 5))", "(etypecase 1 (integer (if)))", "(assert (if))", "(handler-case 1 (:no-error (a a) 1))", "(let () (restart-case 1 (r (a a) 1)))"] {
+        for form in ["(with-output-to-string (5) 1)", "(handler-bind ((error #'list)) (if))", "(restart-case (if) (r () 1))", "(restart-bind ((r #'list)) (if))", "(with-simple-restart (r \"a\") (if))", "(with-simple-restart r 1)",
+            "(with-output-to-string (s) (if))", "(etypecase 1 (integer (if)))", "(assert (if))", "(handler-case 1 (:no-error (a a) 1))"] {
             assert "$form ${result_of("(handler-case (eval '$form) (error () :err))")}" == "$form :ERR\n"
             assert "$form ${result_of(form)}" == "$form ERROR PROGRAM-ERROR\n"
         }
-        assert result_of("(handler-case (if) (error () 1)) (list 1)") == "ERROR PROGRAM-ERROR\n(1)\n"
+        // The part is an error only where the program comes to it.
+        for (form, value) in [("(handler-case 1 (error (5) 1))", "1"), ("(handler-case (car 1) (error (5) 1))", ":ERR"), ("(progn (handler-case 1 (error (:c) 1)))", "1"), ("(handler-case (let ((a 1) (a 2)) a) (error () 1))", "1"), ("(ignore-errors (if))", "NIL"),
+            ("(typecase 1 (string (if)) (t 5))", "5"), ("(typecase \"\" (string (if)) (t 5))", ":ERR"), ("(let () (restart-case 1 (r (a a) 1)))", "1"), ("(let () (restart-case (invoke-restart 'r 1 2) (r (a a) 1)))", ":ERR")] {
+            assert "$form ${result_of("(handler-case (eval '$form) (error () :err))")}" == "$form $value\n"
+        }
+        assert result_of("(handler-case (if) (error () 1)) (list 1)") == "1\n(1)\n"
         assert result_of("(eval '(let () (handler-case 1 (error () 1)) (if)))") == "ERROR PROGRAM-ERROR\n"
         // The doubt covers what a macro of the program makes inside, and nothing after it.
         for form in ["(loop do (n))", "(list (loop do (n)))"] { assert result_of("(defmacro n () '(if)) $form").starts_with("N\nrefused: ") }
@@ -116,7 +121,8 @@ test "what no Lisp allows is an error, and what is right or only missing is none
 
 test "names that a program may give to a variable are refused, not errors" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        for form in ["(let ((&mine 1)) &mine)", "(let (x) (declare (mine x)) x)", "#'(setf car)",
+        assert result_of("(let ((&mine 1)) &mine)") == "1\n"
+        for form in ["(let ((x 1)) (defvar &mine 1))", "(let (x) (declare (mine x)) x)", "#'(setf car)",
             "(defmacro m (&rest (a b)) a)", "(defmacro m (&whole (a b) c) a)", "(defmacro m (a &environment e) a)", "(defmacro m (&optional ((a . b))) a)"] {
             let out = result_of(form)
             if form.ends_with("((a . b))) a)") { assert out == "M\n"; continue }
@@ -226,7 +232,7 @@ test "the report of a malformed form marks the wrong part, and says what may hel
             ("(let x 1)", "-:1:6: error[program-error]: LET needs a list of variables\n  1 | (let x 1)\n    |      ^"),
             ("(cond (t 1) x)", "-:1:13: error[program-error]: a COND clause must be a list that begins with a test\n  1 | (cond (t 1) x)\n    |             ^"),
             ("(if 1 2 3 '4)", "-:1:11: error[program-error]: IF needs a test and one or two forms\n  1 | (if 1 2 3 '4)\n    |           ^^ one too many\n  help: to do several things in one branch, wrap them in `(progn ...)`\n  note: syntax: (if TEST-FORM THEN-FORM [ELSE-FORM])"),
-            ("(defun f (x)\n  (if x (return x) 0))", "-:2:9: error[program-error/no-block]: RETURN: no block named NIL is around this form\n  2 |   (if x (return x) 0))\n    |         ^^^^^^^^^^\n  help: to leave the function: `(return-from f x)`\n  note: so F is not defined"),
+            ("(defun f (x)\n  (if x (return x) 0))\n(f 1)", "-:2:9: error[program-error/no-block]: RETURN: no block named NIL is around this form\n  2 |   (if x (return x) 0))\n    |         ^^^^^^^^^^\n  help: to leave the function: `(return-from f x)`\n  in (F 1), called at 3:1"),
             ("(return-from a 1)", "-:1:14: error[program-error/no-block]: RETURN-FROM: no block named A is around this form\n  1 | (return-from a 1)\n    |              ^"),
             ("(go on)", "-:1:5: error[program-error]: GO: no TAGBODY around this form has this tag\n  1 | (go on)\n    |     ^^"),
             ("(defun fill (x) x)", "-:1:8: error[program-error/standard-name]: FILL is a name of Lisp itself and cannot be redefined\n  1 | (defun fill (x) x)\n    |        ^^^^\n  help: choose another name"),
@@ -249,7 +255,7 @@ test "a name of Lisp itself cannot be defined, and the program goes on" {
             assert "$form ${result_of("$form (car '(1 2))")}" == "$form ERROR PROGRAM-ERROR\n1\n"
         }
         // As a local function a name is allowed that Lisp gives no function (CLHS 11.1.2.1.2.1). One that arterial lacks may be either.
-        for name in ["nil", "t", "fixnum", "*print-base*", "nsublis"] { assert "$name ${result_of("(flet (($name () 1)) 2)")}".starts_with("$name refused: ") }
+        for name in ["nil", "t", "fixnum", "*terminal-io*", "nstring-upcase"] { assert "$name ${result_of("(flet (($name () 1)) 2)")}".starts_with("$name refused: ") }
         // Handlers from before the macro that defines it are there again.
         assert result_of("(handler-case (progn (ignore-errors (eval '(defstruct car a))) (car 1)) (type-error () 'handled))") == "HANDLED\n"
         // In a package that shadows the name, it is the program's own.
@@ -302,4 +308,136 @@ test "looking for the line that is indented wrongly takes time in proportion to 
     assert misindented("(a #(b\n    c") is .Some((at, list)) && (at, list) == (11, 4)
     assert misindented("(a #.(b\n      (c d\n      e") is .Some((at, list)) && (at, list) == (25, 14)
     assert misindented("(a #(b\n     c) ,@(d\n           e") is .None
+}
+
+/// What is wrong, by itself.
+const WRONG_FORMS: str = r#"
+(if)
+(if 1 2 3 4)
+(let ((a 1 2)) a)
+(let ((:k 1)) 1)
+(let ((a 1) (a 2)) a)
+(let* ((x 5) (y)  (z 1 2)) (setq n 9))
+(let ((f (lambda () (setq n 9))) (g 1 2)) (funcall f))
+(flet ((f () (setq n 9)) (g)) (f))
+(labels ((f () (g)) (g () (setq n 9)) . 5) (f))
+(macrolet ((m)) 1)
+(macrolet ((m () 1) (o (&rest) 1)) (m))
+(lambda (a a) 1)
+((lambda (a a) 1) 1 2)
+(function (lambda (5) 1))
+(function 5)
+(quote)
+(quote 1 2)
+(setq n)
+(setq 5 1)
+(progn 1 . 2)
+(5 6)
+((car n) 1)
+(go nowhere)
+(return-from nowhere (setq n 9))
+(block 5 1)
+(tagbody a a)
+(declare (special n))
+(let ((x 1)) (declare (type)) x)
+(let ((x 1)) 5 (declare (special x)) x)
+(multiple-value-bind (a a) 1 a)
+(multiple-value-bind)
+(catch)
+(unwind-protect)
+(cond 5)
+(when)
+(dotimes (i) 1)
+(dolist x 1)
+(setf (car) 1)
+(setf (car n))
+(case 1 5)
+(destructuring-bind (a &rest) '(1 2) a)
+(m-if)
+(m-error)
+(m-car)
+(m-call)
+(setf (m-error) 1)
+"#
+
+/// Programs around a wrong form, which stands for @: what they give if they come to it, and if they don't. N counts what has run.
+const PLACES_OF_WRONG: [(str, str, str); 11] = [
+    ("(if c @ n)", ":WRONG 1", "1 1"), ("(progn (setq n 2) (if c @ n))", ":WRONG 2", "2 2"), ("(list (setq n 2) (if c (list 1 @ (setq n 3)) 5) 6)", ":WRONG 2", "(2 5 6) 2"),
+    ("(unwind-protect (if c @ 5) (setq n 2))", ":WRONG 2", "5 2"), ("(unwind-protect (setq n 2) (if c @) (setq n 3))", ":WRONG 2", "2 3"), ("(funcall (lambda (x) (setq n x) (if c @ x)) 4)", ":WRONG 4", "4 4"),
+    ("(let ((x 7)) (flet ((f () (setq n x) (if c @ (setq x 8)))) (f) (list x n)))", ":WRONG 7", "(8 7) 7"), ("(block b (tagbody (setq n 2) (if c @) (return-from b n)))", ":WRONG 2", "2 2"),
+    ("(+ 1 (* 2 (handler-case (+ n (if c @ 1)) (error () (setq n 5)))))", "11 5", "5 1"), ("(let ((*s* 2)) (setq n *s*) (if c @ *s*))", ":WRONG 2", "2 2"), ("(m-same (progn (setq n 2) (if c @ n)))", ":WRONG 2", "2 2"),
+]
+
+test "a wrong form is an error if and when the program comes to it, wherever it stands, and changes nothing around it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let macros = "(defvar *s* 1) (defmacro m-if () '(if)) (defmacro m-error () (error \"bad\")) (defmacro m-car () (car 5)) (defmacro m-call (x) x) (defmacro m-same (x) x)"
+        for wrong in WRONG_FORMS.lines() {
+            if wrong == "" { continue }
+            let program = macros.clone()
+            let want = "*S*\nM-IF\nM-ERROR\nM-CAR\nM-CALL\nM-SAME\n"
+            for (place, reached, passed) in PLACES_OF_WRONG {
+                let form = place.replace("@", wrong)
+                // What it declares, binds and leaves is as before: the same variables are used after it.
+                for (c, value) in [("t", reached.clone()), ("nil", passed.clone())] {
+                    program = "$program (let ((n 1) (c $c)) (list (handler-case $form (error () :wrong)) n *s*))"
+                    want = "$want($value 1)\n"
+                }
+            }
+            assert "$wrong ${result_of(program)}" == "$wrong $want"
+        }
+    } }
+}
+
+test "a wrong form is told of once, when it is compiled, and an error of a macro with what it was" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (program, want) in [
+            ("(defun f (x) (if x 1 (if)))", "1:22 program-error IF needs a test and one or two forms"), ("(defun f (x)\n (list (5 x) (6 x)))", "2:8 program-error/not-a-function 5 cannot be called;2:14 program-error/not-a-function 6 cannot be called"),
+            ("(defmacro m () (car 5)) (defun f () (m))", "1:21 type-error/argument argument 1 of CAR must be a list, got 5"), ("(defmacro m () (error \"a~A\" 1)) (list (if nil (m)))", "1:16 simple-error a1"),
+            ("(dotimes (i 3) (ignore-errors (eval '(list (if)))))", "1:31 program-error IF needs a test and one or two forms"),
+            // The whole form has its error at once, and nothing is wrong with a right one.
+            ("(if)", ""), ("(defun f (x x) 1)", ""), ("(defun f (x) (if x 1 2))", ""), ("(defmacro m () (ignore-errors (car 5))) (list (m))", ""), ("(list (car 5))", ""),
+        ] {
+            let s = Session.new(program) catch { _ => { assert false; return } }
+            while (s.next() catch { _ => .None }) is .Some(_) {}
+            let found = ""
+            for d in s.rt.mistakes {
+                assert d.is_warning && !d.is_error()
+                found = "$found${if found == "" { "" } else { ";" }}${short_place(s.rt, d.start)} ${d.code} ${d.message}"
+            }
+            assert "$program $found" == "$program $want"
+        }
+    } }
+}
+
+/// Each program has a wrong form that leaves something further out, or uses it, from a function of its own, before it turns out wrong: @ is where it stands, after what it leaves.
+const LEAVES_AND_IS_WRONG: [str; 12] = [
+    "(let ((w (lambda () (return-from b))) (1 2)) 3)", "(let ((w (lambda () (go c))) (1 2)) 3)", "(let ((w (lambda () (return-from b (go c)))) (1 2)) 3)", "(let ((w (return-from b 5)) (1 2)) 3)", "(let ((w (go c)) (1 2)) 3)",
+    "(let ((w (unwind-protect 1 (return-from b 5))) (1 2)) 3)", "(let ((w (unwind-protect (go c) (return-from b 5))) (1 2)) 3)", "(let ((w (lambda () (setq x (list x y)))) (1 2)) 3)", "(let ((w (lambda () (f 1))) (1 2)) 3)", "(let ((w (lambda () #'f (lambda () (setq y (return-from b x))))) (1 2)) 3)",
+    "(flet ((g () (return-from b (go c)))) (g) . 5)", "(labels ((g () (h) (return-from b x)) (h () (g) (go c)) (5 () 1)) (g))",
+]
+
+test "a wrong form forgets what it needed to leave a block or a tagbody further out" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // What stands after the wrong form leaves the same block or tagbody, has variables of its own, or does nothing with them.
+        let after = ["(setq x 6)", "(funcall (lambda () (return-from b (list x y))))", "(let ((p 11) (q 12)) (funcall (lambda () (setq x (list p q x)))))", "(funcall (lambda () (let ((p 13)) (setq p (list p y)) (setq x p) (go c))))", "(unwind-protect (return-from b x) (setq y 9))"]
+        let values = ["(6 2)", "(:LEFT (1 2) 1 2)", "((11 12 1) 2)", "((13 2) 2)", "(:LEFT 1 1 9)"]
+        // Directly, in functions that stay around it, and where the program doesn't come to it.
+        let places = ["@", "(funcall (lambda () @))", "(funcall (lambda () (let ((z 3)) (funcall (lambda () (list z @))))))", "(if (consp x) @)", "(funcall (lambda () (if (consp x) @)))", "(unwind-protect 1 (if (consp x) @))"]
+        for wrong in LEAVES_AND_IS_WRONG {
+            let program = ""
+            let want = ""
+            for place in places {
+                for i in 0..after.len() {
+                    let form = place.replace("@", wrong)
+                    program = "$program (funcall (lambda (x y) (flet ((f (n) (list n x))) (let ((r (block b (tagbody (handler-case $form (error () nil)) ${after[i]} c) :end))) (if (eq r :end) (list x y) (list :left r x y))))) 1 2)"
+                    want = "$want${values[i]}\n"
+                }
+            }
+            assert "$wrong ${result_of(program)}" == "$wrong $want"
+        }
+        for (program, value) in [("(list (block b (let ((w (lambda () (return-from b))) (1 2)) 3)))", "ERROR PROGRAM-ERROR"), ("(defun f () (list 1 (block b (if nil (let ((w (lambda () (return-from b 5))) (1 2)) 3) 8)))) (f)", "F\n(1 8)"),
+            ("(defun f () (list 1 (tagbody (if nil (let ((w (lambda () (go b))) (1 2)) 3) 8) b))) (f)", "F\n(1 NIL)")] {
+            assert "$program ${result_of(program)}" == "$program $value\n"
+        }
+    } }
 }

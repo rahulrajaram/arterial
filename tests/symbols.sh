@@ -48,7 +48,7 @@ redefine() {
   case $1 in NIL|T) return ;; esac # `(defconstant t 1)` is no form that shows more than the others
   if grep -qxF -- "$1" "$tmp/constants"; then # one that arterial has: no Lisp may change it
     ask redefine "$1" "(defvar $1)" "ERROR PROGRAM-ERROR"
-    ask redefine "$1" "(defconstant $1 1)" "ERROR SIMPLE-ERROR"
+    ask redefine "$1" "(defconstant $1 'a)" "ERROR SIMPLE-ERROR"
     return
   fi
   local want=refused; case $1 in "&"*) want="ERROR PROGRAM-ERROR" ;; esac # no variable can have the name of a lambda list keyword

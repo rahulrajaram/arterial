@@ -5,6 +5,9 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **Type declarations are not checked.** SBCL treats `(declare (type fixnum x))` as an assertion and signals an
   error when a value of another type is bound to `x`. arterial accepts the declaration and ignores it. Operations
   still check their arguments, so a wrong type is reported where it matters, not where it was declared.
+- **`the` always checks the values that its type names.** One of another type is a `type-error` with that value, also when `the` is a place, before anything is
+  stored. A value that is missing counts as `nil`, except after `&optional`. The standard leaves a wrong value undefined; SBCL signals the same error, but lets some
+  go when it doesn't know how many values there are: with `(defun two () (values 'a 1))`, `(multiple-value-list (the character (two)))` is `(a 1)` there. A type that `typep` doesn't know here is refused, except that one like `(function (t) t)` asks only for a function.
 - **The `:type` of a structure's slot is checked, and stays what it was at the `defstruct`.** What a constructor or `setf` puts into the slot has that type,
   or there is a `type-error` and the slot keeps its value; a constant that cannot fit is also a warning. The standard leaves the check to the implementation. If a name of `deftype` in it is defined again,
   the slot keeps the old type, except inside `(cons ...)` or if the name was not defined yet at the `defstruct`: then each use looks it up; in SBCL a `setf` that is compiled later takes the new one. The error names the type as the program wrote it.
@@ -13,6 +16,8 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   must be of that type and names no error. SBCL signals a `type-error`.
 - **A declaration that can mean nothing is refused.** That is one with a list that is no type, an `optimize` quality
   other than the five standard ones, or a standard name as a special variable. The standard leaves these undefined.
+- **`continue` after a symbol that `defpackage` was to import and that is missing makes it in the new package.** SBCL makes it in the other one.
+  The standard says that no symbol is made in any package but the one being defined.
 - **`defconstant` with another value is an error without a way to continue.** The report names both values. SBCL
   signals an error that offers to keep the old value or take the new one.
 - **An exit to something that is already being left is a `control-error`.** In
@@ -30,18 +35,26 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   combining vowel sign do not end a word. In SBCL they do.
 - **`prin1` of a character outside ASCII writes the character itself,** as in `#\é`. SBCL writes its Unicode name.
   The control characters 128 to 159 are written by number, as `#\U+0085`.
+- **A symbol of decimal digits has bars under any `*print-base*`,** so `|19|` has them in base 2. SBCL writes `19` there.
+- **`*print-level*` counts a structure without slots as an object with components,** so at the limit it is `#`. SBCL writes it in full.
+- **A function whose lambda list or declarations are wrong signals that on every call,** when `compile` made it. The second and third value of `compile` are true then, as in SBCL,
+  and also if a form inside is malformed. A call with the wrong number of arguments, or a constant of the wrong type, is not found before it runs. The standard leaves this open.
 - **`eval` compiles each part of a form just before it runs it.** What the compiler can't do ends the program where the
   form is evaluated, and no handler sees it. SBCL evaluates simple calls without its compiler.
-- **A malformed form ends the whole top-level form that contains it,** before any of that runs, with a `program-error`:
-  after `(defun f () (if))` there is no `f`. In `eval` a handler sees the error. The standard lets a compiler signal it
-  (CLHS 3.2.5). SBCL warns, and the error comes when the malformed part runs.
-  The forms of a `progn` or `locally` at top level are top-level forms themselves: in `(progn (setq *n* 1) (if))` the first one runs.
-  A definition with such a form in it leaves nothing behind: no type, function, reader or special variable, and what had the name before stays.
-  What a macro called in it defines for itself stays. A condition type that it defines below the failed one keeps that failed type as its parent:
-  once the failed one is defined correctly, a handler for it doesn't get conditions of the other, and defining the other again is refused.
+- **A malformed form is an error when the program comes to it,** as in SBCL, and the forms around it work: `(list (if nil (if) 2))` is `(2)`. A line on standard error tells of
+  it when it is compiled. The innermost wrong form is replaced; one with a wrong list of variables or parameters is so as a whole. If that is the whole form that `eval` or
+  the file gives, or a definition itself, as in `(defun f (x x) 1)`, evaluating it is the error, and nothing is defined. In a clause of `handler-case` or `restart-case` a
+  wrong form counts only if the clause is chosen, as in SBCL. So does a name that no variable can have, `(error (5) 1)`, where SBCL signals an error for the whole `handler-case`.
+- **An error that a macro function signals inside a form is signalled again, as it was, where the call stands.** No handler from outside the macro function sees it earlier. SBCL makes
+  it a `program-error`. One that it only passes to `signal`, and then goes on, is seen by no handler outside; in SBCL it is. If the call is the whole form that is evaluated, its error is one of evaluating it, and handlers see it while the macro function runs.
+- **A definition whose evaluation is left by a macro function,** with `throw` for example, leaves nothing behind: no type, function, reader or special variable, and what had the name before stays.
+  What a macro called in it defines for itself stays. A condition type that it defines below the one that was left keeps that type as its parent:
+  once the outer one is defined, a handler for it doesn't get conditions of the other, and defining the other again is refused.
 - **`go` without its tag and `return-from` without its block are malformed too.** The standard leaves both undefined.
 - **Macro calls are expanded also in code that can never run.** The standard leaves open when, and how often, a macro
   function is called. SBCL can leave such a call out, and expands in another order.
+- **`rotatef` and `shiftf` evaluate the subforms of all places before they read the first place,** as SBCL does. The notes of CLHS SHIFTF
+  can be read so that each place is read right after its own subforms. It matters only if a subform changes an earlier place.
 - **`(setf (symbol-function 'name) ...)` turns a macro into a function,** as the notes of CLHS SYMBOL-FUNCTION allow. In SBCL the name stays a macro.
 - **A comma outside a backquote is no error in a text that `#+` or `#-` leaves out,** and neither is a character after `#` that no Lisp defines. The
   text may be meant for another Lisp.
@@ -64,3 +77,5 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
 - **`defgeneric` for a name with an ordinary function or a macro is a `program-error`, `defmethod` for it another `error`,** as their pages say.
 - **`generic-function` is not below `standard-object`,** as in the class precedence list on its page. In SBCL it is.
 - **`mapcar` and the others look at the function only when they call it,** so `(mapcar 0 nil)` is `nil`. SBCL signals a `type-error`.
+- **`shadowing-import` gives a symbol without a home package one,** the package it is imported into, as `import` does: the standard says it is like `import`. In SBCL the symbol stays without a home.
+- **Continuing a name conflict between packages keeps the symbol that was there** and makes it a shadowing symbol. That is the only way offered; SBCL lets the user choose either symbol.

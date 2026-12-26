@@ -36,7 +36,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('output','put_byte|has_room_to_write','.*','bytes for the system, outside the heap'),
  ('signals','signal_stub',r'x64\.at\(\.R8, CTX_WAITING.*','the context'),
  ('signals','handle_signals','own.*|data.*','an action for the system, outside the heap'),
- ('output','output_stream','at.*','an object being made'),
+ ('output','fixed_structure','at.*','an object being made'),
  ('tables','.*',r'entries\.slot_at\(.*','the index of a table, which holds no values'),
  ('tables','index_entries|grow_index',r'index \+ slotindex\.free_slot\(.*','the index of a table, which holds no values'),
  ('compile','emit_put_entry',r'x64\.at_index\(\.Rax, \.Rsi, \.Eight, 0\)','the index of a table, which holds no values'),
