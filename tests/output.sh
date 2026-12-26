@@ -248,15 +248,29 @@ printf 'ab c\n(1 (2)\n "a b") foo\nrest of it\néa line\na\\ b ;c\n1 |] | ] x y 
 want='\n(#\\a #\\b "b c" (1 (2) "a b") FOO "rest of it" #\\\303\251 NIL "\303\251a line") \n(|A B| #\\; NIL (C 1 |] |) X #\\ ) \n(Y :END :END :END :END NIL) \n(T T) '
 run i.lisp <i.txt; check "standard input from a file" 0 "$want" ''
 run i.lisp < <(for piece in 'ab' ' c\n(1 (2' ')\n "a ' 'b") fo' 'o\nrest of' ' it\n\303' '\251a line\na\\' ' ' 'b ;' 'c\n1 |' '] |' ' ] x' ' y '; do printf "$piece"; sleep 0.05; done); check "standard input in pieces" 0 "$want" ''
-echo '(print (list (handler-case (read-char) (stream-error () :error))))' >i.lisp
+echo '(print (list (handler-case (read-char) (end-of-file () :end) (stream-error () :error))))' >i.lisp
 run i.lisp </; check "standard input that cannot be read" 0 '\n(:ERROR) ' ''
-run i.lisp </dev/null; check "no standard input" 0 '\n(:ERROR) ' ''
+run i.lisp </dev/null; check "no standard input" 0 '\n(:END) ' ''
 printf '\377a' >i.txt; run i.lisp <i.txt; [ $code = 3 ] || { bad=$((bad + 1)); echo "FAIL standard input that is not UTF-8: $code"; }; count=$((count + 1))
+# What stands before the end of a piece can be a mistake only without the rest; and the last character of a piece can come back when the next is there.
+echo '(print (list (read) (read) (read) (read-char) (read-char) (peek-char) (unread-char #\b) (read-line)))' >i.lisp
+run i.lisp < <(for piece in ':' 'k cl-user:' ':a #' '\\Space ab' 'c\n'; do printf "$piece"; sleep 0.05; done); check "names in pieces" 0 '\n(:K A #\\Space #\\a #\\b #\\c NIL "bc") ' ''
+# A long line and a long form, in time that grows with their length.
+python3 -c 'print("x" * 3000000); print("(" + "(a) " * 300000 + ")")' >i.txt
+echo '(print (list (length (read-line)) (length (read))))' >i.lisp
+(ulimit -t 5; "$program" i.lisp <i.txt >out 2>err); code=$?; check "long standard input" 0 '\n(3000000 300000) ' ''
+# A terminal is asked, and nothing else.
+echo '(print (list (interactive-stream-p *standard-input*) (interactive-stream-p *terminal-io*) (interactive-stream-p *standard-output*)))' >i.lisp
+count=$((count + 1)); python3 - "$program" <<'P' || bad=$((bad + 1))
+import subprocess as sp,sys,pty
+m,s=pty.openpty(); out=sp.run([sys.argv[1],'i.lisp'],stdin=s,stdout=sp.PIPE).stdout
+if out!=b'\n(T T NIL) ': print('FAIL a terminal as standard input:',out); sys.exit(1)
+P
 # Nothing has come yet, but it may: only reading waits.
 echo '(print (list (listen) (read-char-no-hang) (clear-input))) (finish-output) (print (read-char))' >i.lisp
 run i.lisp < <(sleep 0.5; printf 'a'); check "standard input that is late" 0 '\n(NIL NIL NIL) \n#\\a ' ''
 # What waits is seen before the program waits.
-echo '(princ "name? ") (princ (read-line))' >i.lisp
+echo '(progn (princ "name? ") (princ (read-line)))' >i.lisp
 count=$((count + 1)); python3 - "$program" <<'P' || bad=$((bad + 1))
 import subprocess as sp,sys,select
 p=sp.Popen([sys.argv[1],'i.lisp'],stdin=sp.PIPE,stdout=sp.PIPE); asked=b''
