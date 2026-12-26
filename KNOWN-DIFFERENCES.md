@@ -22,6 +22,12 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   sign would be lost, and `(float-sign -0.0)` is `-1.0`. SBCL gives `-1.0` and `-1` too.
 - **`integer-decode-float` gives zero the smallest exponent of its format.** The standard allows any integer. SBCL gives 0.
 - **`(/ 0 -0.0)` is a `division-by-zero`,** as with any other zero for the divisor. SBCL signals `floating-point-invalid-operation`.
+- **`sqrt`, `exp`, `log`, `sin` and the other irrational functions give the nearest float,** each part of a complex result too, for arguments of any size. SBCL's last digit is often
+  another one, and with a large integer or ratio more than that. The result is a float also where it could be an integer: `(sqrt 4)` is `2.0`. They take about a tenth of a millisecond.
+- **`(atanh -2)` has the imaginary part `-1.5707964`.** The page puts the cut to the left of -1 in quadrant III, but its formula gives the opposite sign for this cut and for the other one.
+  SBCL has the plus sign on both.
+- **`(phase -0.0)` is `0.0`,** as the page defines the phase of zero to be zero. In SBCL it is pi.
+- **`(expt 0 0.0)` is a `division-by-zero`.** The standard leaves zero to the power of a zero that is no integer undefined. SBCL signals an error of its own.
 - **Products and quotients of complex floats are rounded once,** so each part is the float nearest to the exact result: `(expt #c(1.0 2.0) 2)` is
   `#C(-3.0 4.0)`. SBCL rounds after each step and can lose digits: it gives `#C(-3.0000005 3.9999998)`. The standard leaves the precision open.
 - **`(complex integer)` is the same type as `(complex rational)`,** so `(typep #c(1/2 2) '(complex integer))` is true. The standard has the type
