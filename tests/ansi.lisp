@@ -277,11 +277,11 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
       (let ((form (read-from-string text))) (push form *helper-forms*) (setf (gethash (second form) *functions*) (list (cons 0 form)))))))
 
 ;;; Judging. OUTPUT holds a line for each definition and one for the test itself.
-(defun one-value (form values)
-  "FORM, or one whose only value is the list of its values if the test expects none or several, as only the first is printed."
-  (if (= (length values) 1) form `(multiple-value-list ,form)))
+(defun one-value (form)
+  "FORM as one whose only value is the list of its values, as only the first is printed and the suite compares all."
+  `(multiple-value-list ,form))
 (defun matches (line values)
-  (let ((expected (if (= (length values) 1) (first values) values)))
+  (let ((expected values))
     (handler-case (with-suite-syntax
                     (multiple-value-bind (x end) (read-from-string line)
                       (and (= end (length line)) (funcall (find-symbol "EQUALP-WITH-CASE" :rt) x expected))))
@@ -371,7 +371,7 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
                         collect (let* ((own (needed (slot-of "FORM" entry)))
                                        (definitions (append (packages-of (cons (slot-of "FORM" entry) own) (cons (slot-of "NAME" entry) (slot-of "VALS" entry))) own)))
                                   (list id (slot-of "NAME" entry) (intersection own *helper-forms*) (length definitions) (slot-of "VALS" entry)
-                                        (write-program id (one-value (slot-of "FORM" entry) (slot-of "VALS" entry)) definitions)))))
+                                        (write-program id (one-value (slot-of "FORM" entry)) definitions)))))
            (results (run-programs *work*)))
       (loop for (id name helped definitions values unreadable) in tests
             collect (destructuring-bind (status lacks . output) (or (gethash id results) (error "no result for ~a" name))
