@@ -109,6 +109,7 @@ WORKS=[
 ('`every`, `coerce`',"(coerce '(1 2) 'vector)",'#(1 2)'),
 ('`format nil`, `with-output-to-string`','(list (format nil "~a" 1) (with-output-to-string (s) (princ 1 s)))','("1" "1")'),
 ('~? ~{ ~[ ~(','(format nil "~a ~s ~d ~x ~b ~o ~c ~p~*~?~{~a~}~[a~]~(A~)~&~%" 1 "a" 1 255 2 8 #\\a 2 0 "~a" (list 1) (list 1 2) 0)',''),
+('`*package*` ✓','(let ((*package* (find-package "KEYWORD"))) (list (package-name *package*) (intern "A")))','("KEYWORD" :A)'),
 ('Your own special variables','(defvar *v* 1) (defun g () *v*) (let ((*v* 2)) (g))','2'),
 ('`multiple-value-bind`',"(list (eval '(+ 1 2)) (funcall #'car '(1)) (apply #'+ '(1 2)) (multiple-value-bind (a b) (values 1 2) (list b a)))",'(3 1 3 (2 1))'),
 ('`fboundp`, `fdefinition`',"(list (fboundp 'no-such) (funcall (fdefinition 'car) '(1)))",'(NIL 1)'),

@@ -111,7 +111,7 @@ The message names what is missing ✓. If a new version can do more, this table 
 | Input and output | `open`, `with-open-file`, `read-line`, `with-input-from-string` | Output to the terminal: `print`, `princ`, `write-line`, `(format t "a")` ✓. `--print-values` also prints each top-level form's value. `format nil`, `with-output-to-string`, `parse-integer` |
 | `format` | `~f`, `~t`, `~<`, `~r` without a base | `~a ~s ~d ~x ~b ~o ~c ~p ~% ~& ~* ~? ~{ ~[ ~(` |
 | Classes | `defclass`, `defgeneric`, `defmethod`, `make-instance`, `with-slots` | |
-| Binding the printer's and reader's variables | `*print-base*`, `*standard-input*` and the others of the standard | Your own special variables; `*standard-output*`, `*error-output*`, `*trace-output*` ✓ |
+| Binding the printer's and reader's variables | `*print-base*`, `*standard-input*` and the others of the standard | Your own special variables; `*standard-output*`, `*error-output*`, `*trace-output*` ✓; `*package*` ✓ |
 | Values and functions | `prog1`, `prog2`, `the`, `documentation`, `compile` | `eval`, `funcall`, `apply`, `multiple-value-bind`, `complement`, `constantly`, `fboundp`, `fdefinition` |
 | Files and tools | `load`, `require`, `compile-file`, `use-package`, `trace`, `time`, `sleep`, `get-universal-time` | |
 | Reader | `#.`, `#p` | `#'`, `#\a`, `#+`, `#-`, `#x`, backquote |
