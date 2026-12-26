@@ -376,7 +376,7 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
     if head == rt.read_in {
         let place = rt.place
         let reader = macro_function(mut rt, head)?
-        let form = expand(mut rt, x, reader, 0, false)?
+        let form = expand(mut rt, x, reader, outer_environment(mut rt)?, 0, false)?
         add_work(mut rt, form, .One, place, nesting)
         return .None
     }
@@ -384,7 +384,7 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
     if macro != 0 {
         let was_inner = rt.is_inner
         rt.is_inner = false
-        let expansion = expand(mut rt, x, macro, 0, false)?
+        let expansion = expand(mut rt, x, macro, outer_environment(mut rt)?, 0, false)?
         rt.is_inner = was_inner
         let place = made_by(rt, rt.place, head)
         rt.is_doubtful = rt.is_doubtful || !is_sure(head)
@@ -404,13 +404,13 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
         return .None
     }
     if name == "LOCALLY" { return take_apart(mut rt, x, nesting)? }
-    if name == "MACROLET" {
+    if name == "MACROLET" || name == "SYMBOL-MACROLET" {
         // Its forms are top-level forms too (CLHS 3.2.3.1). What it holds stays in `rt.held` as long as the work that led here.
         let place = rt.place
         let around = rt.macros
         let at = rt.held.len()
         rt.held.push(x)
-        rt.macros = local_macros(mut rt, macro_definitions(rt, x)?, around)?
+        rt.macros = if name == "MACROLET" { local_macros(mut rt, macro_definitions(rt, x)?, around)? } else { let parts = hold(mut rt, cdr(x))?; local_symbol_macros(mut rt, parts, around)? }
         let body = standard(mut rt, "LOCALLY", elements(rt, cdr(cdr(rt.held[at])))?)?
         add_work(mut rt, body, .One, place, nesting + 1)
         rt.macros = around
@@ -452,7 +452,7 @@ fn evaluate(mut rt: Rt, x: u64, nesting: u64) -> Option<u64> needs { Sys, execme
         rt.held.push(x)
         let was_inner = rt.is_inner
         rt.is_inner = false
-        let expansion = expand(mut rt, form, macro, 0, false)?
+        let expansion = expand(mut rt, form, macro, outer_environment(mut rt)?, 0, false)?
         rt.is_inner = was_inner
         // The collector may have moved them.
         let again = elements(rt, cdr(rt.held[at]))?
@@ -632,6 +632,7 @@ fn end_expansion(mut rt: Rt, is_standard: bool, last: u64, nesting: u64) needs {
     rt.nesting -= nesting + EXPANDER_NESTING
     store(constant_at(rt, CALLED_MACRO), rt.nil)
     store(constant_at(rt, CALLED_FORM), rt.nil)
+    store(constant_at(rt, CALLED_IN), rt.nil)
 }
 
 /// The function of the macro that `s` names for the form being evaluated at top level, or 0.
@@ -648,6 +649,28 @@ fn local_macro(rt: Rt, macros: u64, s: u64) -> u64 needs { std.Unsafe } {
         at = cdr(at)
     }
     0
+}
+
+/// The environment of a form that is evaluated by itself, where only macros of MACROLET can be around.
+fn outer_environment(mut rt: Rt) -> u64 needs { std.Unsafe } fails { Refused } {
+    if rt.macros == 0 { rt.nil } else { new_environment(mut rt, rt.held[rt.macros - 1])? }
+}
+
+/// What a macro function gets to know of the place of the call (CLHS 3.1.1.4): `functions` has (NAME . FUNCTION) for each macro of MACROLET and (NAME)
+/// for each local function, the innermost first. Nothing changes it later, so a program may keep it. NIL is the one where nothing local is seen.
+/// A symbol macro is ((NAME) FORM) in the same list, and a variable that hides one is ((NAME)).
+fn new_environment(mut rt: Rt, functions: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if functions == rt.nil { return rt.nil }
+    let h = header(KIND_STRUCTURE, 3, 0)
+    let size = object_size(h)
+    let at = alloc(rt, size)?
+    store(at + size - 8, 0)
+    store(at, h)
+    store(at + STRUCTURE_TYPE, ENVIRONMENT_TYPE * 2)
+    store(at + STRUCTURE_SLOTS, functions)
+    store(at + STRUCTURE_SLOTS + 8, rt.nil)
+    count_made(mut rt, KIND_STRUCTURE, size)
+    at + TAG_OBJECT
 }
 
 fn macro_definitions(rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused } {
@@ -688,14 +711,81 @@ fn macro_definitions(rt: Rt, x: u64) -> u64 needs { std.Unsafe } fails { Refused
     all + 1
 }
 
-/// Expands the call `form` of the macro with the function `function` once, for a compiler that is `nesting` forms deep. The caller may hold no value that
+/// The same for the symbol macros of SYMBOL-MACROLET, whose arguments are `args`: ((NAME) FORM) for each.
+@inline(never) fn local_symbol_macros(mut rt: Rt, args: Parts, around: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if args.len == 0 { fail malformed("SYMBOL-MACROLET needs a list of symbol macros") }
+    if !is_cons(part(rt, args, 0)) && part(rt, args, 0) != rt.nil { fail malformed_part("SYMBOL-MACROLET needs a list of symbol macros", 1) }
+    let definitions = elements(rt, part(rt, args, 0))?
+    let declared = take_declarations(mut rt, rest_of(args, 1))?
+    let all = rt.held.len()
+    rt.held.push(if around == 0 { rt.nil } else { rt.held[around - 1] })
+    for i in 0..definitions.len() {
+        let d = definitions[i]
+        if !is_cons(d) || !is_cons(cdr(d)) || cdr(cdr(d)) != rt.nil { fail malformed_part("SYMBOL-MACROLET: a symbol macro must be (NAME FORM)", part_of_part(1, i)) }
+        let s = car(d)
+        // CLHS SYMBOL-MACROLET, DEFINE-SYMBOL-MACRO: a constant is a global variable.
+        if is_symbol(s) && flags(s) & CONSTANT != 0 { fail malformed_part("${shown(rt, s)} is a constant and cannot be a symbol macro", part_of_part(1, i)) }
+        check_binding_name(rt, s) catch { Refused { what, is_error, fault, .. } => { fail Refused { what: what, is_error: is_error, fault: fault, part: part_of_part(1, i) } } }
+        if flags(s) & SPECIAL != 0 || declared.specials.contains(s) { fail malformed_part("${shown(rt, s)} is special and cannot be a symbol macro", part_of_part(1, i)) }
+        for j in 0..i { if car(definitions[j]) == s { fail refuse("${shown(rt, s)} is defined twice in one SYMBOL-MACROLET") } }
+        let entry = cons(rt, list_of(rt, [s])?, cdr(d))?
+        rt.held[all] = cons(rt, entry, rt.held[all])?
+    }
+    all + 1
+}
+
+/// The entry for `s` in a list of ((NAME) FORM), which can have others: the innermost, or 0.
+fn symbol_macro(all: u64, s: u64) -> u64 needs { std.Unsafe } {
+    let at = all
+    while is_cons(at) {
+        let name = car(car(at))
+        if is_cons(name) && car(name) == s { return car(at) }
+        at = cdr(at)
+    }
+    0
+}
+
+/// (%define-symbol-macro NAME FORM), of DEFINE-SYMBOL-MACRO.
+fn define_symbol_macro(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refused } {
+    let s = argument(rt, 2, 0)
+    let form = argument(rt, 2, 1)
+    if !is_symbol(s) { fail malformed("DEFINE-SYMBOL-MACRO needs a symbol for a name") }
+    if flags(s) & CONSTANT != 0 { fail malformed("${shown(rt, s)} is a constant and cannot be a symbol macro") }
+    check_binding_name(rt, s)?
+    if flags(s) & SPECIAL != 0 { fail malformed("${shown(rt, s)} is a special variable and cannot be a symbol macro") }
+    if flags(s) & STANDARD != 0 { fail refuse("the standard name ${shown(rt, s)} cannot be a symbol macro") }
+    let all = value_cell_of(rt.symbol_macros)
+    let old = if flags(s) & NAMES_A_FORM != 0 { symbol_macro(load(all), s) } else { 0 }
+    if old != 0 { set_cell(cdr(old) - TAG_CONS, form) } else {
+        let entry = cons(rt, list_of(rt, [s])?, list_of(rt, [form])?)?
+        set_cell(all, cons(rt, entry, load(all))?)
+        set_flags(s, flags(s) | NAMES_A_FORM)
+    }
+    .Value(s)
+}
+
+/// Whether the program has given *MACROEXPAND-HOOK* another value. What the library is made of is not the program's.
+fn has_hook(rt: Rt) -> bool needs { std.Unsafe } {
+    let hook = load(value_cell_of(rt.hook))
+    hook != rt.funcall && hook != function_of(rt.funcall) && !rt.loading
+}
+
+/// Expands the call `form` of the macro with the function `function` in `environment` once, for a compiler that is `nesting` forms deep. The caller may hold no value that
 /// can move, except in `rt.held`: the macro function runs like any other code, so the collector does too.
 ///
 /// If the call `is_part` of a form, an error in a macro function of the program is that of a malformed form, and no handler from outside of it sees it now.
-fn expand(mut rt: Rt, form: u64, function: u64, nesting: u64, is_part: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let macro = car(form)
-    store(constant_at(rt, CALLED_MACRO), function)
+fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64, is_part: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let macro = if is_cons(form) { car(form) } else { form }
+    let called = function
+    if flags(macro) & (STANDARD | INTERNAL) == 0 && has_hook(rt) {
+        let by_hook = internal(mut rt, "%expand-by-hook")?
+        if is_library_function(by_hook) { compile_library(mut rt, by_hook)? }
+        set_cell(value_cell_of(rt.hooked), function)
+        called = function_of(by_hook)
+    }
+    store(constant_at(rt, CALLED_MACRO), called)
     store(constant_at(rt, CALLED_FORM), form)
+    store(constant_at(rt, CALLED_IN), environment)
     rt.nesting += nesting + EXPANDER_NESTING
     // An error in a standard macro says that arterial cannot read the call, which is a refusal and not for handlers.
     let handlers = value_cell_of(rt.handlers)
@@ -717,6 +807,8 @@ fn expand(mut rt: Rt, form: u64, function: u64, nesting: u64, is_part: bool) -> 
     rt.entries[rt.entries.len() - 1].guards_errors = is_guarded
     let outcome = drive(mut rt, rt.expand_at) catch {
         Refused { what, is_error, fault, part } => {
+            rt.unknown_variables = variables
+            rt.unknown_functions = functions
             // If that is an error the program goes on.
             end_expansion(mut rt, is_standard || is_guarded, last, nesting)
             fail Refused { what: what, is_error: is_error, fault: fault, part: part }

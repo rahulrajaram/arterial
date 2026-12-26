@@ -524,6 +524,9 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
             (function (or (atom (car args))
                           (and (eq (caar args) 'setf) (not (gethash (symbol-name (cadar args)) *names*)))
                           *as-supported* (function-scoped-p (cdar args) blocks tags variables)))
+            (symbol-macrolet (let ((variables (append (mapcar #'car (car args)) variables)))
+                               (and (every (lambda (b) (scoped-p (second b) blocks tags variables)) (car args))
+                                    (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) variables))) (cdr args)))))
             (eval-when (or (null (intersection '(:execute eval) (car args))) (all (cdr args))))
             (defun (or *as-supported* (function-scoped-p (cdr args) blocks tags variables (cons (block-of (car args)) blocks))))
             (defmacro (or *as-supported* (macro-scoped-p (cdr args) blocks tags variables (cons (car args) blocks))))
@@ -577,6 +580,9 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
        (or (and (member (car x) '(defun defmacro)) (consp (cdr x)) (member (cadr x) '(nil t)))
            (defines-lisps-name-p (car x)) (defines-lisps-name-p (cdr x)))))
 ;; A name given twice is undefined, and an error in some of these places.
+(defun parameters-and-flags (x)
+  "The elements of the lambda list X, and the variables in it that say whether an argument was given."
+  (loop for y in (flat x) collect y when (and (consp y) (= (length (flat y)) 3)) collect (third (flat y))))
 (defun names-twice-p (x)
   "True if a form in X binds a variable, a function or a macro, or has a tag, twice."
   (and (consp x)
@@ -586,9 +592,10 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
                                 (case (car x)
                                   (tagbody (remove-if #'consp (flat (cdr x))))
                                   ((dolist dotimes) (and (consp (cdr x)) (remove-if #'consp (flat (cddr x))))) ; the body is a TAGBODY
-                                  ((let lambda macrolet flet labels multiple-value-bind) (and (consp (cdr x)) (flat (cadr x))))
-                                  ((defun defmacro) (and (consp (cdr x)) (consp (cddr x)) (flat (caddr x))))))))
-             (/= (length names) (length (remove-duplicates names))))
+                                  (lambda (and (consp (cdr x)) (parameters-and-flags (cadr x))))
+                                  ((let macrolet symbol-macrolet flet labels multiple-value-bind) (and (consp (cdr x)) (flat (cadr x))))
+                                  ((defun defmacro) (and (consp (cdr x)) (consp (cddr x)) (parameters-and-flags (caddr x))))))))
+             (/= (count-if-not #'marker-name-p names) (length (remove-duplicates (remove-if #'marker-name-p names)))))
            (and (member (car x) '(flet labels macrolet)) (consp (cdr x)) (consp (cadr x))
                 (some (lambda (d) (and (consp d) (names-twice-p (cons 'defun d)))) (flat (cadr x))))
            (names-twice-p (car x)) (names-twice-p (cdr x)))))
@@ -600,6 +607,16 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
         ((and (eq (car x) 'the) (consp (cdr x)) (consp (cddr x)) (null (cdddr x)))
          (list 'the (if (fits 'value-type (list (second x))) (second x) t) (with-known-types (third x))))
         (t (cons (with-known-types (car x)) (with-known-types (cdr x))))))
+;; Arterial says so when it expands one, and nobody may.
+(defun endless-p (x)
+  "True if a symbol macro in X stands for itself, perhaps by way of others."
+  (and (consp x)
+       (or (and (eq (car x) 'symbol-macrolet) (consp (cdr x))
+                (let ((left (remove-if #'atom (flat (cadr x)))))
+                  (loop (let ((more (remove-if-not (lambda (b) (intersection (mapcar #'car left) (leaves (cdr b)))) left)))
+                          (when (= (length more) (length left)) (return left))
+                          (setf left more)))))
+           (endless-p (car x)) (endless-p (cdr x)))))
 (defun calls-situation-p (x)
   "True if a mutation has made a call of EVAL, COMPILE or LOAD from the situations of an EVAL-WHEN. Arterial has some of these."
   (and (consp x) (or (member (car x) '(eval compile load))
@@ -627,7 +644,8 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
       (values (let ((*print-pretty* nil))
                 (format nil "(defun f (w) (block nil (block b0 (tagbody a0 5 (progn ~(~s~))))))~:[~;~%(f 1)~]" whole called))
               ;; An exit without its target and a new definition of NIL are errors by arterial's choice, so what has them may be either.
-              (cond ((and accepted (not (names-twice-p whole))) "F")
+              (cond ((endless-p whole) "defined or rejected")
+                    ((and accepted (not (names-twice-p whole))) "F")
                     (called "an error when called")
                     ((or unfit (calls-situation-p whole)) "defined or rejected")
                     ((and standard (not exits)

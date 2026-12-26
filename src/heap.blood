@@ -175,11 +175,12 @@ const CTX_WAITING: u64 = cell(.Waiting)
 /// By the number of a signal, the handler that ours goes on to, or 0: see signals.blood.
 const CTX_HANDLERS: u64 = cell(.Handlers)
 
-// The constants that belong to no definition: the macro function being called and its form, and the object that `Rt.failing` is about.
+// The constants that belong to no definition: the macro function being called, its form and environment, and the object that `Rt.failing` is about.
 const CALLED_MACRO: u64 = 0
 const CALLED_FORM: u64 = 1
-const FAILING_DATUM: u64 = 2
-const FIXED_CONSTANTS: u64 = 3
+const CALLED_IN: u64 = 2
+const FAILING_DATUM: u64 = 3
+const FIXED_CONSTANTS: u64 = 4
 
 /// A definition, or a form that is running: its code, and what of the constant table was added for it.
 /// Ends are exclusive. A LAMBDA's constants are also among those of the unit it is written in.
@@ -332,8 +333,8 @@ struct Rt {
     failed: Map<u64, u64> = Map.new()
     /// See `similar_function`.
     compared: u64 = 0
-    /// The types of structures and conditions, by number. There is no number 0, and 1 is a string stream.
-    structures: Vec<Structure> = own_types()
+    /// The types of structures and conditions, by number. There is no number 0, and the first ones are arterial's own: see `OWN_TYPES`.
+    structures: Vec<Structure> = []
     /// The condition that ended the form, as the value line names it, or nothing.
     unhandled: str = ""
     /// The symbol whose value is the list of active handlers: see handlers.blood.
@@ -411,6 +412,12 @@ struct Rt {
     unknown_functions: u64 = 0
     /// The symbol whose value is the last error that ended a macro function inside a form, and the report of that.
     macro_error: u64 = 0
+    /// The symbol whose value has the global symbol macros, as `local_symbol_macros` has the others.
+    symbol_macros: u64 = 0
+    /// *MACROEXPAND-HOOK*, the symbol FUNCALL that is its first value, and the symbol whose value is the macro function that a hook is about to get.
+    hook: u64 = 0
+    funcall: u64 = 0
+    hooked: u64 = 0
     macro_report: Option<Diagnostic> = .None
     /// The malformed form that the program has just come to.
     malformed: Option<Refused> = .None
@@ -499,6 +506,11 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     rt.symbol_bytes_used = object_size(first)
     rt.undefined = symbol_space + TAG_FUNCTION
     ctx_set(rt, CTX_UNDEFINED, rt.undefined)
+    for own in OWN_TYPES {
+        let slots: Vec<u64> = []
+        for _ in 0..own.slots { slots.push(0) }
+        rt.structures.push(Structure { name: 0, slots: slots, read_only: [] })
+    }
     for p in first_packages() { let _ = add_package(mut rt, p.clone())? }
     rt.nil = add_symbol(mut rt, COMMON_LISP, "NIL", 0, EXPORTED)?
     rt.t = add_symbol(mut rt, COMMON_LISP, "T", 0, EXPORTED)?
@@ -513,7 +525,7 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     ctx_set(rt, CTX_T, rt.t)
     for _ in 0..FIXED_CONSTANTS { let _ = add_constant(mut rt, rt.nil)? }
     let origin = rt.code.next()
-    rt.expand_at = install(mut rt, expand_code(constant_at(rt, CALLED_MACRO), constant_at(rt, CALLED_FORM), origin))?
+    rt.expand_at = install(mut rt, expand_code(constant_at(rt, CALLED_MACRO), constant_at(rt, CALLED_FORM), constant_at(rt, CALLED_IN), origin))?
     rt.units.push(Unit { name: 0, code: origin, code_end: rt.code.next(), constants: 0, constants_end: FIXED_CONSTANTS, table: 0, table_end: 0, uses: 0, uses_end: 0, place: 0, is_library: false })
     rt.quote = standard_symbol(mut rt, "QUOTE")?
     rt.handlers = internal(mut rt, "%handlers")?
@@ -532,15 +544,22 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     // *FEATURES* is made when its name is first read, but a program finds what is in it at any time.
     for name in FEATURES { let _ = intern_keyword(mut rt, name)? }
     let slot_types = internal(mut rt, "%slot-types")?
+    let macro_functions = internal(mut rt, "%macro-functions")?
     let slot_makers = internal(mut rt, "%slot-makers")?
     let all_structures = internal(mut rt, "%structures")?
     let properties = internal(mut rt, "%properties")?
     rt.macro_error = internal(mut rt, "%macro-error")?
     let classes = internal(mut rt, "%classes")?
-    for s in [rt.handlers, rt.reporting, rt.standard_text, rt.around, rt.reading, rt.stopped_at, rt.formatting, restarts, associated, rt.types, slot_types, slot_makers, all_structures, classes, expected, properties, rt.macro_error] {
+    rt.symbol_macros = internal(mut rt, "%symbol-macros")?
+    rt.hooked = internal(mut rt, "%hooked-macro")?
+    for s in [rt.handlers, rt.reporting, rt.standard_text, rt.around, rt.reading, rt.stopped_at, rt.formatting, restarts, associated, rt.types, slot_types, slot_makers, macro_functions, all_structures, classes, expected, properties, rt.macro_error, rt.symbol_macros, rt.hooked] {
         set_flags(s, flags(s) | SPECIAL)
         set_cell(value_cell_of(s), rt.nil)
     }
+    rt.hook = standard_symbol(mut rt, "*MACROEXPAND-HOOK*")?
+    rt.funcall = standard_symbol(mut rt, "FUNCALL")?
+    set_flags(rt.hook, flags(rt.hook) | SPECIAL)
+    set_cell(value_cell_of(rt.hook), rt.funcall)
     rt.removed = internal(mut rt, "%removed")?
     rt.read_in = internal(mut rt, "%read-in")?
     rt.eval = standard_symbol(mut rt, "EVAL")?
@@ -897,8 +916,6 @@ fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
         if is_random_state(v) { print_random_state(rt, v, mut out); return }
         out.push_str("#<")
         if structure_type(v) == STREAM_TYPE { out.push_str(if is_fixnum(slot_of(v, 0)) { "TERMINAL-STREAM" } else { "STRING-STREAM" }) }
-        else if structure_type(v) == READTABLE_TYPE { out.push_str("READTABLE") }
-        else if structure_type(v) == DISPATCH_TYPE { out.push_str("PPRINT-DISPATCH-TABLE") }
         else if structure_type(v) == RESTART_TYPE { out.push_str("RESTART "); print_symbol(rt, slot_of(v, 0), mut out) }
         else if structure_type(v) == INSTANCE_TYPE {
             // Of a class: the names of the class it belongs to and its own. See `%new-class` in prelude.blood.
@@ -906,6 +923,7 @@ fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
             if kind.starts_with("%") { out.push_str(std.text.ascii_upper_str(kind.strip_prefix("%") ?? kind)) } else { out.push_str(kind) }
             if kind != "STANDARD-METHOD" { out.push_str(" "); print_symbol(rt, class_name_of(v), mut out) }
         }
+        else if structure_type(v) <= LAST_OWN_TYPE { out.push_str(OWN_TYPES[structure_type(v)].name) }
         else { print_symbol(rt, rt.structures[structure_type(v)].name, mut out) }
         out.push_str(">")
         return

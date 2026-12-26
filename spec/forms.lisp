@@ -47,7 +47,7 @@
 (operator let* "5.3" supported (seq (list (* binding)) body))     ; a name bound twice: allowed
 (operator load-time-value "3.8" refused (seq form (? (or t nil))))
 (operator locally "3.8" supported body)
-(operator macrolet "5.3" supported (seq (list (* (list symbol (list macro) documented-body))) body))
+(operator macrolet "5.3" supported (seq (list (* (list (or own-symbol (refused symbol)) (list macro) documented-body))) body))
 (operator multiple-value-call "5.3" supported (seq form (* form)))
 (operator multiple-value-prog1 "5.3" supported (seq form (* form)))
 (operator progn "5.3" supported (* form))
@@ -55,7 +55,7 @@
 (operator quote "3.8" supported object)
 (operator return-from "5.3" supported (seq block-name (? form)))
 (operator setq "5.3" supported (* lexical form))
-(operator symbol-macrolet "3.8" refused (seq (list (* (list var form))) body))
+(operator symbol-macrolet "3.8" supported (seq (list (* (list var form))) body))
 (operator tagbody "5.3" supported tagged-body)                    ; a tag used twice: undefined, an error
 (operator the "3.8" supported (seq value-type form))                       ; other types: tests/standard.cases
 (operator throw "5.3" supported (seq form form))
