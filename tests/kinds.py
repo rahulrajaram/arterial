@@ -21,18 +21,18 @@ KINDS={ # the constant: pairs of an object and its class, or why there are none
  'KIND_PACKAGE':[("*package*",'package')],
  'KIND_TABLE':[("(make-hash-table)",'hash-table'),("(make-hash-table :test 'equalp)",'hash-table')],
  'KIND_STRUCTURE':[("(make-s)",'s'),("(make-s2)",'s2'),("(make-condition 'error)",'error'),("(make-condition 'c)",'c')],
- 'STREAM_TYPE':[("(make-string-output-stream)",'string-stream'),("*standard-output*",'stream')],
- 'RESTART_TYPE':[("(with-simple-restart (r \"r\") (find-restart 'r))",'restart')],
- 'READTABLE_TYPE':[("*readtable*",'readtable'),("(copy-readtable)",'readtable')],
- 'RANDOM_TYPE':[("*random-state*",'random-state'),("(make-random-state t)",'random-state')],
- 'INSTANCE_TYPE':[("(make-instance 'cs)",'cs'),("(make-instance 'cs2)",'cs2'),("(find-class 'cs)",'standard-class'),("(find-class 'cons)",'built-in-class'),("(find-class 's)",'structure-class'),("(find-class 'standard-class)",'standard-class'),
+ 'own STREAM':[("(make-string-output-stream)",'string-stream'),("(make-string-input-stream \"a\")",'string-stream'),("*standard-output*",'stream')],
+ 'own RESTART':[("(with-simple-restart (r \"r\") (find-restart 'r))",'restart')],
+ 'own READTABLE':[("*readtable*",'readtable'),("(copy-readtable)",'readtable')],
+ 'own RANDOM-STATE':[("*random-state*",'random-state'),("(make-random-state t)",'random-state')],
+ 'own STANDARD-OBJECT':[("(make-instance 'cs)",'cs'),("(make-instance 'cs2)",'cs2'),("(find-class 'cs)",'standard-class'),("(find-class 'cons)",'built-in-class'),("(find-class 's)",'structure-class'),("(find-class 'standard-class)",'standard-class'),
                   ("(car (compute-applicable-methods #'g '(1)))",'standard-method'),("(find-method #'cs-a nil (list (find-class 'cs)))",'standard-method')],
- 'DISPATCH_TYPE':NONE,
+ 'own PPRINT-DISPATCH-TABLE':NONE,'own ENVIRONMENT':NONE,'own ARRAY':'nothing makes one yet',
  'KIND_BYTES':INNER,'KIND_BOX':INNER,'KIND_STORE':INNER,'KIND_EXIT':INNER,'TAG_FORWARDED':INNER,'TAG_HEADER':INNER}
 def constants(file,pattern): return {m[1]:int(m[2]) for m in re.finditer(r'(?m)^const (%s): u64 = (\d+)'%pattern,open(f'{top}/src/{file}.blood').read())}
 found=set(constants('object','TAG_[A-Z]+|KIND_[A-Z_]+|CHARACTER|SINGLE_FLOAT'))
-own=constants('structures','[A-Z_]+_TYPE'); last=own.pop('LAST_OWN_TYPE'); own.pop('STRUCTURE_TYPE') # where the number of the type is
-found|={n for n,v in own.items() if v<=last}
+text=open(f'{top}/src/structures.blood').read(); own=re.findall(r'OwnType \{ name: "([A-Z-]+)"',text) # those without a name are free
+found|={'own '+n for n in own}
 bad=[f'{n}: a kind of object without a line in tests/kinds.py' for n in sorted(found-set(KINDS))]+[f'{n}: a line without such a kind' for n in sorted(set(KINDS)-found)]
 if len(found)<25: bad.append(f'only {len(found)} kinds found')
 PRE='''(defstruct s x) (defstruct (s2 (:include s))) (define-condition c (error) ()) (defclass cs () ((a :reader cs-a))) (defclass cs2 (cs) ())
@@ -56,6 +56,8 @@ q=lambda s:'"'+s.replace('\\','\\\\').replace('"','\\"')+'"'
 r=run(PRE+'\n'.join(f"(check {q(o)} {o} '{w} '({names}))" for o,w in rows)+'\n(format t "end~%")')
 if r.returncode or r.stdout!='end\n': bad.append(f'exit {r.returncode}\n{r.stdout}{r.stderr}')
 # What has no class is refused by name, so that a program never takes it for something else.
-r=run('(print (class-of *print-pprint-dispatch*))')
-if r.returncode!=3 or 'CLASS-OF is not supported for' not in r.stderr: bad.append(f'CLASS-OF of a table for the pretty printer: exit {r.returncode} {r.stdout}{r.stderr}')
+for form in ['*print-pprint-dispatch*','(macrolet ((m (&environment e) (list (quote quote) (list e)))) (car (m)))']:
+    for f in ['class-of','type-of']:
+        r=run(f'(print ({f} {form}))')
+        if r.returncode!=3 or f'{f.upper()} is not supported for' not in r.stderr: bad.append(f'{f} of {form}: exit {r.returncode} {r.stdout}{r.stderr}')
 print('\n'.join(bad) if bad else f'kinds: {len(rows)} objects of {len(found)} kinds have one class'); sys.exit(bool(bad))

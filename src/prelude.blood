@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 876] = [
+const LIBRARY: [Definition; 912] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -171,19 +171,20 @@ const LIBRARY: [Definition; 876] = [
     // PROG1 and PROG2 keep one value. The rest is in a PROGN, where a declaration is an error.
     Definition { name: "PROG1", text: r#"(defmacro prog1 (first &rest forms) `(let ((%kept ,first)) (progn ,@forms) %kept))"# },
     Definition { name: "PROG2", text: r#"(defmacro prog2 (first second &rest forms) `(prog1 (progn ,first ,second) ,@forms))"# },
-    // The new values wait in variables of their own, so that no form sees an assignment and the assignments go from left to right.
-    Definition { name: "PSETQ", text: r#"(defmacro psetq (&rest pairs)
-  (let ((bindings nil) (stores nil) (rest pairs))
+    // The new values wait in variables of their own, so that no form sees an assignment and the assignments go from left to right. With a symbol macro it is a PSETF (CLHS PSETQ).
+    Definition { name: "PSETQ", text: r#"(defmacro psetq (&rest pairs &environment environment)
+  (let ((bindings nil) (stores nil) (rest pairs) (has-form nil))
     (tagbody next
       (when rest
         (unless (consp (cdr rest)) (error "odd number of arguments to PSETQ"))
         (unless (symbolp (car rest)) (error "PSETQ needs the name of a variable, got:" (car rest)))
+        (if (%symbol-form (car rest) environment) (setq has-form t))
         (let ((new (make-symbol "NEW")))
           (setq bindings (cons (list new (car (cdr rest))) bindings))
           (setq stores (cons new (cons (car rest) stores))))
         (setq rest (cdr (cdr rest)))
         (go next)))
-    (if pairs `(let ,(%reverse bindings) (setq ,@(%reverse stores)) nil) nil)))"# },
+    (cond (has-form `(psetf ,@pairs)) (pairs `(let ,(%reverse bindings) (setq ,@(%reverse stores)) nil)))))"# },
     // Both kinds of DO. The variables are the same ones in every round, which matters to closures (CLHS DO).
     Definition { name: "%do", text: r#"(defun %do (name binder setter variables test result body)
   (let ((bindings nil) (steps nil) (rest variables))
@@ -254,7 +255,7 @@ const LIBRARY: [Definition; 876] = [
     Definition { name: "VALUES", text: r#"(defun values (&rest all) (values-list all))"# },
     // The host returns the object and the position after it, or only the position if there is no object.
     Definition { name: "READ-FROM-STRING", text: r#"(defun read-from-string (string &optional (eof-error-p t) eof-value &key (start 0) end preserve-whitespace)
-  (let ((read (%read-from (if (%textp string) (%name string) string) start end preserve-whitespace eof-error-p)))
+  (let ((read (let ((%reading nil)) (%read-from (if (%textp string) (%name string) string) start end preserve-whitespace eof-error-p nil))))
     (cond ((and read (symbolp read)) (%bad-setting read))
           ((atom read) (values eof-value read))
           ((consp (cdr read)) (values (%finish-reading (car read) (make-hash-table :test 'eq)) (car (cdr read))))
@@ -283,6 +284,120 @@ const LIBRARY: [Definition; 876] = [
              (let ((new (%finish-reading (svref x i) seen))) (unless (eq new (svref x i)) (setf (svref x i) new)))))))"# },
     // The host makes this call around a top-level form with such marks.
     Definition { name: "%read-in", text: r#"(defmacro %read-in (form) (%finish-reading form (make-hash-table :test 'eq)))"# },
+    // The streams that are read from. Such a stream has in its slot a vector #(KIND CLOSED TEXT PLACE END UNREAD START): the characters of TEXT from PLACE to
+    // END are still to come, and UNREAD tells that the last one came back by UNREAD-CHAR. Every function that reads takes its characters from %NEXT, and
+    // leaves the next one there with %AHEAD, or hands TEXT to the reader. Only these know what kind of stream it is.
+    Definition { name: "%reader-of", text: r#"(defun %reader-of (stream)
+  (if (or (null stream) (eq stream t)) (%refuse "reading from standard input or the terminal is not supported: the stream is" stream))
+  (let ((state (%slot stream stream 0)))
+    (unless (simple-vector-p state) (%wrong-type stream 36 0))
+    (if (svref state 1) (error 'stream-error :stream stream))
+    state))"# },
+    // The character that comes next, or NIL at the end.
+    Definition { name: "%ahead", text: r#"(defun %ahead (state) (let ((at (svref state 3))) (if (< at (svref state 4)) (char (svref state 2) at) nil)))"# },
+    // The same, and it is read.
+    Definition { name: "%next", text: r#"(defun %next (state)
+  (let ((at (svref state 3)))
+    (when (< at (svref state 4))
+      (setf (svref state 3) (+ at 1))
+      (setf (svref state 5) nil)
+      (char (svref state 2) at))))"# },
+    Definition { name: "%at-end", text: r#"(defun %at-end (stream eof-error-p eof-value) (if eof-error-p (error 'end-of-file :stream stream) eof-value))"# },
+    Definition { name: "%input-stream", text: r#"(defun %input-stream (string &key (start 0) end)
+  (unless (%textp string) (%wrong-type string 6 0))
+  (let* ((text (%name string)) (length (%string-length text)))
+    (%check-bounds start (or end length) length)
+    (%make-structure stream (vector :string nil text start (or end length) nil start))))"# },
+    Definition { name: "MAKE-STRING-INPUT-STREAM", text: r#"(defun make-string-input-stream (string &optional (start 0) end) (%input-stream string :start start :end end))"# },
+    Definition { name: "WITH-INPUT-FROM-STRING", text: r#"(defmacro with-input-from-string ((variable string &rest options &key (index nil has-index) start end) &body body)
+  (declare (ignore start end))
+  (let ((forms (%without-declarations body)) (bounds nil))
+    (do ((o options (cdr (cdr o)))) ((null o)) (unless (eq (car o) :index) (setq bounds (cons (car (cdr o)) (cons (car o) bounds)))))
+    `(let* ((%stream (%input-stream ,string ,@(%reverse bounds))) (,variable %stream))
+       ,@(ldiff body forms)
+       (multiple-value-prog1 (unwind-protect (progn ,@forms) (close %stream))
+         ,@(if has-index `((setf ,index (svref (%slot %stream stream 0) 3))) nil)))))"# },
+    Definition { name: "WITH-OPEN-STREAM", text: r#"(defmacro with-open-stream ((variable stream) &body body)
+  (let ((forms (%without-declarations body)))
+    `(let* ((%stream ,stream) (,variable %stream))
+       ,@(ldiff body forms)
+       (let ((%done nil)) (unwind-protect (multiple-value-prog1 (progn ,@forms) (setq %done t)) (close %stream :abort (not %done)))))))"# },
+    // T if it was open. What is behind a stream of the system stays open.
+    Definition { name: "CLOSE", text: r#"(defun close (stream &key abort)
+  (declare (ignore abort))
+  (let ((state (%slot stream stream 0)))
+    (cond ((simple-vector-p state) (if (svref state 1) nil (setf (svref state 1) t)))
+          ((integerp state) (%refuse "closing the terminal is not supported:" stream))
+          ((consp (cdr state)) (%refuse "closing a stream inside ~( of FORMAT is not supported:" stream))
+          ((cdr state) nil)
+          (t (%set-cdr state :closed) t))))"# },
+    Definition { name: "STREAMP", text: r#"(defun streamp (object) (%structure-p object stream))"# },
+    Definition { name: "INPUT-STREAM-P", text: r#"(defun input-stream-p (stream) (simple-vector-p (%slot stream stream 0)))"# },
+    Definition { name: "OUTPUT-STREAM-P", text: r#"(defun output-stream-p (stream) (not (simple-vector-p (%slot stream stream 0))))"# },
+    Definition { name: "OPEN-STREAM-P", text: r#"(defun open-stream-p (stream)
+  (let ((state (%slot stream stream 0))) (cond ((simple-vector-p state) (not (svref state 1))) ((integerp state) t) (t (listp (cdr state))))))"# },
+    Definition { name: "READ-CHAR", text: r#"(defun read-char (&optional stream (eof-error-p t) eof-value recursive-p)
+  (declare (ignore recursive-p))
+  (or (%next (%reader-of stream)) (%at-end stream eof-error-p eof-value)))"# },
+    // A string never keeps anybody waiting.
+    Definition { name: "READ-CHAR-NO-HANG", text: r#"(defun read-char-no-hang (&optional stream (eof-error-p t) eof-value recursive-p) (read-char stream eof-error-p eof-value recursive-p))"# },
+    Definition { name: "UNREAD-CHAR", text: r#"(defun unread-char (character &optional stream)
+  (unless (%characterp character) (%wrong-type character 13 0))
+  (let* ((state (%reader-of stream)) (before (- (svref state 3) 1)))
+    (if (or (svref state 5) (< before (svref state 6)) (not (eq character (char (svref state 2) before))))
+        (error "UNREAD-CHAR of ~S, which is not the character that was read last from ~S" character stream))
+    (setf (svref state 3) before)
+    (setf (svref state 5) t)
+    nil))"# },
+    // Those that the standard readtable skips (CLHS 2.1.4).
+    Definition { name: "%blankp", text: r#"(defun %blankp (character) (%memq character '(#\Space #\Newline #\Tab #\Page #\Return #\Linefeed)))"# },
+    Definition { name: "PEEK-CHAR", text: r#"(defun peek-char (&optional peek-type stream (eof-error-p t) eof-value recursive-p)
+  (unless (or (null peek-type) (eq peek-type t) (%characterp peek-type)) (%wrong-type peek-type 38 0))
+  (let ((state (%reader-of stream)) (next nil))
+    (tagbody again
+      (setq next (%ahead state))
+      (when (and next peek-type (if (eq peek-type t) (%blankp next) (not (eq next peek-type))))
+        (%next state)
+        (go again)))
+    (or next (%at-end stream (or eof-error-p recursive-p) eof-value))))"# },
+    Definition { name: "READ-LINE", text: r#"(defun read-line (&optional stream (eof-error-p t) eof-value recursive-p)
+  (declare (ignore recursive-p))
+  (let* ((state (%reader-of stream)) (text (svref state 2)) (from (svref state 3)) (end (svref state 4)) (at from))
+    (if (= from end) (return-from read-line (values (%at-end stream eof-error-p eof-value) t)))
+    (tagbody again
+      (when (and (< at end) (not (eq (char text at) #\Newline))) (setq at (+ at 1)) (go again)))
+    (setf (svref state 3) (if (< at end) (+ at 1) at))
+    (setf (svref state 5) nil)
+    (values (%part text from at) (= at end))))"# },
+    Definition { name: "LISTEN", text: r#"(defun listen (&optional stream) (if (%ahead (%reader-of stream)) t nil))"# },
+    Definition { name: "CLEAR-INPUT", text: r#"(defun clear-input (&optional stream) (%reader-of stream) nil)"# },
+    Definition { name: "CLEAR-OUTPUT", text: r#"(defun clear-output (&optional stream) (%write stream "") nil)"# },
+    // Reads an object with the reader. The first value is it, or EOF-VALUE; the second tells whether CLOSING came instead.
+    Definition { name: "%read-object", text: r#"(defun %read-object (stream eof-error-p eof-value keep closing)
+  (let* ((state (%reader-of stream)) (text (svref state 2))
+         (read (let ((%reading stream)) (%read-from text (svref state 3) (svref state 4) keep eof-error-p closing))))
+    (if (symbolp read) (%bad-setting read))
+    (setf (svref state 5) nil)
+    (setf (svref state 3) (if (consp read) (cdr read) read))
+    (cond ((not (consp read)) (values eof-value nil)) ((eq (car read) text) (values nil t)) (t (values (car read) nil)))))"# },
+    // The host has found a mistake in the text of the stream %READING. What was read is gone.
+    Definition { name: "%stop-reading", text: r#"(defun %stop-reading ()
+  (when %reading
+    (let ((state (%slot %reading stream 0))) (setf (svref state 5) nil) (setf (svref state 3) %stopped-at)))
+  (or %reading '%unknown))"# },
+    // In a call from a macro character the white space stays, as for the example of the page.
+    Definition { name: "READ", text: r#"(defun read (&optional stream (eof-error-p t) eof-value recursive-p)
+  (values (%read-object stream (or eof-error-p recursive-p) eof-value recursive-p nil)))"# },
+    Definition { name: "READ-PRESERVING-WHITESPACE", text: r#"(defun read-preserving-whitespace (&optional stream (eof-error-p t) eof-value recursive-p)
+  (values (%read-object stream (or eof-error-p recursive-p) eof-value t nil)))"# },
+    Definition { name: "READ-DELIMITED-LIST", text: r#"(defun read-delimited-list (char &optional stream recursive-p)
+  (declare (ignore recursive-p))
+  (unless (%characterp char) (%wrong-type char 13 0))
+  (let ((list nil))
+    (tagbody again
+      (multiple-value-bind (object is-closed) (%read-object stream t nil t char)
+        (unless is-closed (setq list (cons object list)) (go again))))
+    (%reverse list)))"# },
     Definition { name: "EVAL", text: r#"(defun eval (form) (%eval form))"# },
     // COMPILE sees no local names, as EVAL. What it finds wrong is not signaled but told by the second and third value, and calling the
     // function signals it then (CLHS COMPILE and 3.2.5). An unknown function may still be defined, so that alone is no failure. A function is always compiled, so a name alone only has to have one.
@@ -299,24 +414,58 @@ const LIBRARY: [Definition; 876] = [
            (when (< variables (%unknown-names nil)) (setq warned t) (setq failed t)))
           (t (%wrong-type definition 35 0)))
     (when (and name is-given)
-      (if (%has-own-macro name nil) (%refuse "COMPILE cannot replace a macro yet:" name))
-      (%set-function name t definition))
+      (if (%has-own-macro name nil) (%set-macro name definition) (%set-function name t definition)))
     (values (or name definition) warned failed)))"# },
     // What a call of a macro does whose function signalled this error instead of returning.
     Definition { name: "%signal-again", text: r#"(defun %signal-again (condition) (error condition))"# },
     Definition { name: "%failing", text: r#"(defun %failing (condition) (lambda (&rest all) (error condition)))"# },
     Definition { name: "COMPILED-FUNCTION-P", text: r#"(defun compiled-function-p (object) (functionp object))"# },
-    // The function of the macro that FORM calls, or NIL. No program has an environment: &ENVIRONMENT is refused.
-    Definition { name: "%macro-for", text: r#"(defun %macro-for (form env)
-  (if env (%wrong-type env 31 0))
-  (if (consp form) (%macro-of (car form) nil)))"# },
-    Definition { name: "MACROEXPAND-1", text: r#"(defun macroexpand-1 (form &optional env)
-  (let ((f (%macro-for form env))) (if f (values (funcall f form) t) (values form nil))))"# },
-    Definition { name: "MACROEXPAND", text: r#"(defun macroexpand (form &optional env)
-  (let ((f nil) (expanded nil))
+    // What an environment (see `new_environment`) has for the name: (NAME . FUNCTION), (NAME) for a local function, or NIL.
+    Definition { name: "%local-macro", text: r#"(defun %local-macro (name environment)
+  (when environment
+    (unless (%structure-p environment environment) (%wrong-type environment 31 0))
+    (dolist (x (%slot environment environment 0) nil) (if (eq (car x) name) (return x)))))"# },
+    // The function of the macro that FORM calls, or NIL.
+    Definition { name: "%macro-for", text: r#"(defun %macro-for (form environment)
+  (let ((local (%local-macro (if (consp form) (car form)) environment)))
+    (cond (local (cdr local))
+          ((consp form) (%macro-of (car form) nil)))))"# },
+    // (FORM) for a symbol macro, or NIL. In an environment ((NAME)) is a variable that hides one.
+    Definition { name: "%symbol-form", text: r#"(defun %symbol-form (symbol environment)
+  (when environment (unless (%structure-p environment environment) (%wrong-type environment 31 0)))
+  (cdr (or (if environment (%symbol-entry symbol (%slot environment environment 0))) (%symbol-entry symbol %symbol-macros))))"# },
+    Definition { name: "%symbol-entry", text: r#"(defun %symbol-entry (symbol list)
+  (dolist (x list nil) (if (and (consp (car x)) (eq (car (car x)) symbol)) (return x))))"# },
+    Definition { name: "DEFINE-SYMBOL-MACRO", text: r#"(defmacro define-symbol-macro (symbol expansion) `(%define-symbol-macro ',symbol ',expansion))"# },
+    Definition { name: "MACROEXPAND-1", text: r#"(defun macroexpand-1 (form &optional environment)
+  (if (symbolp form)
+      (if (%symbol-form form environment) (values (funcall *macroexpand-hook* (%symbol-expander form environment) form environment) t) (values form nil))
+      (let ((f (%macro-for form environment))) (if f (values (funcall *macroexpand-hook* f form environment) t) (values form nil)))))"# },
+    // CLHS *MACROEXPAND-HOOK*: a symbol macro has an expansion function too.
+    Definition { name: "%symbol-expander", text: r#"(defun %symbol-expander (symbol environment)
+  (let ((expansion (car (%symbol-form symbol environment)))) (function (lambda (form environment) (declare (ignore form environment)) expansion))))"# },
+    Definition { name: "%expand-by-hook", text: r#"(defun %expand-by-hook (form environment)
+  (funcall *macroexpand-hook* (if (symbolp form) (%symbol-expander form environment) %hooked-macro) form environment))"# },
+    Definition { name: "MACROEXPAND", text: r#"(defun macroexpand (form &optional environment)
+  (let ((expanded nil))
     (tagbody next
-      (when (setq f (%macro-for form env)) (setq form (funcall f form)) (setq expanded t) (go next)))
+      (multiple-value-bind (new is-new) (macroexpand-1 form environment)
+        (when is-new (setq form new) (setq expanded t) (go next))))
     (values form expanded)))"# },
+    Definition { name: "MACRO-FUNCTION", text: r#"(defun macro-function (symbol &optional environment)
+  (let ((local (%local-macro symbol environment)) (global (%macro-function symbol)))
+    (cond (local (cdr local))
+          ((eq global t) (%standard-macro symbol))
+          (t global))))"# },
+    // The macros of Lisp expand to forms with names that no program knows, so their functions are not shown. These stand for them, always the same for a name.
+    Definition { name: "%standard-macro", text: r#"(defun %standard-macro (name)
+  (cdr (or (dolist (x %macro-functions nil) (if (eq (car x) name) (return x)))
+           (let ((new (cons name (lambda (form environment) (%refuse "expanding a call of this is not supported:" name)))))
+             (setq %macro-functions (cons new %macro-functions))
+             new))))"# },
+    Definition { name: "%set-macro-function", text: r#"(defun %set-macro-function (symbol environment function)
+  (if environment (%refuse "SETF of MACRO-FUNCTION with an environment is not supported:" symbol))
+  (%set-macro symbol function))"# },
     Definition { name: "VALUES-LIST", text: r#"(defun values-list (list) (%values-list list))"# },
     Definition { name: "CAR", text: r#"(defun car (x) (car x))"# },
     Definition { name: "CDR", text: r#"(defun cdr (x) (cdr x))"# },
@@ -462,7 +611,7 @@ const LIBRARY: [Definition; 876] = [
                                     ((or (eq type 'unbound-variable) (eq type 'undefined-function)) (list :name datum))
                                     ((eq type 'unbound-slot) (list :name datum :instance '%unknown))
                                     ((or (eq type 'division-by-zero) (eq type 'floating-point-overflow)) (list :operation '%unknown :operands '%unknown))
-                                    ((or (eq type 'end-of-file) (eq type 'reader-error)) (list :stream '%unknown))
+                                    ((or (eq type 'end-of-file) (eq type 'reader-error)) (list :stream (%stop-reading)))
                                     ((eq type 'package-error) (list :package datum))
                                     ((or (eq type 'simple-error) (and detail (eq type 'program-error))) (list :format-control "~A" :format-arguments (list detail))))))
     (%unhandled code datum detail address frame)))"# },
@@ -545,7 +694,7 @@ const LIBRARY: [Definition; 876] = [
     `(let ((%restarts (%list* ,@(%reverse entries) %restarts))) (progn ,@forms))))"# },
     Definition { name: "%bound-restart", text: r#"(defun %bound-restart (name function &key interactive-function report-function test-function)
   (%make-restart name function report-function test-function))"# },
-    Definition { name: "%make-restart", text: r#"(defun %make-restart (name function report test) (%make-structure 2 name function report test))"# },
+    Definition { name: "%make-restart", text: r#"(defun %make-restart (name function report test) (%make-structure restart name function report test))"# },
     Definition { name: "%signal-with", text: r#"(defun %signal-with (count name control datum &rest arguments)
   (let ((condition (%to-condition datum (cond ((eq name 'signal) 'simple-condition) ((eq name 'warn) 'simple-warning) (t 'simple-error))
                                    (if (and (eq name 'cerror) (%is-condition datum (%condition-number 'condition))) nil arguments)))
@@ -563,24 +712,24 @@ const LIBRARY: [Definition; 876] = [
            (let ((elsewhere nil))
              (dolist (a %associated (not elsewhere))
                (if (%memq restart (cdr a)) (if (eq (car a) condition) (return t) (setq elsewhere t))))))
-       (or (null (%slot restart 2 3)) (funcall (%slot restart 2 3) condition))))"# },
+       (or (null (%slot restart restart 3)) (funcall (%slot restart restart 3) condition))))"# },
     Definition { name: "COMPUTE-RESTARTS", text: r#"(defun compute-restarts (&optional condition)
   (let ((out nil)) (dolist (r %restarts (%reverse out)) (if (%applies r condition) (setq out (cons r out))))))"# },
     Definition { name: "FIND-RESTART", text: r#"(defun find-restart (identifier &optional condition)
   (if (null identifier) (%wrong-type identifier 32 0))
-  (unless (or (symbolp identifier) (%structure-p identifier 2)) (let ((%expected '(or symbol restart))) (%slot identifier 0 0)))
+  (unless (or (symbolp identifier) (%structure-p identifier restart)) (let ((%expected '(or symbol restart))) (%slot identifier 0 0)))
   (dolist (r %restarts nil)
-    (if (and (or (eq r identifier) (eq (%slot r 2 0) identifier)) (%applies r condition)) (return r))))"# },
-    Definition { name: "RESTART-NAME", text: r#"(defun restart-name (restart) (%slot restart 2 0))"# },
+    (if (and (or (eq r identifier) (eq (%slot r restart 0) identifier)) (%applies r condition)) (return r))))"# },
+    Definition { name: "RESTART-NAME", text: r#"(defun restart-name (restart) (%slot restart restart 0))"# },
     Definition { name: "INVOKE-RESTART", text: r#"(defun invoke-restart (restart &rest arguments)
-  (apply (%slot (%active-restart restart nil) 2 1) arguments))"# },
+  (apply (%slot (%active-restart restart nil) restart 1) arguments))"# },
     // ABORT and MUFFLE-WARNING never return, so a function of RESTART-BIND that does is an error.
     Definition { name: "%leave-by", text: r#"(defun %leave-by (name condition)
   (invoke-restart (%active-restart name condition))
   (%fail (make-condition 'control-error) "the restart ~S returned" name))"# },
     // A restart itself only has to be active: its test was for finding it.
     Definition { name: "%active-restart", text: r#"(defun %active-restart (restart condition)
-  (let ((found (if (%structure-p restart 2) (if (%memq restart %restarts) restart) (find-restart restart condition))))
+  (let ((found (if (%structure-p restart restart) (if (%memq restart %restarts) restart) (find-restart restart condition))))
     (if found found
       (%fail (make-condition 'control-error) "no restart ~S is active" restart))))"# },
     // An error of the program with a report that its condition does not have.
@@ -784,22 +933,25 @@ const LIBRARY: [Definition; 876] = [
         (cond ((%is-condition condition (%condition-number 'type-error)) (format nil "~S has the wrong type" (type-error-datum condition)))
               ((%is-condition condition (%condition-number 'unbound-variable)) (format nil "the variable ~S has no value" (cell-error-name condition)))
               ((%is-condition condition (%condition-number 'undefined-function)) (format nil "there is no function ~S" (cell-error-name condition)))
+              ((%is-condition condition (%condition-number 'end-of-file)) (format nil "~S is at its end" (stream-error-stream condition)))
               (t (format nil "a condition of the type ~S" (type-of condition))))
       (unbound-slot () (format nil "a condition of the type ~S" (type-of condition))))))"# },
     // The stream that a function writes to (CLHS 21.1.4). T is the terminal, whatever *STANDARD-OUTPUT* is. A terminal stream has
     // a number, which output.blood knows, where others have a list.
     Definition { name: "%output", text: r#"(defun %output (stream)
-  (cond ((null stream) *standard-output*) ((eq stream t) (%make-structure 1 1)) (t stream)))"# },
+  (cond ((null stream) *standard-output*) ((eq stream t) (%make-structure stream 1)) (t stream)))"# },
     Definition { name: "FINISH-OUTPUT", text: r#"(defun finish-output (&optional stream) (%write stream "") (%send-out nil) nil)"# },
     Definition { name: "FORCE-OUTPUT", text: r#"(defun force-output (&optional stream) (%write stream "") (%send-out nil) nil)"# },
     // A stream that collects a string is a structure with a list of the parts, the last one first. The stream of a ~( has
     // no parts, and behind them the stream it writes to and the state of %CASED.
-    Definition { name: "%string-stream", text: r#"(defun %string-stream () (%make-structure 1 (list nil)))"# },
+    Definition { name: "%string-stream", text: r#"(defun %string-stream () (%make-structure stream (list nil)))"# },
     Definition { name: "%write", text: r#"(defun %write (stream string)
-  (let ((parts (%slot (%output stream) 1 0)))
+  (let ((parts (%slot (%output stream) stream 0)))
     (cond ((integerp parts) (%write-out parts string))
+          ((simple-vector-p parts) (%wrong-type stream 37 0))
           ((null (cdr parts)) (%add-part parts string))
           ((consp (cdr parts)) (%write (car (cdr parts)) (%cased string (cdr (cdr parts)))))
+          ((eq (cdr parts) :closed) (error 'stream-error :stream stream))
           (t (%refuse "this stream is used after the WITH-OUTPUT-TO-STRING or FORMAT that made it:" stream)))
     string))"# },
     // No part is empty, so the last one tells whether a line begins, however often a program asks.
@@ -810,12 +962,12 @@ const LIBRARY: [Definition; 876] = [
   (if options (%refuse "WITH-OUTPUT-TO-STRING is supported only with a variable, not with" options))
   `(let* ((%stream (%string-stream)) (,variable %stream)) ,@body (%finish %stream)))"# },
     Definition { name: "%finish", text: r#"(defun %finish (stream)
-  (let ((text (%stream-text stream))) (%set-cdr (%slot stream 1 0) t) text))"# },
+  (let ((text (%stream-text stream))) (%set-cdr (%slot stream stream 0) t) text))"# },
     Definition { name: "MAKE-STRING-OUTPUT-STREAM", text: r#"(defun make-string-output-stream (&key (element-type 'character))
   (unless (eq (%known-type element-type) 'character) (%refuse "this element type of a string stream is not supported:" element-type))
   (%string-stream))"# },
     Definition { name: "GET-OUTPUT-STREAM-STRING", text: r#"(defun get-output-stream-string (stream)
-  (let ((text (%stream-text stream))) (%set-car (%slot stream 1 0) nil) text))"# },
+  (let ((text (%stream-text stream))) (%set-car (%slot stream stream 0) nil) text))"# },
     // The part of a string that :START and :END give.
     Definition { name: "%bounded", text: r#"(defun %bounded (string start end)
   (unless (stringp string) (if (%textp string) (setq string (%copy-filled string)) (%wrong-type string 6 0)))
@@ -843,7 +995,7 @@ const LIBRARY: [Definition; 876] = [
   (%write stream "")
   (if (%begins-line stream) nil (progn (terpri stream) t)))"# },
     // Whether what is written next begins a line.
-    Definition { name: "%begins-line", text: r#"(defun %begins-line (stream &aux (state (%slot (%output stream) 1 0)) (parts nil))
+    Definition { name: "%begins-line", text: r#"(defun %begins-line (stream &aux (state (%slot (%output stream) stream 0)) (parts nil))
   (if (integerp state) (return-from %begins-line (%line-begins state)))
   (setq parts (car state))
   (if (consp (cdr state)) (return-from %begins-line (%begins-line (car (cdr state)))))
@@ -857,16 +1009,17 @@ const LIBRARY: [Definition; 876] = [
   (%write stream " ")
   object)"# },
     Definition { name: "%stream-text", text: r#"(defun %stream-text (stream)
-  (if (or (not (%structure-p stream 1)) (integerp (%slot stream 1 0))) (%wrong-type stream 26 0))
-  (if (consp (cdr (%slot stream 1 0))) (%refuse "the text of a stream inside ~( of FORMAT cannot be taken:" stream))
-  (%join (car (%slot stream 1 0))))"# },
+  (if (or (not (%structure-p stream stream)) (integerp (%slot stream stream 0))) (%wrong-type stream 26 0))
+  (if (simple-vector-p (%slot stream stream 0)) (%wrong-type stream 37 0))
+  (if (consp (cdr (%slot stream stream 0))) (%refuse "the text of a stream inside ~( of FORMAT cannot be taken:" stream))
+  (%join (car (%slot stream stream 0))))"# },
     Definition { name: "PRINC-TO-STRING", text: r#"(defun princ-to-string (object) (%shown object nil))"# },
     Definition { name: "PRIN1-TO-STRING", text: r#"(defun prin1-to-string (object) (%shown object t))"# },
     // Writes what PRIN1 writes, or PRINC. A report gets the stream itself: it can ask where a line begins, or use it by its name.
     Definition { name: "%show", text: r#"(defun %show (object escape stream)
   (let* ((is-condition (and (not escape) (%is-condition object (%condition-number 'condition))))
          (report (cond (is-condition (%condition-part (%condition-type object) -3))
-                       ((and (not escape) (%structure-p object 2)) (%slot object 2 2)))))
+                       ((and (not escape) (%structure-p object restart)) (%slot object restart 2)))))
     (cond ((and report is-condition) (%run-report report object stream))
           (report (funcall report stream))
           ((and is-condition (%is-condition object (%condition-number 'simple-condition)))
@@ -880,9 +1033,9 @@ const LIBRARY: [Definition; 876] = [
         ((%is-condition object (%condition-number 'condition))
          (let ((text (%report-text object)))
            (if text text (%default-report object))))
-        ((%structure-p object 2)
-         (cond ((%slot object 2 2) (let ((stream (%string-stream))) (funcall (%slot object 2 2) stream) (%stream-text stream)))
-               ((%slot object 2 0) (%shown (%slot object 2 0) nil))
+        ((%structure-p object restart)
+         (cond ((%slot object restart 2) (let ((stream (%string-stream))) (funcall (%slot object restart 2) stream) (%stream-text stream)))
+               ((%slot object restart 0) (%shown (%slot object restart 0) nil))
                (t (let ((text (%print object nil))) (if (stringp text) text (%no-text text))))))
         (t (let ((text (%print object nil))) (if (stringp text) text (%no-text text))))))"# },
     // A variable has a value that is not obeyed, or *PRINT-READABLY* forbids the text: see `print_obstacle`.
@@ -906,13 +1059,13 @@ const LIBRARY: [Definition; 876] = [
      (progn ,@forms)))"# },
     // A copy is another object, but nothing can make it differ yet.
     Definition { name: "COPY-READTABLE", text: r#"(defun copy-readtable (&optional (from *readtable*) to)
-  (if from (%slot from 3 0))
-  (if to (%slot to 3 0))
-  (if to to (%make-structure 3 nil)))"# },
-    Definition { name: "READTABLEP", text: r#"(defun readtablep (object) (%structure-p object 3))"# },
+  (if from (%slot from readtable 0))
+  (if to (%slot to readtable 0))
+  (if to to (%make-structure readtable nil)))"# },
+    Definition { name: "READTABLEP", text: r#"(defun readtablep (object) (%structure-p object readtable))"# },
     Definition { name: "COPY-PPRINT-DISPATCH", text: r#"(defun copy-pprint-dispatch (&optional (table *print-pprint-dispatch*))
-  (if table (%slot table 4 0))
-  (%make-structure 4 nil))"# },
+  (if table (%slot table pprint-dispatch-table 0))
+  (%make-structure pprint-dispatch-table nil))"# },
     Definition { name: "WRITE", text: r#"(defun write (object &key stream ((:array *print-array*) *print-array*) ((:base *print-base*) *print-base*) ((:case *print-case*) *print-case*)
               ((:circle *print-circle*) *print-circle*) ((:escape *print-escape*) *print-escape*) ((:gensym *print-gensym*) *print-gensym*)
               ((:length *print-length*) *print-length*) ((:level *print-level*) *print-level*) ((:lines *print-lines*) *print-lines*)
@@ -1249,9 +1402,9 @@ const LIBRARY: [Definition; 876] = [
     // The clause writes to a stream that hands on each piece in the other case: what is written stays written, whatever ends the clause.
     Definition { name: "%format-recase", text: r#"(defun %format-recase (control clause parameters colon at state)
   (%format-check parameters 0 control)
-  (let* ((stream (%make-structure 1 (%list* nil (car state) (if colon (if at 3 1) (if at 2 0)) nil)))
+  (let* ((stream (%make-structure stream (%list* nil (car state) (if colon (if at 3 1) (if at 2 0)) nil)))
          (ended (%format-clause control clause (cons stream (cdr state)))))
-    (%set-cdr (%slot stream 1 0) t)
+    (%set-cdr (%slot stream stream 0) t)
     ended))"# },
     // STRING in the case that STATE says, which is (HOW . whether the text before it ended inside a word): see %recase.
     Definition { name: "%cased", text: r#"(defun %cased (string state)
@@ -1750,8 +1903,8 @@ const LIBRARY: [Definition; 876] = [
                ((%memq type '(function compiled-function)) '(%functionp %key))
                ((eq type 'package) '(packagep %key))
                ((eq type 'hash-table) '(hash-table-p %key))
-               ((eq type 'restart) '(%structure-p %key 2))
-               ((eq type 'readtable) '(%structure-p %key 3))
+               ((eq type 'restart) '(%structure-p %key restart))
+               ((eq type 'readtable) '(%structure-p %key readtable))
                ((eq type 'random-state) '(random-state-p %key))
                ((%condition-number type) (list '%is-condition '%key (%condition-number type)))
                ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
@@ -1820,7 +1973,7 @@ const LIBRARY: [Definition; 876] = [
           (go next))))
     (if (%is-class type) (%type-of-class type) type)))"# },
     Definition { name: "TYPEP", text: r#"(defun typep (object type &optional environment)
-  (if environment (%wrong-type environment 31 0))
+  (if (or (null environment) (%structure-p environment environment)) nil (%wrong-type environment 31 0))
   (cond ((eq type t) t)
         ((null type) nil)
         ((symbolp type)
@@ -1845,9 +1998,10 @@ const LIBRARY: [Definition; 876] = [
                ((%memq type '(function compiled-function)) (%functionp object))
                ((eq type 'package) (packagep object))
                ((eq type 'hash-table) (hash-table-p object))
-               ((eq type 'restart) (%structure-p object 2))
-               ((eq type 'readtable) (%structure-p object 3))
+               ((eq type 'restart) (%structure-p object restart))
+               ((eq type 'readtable) (%structure-p object readtable))
                ((eq type 'random-state) (random-state-p object))
+               ((eq type 'string-stream) (and (%structure-p object stream) (not (integerp (%slot object stream 0)))))
                ((eq type 'boolean) (or (null object) (eq object t)))
                ((eq type 'bit) (or (eql object 0) (eql object 1)))
                ((eq type 'unsigned-byte) (and (integerp object) (<= 0 object)))
@@ -2160,10 +2314,10 @@ const LIBRARY: [Definition; 876] = [
         ((%memq name '(generic-function standard-generic-function)) (%is-generic object))
         ((%memq name '(package hash-table restart)) (typep object name))
         ((eq name 'structure-object) (and (%structure-name object) (not (%is-condition object (%condition-number 'condition)))))
-        ((eq name 'stream) (%structure-p object 1))
-        ((eq name 'string-stream) (and (%structure-p object 1) (consp (%slot object 1 0))))
-        ((%structure-p object 7) (dolist (class (%classes-of-class (class-of object)) nil) (if (eq (%name-of-class class) name) (return t))))
-        ((%supers-of name) (if (and (%structure-p object 1) (%memq 'stream (%supers-of name))) (if (consp (%slot object 1 0)) nil (%refuse "TYPEP does not support this type for a stream:" name))))
+        ((eq name 'stream) (%structure-p object stream))
+        ((eq name 'string-stream) (and (%structure-p object stream) (not (integerp (%slot object stream 0)))))
+        ((%structure-p object standard-object) (dolist (class (%classes-of-class (class-of object)) nil) (if (eq (%name-of-class class) name) (return t))))
+        ((%supers-of name) (if (and (%structure-p object stream) (%memq 'stream (%supers-of name))) (if (integerp (%slot object stream 0)) (%refuse "TYPEP does not support this type for a stream:" name) nil)))
         (t (typep object name))))"# },
     // Numbers: what is left of the interval, in pieces (LOW IS-OPEN HIGH IS-OPEN); no limit is NIL.
     Definition { name: "%common", text: r#"(defun %common (a b)
@@ -2274,11 +2428,11 @@ const LIBRARY: [Definition; 876] = [
         ((packagep object) 'package)
         ((hash-table-p object) 'hash-table)
         ((%structure-name object))
-        ((%structure-p object 2) 'restart)
-        ((%structure-p object 7)
+        ((%structure-p object restart) 'restart)
+        ((%structure-p object standard-object)
          (let* ((class (class-of object)) (name (%name-of-class class))) (if (and name (eq (find-class name nil) class)) name class)))
-        ((%structure-p object 3) 'readtable)
-        ((%structure-p object 1) (if (consp (%slot object 1 0)) 'string-stream 'stream))
+        ((%structure-p object readtable) 'readtable)
+        ((%structure-p object stream) (if (integerp (%slot object stream 0)) 'stream 'string-stream))
         ((random-state-p object) 'random-state)
         (t (%refuse "TYPE-OF is not supported for" object))))"# },
     // The classes of CLHS figure 4-8 that are no conditions, by the class they belong to: each with the names after its own in its class precedence list,
@@ -2303,13 +2457,13 @@ const LIBRARY: [Definition; 876] = [
     // To make the classes ABOVE can have made this one too, as CLASS belongs to STANDARD-CLASS, which is below it.
     Definition { name: "%new-class", text: r#"(defun %new-class (key name kind above)
   (or (gethash key %classes)
-      (let ((class (%make-structure 7 nil (vector name (if (integerp key) key nil) nil nil nil nil nil nil nil nil nil nil nil nil))))
+      (let ((class (%make-structure standard-object nil (vector name (if (integerp key) key nil) nil nil nil nil nil nil nil nil nil nil nil nil))))
         (setf (gethash key %classes) class)
-        (setf (svref (%slot class 7 1) 2) (cons class above))
-        (%store-slot class 7 0 (%layout-of (if (eq name kind) class (%system-class kind))))
+        (setf (svref (%slot class standard-object 1) 2) (cons class above))
+        (%store-slot class standard-object 0 (%layout-of (if (eq name kind) class (%system-class kind))))
         class)))"# },
     Definition { name: "%layout-of", text: r#"(defun %layout-of (class)
-  (let ((parts (%slot class 7 1)))
+  (let ((parts (%slot class standard-object 1)))
     (or (svref parts 3) (setf (svref parts 3) (vector class nil nil nil)))))"# },
     // The class that Lisp has with this name, made when it is first asked for, or NIL.
     Definition { name: "%system-class", text: r#"(defun %system-class (name)
@@ -2347,11 +2501,11 @@ const LIBRARY: [Definition; 876] = [
                    ((packagep object) 'package)
                    ((hash-table-p object) 'hash-table)
                    (t (%refuse "CLASS-OF is not supported for" object)))))
-          ((eq type 1) (%system-class (if (consp (%slot object 1 0)) 'string-stream 'stream)))
+          ((eq type 1) (%system-class (if (integerp (%slot object stream 0)) 'stream 'string-stream)))
           ((eq type 2) (%system-class 'restart))
           ((eq type 3) (%system-class 'readtable))
           ((eq type 5) (%system-class 'random-state))
-          ((eq type 7) (svref (%slot object 7 0) 0))
+          ((eq type 7) (svref (%slot object standard-object 0) 0))
           ((< type 16) (%refuse "CLASS-OF is not supported for" object))
           (t (%class-of-type type)))))"# },
     Definition { name: "FIND-CLASS", text: r#"(defun find-class (symbol &optional (errorp t) environment)
@@ -2363,10 +2517,10 @@ const LIBRARY: [Definition; 876] = [
           ((%system-class symbol))
           (errorp (error 'simple-type-error :datum symbol :expected-type 'class :format-control "there is no class with the name ~S" :format-arguments (list symbol))))))"# },
     Definition { name: "%name-of-class", text: r#"(defun %name-of-class (class)
-  (if (%is-class class) (svref (%slot class 7 1) 0) (let ((%expected 'class)) (%slot class 0 0))))"# },
+  (if (%is-class class) (svref (%slot class standard-object 1) 0) (let ((%expected 'class)) (%slot class 0 0))))"# },
     // Whether OBJECT is an instance of CLASS or of one below it (CLHS 4.3.7).
     Definition { name: "%is-of-class", text: r#"(defun %is-of-class (object class) (if (%memq class (%classes-of-class (class-of object))) t nil))"# },
-    Definition { name: "%classes-of-class", text: r#"(defun %classes-of-class (class) (svref (%slot class 7 1) 2))"# },
+    Definition { name: "%classes-of-class", text: r#"(defun %classes-of-class (class) (svref (%slot class standard-object 1) 2))"# },
     // What stands for a class as a type: one of DEFCLASS itself, and for others the name, if it is the proper one and so names the same type.
     Definition { name: "%type-of-class", text: r#"(defun %type-of-class (class)
   (let ((name (%name-of-class class)))
@@ -2436,8 +2590,8 @@ const LIBRARY: [Definition; 876] = [
          (dolist (name (%open-functions) (%refuse "this function of Lisp has no methods here:" generic)) (if (eq generic (%function-of name t)) (return (%standard-state name)))))
         (t (let ((%expected 'standard-generic-function)) (%slot generic 0 0)))))"# },
     Definition { name: "%method-parts", text: r#"(defun %method-parts (method)
-  (if (and (%structure-p method 7) (eq (class-of method) (%system-class 'standard-method)))
-      (%slot method 7 1)
+  (if (and (%structure-p method standard-object) (eq (class-of method) (%system-class 'standard-method)))
+      (%slot method standard-object 1)
       (let ((%expected 'standard-method)) (%slot method 0 0))))"# },
     // The state of the generic function NAME, or NIL if NAME has no function.
     Definition { name: "%state-named", text: r#"(defun %state-named (name is-definition)
@@ -2459,7 +2613,7 @@ const LIBRARY: [Definition; 876] = [
       (when (and (svref state 2) (< i (car (svref state 2))))
         (let ((here nil) (looks nil))
           (dolist (method (svref state 4))
-            (let ((specializer (nth i (svref (%slot method 7 1) 2))))
+            (let ((specializer (nth i (svref (%slot method standard-object 1) 2))))
               (cond ((consp specializer) (setq looks t) (setq here (cons specializer here)))
                     ((not (eq specializer (%system-class t))) (setq looks t)))))
           (setq keyed (cons (if looks (cons t here) nil) keyed)))
@@ -2510,7 +2664,7 @@ const LIBRARY: [Definition; 876] = [
     Definition { name: "%applicable", text: r#"(defun %applicable (state arguments)
   (let ((out nil))
     (dolist (method (svref state 4) out)
-      (if (%method-applies (svref (%slot method 7 1) 2) arguments) (setq out (%put-method method out arguments (svref state 3)))))))"# },
+      (if (%method-applies (svref (%slot method standard-object 1) 2) arguments) (setq out (%put-method method out arguments (svref state 3)))))))"# },
     Definition { name: "%method-applies", text: r#"(defun %method-applies (specializers arguments)
   (dolist (s specializers t)
     (unless (if (consp s) (eql (car arguments) (car (cdr s))) (%is-of-class (car arguments) s)) (return nil))
@@ -2525,7 +2679,7 @@ const LIBRARY: [Definition; 876] = [
     (setq list (cons method list))
     (dolist (m before list) (setq list (cons m list)))))"# },
     Definition { name: "%is-before", text: r#"(defun %is-before (a b arguments order)
-  (let ((a (svref (%slot a 7 1) 2)) (b (svref (%slot b 7 1) 2)) (i 0))
+  (let ((a (svref (%slot a standard-object 1) 2)) (b (svref (%slot b standard-object 1) 2)) (i 0))
     (tagbody next
       (when (and a (< i (length a)))
         (let* ((at (if order (nth i order) i)) (p (nth at a)) (q (nth at b)))
@@ -2545,7 +2699,7 @@ const LIBRARY: [Definition; 876] = [
     Definition { name: "%method-chain", text: r#"(defun %method-chain (state methods)
   (let ((around nil) (before nil) (primary nil) (after nil))
     (dolist (method methods)
-      (let ((q (svref (%slot method 7 1) 1)))
+      (let ((q (svref (%slot method standard-object 1) 1)))
         (cond ((null q) (setq primary (cons method primary)))
               ((eq (car q) :around) (setq around (cons method around)))
               ((eq (car q) :before) (setq before (cons method before)))
@@ -2565,18 +2719,18 @@ const LIBRARY: [Definition; 876] = [
     // NIL if keywords are not looked at, else whether all are allowed, and those that are (CLHS 7.6.5).
     Definition { name: "%keys-accepted", text: r#"(defun %keys-accepted (state methods)
   (let ((shape (svref state 2)))
-    (when (or (nth 3 shape) (dolist (m (svref state 4) nil) (if (nth 3 (svref (%slot m 7 1) 3)) (return t))))
+    (when (or (nth 3 shape) (dolist (m (svref state 4) nil) (if (nth 3 (svref (%slot m standard-object 1) 3)) (return t))))
       (let ((allow (nth 5 shape)) (keys (nth 4 shape)))
         (dolist (m methods (cons allow keys))
-          (let ((s (svref (%slot m 7 1) 3)))
+          (let ((s (svref (%slot m standard-object 1) 3)))
             (if (nth 5 s) (setq allow t))
             (dolist (key (nth 4 s)) (setq keys (cons key keys)))))))))"# },
     Definition { name: "%call-method", text: r#"(defun %call-method (method arguments next)
-  (if (%functionp method) (funcall method arguments) (funcall (svref (%slot method 7 1) 4) arguments next method)))"# },
+  (if (%functionp method) (funcall method arguments) (funcall (svref (%slot method standard-object 1) 4) arguments next method)))"# },
     // CALL-NEXT-METHOD in METHOD. NEXT is T in a method that is :BEFORE or :AFTER.
     Definition { name: "%call-next", text: r#"(defun %call-next (method next arguments others)
   (if (eq next t) (error "CALL-NEXT-METHOD in a method that is :BEFORE or :AFTER"))
-  (let ((generic (svref (%slot method 7 1) 0)))
+  (let ((generic (svref (%slot method standard-object 1) 0)))
     (when (and others generic)
       (let ((state (%state-of generic)))
         (%no-wrong-count state others)
@@ -2614,7 +2768,7 @@ const LIBRARY: [Definition; 876] = [
     // The method that agrees with these (CLHS 7.6.3), or NIL.
     Definition { name: "%method-like", text: r#"(defun %method-like (state qualifiers specializers)
   (dolist (m (svref state 4) nil)
-    (let ((parts (%slot m 7 1)) (rest specializers))
+    (let ((parts (%slot m standard-object 1)) (rest specializers))
       (if (and (equal (svref parts 1) qualifiers)
                (dolist (s (svref parts 2) t)
                  (unless (%same-specializer s (car rest)) (return nil))
@@ -2675,11 +2829,11 @@ const LIBRARY: [Definition; 876] = [
           (setq body (cdr body))
           (go next)))
       `(%define-method ',name ',(%reverse qualifiers) (list ,@(%reverse specializers)) ',shape
-         (lambda (%arguments %next %method)
+         (lambda (%arguments %methods-left %method)
            (apply (lambda ,(%reverse variables)
                     ,@(%reverse declarations)
-                    (%flet-next ((call-next-method (&rest %others) (%call-next %method %next %arguments %others))
-                                 (next-method-p () (consp %next)))
+                    (%flet-next ((call-next-method (&rest %others) (%call-next %method %methods-left %arguments %others))
+                                 (next-method-p () (consp %methods-left)))
                       (block ,(if (consp name) (car (cdr name)) name) ,@body)))
                   %arguments))
          ',documentation ,is-own))))"# },
@@ -2693,7 +2847,7 @@ const LIBRARY: [Definition; 876] = [
     Definition { name: "%define-method", text: r#"(defun %define-method (name qualifiers specializers shape function documentation is-own)
   (if (cdr qualifiers) (error "standard method combination allows one qualifier, and a method of ~S has ~S" name qualifiers))
   (let* ((state (or (%state-named name nil) (%new-state name)))
-         (method (%make-structure 7 (%layout-of (%system-class 'standard-method)) (vector nil qualifiers specializers shape function documentation))))
+         (method (%make-structure standard-object (%layout-of (%system-class 'standard-method)) (vector nil qualifiers specializers shape function documentation))))
     (add-method (svref state 8) method)
     (if is-own (setf (svref state 7) (cons method (svref state 7))))
     method))"# },
@@ -2740,7 +2894,7 @@ const LIBRARY: [Definition; 876] = [
                        ((eq key :generic-function-class) (unless (eq value 'standard-generic-function) (%refuse "this class of generic functions is not supported:" value)))
                        ((not (eq value 'standard-method)) (%refuse "this class of methods is not supported:" value)))))))
     (let ((state (or (%state-named name t) (%new-state name))))
-      (dolist (m (svref state 4)) (unless (or (%memq m (svref state 7)) (%congruent shape (svref (%slot m 7 1) 3))) (%does-not-fit name lambda-list)))
+      (dolist (m (svref state 4)) (unless (or (%memq m (svref state 7)) (%congruent shape (svref (%slot m standard-object 1) 3))) (%does-not-fit name lambda-list)))
       (dolist (m (svref state 7)) (remove-method (svref state 8) m))
       (setf (svref state 1) lambda-list)
       (setf (svref state 2) shape)
@@ -2761,7 +2915,7 @@ const LIBRARY: [Definition; 876] = [
   (unless (or (eq method-class 'standard-method) (eq method-class (find-class 'standard-method))) (%refuse "this class of methods is not supported:" method-class))
   (let* ((old (%state-named function-name nil)) (shape (if has-list (%shape lambda-list t) (if old (svref old 2)))) (names (if has-list lambda-list (if old (svref old 1))))
          (order (if (and has-order argument-precedence-order) (if shape (%positions argument-precedence-order names (car shape)) (error "an order of arguments needs a lambda list")))))
-    (if (and has-list old) (dolist (m (svref old 4)) (unless (%congruent shape (svref (%slot m 7 1) 3)) (%does-not-fit function-name lambda-list))))
+    (if (and has-list old) (dolist (m (svref old 4)) (unless (%congruent shape (svref (%slot m standard-object 1) 3)) (%does-not-fit function-name lambda-list))))
     (let ((state (or old (%new-state function-name))))
       (setf (svref state 1) names)
       (setf (svref state 2) shape)
@@ -2842,11 +2996,11 @@ const LIBRARY: [Definition; 876] = [
     (%reverse out)))"# },
     // The class that a program has given this name, or NIL. It can also be one of Lisp, by SETF of FIND-CLASS.
     Definition { name: "%class-named", text: r#"(defun %class-named (name)
-  (let ((entry (%defined-type name))) (if (and entry (%structure-p (cdr entry) 7)) (cdr entry) nil)))"# },
+  (let ((entry (%defined-type name))) (if (and entry (%structure-p (cdr entry) standard-object)) (cdr entry) nil)))"# },
     // Whether CLASS was made by DEFCLASS.
-    Definition { name: "%is-own-class", text: r#"(defun %is-own-class (class) (and (%is-class class) (consp (svref (%slot class 7 1) 4))))"# },
+    Definition { name: "%is-own-class", text: r#"(defun %is-own-class (class) (and (%is-class class) (consp (svref (%slot class standard-object 1) 4))))"# },
     Definition { name: "%direct-supers", text: r#"(defun %direct-supers (class)
-  (let ((parts (%slot class 7 1))) (or (svref parts 4) (if (cdr (svref parts 2)) (list (car (cdr (svref parts 2)))) nil))))"# },
+  (let ((parts (%slot class standard-object 1))) (or (svref parts 4) (if (cdr (svref parts 2)) (list (car (cdr (svref parts 2)))) nil))))"# },
     // What stands for a superclass: its class, or its name as long as there is none.
     Definition { name: "%superclass", text: r#"(defun %superclass (super)
   (let ((class (if (symbolp super) (find-class super nil) super)))
@@ -2885,8 +3039,8 @@ const LIBRARY: [Definition; 876] = [
   (let* ((entry (%defined-type (%check-type-name name))) (old (%class-named name)) (parts nil) (class nil) (supers nil) (order nil))
     (if (and entry (null old)) (%refuse "this is a type of DEFTYPE already and cannot name a class too:" name))
     (unless (and old (%is-own-class old) (eq (%name-of-class old) name)) (setq old nil))
-    (setq class (or old (%make-structure 7 (%layout-of (%system-class 'standard-class)) (vector name nil nil nil nil nil nil nil nil nil nil nil nil nil))))
-    (setq parts (%slot class 7 1))
+    (setq class (or old (%make-structure standard-object (%layout-of (%system-class 'standard-class)) (vector name nil nil nil nil nil nil nil nil nil nil nil nil nil))))
+    (setq parts (%slot class standard-object 1))
     (dolist (s super-names)
       (if (eq s name) (error "~S cannot be its own superclass" name))
       (setq supers (cons (%superclass s) supers)))
@@ -2927,10 +3081,10 @@ const LIBRARY: [Definition; 876] = [
     Definition { name: "%initfunction", text: r#"(defun %initfunction (name classes)
   (dolist (c classes nil)
     (unless (symbolp c)
-      (dolist (s (svref (%slot c 7 1) 6)) (if (and (eq (svref s 0) name) (svref s 2)) (return-from %initfunction (svref s 2)))))))"# },
+      (dolist (s (svref (%slot c standard-object 1) 6)) (if (and (eq (svref s 0) name) (svref s 2)) (return-from %initfunction (svref s 2)))))))"# },
     Definition { name: "%note-subclass", text: r#"(defun %note-subclass (super class is-one)
   (when (%is-own-class super)
-    (let ((parts (%slot super 7 1)))
+    (let ((parts (%slot super standard-object 1)))
       (setf (svref parts 5) (remove class (svref parts 5)))
       (if is-one (setf (svref parts 5) (cons class (svref parts 5)))))))"# },
     // Whether both have the same slots in the same places.
@@ -2951,11 +3105,11 @@ const LIBRARY: [Definition; 876] = [
                        (lambda (arguments next method) (%set-slot-value (car (cdr arguments)) slot (car arguments))) nil nil)
                      (%define-method function nil (list class) (list 1 0 nil nil nil nil)
                        (lambda (arguments next method) (slot-value (car arguments) slot)) nil nil)))
-         (parts (%slot class 7 1)))
-    (setf (svref parts 8) (cons (cons (svref (%slot method 7 1) 0) method) (svref parts 8)))))"# },
+         (parts (%slot class standard-object 1)))
+    (setf (svref parts 8) (cons (cons (svref (%slot method standard-object 1) 0) method) (svref parts 8)))))"# },
     // Finds what CLASS inherits, if all above it is there, and does the same for what is below it. Whether it could.
     Definition { name: "%finish-class", text: r#"(defun %finish-class (class)
-  (let* ((parts (%slot class 7 1)) (supers nil))
+  (let* ((parts (%slot class standard-object 1)) (supers nil))
     (dolist (s (svref parts 4))
       (let ((c (if (symbolp s) (find-class s nil) s)))
         (when (and c (symbolp s)) (setq c (%superclass s)) (%note-subclass c class t))
@@ -2978,12 +3132,12 @@ const LIBRARY: [Definition; 876] = [
   (dolist (entry %types)
     (let ((class (cdr entry)))
       (if (and (%is-own-class class) (null (%classes-of-class class))
-               (dolist (s (svref (%slot class 7 1) 4) nil) (if (and (symbolp s) (find-class s nil)) (return t))))
+               (dolist (s (svref (%slot class standard-object 1) 4) nil) (if (and (symbolp s) (find-class s nil)) (return t))))
           (%finish-class class)))))"# },
     // CLHS 7.5.3. The layout stays the same object for a class with instances, as its slots are the same.
     Definition { name: "%collect-slots", text: r#"(defun %collect-slots (class)
-  (let* ((parts (%slot class 7 1)) (own nil) (names nil) (all nil) (places nil) (n 0))
-    (dolist (c (svref parts 2)) (setq own (cons (svref (%slot c 7 1) 6) own)))
+  (let* ((parts (%slot class standard-object 1)) (own nil) (names nil) (all nil) (places nil) (n 0))
+    (dolist (c (svref parts 2)) (setq own (cons (svref (%slot c standard-object 1) 6) own)))
     (dolist (slots own) (dolist (s slots) (unless (%memq (svref s 0) names) (setq names (cons (svref s 0) names)))))
     (dolist (name (%reverse names))
       (let ((place nil) (function nil) (initargs nil))
@@ -3000,9 +3154,9 @@ const LIBRARY: [Definition; 876] = [
     (setf (svref parts 10) (%reverse all))
     (unless (svref parts 13) (setf (svref parts 3) (vector class nil (%reverse names) (%reverse places))))))"# },
     Definition { name: "%collect-defaults", text: r#"(defun %collect-defaults (class)
-  (let ((parts (%slot class 7 1)) (out nil))
+  (let ((parts (%slot class standard-object 1)) (out nil))
     (dolist (c (svref parts 2))
-      (dolist (d (svref (%slot c 7 1) 7)) (unless (dolist (x out nil) (if (eq (car x) (car d)) (return t))) (setq out (cons d out)))))
+      (dolist (d (svref (%slot c standard-object 1) 7)) (unless (dolist (x out nil) (if (eq (car x) (car d)) (return t))) (setq out (cons d out)))))
     (setf (svref parts 11) (%reverse out))))"# },
     // CLASS, when it can have instances.
     Definition { name: "%finished", text: r#"(defun %finished (class)
@@ -3015,7 +3169,7 @@ const LIBRARY: [Definition; 876] = [
   class)"# },
     // The names above CLASS that no class has.
     Definition { name: "%unknown-above", text: r#"(defun %unknown-above (class seen)
-  (dolist (s (svref (%slot class 7 1) 4) nil)
+  (dolist (s (svref (%slot class standard-object 1) 4) nil)
     (cond ((symbolp s) (return (list s)))
           ((%memq s seen))
           ((%is-own-class s) (let ((found (%unknown-above s (cons class seen)))) (if found (return found)))))))"# },
@@ -3042,12 +3196,12 @@ const LIBRARY: [Definition; 876] = [
           (entry (setq %types (remove entry %types))))
     (if class (%finish-others))
     class))"# },
-    Definition { name: "%is-class", text: r#"(defun %is-class (object) (and (%structure-p object 7) (%is-of-class object (%system-class 'class))))"# },
+    Definition { name: "%is-class", text: r#"(defun %is-class (object) (and (%structure-p object standard-object) (%is-of-class object (%system-class 'class))))"# },
     Definition { name: "%set-class-name", text: r#"(defun %set-class-name (class name)
   (%name-of-class class)
   (unless (symbolp name) (%wrong-type name 8 0))
   (unless (%is-own-class class) (%refuse "another name for this class is not supported:" class))
-  (setf (svref (%slot class 7 1) 0) name))"# },
+  (setf (svref (%slot class standard-object 1) 0) name))"# },
     // The generic functions of Lisp that a program can have methods for. Each is a function that asks its state, which is made with the methods of Lisp at the first call.
     // What stands here for each: the lambda list, and the methods with their specializers, their shape and what they do with the list of arguments.
     Definition { name: "%open-functions", text: r#"(defun %open-functions ()
@@ -3092,7 +3246,7 @@ const LIBRARY: [Definition; 876] = [
     (dolist (m (cdr row))
       (let ((specializers nil))
         (dolist (s (car m)) (setq specializers (cons (%system-class s) specializers)))
-        (setq methods (cons (%make-structure 7 (%layout-of (%system-class 'standard-method))
+        (setq methods (cons (%make-structure standard-object (%layout-of (%system-class 'standard-method))
                               (vector (svref state 8) nil (%reverse specializers) (nth 1 m) (nth 2 m) nil))
                             methods))))
     (setf (svref state 4) methods)
@@ -3103,7 +3257,7 @@ const LIBRARY: [Definition; 876] = [
     Definition { name: "%check-method-for-lisp", text: r#"(defun %check-method-for-lisp (name specializers)
   (dolist (s specializers (%refuse "a method for objects of Lisp alone is not supported for its function" name))
     (if (or (consp s) (%is-own-class s)
-            (and (svref (%slot s 7 1) 1) (not (eq (symbol-package (%name-of-class s)) (symbol-package 'car)))))
+            (and (svref (%slot s standard-object 1) 1) (not (eq (symbol-package (%name-of-class s)) (symbol-package 'car)))))
         (return t))))"# },
     Definition { name: "CLASS-NAME", text: r#"(defun class-name (class) (%dispatch (%standard-state 'class-name) (list class)))"# },
     Definition { name: "MAKE-INSTANCE", text: r#"(defun make-instance (class &rest initargs) (%dispatch (%standard-state 'make-instance) (cons class initargs)))"# },
@@ -3117,19 +3271,19 @@ const LIBRARY: [Definition; 876] = [
     Definition { name: "SLOT-UNBOUND", text: r#"(defun slot-unbound (class instance slot-name) (%dispatch (%standard-state 'slot-unbound) (list class instance slot-name)))"# },
     Definition { name: "%allocate", text: r#"(defun %allocate (class)
   (%finished class)
-  (let ((parts (%slot class 7 1)) (n 0))
+  (let ((parts (%slot class standard-object 1)) (n 0))
     (dolist (s (svref parts 10)) (if (integerp (svref s 1)) (setq n (1+ n))))
     (setf (svref parts 13) t)
-    (%make-structure 7 (%layout-of class) (make-array n :initial-element '%unbound))))"# },
+    (%make-structure standard-object (%layout-of class) (make-array n :initial-element '%unbound))))"# },
     // CLHS 7.1.7. What methods take as initargs is found with an object of the class that nobody else sees.
     Definition { name: "%make-instance", text: r#"(defun %make-instance (class initargs)
   (%finished class)
-  (let ((parts (%slot class 7 1)) (extra nil))
+  (let ((parts (%slot class standard-object 1)) (extra nil))
     (dolist (d (svref parts 11)) (unless (%find-key initargs (car d)) (setq extra (cons (funcall (cdr d)) (cons (car d) extra)))))
     (if extra (setq initargs (append initargs (%reverse extra))))
     (when initargs
       (unless (and (svref parts 12) (eql (car (svref parts 12)) %epoch))
-        (let ((instance (%make-structure 7 (%layout-of class) (vector))))
+        (let ((instance (%make-structure standard-object (%layout-of class) (vector))))
           (setf (svref parts 12)
                 (cons %epoch (%initargs-of class (list (list 'allocate-instance class) (list 'initialize-instance instance) (list 'shared-initialize instance t)))))))
       (%refuse-initarg class initargs (cdr (svref parts 12))))
@@ -3139,10 +3293,10 @@ const LIBRARY: [Definition; 876] = [
     // CLHS 7.1.2: whether all initargs are allowed, and those that are. CALLS has the generic functions that count here, each with the arguments its methods must be for.
     Definition { name: "%initargs-of", text: r#"(defun %initargs-of (class calls)
   (let ((allow nil) (names nil))
-    (dolist (s (svref (%slot class 7 1) 10)) (dolist (i (svref s 3)) (setq names (cons i names))))
+    (dolist (s (svref (%slot class standard-object 1) 10)) (dolist (i (svref s 3)) (setq names (cons i names))))
     (dolist (call calls (cons allow names))
       (dolist (m (%applicable (%standard-state (car call)) (cdr call)))
-        (let ((shape (svref (%slot m 7 1) 3)))
+        (let ((shape (svref (%slot m standard-object 1) 3)))
           (if (nth 5 shape) (setq allow t))
           (dolist (key (nth 4 shape)) (setq names (cons key names))))))))"# },
     Definition { name: "%check-initargs", text: r#"(defun %check-initargs (class calls initargs) (if initargs (%refuse-initarg class initargs (%initargs-of class calls))))"# },
@@ -3152,7 +3306,7 @@ const LIBRARY: [Definition; 876] = [
     // CLHS 7.1.5.
     Definition { name: "%fill-slots", text: r#"(defun %fill-slots (instance slot-names initargs)
   (%own-instance instance)
-  (let ((slots (svref (%slot (class-of instance) 7 1) 10)) (at initargs))
+  (let ((slots (svref (%slot (class-of instance) standard-object 1) 10)) (at initargs))
     (dolist (s slots)
       (setq at initargs)
       (tagbody next
@@ -3166,38 +3320,38 @@ const LIBRARY: [Definition; 876] = [
     instance))"# },
     // Whether OBJECT is an instance whose slots a program can know. Classes, methods and generic functions have none that the standard names.
     Definition { name: "%own-instance", text: r#"(defun %own-instance (object)
-  (cond ((and (%structure-p object 7) (or (%is-own-class (class-of object)) (eq (class-of object) (%system-class 'standard-object)))))
-        ((or (%structure-p object 7) (%is-generic object)) (%refuse "the slots of this object of Lisp are not supported:" object))
+  (cond ((and (%structure-p object standard-object) (or (%is-own-class (class-of object)) (eq (class-of object) (%system-class 'standard-object)))))
+        ((or (%structure-p object standard-object) (%is-generic object)) (%refuse "the slots of this object of Lisp are not supported:" object))
         ((%structure-name object) (%refuse "the slots of a structure or condition by their names are not supported:" object))))"# },
     // The place of the slot with this name, or NIL. Nothing of the program may run between this and the use of the place, as it could change the class of OBJECT.
     Definition { name: "%place-of", text: r#"(defun %place-of (object name)
   (when (%own-instance object)
-    (let* ((layout (%slot object 7 0)) (places (svref layout 3)))
+    (let* ((layout (%slot object standard-object 0)) (places (svref layout 3)))
       (dolist (n (svref layout 2) nil)
         (if (eq n name) (return (car places)))
         (setq places (cdr places))))))"# },
     Definition { name: "SLOT-VALUE", text: r#"(defun slot-value (object slot-name)
   (let ((place (%place-of object slot-name)))
     (if place
-        (let ((value (if (consp place) (car place) (svref (%slot object 7 1) place))))
+        (let ((value (if (consp place) (car place) (svref (%slot object standard-object 1) place))))
           (if (eq value '%unbound) (values (slot-unbound (class-of object) object slot-name)) value))
         (values (slot-missing (class-of object) object slot-name 'slot-value)))))"# },
     Definition { name: "%set-slot-value", text: r#"(defun %set-slot-value (object slot-name value)
   (let ((place (%place-of object slot-name)))
     (cond ((null place) (slot-missing (class-of object) object slot-name 'setf value))
           ((consp place) (%set-car place value))
-          (t (setf (svref (%slot object 7 1) place) value)))
+          (t (setf (svref (%slot object standard-object 1) place) value)))
     value))"# },
     Definition { name: "SLOT-BOUNDP", text: r#"(defun slot-boundp (instance slot-name)
   (let ((place (%place-of instance slot-name)))
     (cond ((null place) (if (slot-missing (class-of instance) instance slot-name 'slot-boundp) t nil))
-          ((eq (if (consp place) (car place) (svref (%slot instance 7 1) place)) '%unbound) nil)
+          ((eq (if (consp place) (car place) (svref (%slot instance standard-object 1) place)) '%unbound) nil)
           (t t))))"# },
     Definition { name: "SLOT-MAKUNBOUND", text: r#"(defun slot-makunbound (instance slot-name)
   (let ((place (%place-of instance slot-name)))
     (cond ((null place) (slot-missing (class-of instance) instance slot-name 'slot-makunbound))
           ((consp place) (%set-car place '%unbound))
-          (t (setf (svref (%slot instance 7 1) place) '%unbound)))
+          (t (setf (svref (%slot instance standard-object 1) place) '%unbound)))
     instance))"# },
     Definition { name: "SLOT-EXISTS-P", text: r#"(defun slot-exists-p (object slot-name)
   (if (%structure-name object)

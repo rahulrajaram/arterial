@@ -10,31 +10,37 @@ const MAX_PLACE_VARIABLES: u64 = 1000
 struct BoundPlace { bindings: Vec<u64> = [] }
 
 /// The place that is argument `i` of the ones held, after expanding macros, which can move everything.
-fn resolve_place(mut rt: Rt, t: Tree, args: Parts, i: u64) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+fn resolve_place(mut rt: Rt, mut t: Tree, args: Parts, i: u64) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let before = rt.nesting
-    expand_place(mut rt, t, args, i)?
+    expand_place(mut rt, mut t, args, i)?
     rt.nesting = before
 }
 
 /// The same, one deeper in `Rt.nesting` for each macro and each place inside another, as neither need have an end.
-fn expand_place(mut rt: Rt, t: Tree, args: Parts, i: u64) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+fn expand_place(mut rt: Rt, mut t: Tree, args: Parts, i: u64) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     while true {
         let place = part(rt, args, i)
+        if is_symbol(place) && t.symbol_form(rt, place) is .Some(form) {
+            let expansion = t.expand_symbol(mut rt, place, form)?
+            rt.held[args.at + i] = expansion
+            deeper(mut rt, t)?
+            continue
+        }
         if !is_cons(place) || !is_symbol(car(place)) { return }
         let local = t.macro_here(rt, car(place))
         if local != 0 {
-            let expansion = expand(mut rt, place, local, t.nesting, !t.is_outermost())?
+            let expansion = expand(mut rt, place, local, t.environment(mut rt)?, t.nesting, !t.is_outermost())?
             rt.held[args.at + i] = expansion
             deeper(mut rt, t)?
             continue
         }
         if find_name(t.function_names, car(place)) is .Some(_) { return }
         let inner = inner_place(rt, place)
-        if inner > 0 && place_arguments(rt, place) >= inner && is_cons(elements(rt, place)?[inner]) {
+        if inner > 0 && place_arguments(rt, place) >= inner && t.can_expand(rt, elements(rt, place)?[inner]) {
             let at = rt.held.len()
             rt.held.push(elements(rt, place)?[inner])
             deeper(mut rt, t)?
-            expand_place(mut rt, t, Parts { at: at, len: 1 }, 0)?
+            expand_place(mut rt, mut t, Parts { at: at, len: 1 }, 0)?
             let whole = elements(rt, part(rt, args, i))?
             whole[inner] = rt.held[at]
             rt.held[args.at + i] = list_of(rt, whole)?
@@ -71,7 +77,7 @@ fn expand_place(mut rt: Rt, t: Tree, args: Parts, i: u64) needs { Sys, execmem.S
         let macro = macro_function(mut rt, car(place))?
         if macro == 0 { return }
         note_use(mut rt, car(place), USE_MACRO)
-        let expansion = expand(mut rt, part(rt, args, i), macro, t.nesting, !t.is_outermost())?
+        let expansion = expand(mut rt, part(rt, args, i), macro, t.environment(mut rt)?, t.nesting, !t.is_outermost())?
         rt.held[args.at + i] = expansion
         deeper(mut rt, t)?
     }
@@ -105,6 +111,9 @@ fn place_arguments(rt: Rt, place: u64) -> u64 needs { std.Unsafe } {
     3
 }
 
+/// Whether `x` is a form, or stands for one.
+fn Tree.can_expand(t: Tree, rt: Rt, x: u64) -> bool needs { std.Unsafe } { is_cons(x) || is_symbol(x) && t.symbol_form(rt, x) is .Some(_) }
+
 fn deeper(mut rt: Rt, t: Tree) fails { Refused } {
     if rt.nesting + t.nesting >= MAX_NESTING { fail refuse("places are nested more than $MAX_NESTING deep after macro expansion") }
     rt.nesting += 1
@@ -115,7 +124,7 @@ fn deeper(mut rt: Rt, t: Tree) fails { Refused } {
 fn is_still(rt: Rt, t: Tree, x: u64) -> bool needs { std.Unsafe } {
     if is_cons(x) { return is_symbol(car(x)) && operator_name(rt, car(x)) == "QUOTE" }
     if !is_symbol(x) || x == rt.nil || x == rt.t || flags(x) & KEYWORD != 0 { return true }
-    find_name(t.variable_names, x) is .Some(n) && n.number != SPECIAL_HERE
+    find_name(t.variable_names, x) is .Some(n) && n.number != SPECIAL_HERE && n.number != SYMBOL_MACRO_HERE
 }
 
 /// A form that can be written instead of `x`: `x` itself, or a new variable for its value.
@@ -206,6 +215,10 @@ fn store_form(mut rt: Rt, t: Tree, place: u64, value: u64) -> u64 needs { std.Un
         if n != 1 { fail malformed("$name needs 1 argument") }
         return helper(mut rt, if name == "FDEFINITION" { "%set-fdefinition" } else { "%set-symbol-function" }, [parts[1], value])?
     }
+    if name == "MACRO-FUNCTION" {
+        if n != 1 && n != 2 { fail malformed("$name needs 1 or 2 arguments") }
+        return helper(mut rt, "%set-macro-function", [parts[1], if n == 2 { parts[2] } else { rt.nil }, value])?
+    }
     if name == "GET" {
         if n != 2 && n != 3 { fail malformed("GET needs 2 or 3 arguments") }
         return helper(mut rt, "%set-get", [parts[1], parts[2], if n == 3 { parts[3] } else { rt.nil }, value])?
@@ -288,11 +301,11 @@ fn field_form(mut rt: Rt, t: Tree, parts: [u64], deposit: str, value: u64) -> u6
 /// One pair of a SETF whose place is no variable: argument `i` of the ones held and the next.
 @inline(never) fn read_store(mut rt: Rt, mut t: Tree, args: Parts, i: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     rt.place_variables = 0
-    let form = pair_form(mut rt, t, args, i)?
+    let form = pair_form(mut rt, mut t, args, i)?
     read_form(mut rt, mut t, form)?
 }
-@inline(never) fn pair_form(mut rt: Rt, t: Tree, args: Parts, i: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    resolve_place(mut rt, t, args, i)?
+@inline(never) fn pair_form(mut rt: Rt, mut t: Tree, args: Parts, i: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    resolve_place(mut rt, mut t, args, i)?
     let place = part(rt, args, i)
     check_inner_variable(rt, t, "SETF", place)?
     let value = part(rt, args, i + 1)
@@ -302,7 +315,7 @@ fn field_form(mut rt: Rt, t: Tree, parts: [u64], deposit: str, value: u64) -> u6
 /// PSETF, ROTATEF and SHIFTF.
 @inline(never) fn read_exchange(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     rt.place_variables = 0
-    let form = exchange_form(mut rt, t, name, args)?
+    let form = exchange_form(mut rt, mut t, name, args)?
     read_form(mut rt, mut t, form)?
 }
 /// Whether argument `i` of the `n` is a place and not a value.
@@ -312,12 +325,12 @@ fn is_place_at(name: str, i: u64, n: u64) -> bool {
 
 /// The subforms are evaluated from left to right, then all places are read (not for PSETF), then the new value of SHIFTF is
 /// evaluated, and only then is anything stored, from left to right too.
-@inline(never) fn exchange_form(mut rt: Rt, t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn exchange_form(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let is_pairs = name == "PSETF"
     if is_pairs && args.len % 2 != 0 { fail malformed("odd number of arguments to PSETF") }
     if name == "SHIFTF" && args.len < 2 { fail malformed("SHIFTF needs a place and a new value") }
     // The macros are expanded first, as that can move everything.
-    for i in 0..args.len { if is_place_at(name, i, args.len) { resolve_place(mut rt, t, args, i)? } }
+    for i in 0..args.len { if is_place_at(name, i, args.len) { resolve_place(mut rt, mut t, args, i)? } }
     // A store into a variable could change what a subform of another place says.
     let is_still_all = true
     for i in 0..args.len {
@@ -350,12 +363,12 @@ fn is_place_at(name: str, i: u64, n: u64) -> bool {
 /// REMF. `%without-property` gives NIL, or a cons whose cdr is the list to store.
 @inline(never) fn read_removal(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     rt.place_variables = 0
-    let form = removal_form(mut rt, t, args)?
+    let form = removal_form(mut rt, mut t, args)?
     read_form(mut rt, mut t, form)?
 }
-@inline(never) fn removal_form(mut rt: Rt, t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn removal_form(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len != 2 { fail malformed("REMF needs a place and an indicator") }
-    resolve_place(mut rt, t, args, 0)?
+    resolve_place(mut rt, mut t, args, 0)?
     let place = part(rt, args, 0)
     check_inner_variable(rt, t, "REMF", place)?
     let p = BoundPlace {}
@@ -370,17 +383,49 @@ fn is_place_at(name: str, i: u64, n: u64) -> bool {
     p.around(mut rt, form)?
 }
 
+/// MULTIPLE-VALUE-SETQ where one of `names` is a symbol macro: the subforms of all places come first, then `args`' form, and then each place gets its value
+/// (CLHS MULTIPLE-VALUE-SETQ, 5.1.2.3).
+@inline(never) fn set_values_form(mut rt: Rt, mut t: Tree, names: Parts, form: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    rt.place_variables = 0
+    // Expanding a place can move the form.
+    let held = rt.held.len()
+    rt.held.push(form)
+    for i in 0..names.len {
+        let s = part(rt, names, i)
+        check_binding_name(rt, s)?
+        resolve_place(mut rt, mut t, names, i)?
+        check_inner_variable(rt, t, "MULTIPLE-VALUE-SETQ", part(rt, names, i))?
+    }
+    let p = BoundPlace {}
+    let places: Vec<u64> = []
+    for i in 0..names.len { places.push(p.simplify(mut rt, part(rt, names, i), false)?) }
+    let subforms = p.bindings.len()
+    let stores: Vec<u64> = []
+    let values: Vec<u64> = []
+    for place in places {
+        let v = p.once(mut rt, rt.nil, false)?
+        values.push(v)
+        stores.push(any_store_form(mut rt, t, place, v)?)
+    }
+    stores.push(values[0])
+    p.bindings.truncate(subforms)
+    let bind: Vec<u64> = [list_of(rt, values)?, rt.held[held]]
+    for s in stores { bind.push(s) }
+    let whole = standard(mut rt, "MULTIPLE-VALUE-BIND", bind)?
+    p.around(mut rt, whole)?
+}
+
 /// PUSH, PUSHNEW, POP, INCF and DECF.
 @inline(never) fn read_modification(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     rt.place_variables = 0
-    let form = modification_form(mut rt, t, name, args)?
+    let form = modification_form(mut rt, mut t, name, args)?
     read_form(mut rt, mut t, form)?
 }
-@inline(never) fn modification_form(mut rt: Rt, t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+@inline(never) fn modification_form(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let has_item = name == "PUSH" || name == "PUSHNEW"
     let at = if has_item { 1 } else { 0 }
     if args.len <= at || name != "PUSHNEW" && args.len > (if name == "POP" { 1 } else { 2 }) { fail malformed("wrong number of arguments to $name") }
-    resolve_place(mut rt, t, args, at)?
+    resolve_place(mut rt, mut t, args, at)?
     let place = part(rt, args, at)
     check_inner_variable(rt, t, name, place)?
     // A function for PUSHNEW could change the place in the middle.
