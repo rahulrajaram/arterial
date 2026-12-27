@@ -53,9 +53,10 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - An error or a refusal is reported on standard error with its file, line and column, the source line, the calls that led to it and their arguments.
   `--diagnostics OUT` also writes it to a file as JSON, and `arterial --explain CODE` says what a code means. See `spec/reports.md`.
 - Physical pathnames use Unix-style directory separators and the final non-leading dot for the file type.
-  `#P"src/main.lisp"`, `pathname`, `parse-namestring` and `make-pathname` work on names without opening files.
-  Local host and device components are `nil`. Common case exchanges all-uppercase and all-lowercase components
-  and preserves mixed case. No logical hosts are defined.
+  `#P"src/main.lisp"`, `pathname`, `parse-namestring`, `make-pathname` and physical `merge-pathnames` work on names
+  without opening files. `*default-pathname-defaults*` starts as an empty pathname and can be dynamically bound for
+  merges. `make-pathname` without `:defaults` supplies no path components. Local host and device components are `nil`.
+  Common case exchanges all-uppercase and all-lowercase components and preserves mixed case. No logical hosts are defined.
 - A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
 - Packages: all functions and macros of the standard's chapter 11, names with `:` and `::`, and `*package*`.
