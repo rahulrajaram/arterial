@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1187] = [
+const LIBRARY: [Definition; 1192] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1239,6 +1239,76 @@ const LIBRARY: [Definition; 1187] = [
     (when (or (null name) (< (%file-delete name) 0))
       (error 'file-error :pathname path))
     t))"# },
+    Definition { name: "SLEEP", text: r#"(defun sleep (seconds)
+  (unless (and (realp seconds) (>= seconds 0))
+    (error 'type-error :datum seconds :expected-type '(real 0)))
+  (let ((usec (truncate (* seconds 1000000))))
+    (tagbody again
+      (when (> usec 0)
+        (let ((step (min usec 1000000)))
+          (%sleep step)
+          (setq usec (- usec step))
+          (go again)))))
+  nil)"# },
+    Definition { name: "ENSURE-DIRECTORIES-EXIST", text: r#"(defun ensure-directories-exist (pathspec &key verbose)
+  (declare (ignore verbose))
+  (let* ((raw (pathname pathspec))
+         (path (%physical-pathname raw)))
+    (when (wild-pathname-p path) (error 'file-error :pathname path))
+    (let ((dir (pathname-directory path))
+          (created nil))
+      (when (consp dir)
+        (let ((root (car dir))
+              (acc nil))
+          (dolist (part (cdr dir))
+            (setq acc (append acc (list part)))
+            (let* ((p (make-pathname :directory (cons root acc)))
+                   (s (namestring p)))
+              (when (and s (not (probe-file p)))
+                (when (= (%mkdir s) 0)
+                  (setq created t)))))))
+      (values pathspec created))))"# },
+    Definition { name: "LOAD", text: r#"(defun load (filespec &key (verbose *load-verbose*) (print *load-print*) (if-does-not-exist t) (external-format :default))
+  (declare (ignore verbose external-format))
+  (let* ((is-stream (streamp filespec))
+         (path (if is-stream nil (%physical-pathname filespec)))
+         (stream (if is-stream filespec (open path :direction :input :if-does-not-exist (if if-does-not-exist :error nil)))))
+    (unless stream (return-from load nil))
+    (let ((*load-pathname* path)
+          (*load-truename* (if path (truename path) nil))
+          (*package* *package*)
+          (*readtable* *readtable*)
+          (eof (cons nil nil)))
+      (unwind-protect
+          (tagbody next
+            (let ((form (read stream nil eof)))
+              (unless (eq form eof)
+                (let ((val (eval form)))
+                  (when print (format t "~S~%" val)))
+                (go next))))
+        (unless is-stream (close stream)))
+      t)))"# },
+    Definition { name: "%mc-table", text: r#"(defun %mc-table ()
+  (defvar *arterial-mc-table* (make-hash-table :test 'eq))
+  *arterial-mc-table*)"# },
+    Definition { name: "DEFINE-METHOD-COMBINATION", text: r#"(defmacro define-method-combination (name &rest args)
+  (unless (symbolp name) (%malformed "DEFINE-METHOD-COMBINATION needs a symbol name:" name))
+  (when (and args (listp (car args)))
+    (%refuse "long form of DEFINE-METHOD-COMBINATION is not supported:" name))
+  (let ((operator name) (identity nil) (doc nil) (rest args))
+    (tagbody next
+      (when rest
+        (let ((k (car rest)) (v (cadr rest)))
+          (cond ((eq k :operator) (setq operator v))
+                ((eq k :identity-with-one-argument) (setq identity v))
+                ((eq k :documentation) (setq doc v))
+                (t (%malformed "unknown option in DEFINE-METHOD-COMBINATION:" k))))
+        (setq rest (cddr rest))
+        (go next)))
+    `(progn
+       (setf (gethash ',name (%mc-table)) (list ',operator ,identity))
+       ,(when doc `(%set-documentation ',name 'method-combination ,doc))
+       ',name)))"# },
     Definition { name: "OPEN", text: r#"(defun open (filespec &key (direction :input) (element-type 'character) (if-exists :error if-exists-p) (if-does-not-exist :error if-dne-p) (external-format :default))
   (declare (ignore if-exists-p))
   (unless (%memq direction '(:input :output :io :probe))
@@ -4270,7 +4340,15 @@ const LIBRARY: [Definition; 1187] = [
           ((eq comb 'or)
            (lambda (&rest args)
              (do ((rest fns (cdr rest))) ((null (cdr rest)) (apply (car rest) args))
-               (let ((v (apply (car rest) args))) (when v (return v)))))))))"# },
+               (let ((v (apply (car rest) args))) (when v (return v))))))
+          (t
+           (let ((spec (gethash comb (%mc-table))))
+             (if spec
+                 (let ((op (car spec)) (id1 (second spec)))
+                   (lambda (&rest args)
+                     (let ((vals (mapcar (lambda (f) (apply f args)) fns)))
+                       (if (and id1 (null (cdr vals))) (car vals) (apply op vals)))))
+                 (error "unknown method combination ~S" comb)))))))"# },
     Definition { name: "%effective", text: r#"(defun %effective (state methods)
   (let ((mc (if (>= (length state) 11) (svref state 10) nil)) (around nil) (before nil) (primary nil) (after nil) (next nil))
     (if (and mc (not (eq (car mc) 'standard)))
@@ -4498,7 +4576,7 @@ const LIBRARY: [Definition; 1187] = [
                        ((eq key :method-combination)
                         (cond ((eq value 'standard)
                                (if (cdr (cdr option)) (%malformed "standard method combination takes no arguments:" option)))
-                              ((%memq value (%simple-combinations))
+                              ((or (%memq value (%simple-combinations)) (gethash value (%mc-table)))
                                (let ((extra (cdr (cdr option))))
                                  (cond ((null extra) (setq mc (cons value :most-specific-first)))
                                        ((and (null (cdr extra)) (%memq (car extra) '(:most-specific-first :most-specific-last)))
