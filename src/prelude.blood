@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1192] = [
+const LIBRARY: [Definition; 1194] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -6572,7 +6572,7 @@ const LIBRARY: [Definition; 1192] = [
           ((%loop-is word '("REPEAT")) (%loop-repeat (%loop-early (%loop-need more word) parts) (cdr more) (%loop-names parts)))
           ((%loop-is word '("FOR" "AS" "WITH"))
            (if (%loop-part 'body parts) (%refuse "LOOP does not support this clause after those of the body:" word))
-           (if (%loop-is word '("WITH")) (%loop-with more parts) (%loop-for more parts)))
+           (if (%loop-is word '("WITH")) (%loop-with-and more parts) (%loop-for-and more parts)))
           ((%loop-is word '("WHILE")) (list (cdr more) `(body (unless ,(%loop-need more word) (go %end)))))
           ((%loop-is word '("UNTIL")) (list (cdr more) `(body (when ,(%loop-need more word) (go %end)))))
           ((%loop-is word '("ALWAYS"))
@@ -6754,10 +6754,87 @@ const LIBRARY: [Definition; 1192] = [
           ((%loop-lacks word) (%refuse "LOOP does not support FOR with" word))
           (t (%malformed "in LOOP, this cannot follow FOR and its variable:" word)))))"# },
     // FOR with a tree of variables (CLHS 6.1.1.7): a hidden variable has the value, and the others get their parts of it at once.
+    Definition { name: "%loop-with-and", text: r#"(defun %loop-with-and (more parts)
+  (let ((first (%loop-with more parts)))
+    (setq more (car first))
+    (if (not (and more (%loop-is (car more) '("AND"))))
+        first
+        (let ((clauses (list (cdr first))) (seen-names (copy-list (%loop-names (cdr first)))))
+          (tagbody next
+            (when (and more (%loop-is (car more) '("AND")))
+              (let ((c (%loop-with (cdr more) parts)))
+                (dolist (n (%loop-names (cdr c)))
+                  (if (%memq n seen-names) (%malformed "LOOP binds this variable twice:" n))
+                  (setq seen-names (cons n seen-names)))
+                (setq clauses (append clauses (list (cdr c))))
+                (setq more (car c)))
+              (go next)))
+          (let ((tmps nil) (user-binds nil) (all-with nil) (k 0))
+            (dolist (c clauses)
+              (setq all-with (append all-with (%loop-part 'with c)))
+              (let ((bs (%loop-part 'bind c)))
+                (cond ((null bs) nil)
+                      ((null (cdr bs))
+                       (setq k (1+ k))
+                       (let* ((b (car bs))
+                              (tmp (%loop-hidden "with" (append (%loop-names parts) seen-names (make-list k)) (car b))))
+                         (setq tmps (append tmps (list (list tmp (second b)))))
+                         (setq user-binds (append user-binds (list (list (car b) tmp))))))
+                      (t
+                       (setq tmps (append tmps (list (car bs))))
+                       (setq user-binds (append user-binds (cdr bs)))))))
+            (list more (cons 'with all-with) (cons 'bind (append tmps user-binds))))))))"# },
+    Definition { name: "%loop-for-and", text: r#"(defun %loop-for-and (more parts)
+  (let ((first (%loop-for more parts)))
+    (setq more (car first))
+    (if (not (and more (%loop-is (car more) '("AND"))))
+        first
+        (let ((clauses (list (cdr first))) (seen-names (copy-list (%loop-names (cdr first)))))
+          (tagbody next
+            (when (and more (%loop-is (car more) '("AND")))
+              (let ((c (%loop-for (cdr more) (append parts (apply #'append clauses)))))
+                (dolist (n (%loop-names (cdr c)))
+                  (if (%memq n seen-names) (%malformed "LOOP binds this variable twice:" n))
+                  (setq seen-names (cons n seen-names)))
+                (setq clauses (append clauses (list (cdr c))))
+                (setq more (car c)))
+              (go next)))
+          (let ((all-for nil) (all-with nil) (all-bind nil) (all-start nil)
+                (user-vars nil) (olds nil) (news nil) (step-body nil) (k 0))
+            (dolist (c clauses)
+              (let ((vars (append (%loop-part 'for c) (%loop-part 'with c))))
+                (setq all-for (append all-for (%loop-part 'for c)))
+                (setq all-with (append all-with (%loop-part 'with c)))
+                (setq all-bind (append all-bind (%loop-part 'bind c)))
+                (setq all-start (append all-start (%loop-part 'start c)))
+                (setq user-vars (append user-vars vars))))
+            (dolist (v user-vars)
+              (setq k (1+ k))
+              (let ((old (%loop-hidden "old" (append (%loop-names parts) seen-names (make-list k)) v))
+                    (new (%loop-hidden "new" (append (%loop-names parts) seen-names (make-list k)) v)))
+                (setq olds (append olds (list (list v old))))
+                (setq news (append news (list (list v new))))))
+            (dolist (c clauses)
+              (let ((vars (append (%loop-part 'for c) (%loop-part 'with c))) (st (%loop-part 'step c)))
+                (when st
+                  (setq step-body (append step-body st))
+                  (dolist (v vars)
+                    (let ((old (second (assoc v olds))) (new (second (assoc v news))))
+                      (setq step-body (append step-body (list `(setq ,new ,v) `(setq ,v ,old)))))))))
+            (dolist (v user-vars)
+              (setq step-body (append step-body (list `(setq ,v ,(second (assoc v news)))))))
+            (let ((let-binds (append (mapcar (lambda (p) (list (second p) (first p))) olds)
+                                     (mapcar (lambda (p) (list (second p) (first p))) news))))
+              (list more
+                    (cons 'for all-for)
+                    (cons 'with all-with)
+                    (cons 'bind all-bind)
+                    (cons 'start all-start)
+                    (list 'step `(let ,let-binds ,@step-body)))))))))"# },
     Definition { name: "%loop-for-pattern", text: r#"(defun %loop-for-pattern (more parts)
   (let* ((hidden (%loop-hidden "value" (%loop-names parts) (car more))) (variables (%loop-variables (car more) hidden))
          (made (%loop-for (cons hidden (cdr more)) parts)) (sets (mapcar (lambda (v) (cons 'setq v)) variables)))
-    (if (%loop-part 'with (cdr made)) (%refuse "LOOP cannot count with this variable:" (car more)))
+    (if (and (car more) (%loop-part 'with (cdr made))) (%refuse "LOOP cannot count with this variable:" (car more)))
     (cons (car made)
       (append (mapcar (lambda (part) (if (%memq (car part) '(start step)) (append part sets) part)) (cdr made))
               (list (cons 'for (mapcar #'car variables)) (cons 'bind (mapcar (lambda (v) (list (car v) nil)) variables)))))))"# },
