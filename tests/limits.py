@@ -177,7 +177,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defclass','slot-value','defgeneric','defmethod','defstruct','typep','find-class','subtypep','pathname','pathname-match-p','upgraded-array-element-type','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','adjust-array','compile','macroexpand'}
+above={'defun','defclass','slot-value','defgeneric','defmethod','defstruct','typep','find-class','subtypep','pathname','pathname-match-p','make-pathname','merge-pathnames','enough-namestring','upgraded-array-element-type','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','adjust-array','compile','macroexpand'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)
@@ -204,6 +204,15 @@ for form in ['(every (function identity) l)','(some (function null) l)']: r=run(
 r=run('(car 1) 2'); check('The exit status at the end is 1',r[:2]==(1,'2'),r)
 r=run('(upgraded-array-element-type)'); check('`upgraded-array-element-type` when the subtype test is uncertain',r[:2]==(1,'ERROR PROGRAM-ERROR'),r)
 r=run('(pathname-match-p)'); check('PATHNAME-MATCH-P arity',r[:2]==(1,'ERROR PROGRAM-ERROR'),r)
+r=run('(make-pathname)'); check('`make-pathname`',r[:2]==(0,'#P""'),r)
+r=run('(make-pathname :host "REMOTE")'); check('logical `:host` or `:defaults` for `make-pathname`',refused(r,'MAKE-PATHNAME with an explicit :HOST'),r)
+r=run('(progn (setf (logical-pathname-translations "LIMIT-HOST") nil) (make-pathname :name "x" :defaults (logical-pathname "LIMIT-HOST:FILE")))'); check('logical `:host` or `:defaults` for `make-pathname`',refused(r,'MAKE-PATHNAME with logical :DEFAULTS'),r)
+r=run('(merge-pathnames)'); check('`merge-pathnames`',r[:2]==(1,'ERROR PROGRAM-ERROR'),r)
+r=run('(namestring (merge-pathnames #P"x" #P"/a/base.txt"))'); check('`merge-pathnames`',r[:2]==(0,'"/a/x.txt"'),r)
+r=run('(progn (setf (logical-pathname-translations "LIMIT-HOST") nil) (merge-pathnames (logical-pathname "LIMIT-HOST:FILE")))'); check('logical inputs to `merge-pathnames` and `enough-namestring`',refused(r,'MERGE-PATHNAMES with logical pathnames'),r)
+r=run('(enough-namestring)'); check('`enough-namestring`',r[:2]==(1,'ERROR PROGRAM-ERROR'),r)
+r=run('(enough-namestring #P"/a/b/file.txt" #P"/a/")'); check('`enough-namestring`',r[:2]==(0,'"b/file.txt"'),r)
+r=run('(progn (setf (logical-pathname-translations "LIMIT-HOST") nil) (enough-namestring (logical-pathname "LIMIT-HOST:FILE")))'); check('logical inputs to `merge-pathnames` and `enough-namestring`',refused(r,'ENOUGH-NAMESTRING supports only physical pathnames'),r)
 r=run('(car (format nil "~300a" 1))'); check('200 characters of each value',re.search('1 {190,199}\\.\\.\\.',r[2]) is not None,r)
 ASKS="(defpackage p (:use cl)) (defun f () (helper)) "
 r=run(ASKS+"(fboundp 'p::helper)"); q=run(ASKS+"(fboundp 'p::other)")

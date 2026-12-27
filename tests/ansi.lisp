@@ -13,6 +13,7 @@
 ;;; Loading. Every top-level form is evaluated, and those that define a name are kept.
 (defvar *definitions* (make-hash-table)) ; name -> the forms that define it, latest first, as (order . form)
 (defvar *functions* (make-hash-table)) ; the same for names of functions and macros, which count only where such a name can stand
+(defvar *logical-translation-setups* (make-hash-table :test 'equalp)) ; evaluated suite setup, host -> exact translation form
 (defvar *order* 0)
 (defvar *broken* '())
 (defvar *files* (make-hash-table :test 'equal)) ; the name of a test -> its file
@@ -95,6 +96,47 @@
                 (not (named form '("DEFSTRUCT*" "DEFSTRUCT-WITH-TESTS"))))
            ;; A macro of the suite, whose expansion may define something.
            (let ((expansion (ignore-errors (macroexpand-1 form)))) (when expansion (note expansion)))))))
+(defun logical-translation-hosts (form)
+  "Hosts assigned by an evaluated suite-level form, through ordinary evaluation wrappers."
+  (when (and (consp form) (symbolp (car form)))
+    (cond ((eq (car form) 'setf)
+           (loop for (place value) on (cdr form) by #'cddr
+                 when (and (consp place) (eq (car place) 'logical-pathname-translations))
+                   collect (second place)))
+          ((member (car form) '(progn eval-when locally ignore-errors))
+           (mapcan #'logical-translation-hosts (cdr form))))))
+(defun note-logical-translation-setups (form)
+  "Keeps evaluated host translations as data, including physical pathnames resolved by the suite."
+  (dolist (host (logical-translation-hosts form))
+    (handler-case
+        (let ((translations (logical-pathname-translations host)))
+          (setf (gethash host *logical-translation-setups*)
+                `(setf (logical-pathname-translations ,host) ',translations)))
+      (error () nil))))
+(defun logical-translation-setups ()
+  (loop for host in (sort (loop for host being the hash-keys of *logical-translation-setups* collect host)
+                          #'string< :key #'string)
+        collect (gethash host *logical-translation-setups*)))
+(defun logical-translation-setup-needed-p (forms)
+  "Whether these forms use a logical pathname or a suite-registered logical host."
+  (let ((hosts (loop for host being the hash-keys of *logical-translation-setups* collect (string host))))
+    (let ((seen (make-hash-table :test 'eq)))
+      (labels ((host-namestring-p (s)
+               (some (lambda (host)
+                       (let ((prefix (concatenate 'string host ":")))
+                         (search prefix s :test #'char-equal)))
+                     hosts))
+             (walk (x)
+               (cond ((stringp x) (host-namestring-p x))
+                     ((pathnamep x) (typep x 'logical-pathname))
+                     ((symbolp x) (or (eq x 'logical-pathname)
+                                      (eq x 'logical-pathname-translations)))
+                     ((consp x)
+                      (unless (gethash x seen)
+                        (setf (gethash x seen) t)
+                        (or (walk (car x)) (walk (cdr x)))))
+                     (t nil))))
+        (some #'walk forms)))))
 (defun names-of-structure (form)
   "The name that a DEFSTRUCT defines, and those of its functions. It has been made already."
   (let* ((name (if (consp (second form)) (car (second form)) (second form))) (names '()) (prefix (format nil "~a-" name))
@@ -129,6 +171,7 @@
       (loop for form = (read-as-another-lisp in) until (eq form in)
             do (handler-case (handler-bind ((warning #'muffle-warning)) (eval form))
                  (error (e) (push (list (file-namestring path) form e) *broken*)))
+               (note-logical-translation-setups form)
                (note form)
                (dolist (structure (structures-in form))
                  (multiple-value-bind (names functions) (names-of-structure structure)
@@ -162,6 +205,13 @@
     (load "cl-symbol-names.lsp") (load "notes.lsp")
     ;; gclload2.lsp only names the directories to load.
     (load "gclload2.lsp")))
+(defun check-logical-translation-setups ()
+  "Checks that captured setup forms preserve the suite's evaluated translation values."
+  (dolist (form (logical-translation-setups))
+    (let* ((place (second form)) (host (second place)) (quoted (third form)))
+      (assert (and (consp quoted) (eq (car quoted) 'quote)))
+      (assert (equal (second quoted) (logical-pathname-translations host)))))
+  t)
 
 ;;; Writing programs.
 (defun map-symbols (f x &optional operator)
@@ -440,7 +490,10 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
   (progn
     (let* ((tests (loop for (id . entry) in entries
                         collect (let* ((own (with-fitting-helpers (slot-of "FORM" entry) (needed (slot-of "FORM" entry))))
-                                       (definitions (append (packages-of (cons (slot-of "FORM" entry) own) (cons (slot-of "NAME" entry) (slot-of "VALS" entry))) own)))
+                                       (definitions (append (packages-of (cons (slot-of "FORM" entry) own) (cons (slot-of "NAME" entry) (slot-of "VALS" entry)))
+                                                            (when (logical-translation-setup-needed-p (cons (slot-of "FORM" entry) own))
+                                                              (logical-translation-setups))
+                                                            own)))
                                   (list id (slot-of "NAME" entry) (intersection own *helper-forms*) (length definitions) (slot-of "VALS" entry)
                                         (write-program id (one-value (slot-of "FORM" entry)) definitions)))))
            (results (run-programs *work*)))
@@ -496,6 +549,7 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
 
 (check-helper-order)
 (load-suite)
+(check-logical-translation-setups)
 (use-helpers)
 ;; A saved image starts at once; loading the suite takes seven seconds.
 (let ((image (sb-posix:getenv "ANSI_IMAGE_TO_SAVE")))

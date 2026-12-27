@@ -1,14 +1,15 @@
-/// Physical pathnames (CLHS 19). No filesystem lookup is needed to read, compare or print them.
-/// Unix-style slashes separate directories. The last unquoted dot after the first character
-/// separates the type. A backslash quotes the following character.
+/// Pathnames (CLHS 19). No filesystem lookup is needed to read, compare or print them.
+/// Physical pathnames use Unix-style slashes; logical pathnames use semicolons and a registered host.
+/// A backslash quotes the following character in physical pathnames.
 namespace arterial
 
-/// The type of a pathname. Its slots hold the directory, the name, the type and the version. There are no hosts and no
-/// devices.
+/// Physical pathnames have four component slots. Logical pathnames add a registered host slot.
 const PATHNAME_TYPE: u64 = own_type("PATHNAME")
+const LOGICAL_PATHNAME_TYPE: u64 = own_type("LOGICAL-PATHNAME")
 const PATHNAME_SLOTS: u64 = 4
 
-fn is_pathname(v: u64) -> bool needs { std.Unsafe } { is_structure(v) && structure_type(v) == PATHNAME_TYPE }
+fn is_pathname(v: u64) -> bool needs { std.Unsafe } { is_structure(v) && (structure_type(v) == PATHNAME_TYPE || structure_type(v) == LOGICAL_PATHNAME_TYPE) }
+fn is_logical_pathname(v: u64) -> bool needs { std.Unsafe } { is_structure(v) && structure_type(v) == LOGICAL_PATHNAME_TYPE }
 
 enum Component {
     /// Not there, which is NIL.
@@ -164,11 +165,19 @@ fn namestring_request(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { R
 /// The text of the pathname `v`, if there is one that reads back as the same.
 fn namestring(rt: Rt, v: u64) -> Option<Vec<u32>> needs { std.Unsafe } {
     let out: Vec<u32> = []
+    if is_logical_pathname(v) {
+        let host = slot_of(v, PATHNAME_SLOTS)
+        if !is_string(host) { return .None }
+        for c in string_codes(host) { out.push(c) }
+        out.push(58)
+    }
     let directory = slot_of(v, 0)
     if is_cons(directory) {
         let is_absolute = symbol_name(car(directory)) == "ABSOLUTE"
         let at = cdr(directory)
-        if is_absolute { out.push(SLASH) }
+        let logical = is_logical_pathname(v)
+        if logical { if !is_absolute { out.push(59) } }
+        else if is_absolute { out.push(SLASH) }
         let is_first = !is_absolute
         while is_cons(at) {
             let x = car(at)
@@ -182,7 +191,7 @@ fn namestring(rt: Rt, v: u64) -> Option<Vec<u32>> needs { std.Unsafe } {
                 if is_first && s.len() > 0 && s[0] == TILDE { out.push(BACKSLASH) }
                 if !push_component(mut out, s) { return .None }
             } else { return .None }
-            out.push(SLASH)
+            out.push(if logical { 59 } else { SLASH })
             is_first = false
             at = cdr(at)
         }
@@ -205,15 +214,34 @@ fn namestring(rt: Rt, v: u64) -> Option<Vec<u32>> needs { std.Unsafe } {
             for c in escaped { out.push(c) }
         } else if !push_component(mut out, s) { return .None }
     } else { out.push(STAR) }
-    if type_ == rt.nil { return .Some(out) }
-    out.push(DOT)
-    if is_string(type_) {
-        for c in string_codes(type_) {
-            if c == SLASH || c == 0 { return .None }
-            if c == BACKSLASH || is_wild(c) || c == DOT { out.push(BACKSLASH) }
-            out.push(c)
-        }
-    } else { out.push(STAR) }
+    let logical = is_logical_pathname(v)
+    let version = slot_of(v, 3)
+    if type_ == rt.nil && (!logical || version == rt.nil) { return .Some(out) }
+    if type_ != rt.nil {
+        out.push(DOT)
+        if is_string(type_) {
+            for c in string_codes(type_) {
+                if c == SLASH || c == 0 { return .None }
+                if c == BACKSLASH || is_wild(c) || c == DOT { out.push(BACKSLASH) }
+                out.push(c)
+            }
+        } else { out.push(STAR) }
+    }
+    if logical {
+        if is_keyword(version, "NEWEST") {
+            if type_ == rt.nil { out.push(DOT) }
+            out.push(DOT)
+            for c in [78u32, 69, 87, 69, 83, 84] { out.push(c) }
+        } else if is_keyword(version, "WILD") {
+            if type_ == rt.nil { out.push(DOT) }
+            out.push(DOT)
+            out.push(STAR)
+        } else if is_fixnum(version) || is_big(version) {
+            if type_ == rt.nil { out.push(DOT) }
+            out.push(DOT)
+            for c in number_text(words_of(version), 10) { out.push(c.to_u32()) }
+        } else if version != rt.nil { return .None }
+    }
     .Some(out)
 }
 
@@ -234,6 +262,10 @@ fn is_keyword(v: u64, name: str) -> bool needs { std.Unsafe } { is_symbol(v) && 
 /// The physical syntax carries no explicit version. Parsing supplies :NEWEST for files.
 fn pathname_reads_back(rt: Rt, v: u64) -> bool needs { std.Unsafe } {
     let version = slot_of(v, 3)
+    if is_logical_pathname(v) {
+        if version != rt.nil && !is_keyword(version, "NEWEST") && !is_keyword(version, "WILD") && !is_fixnum(version) && !is_big(version) { return false }
+        return namestring(rt, v) is .Some(_)
+    }
     if slot_of(v, 1) == rt.nil {
         if version != rt.nil { return false }
     } else if !is_keyword(version, "NEWEST") { return false }
@@ -254,7 +286,9 @@ fn print_pathname(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe }
 /// Both EQUAL and EQUALP compare the pathname components with case preserved.
 fn is_same_pathname(mut rt: Rt, a: u64, b: u64) -> bool needs { std.Unsafe } fails { Refused } {
     if !is_pathname(b) { return false }
+    if is_logical_pathname(a) != is_logical_pathname(b) { return false }
     for i in 0..PATHNAME_SLOTS { if !is_same(mut rt, .Equal, slot_of(a, i), slot_of(b, i), 0)? { return false } }
+    if is_logical_pathname(a) && !is_same(mut rt, .Equal, slot_of(a, PATHNAME_SLOTS), slot_of(b, PATHNAME_SLOTS), 0)? { return false }
     true
 }
 
@@ -269,10 +303,14 @@ fn is_same_pathname(mut rt: Rt, a: u64, b: u64) -> bool needs { std.Unsafe } fai
     r.is_quoted = quoted
     r.token_at = NOWHERE
     if is_text(x) {
-        let p = parse_pathname(string_codes(x)) catch { Refused { what, .. } => { r.at = from; fail refuse_at(r, what) } }
-        return new_pathname(mut rt, p)?
+        let codes = string_codes(x)
+        let has_colon = codes.any(|c| c == 58)
+        if r.is_test || !has_colon {
+            let p = parse_pathname(codes) catch { Refused { what, .. } => { r.at = from; fail refuse_at(r, what) } }
+            return new_pathname(mut rt, p)?
+        }
     }
-    if r.is_test || r.quasi > 0 { r.at = from; fail wrong_at(mut r, "#P needs a string") }
+    if r.is_test || r.quasi > 0 && !is_text(x) { r.at = from; fail wrong_at(mut r, "#P needs a string") }
     let args = cons(rt, x, rt.nil)?
     mark_of(mut rt, mut r, internal(mut rt, "%read-pathname")?, args)?
 }

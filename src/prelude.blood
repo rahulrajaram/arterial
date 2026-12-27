@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1113] = [
+const LIBRARY: [Definition; 1121] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1369,24 +1369,49 @@ const LIBRARY: [Definition; 1113] = [
       (otherwise (error 'type-error :datum value :expected-type '(member :upcase :downcase :preserve :invert)))))
   value)"# },
     // Physical pathnames. Keep their component strings and directory lists private.
-    Definition { name: "PATHNAMEP", text: r#"(defun pathnamep (object) (%structure-p object pathname))"# },
+    Definition { name: "PATHNAMEP", text: r#"(defun pathnamep (object) (or (%structure-p object pathname) (%structure-p object logical-pathname)))"# },
     Definition { name: "%read-pathname", text: r#"(defun %read-pathname (text)
   (unless (%textp text) (%wrong-type text 6 0))
-  (%parse-pathname text))"# },
+  (let ((colon (position #\: text)))
+    (if (and colon (plusp colon)
+             (nth-value 1 (gethash (string-upcase (subseq text 0 colon)) (%logical-host-table))))
+        (logical-pathname text) (%parse-pathname text))))"# },
     Definition { name: "PATHNAME", text: r#"(defun pathname (pathspec)
-  (cond ((pathnamep pathspec) pathspec) ((%textp pathspec) (%parse-pathname pathspec))
+  (cond ((pathnamep pathspec) pathspec)
+        ((%textp pathspec) (let ((colon (position #\: pathspec)))
+          (if (and colon (plusp colon)
+                   (nth-value 1 (gethash (string-upcase (subseq pathspec 0 colon)) (%logical-host-table))))
+              (logical-pathname pathspec) (%parse-pathname pathspec))))
         (t (let ((%expected '(or string pathname file-stream))) (%slot pathspec 0 0)))))"# },
-    Definition { name: "PARSE-NAMESTRING", text: r#"(defun parse-namestring (thing &optional host defaults &key (start 0) end junk-allowed)
-  (when host (%refuse "PARSE-NAMESTRING does not support a host:" host))
+    Definition { name: "PARSE-NAMESTRING", text: r#"(defun parse-namestring (thing &optional host (defaults *default-pathname-defaults*) &key (start 0) end junk-allowed)
   (when junk-allowed (%refuse "PARSE-NAMESTRING does not support :JUNK-ALLOWED:" junk-allowed))
-  (when defaults (pathname defaults))
-  (if (%textp thing)
-      (let ((text (subseq thing start end))) (values (%parse-pathname text) (+ start (length text))))
-      (values (pathname thing) start)))"# },
+  (let* ((default-pathname (pathname defaults))
+         (default-host (and (%structure-p default-pathname logical-pathname) (%slot default-pathname logical-pathname 4))))
+    (if (%textp thing)
+        (let* ((text (subseq thing start end)) (colon (position #\: text))
+               (requested-host (and host (%logical-host-key host)))
+               (explicit-host (and colon (plusp colon) (string-upcase (subseq text 0 colon))))
+               (known (and colon (plusp colon)
+                           (nth-value 1 (gethash (string-upcase (subseq text 0 colon)) (%logical-host-table))))))
+          (when (and requested-host explicit-host (not (string= requested-host explicit-host)))
+            (error 'type-error :datum thing :expected-type 'string))
+          (values (cond (requested-host (logical-pathname (if explicit-host text (concatenate 'string requested-host ":" text))))
+                        (known (logical-pathname text))
+                        (explicit-host (if default-host (logical-pathname text) (%parse-pathname text)))
+                        (default-host (logical-pathname (concatenate 'string default-host ":" text)))
+                        (t (%parse-pathname text)))
+                  (+ start (length text))))
+        (values (pathname thing) start))))"# },
     // The local convention is lower case. CLHS 19.2.2.1.2.2 exchanges uniform upper and lower
     // case in either direction and leaves mixed case alone.
     Definition { name: "%pathname-case", text: r#"(defun %pathname-case (mode)
   (unless (%memq mode '(:local :common)) (let ((%expected '(member :local :common))) (%slot mode 0 0))))"# },
+    Definition { name: "%pathname-slot", text: r#"(defun %pathname-slot (path index)
+  (if (%structure-p path logical-pathname)
+      (case index (0 (%slot path logical-pathname 0)) (1 (%slot path logical-pathname 1))
+        (2 (%slot path logical-pathname 2)) (3 (%slot path logical-pathname 3)) (otherwise (%slot path logical-pathname 0)))
+      (case index (0 (%slot path pathname 0)) (1 (%slot path pathname 1))
+        (2 (%slot path pathname 2)) (3 (%slot path pathname 3)) (otherwise (%slot path pathname 0)))))"# },
     Definition { name: "%pathname-part", text: r#"(defun %pathname-part (part mode)
   (cond ((not (%textp part)) part)
         (t (when (position #\/ part) (error 'file-error :pathname part))
@@ -1418,11 +1443,13 @@ const LIBRARY: [Definition; 1113] = [
     Definition { name: "MAKE-PATHNAME", text: r#"(defun make-pathname (&key host device (directory nil dir-p) (name nil name-p)
                                   (type nil type-p) (version nil version-p) (defaults nil defaults-p) (case :local))
   (%pathname-case case)
-  (when host (%refuse "No physical or logical host is configured for MAKE-PATHNAME:" host))
+  (when host (%refuse "MAKE-PATHNAME with an explicit :HOST is not supported:" host))
   (when device (%refuse "MAKE-PATHNAME does not support a device:" device))
   (unless (or (%memq version '(nil :wild :newest :unspecific)) (and (integerp version) (>= version 0)))
     (let ((%expected '(or (integer 0 *) (member nil :newest :wild :unspecific)))) (%slot version 0 0)))
   (let ((p (when defaults-p (pathname defaults))))
+    (when (and p (%structure-p p logical-pathname))
+      (%refuse "MAKE-PATHNAME with logical :DEFAULTS is not supported:" defaults))
     (%make-structure pathname
        (if dir-p (%pathname-directory directory case) (and p (%slot p pathname 0)))
        (if name-p (%pathname-file-part name case) (and p (%slot p pathname 1)))
@@ -1445,6 +1472,8 @@ const LIBRARY: [Definition; 1113] = [
     Definition { name: "MERGE-PATHNAMES", text: r#"(defun merge-pathnames (pathname &optional (defaults *default-pathname-defaults*) (default-version :newest))
   (let* ((p (pathname pathname))
          (d (pathname defaults))
+         (logical (or (%structure-p p logical-pathname) (%structure-p d logical-pathname)))
+         (ignored (when logical (%refuse "MERGE-PATHNAMES with logical pathnames is not supported:" pathname)))
          (path-directory (pathname-directory p))
          (default-directory (pathname-directory d))
          (directory (%merge-pathname-directory path-directory default-directory))
@@ -1492,43 +1521,193 @@ const LIBRARY: [Definition; 1113] = [
                       (full-merge (and full (merge-pathnames (parse-namestring full nil d) d))))
                  (if (and full-merge (equal full-merge resolved)) full
                      (%refuse "ENOUGH-NAMESTRING cannot represent this physical pathname without losing components:" p))))))))"# },
-    // CLHS 19.3.1.1.1 requires a previously defined host. There are no predefined hosts, and
-    // SETF of LOGICAL-PATHNAME-TRANSLATIONS is still unsupported.
+    // Logical hosts exist only after LOGICAL-PATHNAME-TRANSLATIONS is set.
+    Definition { name: "%logical-host-key", text: r#"(defun %logical-host-key (host)
+  (unless (%textp host) (let ((%expected 'string)) (%slot host 0 0)))
+  (unless (and (plusp (length host))
+               (every (lambda (c) (or (alpha-char-p c) (digit-char-p c) (char= c #\-))) host))
+    (error 'type-error :datum host :expected-type 'string))
+  (string-upcase host))"# },
+    Definition { name: "%logical-host-table", text: r#"(defun %logical-host-table ()
+  (defvar *logical-pathname-hosts* (make-hash-table :test 'equalp))
+  *logical-pathname-hosts*)"# },
+    Definition { name: "LOGICAL-PATHNAME-TRANSLATIONS", text: r#"(defun logical-pathname-translations (host)
+  (multiple-value-bind (translations present) (gethash (%logical-host-key host) (%logical-host-table))
+    (unless present (error 'type-error :datum host :expected-type 'string))
+    translations))"# },
+    Definition { name: "%logical-translation-split", text: r#"(defun %logical-translation-split (text delimiter)
+  (let ((start 0) (parts nil) (at nil))
+    (tagbody next
+      (setq at (position delimiter text :start start))
+      (when at
+        (push (subseq text start at) parts)
+        (setq start (1+ at))
+        (go next))
+      (push (subseq text start) parts))
+    (reverse parts)))"# },
+    Definition { name: "%validate-logical-translation-source", text: r#"(defun %validate-logical-translation-source (host source)
+  (cond ((%structure-p source logical-pathname)
+         (unless (string= host (%slot source logical-pathname 4))
+           (error 'type-error :datum source :expected-type 'logical-pathname))
+         (unless (wild-pathname-p source)
+           (error 'type-error :datum source :expected-type 'logical-pathname)))
+        ((%structure-p source pathname)
+         (error 'type-error :datum source :expected-type 'logical-pathname))
+        ((%textp source)
+         (let* ((colon (position #\: source))
+                (text source))
+           (when colon
+             (unless (and (plusp colon) (string= host (%logical-host-key (subseq source 0 colon))))
+               (error 'type-error :datum source :expected-type 'logical-pathname))
+             (setq text (subseq source (1+ colon))))
+           (when (position #\: text) (error 'type-error :datum source :expected-type 'logical-pathname))
+           (when (position #\/ text) (%refuse "A slash in a logical translation source is not supported:" source))
+           (let* ((parts (%logical-translation-split text #\;))
+                  (relative (and (plusp (length text)) (char= (char text 0) #\;)))
+                  (parts (if relative (cdr parts) parts))
+                  (file (car (last parts)))
+                  (directories (butlast parts))
+                  (wild nil))
+             (dolist (part directories)
+               (when (zerop (length part)) (error 'type-error :datum source :expected-type 'logical-pathname))
+               (cond ((or (string= part "*") (string= part "**")) (setq wild t))
+                     ((or (position #\* part) (position #\? part) (position #\[ part))
+                      (%refuse "A logical translation wildcard must occupy a whole component:" source))))
+             (let ((file-parts (%logical-translation-split file #\.)))
+               (when (> (length file-parts) 3) (error 'type-error :datum source :expected-type 'logical-pathname))
+               (when (= (length file-parts) 3)
+                 (let ((version (third file-parts)))
+                   (unless (or (string= version "*") (string-equal version "newest")
+                               (and (plusp (length version)) (every #'digit-char-p version)
+                                    (plusp (parse-integer version))))
+                     (error 'type-error :datum source :expected-type 'logical-pathname))))
+               (dolist (part file-parts)
+                 (cond ((string= part "*") (setq wild t))
+                       ((or (position #\* part) (position #\? part) (position #\[ part))
+                        (%refuse "A logical translation wildcard must occupy a whole component:" source)))))
+             (unless wild (error 'type-error :datum source :expected-type 'logical-pathname)))))
+        (t (error 'type-error :datum source :expected-type 'logical-pathname)))
+  t)"# },
+    Definition { name: "%validate-logical-translation-target", text: r#"(defun %validate-logical-translation-target (target)
+  (cond ((%structure-p target logical-pathname)
+         (error 'type-error :datum target :expected-type 'pathname))
+        ((%structure-p target pathname) t)
+        ((%textp target)
+         (let ((p (pathname target)))
+           (when (%structure-p p logical-pathname)
+             (error 'type-error :datum target :expected-type 'pathname))))
+        (t (error 'type-error :datum target :expected-type '(or string pathname))))
+  t)"# },
+    Definition { name: "%set-logical-pathname-translations", text: r#"(defun %set-logical-pathname-translations (host translations)
+  (unless (listp translations) (let ((%expected 'list)) (%slot translations 0 0)))
+  (%check-list translations)
+  (let ((key (%logical-host-key host)))
+    (dolist (entry translations)
+      (%check-list entry)
+      (unless (and (consp entry) (consp (cdr entry)) (null (cddr entry)))
+        (error 'type-error :datum entry :expected-type 'list))
+      (%validate-logical-translation-source key (car entry))
+      (%validate-logical-translation-target (cadr entry)))
+    (setf (gethash key (%logical-host-table)) translations)))"# },
     Definition { name: "LOGICAL-PATHNAME", text: r#"(defun logical-pathname (pathspec)
-  (cond ((typep pathspec 'logical-pathname) pathspec)
+  (cond ((%structure-p pathspec logical-pathname) pathspec)
         ((%textp pathspec)
-         (let ((end (position #\: pathspec)))
-           (error 'simple-type-error :datum pathspec :expected-type 'logical-pathname
-                  :format-control (if (and end (plusp end)) "Undefined logical pathname host in ~S" "Missing logical pathname host in ~S")
-                  :format-arguments (list pathspec))))
+         (let* ((end (position #\: pathspec))
+                (host (and end (plusp end) (%logical-host-key (subseq pathspec 0 end))))
+                (known (and host (nth-value 1 (gethash host (%logical-host-table)))))
+                (text (if end (subseq pathspec (1+ end)) "")))
+           (unless known
+             (error 'simple-type-error :datum pathspec :expected-type 'logical-pathname
+                    :format-control (if host "Undefined logical pathname host in ~S" "Missing logical pathname host in ~S")
+                    :format-arguments (list pathspec)))
+           (when (position #\/ text)
+             (%refuse "A slash in a logical pathname is not supported:" pathspec))
+           (when (position #\~ text)
+             (error 'type-error :datum pathspec :expected-type 'logical-pathname))
+           (when (search ";;" text)
+             (%refuse "An empty logical pathname directory component is not supported:" pathspec))
+           (let* ((relative (and (plusp (length text)) (char= (char text 0) #\;)))
+                  (tail (if relative (subseq text 1) text))
+                  (separator (position #\; tail :from-end t))
+                  (file-start (if separator (1+ separator) 0))
+                  (file-parts (%logical-translation-split (subseq tail file-start) #\.))
+                  (versioned (= (length file-parts) 3))
+                  (name-wild (and versioned (string= (first file-parts) "*")))
+                  (type-wild (and versioned (string= (second file-parts) "*")))
+                  (encoded (if name-wild
+                               (concatenate 'string (subseq tail 0 file-start) "~" (subseq tail (1+ file-start)))
+                               tail))
+                  (type-at (+ file-start (length (first file-parts)) 1))
+                  (encoded (if type-wild
+                               (concatenate 'string (subseq encoded 0 type-at) "~" (subseq encoded (1+ type-at)))
+                               encoded))
+                  (normalized (substitute #\/ #\; encoded))
+                  (physical (%parse-pathname (if relative normalized (concatenate 'string "/" normalized))))
+                  (directory (mapcar (lambda (part) (if (%textp part) (string-upcase (substitute #\* #\~ part)) part)) (pathname-directory physical)))
+                  (name (pathname-name physical))
+                  (type (pathname-type physical))
+                  (version nil))
+             (when (null directory) (setq directory (if relative '(:relative) '(:absolute))))
+             (when (and (%textp name) (position #\. name)
+                        (or (eq type :wild)
+                            (and (%textp type)
+                                 (or (string-equal type "newest")
+                                     (and (plusp (length type)) (every #'digit-char-p type))))))
+               (let* ((dot (position #\. name :from-end t))
+                      (file-type (subseq name (1+ dot)))
+                      (version-text (and (%textp type) type)))
+                 (setq version (cond ((eq type :wild) :wild)
+                                     ((string-equal version-text "newest") :newest)
+                                     (t (let ((number (parse-integer version-text)))
+                                          (unless (plusp number)
+                                            (error 'type-error :datum pathspec :expected-type 'logical-pathname))
+                                          number)))
+                       name (subseq name 0 dot)
+                       type (if (zerop (length file-type)) nil file-type))))
+             (setq name (if (%textp name)
+                            (let ((part (string-upcase (substitute #\* #\~ name))))
+                              (if (string= part "*") :wild part)) name)
+                   type (if (%textp type)
+                            (let ((part (string-upcase (substitute #\* #\~ type))))
+                              (if (string= part "*") :wild part)) type))
+             (%make-structure logical-pathname directory name type version host))))
         (t (let ((%expected '(or string logical-pathname file-stream))) (%slot pathspec 0 0)))))"# },
     Definition { name: "PATHNAME-HOST", text: r#"(defun pathname-host (pathname &key (case :local))
-  (%pathname-case case) (pathname pathname) nil)"# },
+  (%pathname-case case) (let ((p (pathname pathname)))
+    (if (%structure-p p logical-pathname) (let ((host (%slot p logical-pathname 4))) (%pathname-part host case)) nil)))"# },
     Definition { name: "PATHNAME-DEVICE", text: r#"(defun pathname-device (pathname &key (case :local))
-  (%pathname-case case) (pathname pathname) nil)"# },
+  (%pathname-case case) (let ((p (pathname pathname))) (if (%structure-p p logical-pathname) :unspecific nil)))"# },
     Definition { name: "PATHNAME-DIRECTORY", text: r#"(defun pathname-directory (pathname &key (case :local))
   (%pathname-case case)
-  (mapcar (lambda (part) (%pathname-part part case)) (%slot (pathname pathname) pathname 0)))"# },
+  (let ((p (pathname pathname))) (mapcar (lambda (part) (%pathname-part part case)) (%pathname-slot p 0))))"# },
     Definition { name: "PATHNAME-NAME", text: r#"(defun pathname-name (pathname &key (case :local))
-  (%pathname-case case) (%pathname-part (%slot (pathname pathname) pathname 1) case))"# },
+  (%pathname-case case) (let ((p (pathname pathname))) (%pathname-part (%pathname-slot p 1) case)))"# },
     Definition { name: "PATHNAME-TYPE", text: r#"(defun pathname-type (pathname &key (case :local))
-  (%pathname-case case) (%pathname-part (%slot (pathname pathname) pathname 2) case))"# },
-    Definition { name: "PATHNAME-VERSION", text: r#"(defun pathname-version (pathname) (%slot (pathname pathname) pathname 3))"# },
+  (%pathname-case case) (let ((p (pathname pathname))) (%pathname-part (%pathname-slot p 2) case)))"# },
+    Definition { name: "PATHNAME-VERSION", text: r#"(defun pathname-version (pathname) (%pathname-slot (pathname pathname) 3))"# },
     Definition { name: "NAMESTRING", text: r#"(defun namestring (pathname) (%namestring (pathname pathname)))"# },
     Definition { name: "FILE-NAMESTRING", text: r#"(defun file-namestring (pathname)
-  (let ((p (pathname pathname))) (%namestring (%make-structure pathname nil (%slot p pathname 1) (%slot p pathname 2) nil))))"# },
+  (let ((p (pathname pathname)))
+    (if (%structure-p p logical-pathname)
+        (let ((text (%namestring (%make-structure logical-pathname nil (%pathname-slot p 1) (%pathname-slot p 2) (%pathname-slot p 3) ""))))
+          (if text (subseq text 1) nil))
+        (%namestring (%make-structure pathname nil (%pathname-slot p 1) (%pathname-slot p 2) nil)))))"# },
     Definition { name: "DIRECTORY-NAMESTRING", text: r#"(defun directory-namestring (pathname)
-  (%namestring (%make-structure pathname (%slot (pathname pathname) pathname 0) nil nil nil)))"# },
-    Definition { name: "HOST-NAMESTRING", text: r#"(defun host-namestring (pathname) (pathname pathname) "")"# },
+  (let ((p (pathname pathname)))
+    (if (%structure-p p logical-pathname)
+        (let ((text (%namestring (%make-structure logical-pathname (%pathname-slot p 0) nil nil nil ""))))
+          (if text (subseq text 1) nil))
+        (%namestring (%make-structure pathname (%pathname-slot p 0) nil nil nil)))))"# },
+    Definition { name: "HOST-NAMESTRING", text: r#"(defun host-namestring (pathname) (or (pathname-host pathname) ""))"# },
     Definition { name: "WILD-PATHNAME-P", text: r#"(defun wild-pathname-p (pathname &optional field)
   (let ((p (pathname pathname)))
     (unless (%memq field '(nil :host :device :directory :name :type :version))
       (let ((%expected '(member nil :host :device :directory :name :type :version))) (%slot field 0 0)))
-    (or (and (or (null field) (eq field :name)) (eq (%slot p pathname 1) :wild))
-        (and (or (null field) (eq field :type)) (eq (%slot p pathname 2) :wild))
-        (and (or (null field) (eq field :version)) (eq (%slot p pathname 3) :wild))
+    (or (and (or (null field) (eq field :name)) (eq (%pathname-slot p 1) :wild))
+        (and (or (null field) (eq field :type)) (eq (%pathname-slot p 2) :wild))
+        (and (or (null field) (eq field :version)) (eq (%pathname-slot p 3) :wild))
         (and (or (null field) (eq field :directory))
-             (dolist (d (%slot p pathname 0) nil) (when (%memq d '(:wild :wild-inferiors)) (return t)))))))"# },
+             (dolist (d (%pathname-slot p 0) nil) (when (%memq d '(:wild :wild-inferiors)) (return t)))))))"# },
     Definition { name: "%pathname-match-field", text: r#"(defun %pathname-match-field (pathname-field wildcard-field)
   (let ((wildcard-field (or wildcard-field :wild)))
     (cond ((eq pathname-field :wild) (eq wildcard-field :wild))
@@ -1561,14 +1740,23 @@ const LIBRARY: [Definition; 1113] = [
              (aref previous columns)))))"# },
     Definition { name: "PATHNAME-MATCH-P", text: r#"(defun pathname-match-p (pathname wildcard)
   (let ((pathname (pathname pathname)) (wildcard (pathname wildcard)))
-    (when (or (typep pathname 'logical-pathname) (typep wildcard 'logical-pathname)
-              (pathname-host pathname) (pathname-device pathname)
-              (pathname-host wildcard) (pathname-device wildcard))
-      (%refuse "PATHNAME-MATCH-P does not support nonlocal hosts or devices:" pathname wildcard))
-    (and (%pathname-directory-match-p (pathname-directory pathname) (pathname-directory wildcard))
-         (%pathname-match-field (pathname-name pathname) (pathname-name wildcard))
-         (%pathname-match-field (pathname-type pathname) (pathname-type wildcard))
-         (%pathname-match-field (pathname-version pathname) (pathname-version wildcard)))))"# },
+    (let ((pathname-logical (typep pathname 'logical-pathname))
+          (wildcard-logical (typep wildcard 'logical-pathname)))
+      (cond ((not (eq pathname-logical wildcard-logical)) nil)
+            ((and pathname-logical
+                  (not (equal (pathname-host pathname) (pathname-host wildcard)))) nil)
+            ((and pathname-logical
+                  (or (not (eq (pathname-device pathname) :unspecific))
+                      (not (eq (pathname-device wildcard) :unspecific))))
+             (%refuse "PATHNAME-MATCH-P does not support logical device components:" pathname wildcard))
+            ((and (not pathname-logical)
+                  (or (pathname-host pathname) (pathname-device pathname)
+                      (pathname-host wildcard) (pathname-device wildcard)))
+             (%refuse "PATHNAME-MATCH-P does not support nonlocal hosts or devices:" pathname wildcard))
+            (t (and (%pathname-directory-match-p (pathname-directory pathname) (pathname-directory wildcard))
+                    (%pathname-match-field (pathname-name pathname) (pathname-name wildcard))
+                    (%pathname-match-field (pathname-type pathname) (pathname-type wildcard))
+                    (%pathname-match-field (pathname-version pathname) (pathname-version wildcard))))))))"# },
     Definition { name: "READTABLEP", text: r#"(defun readtablep (object) (%structure-p object readtable))"# },
     Definition { name: "COPY-PPRINT-DISPATCH", text: r#"(defun copy-pprint-dispatch (&optional (table *print-pprint-dispatch*))
   (if table (%slot table pprint-dispatch-table 0))
@@ -2884,6 +3072,7 @@ const LIBRARY: [Definition; 1113] = [
                ((eq type 'restart) (%structure-p object restart))
                ((eq type 'readtable) (%structure-p object readtable))
                ((eq type 'pathname) (pathnamep object))
+               ((eq type 'logical-pathname) (%structure-p object logical-pathname))
                ((eq type 'random-state) (random-state-p object))
                ((%memq type '(string-stream synonym-stream two-way-stream echo-stream broadcast-stream concatenated-stream))
                 (and (%structure-p object stream) (eq (%stream-type object) type)))
@@ -3344,6 +3533,7 @@ const LIBRARY: [Definition; 1113] = [
         ((%structure-p object standard-object)
          (let* ((class (class-of object)) (name (%name-of-class class))) (if (and name (eq (find-class name nil) class)) name class)))
         ((%structure-p object readtable) 'readtable)
+        ((%structure-p object logical-pathname) 'logical-pathname)
         ((pathnamep object) 'pathname)
         ((random-state-p object) 'random-state)
         ((%structure-p object stream) (%stream-type object))
@@ -3415,6 +3605,7 @@ const LIBRARY: [Definition; 1113] = [
         ((%functionp object) (if (%is-generic object) 'standard-generic-function 'function))
         ((packagep object) 'package)
         ((hash-table-p object) 'hash-table)
+        ((%structure-p object logical-pathname) 'logical-pathname)
         ((pathnamep object) 'pathname)
         (t (let ((type (%structure-type object)))
              (cond ((null type) (%refuse "CLASS-OF is not supported for" object))
