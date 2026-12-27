@@ -35,6 +35,19 @@ fn expand_place(mut rt: Rt, mut t: Tree, args: Parts, i: u64) needs { Sys, execm
             continue
         }
         if find_name(t.function_names, car(place)) is .Some(_) { return }
+        if is_cons(place) && is_symbol(car(place)) && operator_name(rt, car(place)) == "VALUES" {
+            let whole = elements(rt, place)?
+            for j in 1..whole.len() {
+                let at = rt.held.len()
+                rt.held.push(whole[j])
+                deeper(mut rt, t)?
+                expand_place(mut rt, mut t, Parts { at: at, len: 1 }, 0)?
+                whole[j] = rt.held[at]
+                rt.held.truncate(at)
+            }
+            rt.held[args.at + i] = list_of(rt, whole)?
+            return
+        }
         let inner = inner_place(rt, place)
         if inner > 0 && place_arguments(rt, place) >= inner && t.can_expand(rt, elements(rt, place)?[inner]) {
             let at = rt.held.len()
@@ -277,6 +290,7 @@ fn store_form(mut rt: Rt, t: Tree, place: u64, value: u64) -> u64 needs { std.Un
         if n != 2 { fail malformed("$name needs 2 arguments") }
         return helper(mut rt, "%set-${std.text.ascii_lower_str(name)}", [parts[1], parts[2], value])?
     }
+    if name == "VALUES" { return values_form(mut rt, t, parts, value)? }
     if name == "ROW-MAJOR-AREF" {
         if n != 2 { fail malformed("$name needs 2 arguments") }
         return helper(mut rt, "%set-row-major-aref", [parts[1], parts[2], value])?
@@ -304,6 +318,32 @@ fn position_of(name: str) -> Option<u64> {
     let names = ["SECOND", "THIRD", "FOURTH", "FIFTH", "SIXTH", "SEVENTH", "EIGHTH", "NINTH", "TENTH"]
     for i in 0..names.len() { if names[i] == name { return .Some(i + 1) } }
     .None
+}
+
+/// `(setf (values p1 ... pk) value)`. Subforms of each place are evaluated left to right, then `value` is evaluated,
+/// and each place receives its corresponding value (or NIL if fewer values are returned).
+fn values_form(mut rt: Rt, t: Tree, parts: [u64], value: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if parts.len() == 1 {
+        let empty = standard(mut rt, "VALUES", [])?
+        return standard(mut rt, "PROGN", [value, empty])?
+    }
+    let p = BoundPlace {}
+    let places: Vec<u64> = []
+    let temps: Vec<u64> = []
+    for i in 1..parts.len() {
+        let sub = parts[i]
+        let is_nested_values = is_cons(sub) && is_symbol(car(sub)) && operator_name(rt, car(sub)) == "VALUES"
+        places.push(if is_nested_values { sub } else { p.simplify(mut rt, sub, false)? })
+        if rt.place_variables == MAX_PLACE_VARIABLES { fail refuse("a place with so many places inside is not supported") }
+        let v = internal(mut rt, "%place${rt.place_variables}")?
+        rt.place_variables += 1
+        temps.push(v)
+    }
+    let stores: Vec<u64> = []
+    for i in 0..places.len() { stores.push(any_store_form(mut rt, t, places[i], temps[i])?) }
+    let ret = standard(mut rt, "VALUES", stores)?
+    let mvb = standard(mut rt, "MULTIPLE-VALUE-BIND", [list_of(rt, temps)?, value, ret])?
+    p.around(mut rt, mvb)?
 }
 
 /// `(setf (getf place indicator default) value)`. The place is read after everything is evaluated.
@@ -380,7 +420,10 @@ fn is_place_at(name: str, i: u64, n: u64) -> bool {
     let values: Vec<u64> = []
     for i in 0..args.len {
         let x = part(rt, args, i)
-        if is_place_at(name, i, args.len) { places.push(p.simplify(mut rt, x, is_still_all)?) } else if is_pairs { values.push(p.once(mut rt, x, false)?) }
+        if is_place_at(name, i, args.len) {
+            let is_vals = is_cons(x) && is_symbol(car(x)) && operator_name(rt, car(x)) == "VALUES"
+            places.push(if is_vals { x } else { p.simplify(mut rt, x, is_still_all)? })
+        } else if is_pairs { values.push(p.once(mut rt, x, false)?) }
     }
     if !is_pairs {
         for x in places { values.push(p.once(mut rt, x, false)?) }
