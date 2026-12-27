@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1126] = [
+const LIBRARY: [Definition; 1131] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -344,7 +344,10 @@ const LIBRARY: [Definition; 1126] = [
     (if (or (eq state 0) (eq state 3)) (return-from %reader-of (%console)))
     (unless (simple-vector-p state) (%wrong-type stream 42 0))
     (if (svref state 1) (error 'stream-error :stream stream))
-    (if (eq (svref state 0) :string) state (%reader-behind stream state how))))"# },
+    (if (or (eq (svref state 0) :string)
+            (and (eq (svref state 0) 'file-stream) (not (eq (svref state 8) :output))))
+        state
+        (%reader-behind stream state how))))"# },
     // A stream made of others has a vector #(TYPE CLOSED ...) with the name of its type: a synonym stream the symbol, a two-way stream the streams for input
     // and output, an echo stream these and whether its last character came back by UNREAD-CHAR, the others a list of streams. The first value is the
     // state with the text. The second has the state of each echo stream on the way there, and the third tells whether another stream follows
@@ -394,6 +397,16 @@ const LIBRARY: [Definition; 1126] = [
            (setf (svref state 3) (- at keep))
            (setf (svref state 4) (%string-length (svref state 2)))
            (setf (svref state 6) 0)
+           t))))
+    (file-stream
+     (let* ((at (svref state 3)) (new (%file-read (svref state 7) 4096)))
+       (if (eq new t) (error 'stream-error :stream nil))
+       (when new
+         (let ((keep (if (< (svref state 6) at) (- at 1) at)))
+           (setf (svref state 2) (%join (list new (%part (svref state 2) keep (svref state 4)))))
+           (setf (svref state 3) (- at keep))
+           (setf (svref state 4) (%string-length (svref state 2)))
+           (setf (svref state 6) 0)
            t))))))"# },
     // READ from an echo stream, or from one that another stream follows, has a state of its own, #(:JOINT nil TEXT PLACE END nil 0 STATE ECHOES FOLLOWS STREAM
     // BEFORE): BEFORE is the text of earlier streams that belongs to this object, and TEXT begins with it. It is what the mistakes of the reader get as %READING.
@@ -401,7 +414,7 @@ const LIBRARY: [Definition; 1126] = [
     Definition { name: "%at-seam", text: r#"(defun %at-seam (state)
   (and (eq (svref state 0) :joint) (svref state 9)
        (or (eq (svref state 12) (svref state 7)) (not (%can-grow (svref state 7))))))"# },
-    Definition { name: "%can-grow", text: r#"(defun %can-grow (state) (or (eq (svref state 0) :console) (and (eq (svref state 0) :joint) (or (svref state 9) (%can-grow (svref state 7))))))"# },
+    Definition { name: "%can-grow", text: r#"(defun %can-grow (state) (or (eq (svref state 0) :console) (eq (svref state 0) 'file-stream) (and (eq (svref state 0) :joint) (or (svref state 9) (%can-grow (svref state 7))))))"# },
     Definition { name: "%grow-joint", text: r#"(defun %grow-joint (joint)
   (let ((state (svref joint 7)))
     (cond ((and (not (%at-seam joint)) (%more-input state)) t)
@@ -467,7 +480,11 @@ const LIBRARY: [Definition; 1126] = [
     Definition { name: "CLOSE", text: r#"(defun close (stream &key abort)
   (declare (ignore abort))
   (let ((state (%slot stream stream 0)))
-    (cond ((simple-vector-p state) (if (svref state 1) nil (setf (svref state 1) t)))
+    (cond ((simple-vector-p state)
+           (if (svref state 1) nil
+               (progn (setf (svref state 1) t)
+                      (when (eq (svref state 0) 'file-stream) (%file-close (svref state 7)))
+                      t)))
           ((integerp state) (%refuse "closing the terminal is not supported:" stream))
           ((consp (cdr state)) (%refuse "closing a stream inside ~( of FORMAT is not supported:" stream))
           ((cdr state) nil)
@@ -529,6 +546,7 @@ const LIBRARY: [Definition; 1126] = [
     (case (%stream-type stream)
       (synonym-stream (%can-read (symbol-value (svref state 2))))
       (broadcast-stream nil)
+      (file-stream (not (eq (svref state 8) :output)))
       (t (or (simple-vector-p state) (eq state 0) (eq state 3))))))"# },
 
     Definition { name: "OUTPUT-STREAM-P", text: r#"(defun output-stream-p (stream) (%can-write stream))"# },
@@ -537,6 +555,7 @@ const LIBRARY: [Definition; 1126] = [
     (case (%stream-type stream)
       (synonym-stream (%can-write (symbol-value (svref state 2))))
       ((two-way-stream echo-stream broadcast-stream) t)
+      (file-stream (not (eq (svref state 8) :input)))
       (t (not (or (simple-vector-p state) (eq state 0)))))))"# },
 
     Definition { name: "OPEN-STREAM-P", text: r#"(defun open-stream-p (stream)
@@ -1200,6 +1219,89 @@ const LIBRARY: [Definition; 1126] = [
     // terminal have a number where others have a list: 0 for *STANDARD-INPUT*, 1 for *STANDARD-OUTPUT*, 2 for *ERROR-OUTPUT*, 3 for *TERMINAL-IO*.
     Definition { name: "%output", text: r#"(defun %output (stream)
   (cond ((null stream) *standard-output*) ((eq stream t) *terminal-io*) (t stream)))"# },
+    Definition { name: "OPEN", text: r#"(defun open (filespec &key (direction :input) (element-type 'character) (if-exists :error if-exists-p) (if-does-not-exist :error if-dne-p) (external-format :default))
+  (declare (ignore if-exists-p))
+  (unless (%memq direction '(:input :output :io))
+    (%refuse "OPEN direction is not supported:" direction))
+  (unless (or (eq element-type 'character) (eq element-type 'base-char))
+    (%refuse "OPEN element-type is not supported:" element-type))
+  (unless (eq external-format :default)
+    (%refuse "OPEN external-format is not supported:" external-format))
+  (let* ((path (pathname filespec))
+         (name (namestring path))
+         (flags 524288)) ; O_CLOEXEC
+    (when (null name) (error 'file-error :pathname path))
+    (unless if-dne-p
+      (setq if-does-not-exist
+            (cond ((eq direction :input) :error)
+                  ((or (eq if-exists :overwrite) (eq if-exists :append)) :error)
+                  (t :create))))
+    (cond ((eq direction :input) (setq flags (+ flags 0)))
+          ((eq direction :output)
+           (setq flags (+ flags 1)) ; O_WRONLY
+           (cond ((or (eq if-exists :supersede) (eq if-exists :rename-and-delete) (eq if-exists :new-version))
+                  (setq flags (+ flags 512))) ; O_TRUNC
+                 ((eq if-exists :append) (setq flags (+ flags 1024))) ; O_APPEND
+                 ((eq if-exists :overwrite) nil)
+                 ((eq if-exists :error)
+                  (if (eq if-does-not-exist :create)
+                      (setq flags (+ flags 128)) ; O_EXCL with O_CREAT below
+                      (%refuse "OPEN :if-exists :error without :create is not supported:" filespec)))
+                 ((null if-exists) nil)
+                 (t (%refuse "OPEN :if-exists is not supported:" if-exists))))
+          ((eq direction :io) (setq flags (+ flags 2)))) ; O_RDWR
+    (cond ((eq if-does-not-exist :create) (setq flags (+ flags 64))) ; O_CREAT
+          ((eq if-does-not-exist :error) nil)
+          ((null if-does-not-exist) nil)
+          (t (%refuse "OPEN :if-does-not-exist is not supported:" if-does-not-exist)))
+    (let ((fd (%file-open name flags)))
+      (if (< fd 0)
+          (if (or (null if-does-not-exist) (null if-exists))
+              nil
+              (error 'file-error :pathname path))
+          (%make-structure stream (vector 'file-stream nil "" 0 0 nil 0 fd direction path))))))"# },
+    Definition { name: "WITH-OPEN-FILE", text: r#"(defmacro with-open-file ((stream filespec &rest options) &body body)
+  (let ((forms (%without-declarations body)))
+    `(let* ((%stream (open ,filespec ,@options)) (,stream %stream))
+       ,@(ldiff body forms)
+       (let ((%done nil))
+         (unwind-protect
+             (multiple-value-prog1 (progn ,@forms) (setq %done t))
+           (when %stream (close %stream :abort (not %done))))))))"# },
+    Definition { name: "WRITE-SEQUENCE", text: r#"(defun write-sequence (sequence stream &key (start 0) end)
+  (let ((len (length sequence)))
+    (if (null end) (setq end len))
+    (%check-bounds start end len)
+    (if (stringp sequence)
+        (%write stream (%part sequence start end))
+        (do ((i start (+ i 1))) ((>= i end))
+          (write-char (elt sequence i) stream)))
+    sequence))"# },
+    Definition { name: "READ-SEQUENCE", text: r#"(defun read-sequence (sequence stream &key (start 0) end)
+  (let ((len (length sequence)))
+    (if (null end) (setq end len))
+    (%check-bounds start end len)
+    (let ((i start))
+      (tagbody next
+        (when (< i end)
+          (let ((ch (read-char stream nil :eof)))
+            (when (eq ch :eof) (return-from read-sequence i))
+            (setf (elt sequence i) ch)
+            (setq i (+ i 1))
+            (go next))))
+      i)))"# },
+    Definition { name: "DIRECTORY", text: r#"(defun directory (pathspec &key)
+  (let* ((pat (pathname pathspec))
+         (dir-only (make-pathname :directory (pathname-directory pat)))
+         (dir-str (or (namestring dir-only) ".")))
+    (let ((entries (if (equal dir-str "") (%list-dir ".") (%list-dir dir-str))))
+      (if (eq entries t)
+          nil
+          (let ((out nil))
+            (dolist (name entries (%reverse out))
+              (let ((cand (merge-pathnames (pathname name) dir-only)))
+                (when (or (not (wild-pathname-p pat)) (pathname-match-p cand pat))
+                  (push cand out)))))))))"# },
     Definition { name: "FINISH-OUTPUT", text: r#"(defun finish-output (&optional stream) (%write stream "") (%send-out nil) nil)"# },
     Definition { name: "FORCE-OUTPUT", text: r#"(defun force-output (&optional stream) (%write stream "") (%send-out nil) nil)"# },
     // A stream that collects a string is a structure with a list of the parts, the last one first. The stream of a ~( has
@@ -1210,7 +1312,13 @@ const LIBRARY: [Definition; 1126] = [
     (cond ((integerp parts) (if (eq parts 0) (%wrong-type stream 43 0)) (%write-out parts string))
           ((simple-vector-p parts)
            (setq stream (%writer-of stream))
-           (if (typep stream 'broadcast-stream) (dolist (each (broadcast-stream-streams stream)) (%write each string)) (%write stream string)))
+           (cond ((typep stream 'broadcast-stream)
+                  (dolist (each (broadcast-stream-streams stream)) (%write each string)))
+                 ((typep stream 'file-stream)
+                  (let ((st (%slot stream stream 0)))
+                    (if (eq (%file-write (svref st 7) string) t)
+                        (error 'stream-error :stream stream))))
+                 (t (%write stream string))))
           ((null (cdr parts)) (%add-part parts string))
           ((consp (cdr parts)) (%write (car (cdr parts)) (%cased string (cdr (cdr parts)))))
           ((eq (cdr parts) :closed) (error 'stream-error :stream stream))
@@ -1227,6 +1335,7 @@ const LIBRARY: [Definition; 1126] = [
       (synonym-stream (%writer-of (symbol-value (svref state 2))))
       ((two-way-stream echo-stream) (%writer-of (svref state 3)))
       (broadcast-stream stream)
+      (file-stream (if (eq (svref state 8) :input) (%wrong-type stream 43 0) stream))
       (t (%wrong-type stream 43 0)))))"# },
 
     // No part is empty, so the last one tells whether a line begins, however often a program asks.

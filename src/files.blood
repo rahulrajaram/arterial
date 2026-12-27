@@ -1,0 +1,149 @@
+/// Minimal real filesystem operations for file streams and DIRECTORY.
+/// Uses the flushed 64 KiB buffer at `rt.ctx + PAGE` (safe because `keeps_waiting` returns false for these requests).
+namespace arterial
+
+/// Offset of `d_name` inside glibc's `struct dirent` on Linux x86-64.
+const DIRENT_NAME_OFFSET: u64 = 19
+
+/// Copies UTF-8 bytes of a Lisp string into `buf` with a trailing NUL byte.
+/// Refuses embedded NUL bytes and paths that do not fit in `OUTPUT_BUFFER`.
+fn put_cstr(buf: u64, s: u64) -> bool needs { std.Unsafe } fails { Refused } {
+    if !is_text(s) { return false }
+    let out = std.bytes.Bytes.new()
+    for i in 0..text_length(s) {
+        let c = text_code(s, i)
+        if c == 0 { fail refuse("a pathname cannot contain the character with code 0") }
+        let _ = out.push_scalar(c)
+    }
+    let text = out.to_str() ?? fail refuse("a pathname must be valid UTF-8")
+    if text.len() >= OUTPUT_BUFFER { fail refuse("a pathname is too long") }
+    let i: u64 = 0
+    while i < text.len() {
+        std.ffi.MutPtr.from_raw<u8>(buf + i).write(text.byte(i))
+        i += 1
+    }
+    std.ffi.MutPtr.from_raw<u8>(buf + text.len()).write(0u8)
+    true
+}
+
+/// (%file-open PATH FLAGS) -> fd fixnum (>= 0) or -1 (as fixnum) on error.
+fn file_open_request(rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let path = argument(rt, 2, 0)
+    let flags = (argument(rt, 2, 1).to_i64() / 2).to_i32()
+    let buf = rt.ctx + PAGE
+    if !put_cstr(buf, path)? { return .Value((-1i64 * 2).to_u64()) }
+    let fd = Sys.open_mode(buf, flags, 438) // 0o666
+    .Value((fd.to_i64() * 2).to_u64())
+}
+
+/// (%file-close FD) -> 0 on success, or -1 on error.
+fn file_close_request(rt: Rt) -> Outcome needs { Sys, std.Unsafe } {
+    let fd = (argument(rt, 1, 0).to_i64() / 2).to_i32()
+    let rc = Sys.close(fd)
+    .Value((rc.to_i64() * 2).to_u64())
+}
+
+/// (%file-read FD COUNT) -> UTF-8 string, NIL at EOF, or T on read error.
+fn file_read_request(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let fd = (argument(rt, 2, 0).to_i64() / 2).to_i32()
+    let count = std.num.min(argument(rt, 2, 1) / 2, OUTPUT_BUFFER)
+    if count == 0 {
+        if !has_room_for_string(mut rt, 0)? { return heap_error(rt) }
+        return .Value(new_string(mut rt, [])?)
+    }
+    let buffer = rt.ctx + PAGE
+    let n: i64 = 0
+    while true {
+        let got = try { Sys.read(fd, buffer, count)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return .Value(rt.t)
+            }
+        }
+        n = got
+        break
+    }
+    if n <= 0 { return .Value(rt.nil) }
+    let text = std.bytes.Bytes.new()
+    for i in 0..n.to_u64() { text.push_byte(std.ffi.MutPtr.from_raw<u8>(buffer + i).read()) }
+    let s = text.to_str() ?? fail refuse("file input is not UTF-8")
+    let codes: Vec<u32> = []
+    for c in s.chars() { codes.push(c.to_u64().to_u32()) }
+    if !has_room_for_string(mut rt, codes.len())? { return heap_error(rt) }
+    .Value(new_string(mut rt, codes)?)
+}
+
+/// (%file-write FD STRING) -> STRING on success, or T on write error.
+fn file_write_request(rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let fd = (argument(rt, 2, 0).to_i64() / 2).to_i32()
+    let s = argument(rt, 2, 1)
+    if !is_text(s) { fail refuse("file output requires a string") }
+    let out = std.bytes.Bytes.new()
+    for i in 0..text_length(s) { let _ = out.push_scalar(text_code(s, i)) }
+    let text = out.to_str() ?? fail refuse("file output is not UTF-8")
+    let total = text.len()
+    let buf = rt.ctx + PAGE
+    let offset: u64 = 0
+    while offset < total {
+        let chunk = std.num.min(total - offset, OUTPUT_BUFFER)
+        let i: u64 = 0
+        while i < chunk {
+            std.ffi.MutPtr.from_raw<u8>(buf + i).write(text.byte(offset + i))
+            i += 1
+        }
+        let written: u64 = 0
+        while written < chunk {
+            let now = try { Sys.write(fd, buf + written, chunk - written)? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    return .Value(rt.t)
+                }
+            }
+            if now <= 0 { return .Value(rt.t) }
+            written += now.to_u64()
+        }
+        offset += chunk
+    }
+    .Value(s)
+}
+
+/// (%list-dir PATH) -> list of entry name strings (excluding "." and ".."), or T if opendir fails.
+fn list_dir_request(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let path = argument(rt, 1, 0)
+    let buf = rt.ctx + PAGE
+    if !put_cstr(buf, path)? { return .Value(rt.t) }
+    let dir = Sys.opendir(buf)
+    if dir == 0 { return .Value(rt.t) }
+    let entries: Vec<Vec<u32>> = []
+    while true {
+        let ent = Sys.readdir(dir)
+        if ent == 0 { break }
+        let bytes = std.bytes.Bytes.new()
+        let off: u64 = 0
+        while off < 256 {
+            let b = std.ffi.MutPtr.from_raw<u8>(ent + DIRENT_NAME_OFFSET + off).read()
+            if b == 0 { break }
+            bytes.push_byte(b)
+            off += 1
+        }
+        let name = bytes.to_str() ?? continue
+        if name == "." || name == ".." { continue }
+        let codes: Vec<u32> = []
+        for c in name.chars() { codes.push(c.to_u64().to_u32()) }
+        entries.push(codes)
+    }
+    let _ = Sys.closedir(dir)
+    let bytes_needed: u64 = 0
+    for e in entries {
+        bytes_needed += 16 + object_size(header(KIND_STRING, 0, e.len() * 4))
+    }
+    if bytes_needed > 0 && !has_room(mut rt, bytes_needed) { return heap_error(rt) }
+    let out = rt.nil
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        let s = new_string(mut rt, entries[i])?
+        out = cons(rt, s, out)?
+    }
+    .Value(out)
+}
