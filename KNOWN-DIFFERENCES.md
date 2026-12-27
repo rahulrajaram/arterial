@@ -96,8 +96,11 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   text may be meant for another Lisp.
 - **What `floor`, `mod` and the others leave over of floats is exact.** It is what remains of the two floats themselves, rounded only if no float is that number:
   `(rem 1d300 7d0)` is `1.0d0`. The quotient is exact too. SBCL divides, rounds and multiplies back, and so gets other digits, or an overflow where there is none.
-- **A float too small for its format becomes the nearest one below the smallest normal float, or zero.** No `floating-point-underflow` is signalled, whatever `safety` says.
-  In a program's text such a number is a `reader-error` only if it would become zero.
+- **Tiny floats round to a representable float or zero.** With a local `(declare (optimize (safety 3)))`, supported real calls to `exp` and
+  floating-point `expt` signal `floating-point-underflow` when a nonzero result rounds to zero. At lower safety levels and by default they return the rounded zero.
+  The immediate call site determines safety. For example, at safety 3, `(funcall #'exp -1000d0)` signals, but `(funcall #'funcall #'exp -1000d0)` returns `0.0d0`.
+  Complex bases raised to integer powers use ordinary multiplication, so `(expt #c(1d-200 0d0) 2)` returns complex zero even at safety 3.
+  In a program's text such a tiny number is a `reader-error` only if it would become zero.
 - **Too large a result is a `floating-point-overflow`, and a zero divisor a `division-by-zero`, also for floats.** There is no infinity and no value that is not a number.
 - **Floats are printed with the fewest digits that read back as the same float, also the smallest ones:** `5.0d-324`, where SBCL writes `4.9406564584124654d-324`.
   If two such numbers are equally near, the one with the even last digit is written: `433429.12`, in SBCL `433429.13`.

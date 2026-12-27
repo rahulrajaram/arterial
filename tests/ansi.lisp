@@ -23,8 +23,20 @@
           when (consp slot)
             append (loop for (option value) on (cdr slot) by #'cddr
                          when (member option '(:reader :writer :accessor)) collect (if (consp value) (second value) value)))))
+(defun same-macro-form-p (a b)
+  "Compare reread definitions. EQUAL misses fresh SBCL commas and EQUALP folds string case."
+  (labels ((same (x y)
+             (if (and (sb-int:comma-p x) (sb-int:comma-p y))
+                 (and (= (sb-int:comma-kind x) (sb-int:comma-kind y))
+                      (tree-equal (sb-int:comma-expr x) (sb-int:comma-expr y) :test #'same))
+                 (equal x y))))
+    (and b (not (circular-p a)) (not (circular-p b)) (tree-equal a b :test #'same))))
 (defun note-names (names functions form replaces)
   "Notes FORM under NAMES and FUNCTIONS. The suite's framework is left out, and standard names, which other DEF... forms only mention."
+  ;; A repeated load of the same macro must leave it before its users.
+  (when (and replaces (eq (car form) 'defmacro)
+             (same-macro-form-p form (cdar (gethash (second form) *functions*))))
+    (return-from note-names))
   (let ((entry (cons (incf *order*) form)))
     (flet ((add (names table)
              (dolist (name (remove-duplicates names))
@@ -198,6 +210,17 @@
                        do (setf (gethash entry seen) t) (push entry found) (visit (cdr entry)))))
       (visit form))
     (mapcar #'cdr (sort found #'< :key #'car))))
+(defun check-helper-order ()
+  "Check reloads using private tables so no synthetic forms enter the suite."
+  (let ((*functions* (make-hash-table)) (*definitions* (make-hash-table)) (*order* 0)
+        (*package* (find-package :runner))
+        (source "(defmacro probe (x) `(list ,x \"A\"))"))
+    (note (read-from-string source))
+    (note '(defun consumer () (probe 1)))
+    (note (read-from-string source))
+    (assert (equal (mapcar #'second (needed '(consumer))) '(probe consumer)))
+    (note (read-from-string "(defmacro probe (x) `(list ,x \"a\"))"))
+    (assert (equal (mapcar #'second (needed '(consumer))) '(consumer probe)))))
 (defun suite-package (x)
   "The package that the suite made and X names, or NIL."
   (let ((p (and (or (stringp x) (symbolp x)) x
@@ -289,10 +312,11 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
     (or (search "#<" text) (search "SB-" text))))
 
 ;;; The suite's helpers for tests of errors need COMPILE or EVAL, and WITH-STANDARD-IO-SYNTAX. These ask the same questions
-;;; of the condition, except whether it can be printed readably; and the test's own form is compiled where it stands.
+;;; of the condition, except whether it can be printed readably. SIGNALS-ERROR's
+;;; compiled form gets its own SAFETY level. An inline form keeps its caller's.
 (defvar *helpers* '("(defun printable-p (x) (if (stringp (prin1-to-string x)) t nil))"
- "(defmacro signals-error (form error-name &key safety (name nil name-p) inline)
-    `(handler-case (progn ,form nil)
+ "(defmacro signals-error (form error-name &key (safety 3) (name nil name-p) inline)
+    `(handler-case (progn ,(if inline form `(locally (declare (optimize (safety ,safety))) ,form)) nil)
        (,error-name (c)
          ,(cond ((eq error-name 'type-error) '(if (typep (type-error-datum c) (type-error-expected-type c)) nil (printable-p c)))
                 ((and name-p (or (eq error-name 'undefined-function) (eq error-name 'unbound-variable)))
@@ -470,6 +494,7 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
         (unless (equal (mapcar #'car all) (mapcar #'car entries)) (error "some tests have no verdict"))
         (sb-ext:exit :code (report (mapcar #'cdr all)))))))
 
+(check-helper-order)
 (load-suite)
 (use-helpers)
 ;; A saved image starts at once; loading the suite takes seven seconds.
