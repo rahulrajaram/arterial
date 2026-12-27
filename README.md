@@ -64,9 +64,10 @@ cannot be written, and 3 if the program needs something arterial does not suppor
   separators, uppercase components, and positive numeric or `:NEWEST` versions. The translation list is stored but not
   applied. Logical translation and filesystem operations, logical inputs to `merge-pathnames`, and logical inputs
   to `enough-namestring` remain refused. `pathname-match-p` compares logical pathnames only when both use the same
-  registered host. `make-pathname` does not accept a logical host or
-  logical defaults. A slash inside a logical namestring is refused. `make-pathname` without `:defaults` supplies no
-  path components. Local physical host and device components are `nil`. Common case exchanges all-uppercase and
+  registered host. `make-pathname` accepts a registered logical `:host` and inherits the logical host from logical
+  `:defaults` or a dynamically bound `*default-pathname-defaults*`; other dynamic-default components are not inherited.
+  An explicit logical host overrides the host in `:defaults` while other default components are kept. A slash inside a logical namestring signals
+  `parse-error`. `make-pathname` without `:defaults` supplies no path components. Local physical host and device components are `nil`. Common case exchanges all-uppercase and
   all-lowercase components and preserves mixed case.
 - A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
