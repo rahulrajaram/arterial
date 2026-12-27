@@ -86,5 +86,43 @@ run run; check "a file named run" 0 'file' ''
 # build -o writes what --precompile writes.
 run build -o one; [ $code = 0 ] || fail "build -o: status $code"
 run --precompile two; [ $code = 0 ] && cmp -s one two || fail "build -o and --precompile differ"
+
+# build keeps the library apart, and runs of the same program use it with the same answers. Nothing else is written anywhere.
+printf '%s' "(princ (butlast '(1 2 3))) (format t \"~{~A~^-~}\" '(a b)) (car 5)" >lib.lisp
+cache() { env -u ARTERIAL_CACHE ARTERIAL_CACHE_DIR="$tmp/cache" "$@"; }
+count=$((count + 1))
+cache "$program" build >built 2>err; code=$?
+[ $code = 0 ] && [ ! -s err ] && [ "$(dirname "$(cat built)")" = "$tmp/cache" ] && [ -s "$(cat built)" ] || fail "build: status $code, $(cat built err)"
+run --print-values lib.lisp; mv out off.out; mv err off.err; c1=$code
+count=$((count + 1))
+: >out; : >err; cache "$program" --print-values lib.lisp >out 2>err; code=$?
+[ $code = $c1 ] && cmp -s out off.out && cmp -s err off.err || fail "the library kept apart changes an answer: status $code"
+count=$((count + 1))
+cache "$program" build >again; cmp -s built again || fail "build again"
+# A copy of the program has another stamp, so the hash says it is the same.
+count=$((count + 1))
+cp "$program" copy; : >out; : >err; cache ./copy --print-values lib.lisp >out 2>err; code=$?
+[ $code = $c1 ] && cmp -s out off.out && cmp -s err off.err || fail "a copy of the program: status $code"
+# A damaged one is passed over, never refused.
+count=$((count + 1))
+printf 'x' | dd of="$(cat built)" bs=1 seek=4000 conv=notrunc 2>/dev/null
+: >out; : >err; cache "$program" --print-values lib.lisp >out 2>err; code=$?
+[ $code = $c1 ] && cmp -s out off.out && cmp -s err off.err || fail "a damaged library kept apart: status $code"
+count=$((count + 1))
+truncate -s 100 "$(cat built)"; : >out; : >err; cache "$program" --print-values lib.lisp >out 2>err; code=$?
+[ $code = $c1 ] && cmp -s out off.out || fail "a library kept apart cut short: status $code"
+count=$((count + 1))
+env ARTERIAL_CACHE=off "$program" build >out 2>err; code=$?
+[ $code = 2 ] && [ ! -s out ] && grep -q 'no place for the ready-made library' err || fail "build without a place: status $code"
+# A relative directory counts for nothing: the next one is taken.
+count=$((count + 1))
+env -u ARTERIAL_CACHE -u XDG_CACHE_HOME ARTERIAL_CACHE_DIR=relative HOME="$tmp/home" "$program" build >out 2>err; code=$?
+[ $code = 0 ] && grep -q "^$tmp/home/.cache/arterial/ready-" out && [ ! -e relative ] || fail "a relative directory: status $code, $(cat out err)"
+count=$((count + 1))
+env -u ARTERIAL_CACHE -u ARTERIAL_CACHE_DIR XDG_CACHE_HOME="$tmp/xdg" "$program" build >out 2>err; code=$?
+[ $code = 0 ] && grep -q "^$tmp/xdg/arterial/ready-" out || fail "XDG_CACHE_HOME: status $code"
+count=$((count + 1))
+cache ./one build >out 2>err; code=$?
+[ $code = 0 ] && [ "$(cat out)" = "this program has its library ready-made inside" ] || fail "build of a ready program: status $code"
 echo "cli: $count checks, $bad wrong"
 [ $bad = 0 ]

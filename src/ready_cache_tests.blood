@@ -1,0 +1,158 @@
+/// The ready-made library kept apart from the program: see ready_cache.blood. It is used only by the program that made it, and only whole.
+namespace arterial
+
+/// Puts `words` in memory of their own and returns the address.
+fn words_placed(words: [u64]) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let at = map_or_refuse(std.num.max(words.len(), 1) * 8, PROT_READ_WRITE)?
+    for i in 0..words.len() { store(at + i * 8, words[i]) }
+    at
+}
+
+/// `bytes` in memory of their own, the last word padded with 0.
+fn bytes_placed(bytes: [u8]) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let padded: Vec<u8> = []
+    for b in bytes { padded.push(b) }
+    while padded.len() % 8 != 0 { padded.push(0) }
+    let words: Vec<u64> = []
+    for i in 0..padded.len() / 8 { words.push(word_in(padded, i * 8)) }
+    words_placed(words)?
+}
+
+/// A file that stands for a program: `size` bytes that differ from one another, and `seed` in the last one.
+fn fake_program(size: u64, seed: u8) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..size { bytes.push((i * 7 % 251).to_u8()) }
+    if size > 0 { bytes[size - 1] = seed }
+    bytes
+}
+
+/// The words of the file `build_cache` writes for `program`.
+fn cache_words(program: [u8]) -> Vec<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let copy: Vec<u8> = []
+    for b in program { copy.push(b) }
+    let out = cache_head(program.len(), program_hash_of(program), .None)
+    for w in image_words(Memory {}, mut copy)? { out.push(w) }
+    out
+}
+
+test "the hash of a program is the same in memory and in a file, for every length of its last word" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for size in [0u64, 1, 7, 8, 9, 15, 16, 17, 513, 1000, 1001] {
+            let p = fake_program(size, 9u8)
+            assert program_hash(bytes_placed(p)?, size) == program_hash_of(p)
+        }
+        // Only the bytes of the program count, and every one of them.
+        assert program_hash_of(fake_program(1001, 1u8)) != program_hash_of(fake_program(1001, 2u8))
+        assert program_hash_of(fake_program(1000, 1u8)) != program_hash_of(fake_program(1001, 1u8))
+    } }
+}
+
+test "a ready-made library kept apart is used by the program that made it, and by no other one" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = fake_program(1001, 1u8)
+        let at_program = bytes_placed(program)?
+        let words = cache_words(program)?
+        let size = words.len() * 8
+        let at = words_placed(words)?
+        assert cached_image_in(at, size, at_program, 1001, .None) is .At(a) && a == at + CACHE_HEAD * 8
+        // Another program of the same size and shape: only the hash of all of it tells them apart.
+        let other = bytes_placed(fake_program(1001, 2u8))?
+        assert shape_of(other) == shape_of(at_program)
+        assert cached_image_in(at, size, other, 1001, .None) is .Absent
+        // Another size, a file cut short, and a file that is not one.
+        assert cached_image_in(at, size, at_program, 1000, .None) is .Absent
+        assert cached_image_in(at, size - 8, at_program, 1001, .None) is .Absent
+        let wrong = words.clone()
+        wrong[0] = 0
+        assert cached_image_in(words_placed(wrong)?, size, at_program, 1001, .None) is .Absent
+    } }
+}
+
+test "a ready-made library kept apart is not used if its head is damaged" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = fake_program(777, 5u8)
+        let at_program = bytes_placed(program)?
+        let words = cache_words(program)?
+        let image = CACHE_HEAD
+        let head = words[image + IMAGE_NAME_LIST] + words[image + IMAGE_NAMES]
+        // The size and shape of the program, the hash of all of it, a definition's place, and a name.
+        for i in [image + IMAGE_PROGRAM, image + IMAGE_SHAPE, 2, image + IMAGE_RECORDS, image + head - 1] {
+            let damaged = words.clone()
+            damaged[i] ^= 1
+            assert cached_image_in(words_placed(damaged)?, words.len() * 8, at_program, 777, .None) is .Absent
+        }
+        assert cached_image_in(words_placed(words)?, words.len() * 8, at_program, 777, .None) is .At(_)
+    } }
+}
+
+/// What the forms in `text` give in a session with `image`, which is kept apart or not; "refused" if the session refuses.
+fn results_apart(text: str, image: Image, is_apart: bool) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let s = Session.new(text) catch { _ => { return "no session" } }
+    s.rt.image = image
+    s.rt.is_image_apart = is_apart
+    let all = ""
+    while true {
+        let r = try { s.next()? } catch { Refused { .. } => { return "refused" } }
+        let line = r ?? break
+        all.push("$line\n")
+    }
+    all
+}
+
+test "a damaged record of a library kept apart is compiled from its text, and one behind the program is refused" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let w = ImageWriter {}
+        let words = make_image(Memory {}, mut w, 0, 0)?
+        // The last word of every record.
+        for d in 0..LIBRARY.len() {
+            let e = words[IMAGE_RECORDS + d]
+            if e != 0 { words[(e & 0xffff_ffff) + (e >> 32) - 1] ^= 1 }
+        }
+        let program = "(butlast '(1 2 3)) (format nil \"~A-~A\" 1 2)"
+        let damaged = Image.At(words_placed(words)?)
+        assert results_apart(program, damaged, true) == "(1 2)\n\"1-2\"\n"
+        assert results_apart(program, damaged, true) == results_apart(program, Image.Absent, false)
+        assert results_apart(program, damaged, false) == "refused"
+    } }
+}
+
+test "the stamp of the program stands for its hash only if it was settled and is still the same" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = fake_program(1001, 1u8)
+        let at_program = bytes_placed(program)?
+        let stamp = Stamp { device: 1, inode: 2, size: 1001, modified: 100, modified_ns: 5, changed: 100, changed_ns: 7 }
+        // Another program with the same stamp is taken for it, as its hash is not looked at: the kernel never gives two files one stamp.
+        let other = bytes_placed(fake_program(1001, 2u8))?
+        let words = cache_head(1001, program_hash_of(program), .Some(stamp))
+        let copy: Vec<u8> = []
+        for b in program { copy.push(b) }
+        for w in image_words(Memory {}, mut copy)? { words.push(w) }
+        let size = words.len() * 8
+        let at = words_placed(words)?
+        assert cached_image_in(at, size, at_program, 1001, .Some(stamp)) is .At(_)
+        assert cached_image_in(at, size, other, 1001, .Some(stamp)) is .At(_)
+        // A stamp that differs in anything, or none, leaves it to the hash.
+        for changed in [Stamp { inode: 3, ..stamp }, Stamp { changed_ns: 8, ..stamp }, Stamp { modified: 101, ..stamp }, Stamp { device: 9, ..stamp }] {
+            assert cached_image_in(at, size, at_program, 1001, .Some(changed)) is .At(_)
+            assert cached_image_in(at, size, other, 1001, .Some(changed)) is .Absent
+        }
+        assert cached_image_in(at, size, other, 1001, .None) is .Absent
+        // One that was not settled when the library was made is not written down.
+        let unsettled = words.clone()
+        unsettled[CACHE_TRUSTED] = 0
+        assert cached_image_in(words_placed(unsettled)?, size, other, 1001, .Some(stamp)) is .Absent
+    } }
+}
+
+test "a stamp is settled a second after its last change, two on a file system of whole seconds" {
+    let fine = Stamp { device: 1, inode: 2, size: 3, modified: 100, modified_ns: 5, changed: 100, changed_ns: 500 }
+    assert !is_stamp_settled(fine, 100, 900)
+    assert !is_stamp_settled(fine, 101, 500)
+    assert is_stamp_settled(fine, 101, 501)
+    assert is_stamp_settled(fine, 102, 0)
+    let coarse = Stamp { device: 1, inode: 2, size: 3, modified: 100, modified_ns: 0, changed: 100, changed_ns: 0 }
+    assert !is_stamp_settled(coarse, 101, 999999999)
+    assert !is_stamp_settled(coarse, 102, 0)
+    assert is_stamp_settled(coarse, 102, 1)
+    assert !is_stamp_settled(fine, 99, 0)
+}
