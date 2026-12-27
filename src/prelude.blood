@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1157] = [
+const LIBRARY: [Definition; 1162] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -6318,7 +6318,7 @@ const LIBRARY: [Definition; 1157] = [
           ((%loop-lacks word) (%refuse "this clause of LOOP is not supported:" word))
           (t (%malformed "no clause of LOOP begins with" word)))))"# },
     // Whether a word that is unknown where it stands may be right there: it joins two clauses.
-    Definition { name: "%loop-lacks", text: r#"(defun %loop-lacks (word) (%loop-is word '("AND" "BEING")))"# },
+    Definition { name: "%loop-lacks", text: r#"(defun %loop-lacks (word) (%loop-is word '("AND")))"# },
     // (TYPE REST...): the type that may follow a variable, else T. A type is only a hint, except where nothing else says how a variable begins.
     Definition { name: "%loop-type", text: r#"(defun %loop-type (more)
   (cond ((null more) (list t))
@@ -6480,6 +6480,7 @@ const LIBRARY: [Definition; 1157] = [
              (list more (list 'for name) `(bind (,name nil)) `(start (setq ,name ,first)) `(step (setq ,name ,then)))))
           ((%loop-is word '("FROM" "UPFROM" "DOWNFROM" "TO" "UPTO" "DOWNTO" "BELOW" "ABOVE" "BY"))
            (%loop-for-number name (cdr more) parts))
+          ((%loop-is word '("BEING")) (%loop-for-being name (cddr more) parts))
           ((%loop-lacks word) (%refuse "LOOP does not support FOR with" word))
           (t (%malformed "in LOOP, this cannot follow FOR and its variable:" word)))))"# },
     // FOR with a tree of variables (CLHS 6.1.1.7): a hidden variable has the value, and the others get their parts of it at once.
@@ -6521,6 +6522,65 @@ const LIBRARY: [Definition; 1157] = [
     (list more (list 'for name) `(bind (,vector ,form) (,at 0) (,end (%loop-length ,vector)) (,name nil))
           (cons 'start round) (cons 'step round))))"# },
     Definition { name: "%loop-length", text: r#"(defun %loop-length (x) (if (vectorp x) (length x) (%wrong-type x 25 0)))"# },
+    // The keys or the values of a hash table (CLHS 6.1.2.1.6) and the symbols of a package (CLHS 6.1.2.1.7).
+    Definition { name: "%loop-for-being", text: r#"(defun %loop-for-being (name more parts)
+  (let ((what (cadr more)) (by-key nil) (pkg-kind nil))
+    (unless (and more (%loop-is (car more) '("EACH" "THE"))) (%malformed "in LOOP, EACH or THE must follow BEING, not" (car more)))
+    (setq pkg-kind (cond ((%loop-is what '("SYMBOL" "SYMBOLS")) '(:internal :external :inherited))
+                         ((%loop-is what '("PRESENT-SYMBOL" "PRESENT-SYMBOLS")) '(:internal :external))
+                         ((%loop-is what '("EXTERNAL-SYMBOL" "EXTERNAL-SYMBOLS")) '(:external))
+                         (t nil)))
+    (setq by-key (%loop-is what '("HASH-KEY" "HASH-KEYS")))
+    (unless (or pkg-kind by-key (%loop-is what '("HASH-VALUE" "HASH-VALUES"))) (%malformed "in LOOP, this cannot follow BEING:" what))
+    (setq more (cddr more))
+    (cond (pkg-kind
+           (let ((pkg-form '*package*))
+             (when (and more (%loop-is (car more) '("IN" "OF")))
+               (setq pkg-form (%loop-early (%loop-need (cdr more) (car more)) parts))
+               (setq more (cddr more)))
+             (%loop-for-package name pkg-kind pkg-form more parts)))
+          (t
+           (unless (and more (%loop-is (car more) '("IN" "OF"))) (%malformed "in LOOP, IN or OF and a hash table must follow" what))
+           (%loop-for-hash name by-key (%loop-early (%loop-need (cdr more) (car more)) parts) (cddr more) parts)))))"# },
+    Definition { name: "%loop-for-package", text: r#"(defun %loop-for-package (name kinds pkg-form more parts)
+  (let* ((names (%loop-names parts)) (list-var (%loop-hidden "symbols" names name))
+         (round `((unless ,list-var (go %end))
+                  (setq ,name (car ,list-var))
+                  (setq ,list-var (cdr ,list-var)))))
+    (list more (list 'for name)
+          `(bind (,list-var (let ((%pkg ,pkg-form) (%all nil))
+                              (with-package-iterator (%next %pkg ,@kinds)
+                                (tagbody %more
+                                  (multiple-value-bind (%more-p %sym) (%next)
+                                    (when %more-p (push %sym %all) (go %more)))))
+                              (nreverse %all)))
+                 (,name nil))
+          (cons 'start round) (cons 'step round))))"# },
+    // Each round takes both parts of the entry before the body, which may change or remove it.
+    Definition { name: "%loop-for-hash", text: r#"(defun %loop-for-hash (name by-key form more parts)
+  (let* ((names (%loop-names parts)) (table (%loop-hidden "table" names name)) (at (%loop-hidden "index" names name))
+         (key (list '%entry-key table at)) (value (list '%entry-value table at)) (others nil) (round nil))
+    (when (and more (%loop-is (car more) '("USING")))
+      (let ((using (cadr more)))
+        (unless (and (consp using) (%loop-is (car using) (if by-key '("HASH-VALUE") '("HASH-KEY"))) (consp (cdr using)) (null (cddr using)))
+          (%malformed (if by-key "in LOOP, (HASH-VALUE VARIABLE) must follow USING, not" "in LOOP, (HASH-KEY VARIABLE) must follow USING, not") using))
+        (setq others (%loop-variables (cadr using) (if by-key value key)))
+        (setq more (cddr more))))
+    (setq round `((unless (setq ,at (%next-entry ,table ,at)) (go %end))
+                  (setq ,name ,(if by-key key value))
+                  ,@(mapcar (lambda (v) (cons 'setq v)) others)
+                  (setq ,at (1+ ,at))))
+    (list more (cons 'for (cons name (mapcar #'car others)))
+          `(bind (,table (%loop-table ,form)) (,at 0) (,name nil) ,@(mapcar (lambda (v) (list (car v) nil)) others))
+          (cons 'start round) (cons 'step round))))"# },
+    Definition { name: "%loop-table", text: r#"(defun %loop-table (x) (if (hash-table-p x) x (%wrong-type x 15 0)))"# },
+    // The number of the first entry from AT on that has not been removed, or NIL.
+    Definition { name: "%next-entry", text: r#"(defun %next-entry (table at)
+  (let ((found nil))
+    (tagbody next
+      (when (< at (%table-used table))
+        (if (eq (%entry-key table at) '%removed) (progn (setq at (1+ at)) (go next)) (setq found at))))
+    found))"# },
     // FROM, TO and BY in any order, evaluated once each, in that order. They see the variable as it is outside the LOOP. It has its first
     // value before the clauses after it.
     Definition { name: "%loop-for-number", text: r#"(defun %loop-for-number (name more parts)
