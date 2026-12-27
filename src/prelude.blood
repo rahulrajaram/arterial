@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1292] = [
+const LIBRARY: [Definition; 1294] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -4914,7 +4914,7 @@ const LIBRARY: [Definition; 1292] = [
     Definition { name: "%lisps-generic", text: r#"(defun %lisps-generic ()
   '(add-method compute-applicable-methods find-method function-keywords method-qualifiers no-applicable-method no-next-method remove-method
     allocate-instance class-name initialize-instance make-instance reinitialize-instance shared-initialize slot-missing slot-unbound
-    change-class update-instance-for-different-class make-load-form print-object describe-object make-instances-obsolete))"# },
+    change-class update-instance-for-different-class update-instance-for-redefined-class make-load-form print-object describe-object make-instances-obsolete))"# },
     Definition { name: "%is-generic", text: r#"(defun %is-generic (object)
   (cond ((not (%functionp object)) nil)
         ((%generic-state object nil) t)
@@ -5669,7 +5669,7 @@ const LIBRARY: [Definition; 1292] = [
     // What stands here for each: the lambda list, and the methods with their specializers, their shape and their function.
     Definition { name: "%open-functions", text: r#"(defun %open-functions ()
   '(allocate-instance class-name initialize-instance make-instance reinitialize-instance shared-initialize slot-missing slot-unbound
-    change-class update-instance-for-different-class make-load-form print-object describe-object make-instances-obsolete))"# },
+    change-class update-instance-for-different-class update-instance-for-redefined-class make-load-form print-object describe-object make-instances-obsolete))"# },
     Definition { name: "%standard-row", text: r#"(defun %standard-row (name)
   (case name
     (class-name (list '(class) (list '(class) '(1 0 nil nil nil nil) (lambda (class) (%name-of-class class)))))
@@ -5680,7 +5680,12 @@ const LIBRARY: [Definition; 1292] = [
     (allocate-instance
      (list '(class &rest initargs &key &allow-other-keys)
            (list '(standard-class) '(1 0 t nil nil nil) (lambda (class &rest initargs) initargs (%allocate class)))
-           (list '(structure-class) '(1 0 t nil nil nil) (lambda (class &rest initargs) initargs (%refuse "ALLOCATE-INSTANCE of a structure is not supported:" class)))))
+           (list '(structure-class) '(1 0 t nil nil nil)
+                 (lambda (class &rest initargs)
+                   (declare (ignore initargs))
+                   (let* ((type (%structure-number (class-name class) nil)))
+                     (unless type (%refuse "ALLOCATE-INSTANCE of a structure is not supported:" class))
+                     (eval `(%make-structure ,type ,@(make-list (length (%type-fact type 0))))))))))
     (initialize-instance
      (list '(instance &rest initargs &key &allow-other-keys)
            (list '(standard-object) '(1 0 t nil nil nil) (lambda (instance &rest initargs) (apply #'shared-initialize instance t initargs)))))
@@ -5720,6 +5725,13 @@ const LIBRARY: [Definition; 1292] = [
                      (%check-initargs (class-of current) (list (list 'update-instance-for-different-class previous current) (list 'shared-initialize current added)) initargs)
                      (apply #'shared-initialize current added initargs)
                      current)))))
+    (update-instance-for-redefined-class
+     (list '(instance added-slots discarded-slots property-list &rest initargs &key &allow-other-keys)
+           (list '(standard-object t t t) '(4 0 t nil nil nil)
+                 (lambda (instance added-slots discarded-slots property-list &rest initargs)
+                   (declare (ignore discarded-slots property-list))
+                   (apply #'shared-initialize instance added-slots initargs)
+                   instance))))
     (make-load-form
      (list '(object &optional environment)
            (list '(standard-object) '(1 1 nil nil nil nil)
@@ -5795,6 +5807,7 @@ const LIBRARY: [Definition; 1292] = [
     Definition { name: "MAKE-LOAD-FORM", text: r#"(defun make-load-form (object &optional environment) (%dispatch (%standard-state 'make-load-form) (list object environment)))"# },
     Definition { name: "PRINT-OBJECT", text: r#"(defun print-object (object stream) (%dispatch (%standard-state 'print-object) (list object stream)))"# },
     Definition { name: "DESCRIBE-OBJECT", text: r#"(defun describe-object (object stream) (%dispatch (%standard-state 'describe-object) (list object stream)))"# },
+    Definition { name: "UPDATE-INSTANCE-FOR-REDEFINED-CLASS", text: r#"(defun update-instance-for-redefined-class (instance added-slots discarded-slots property-list &rest initargs) (%dispatch (%standard-state 'update-instance-for-redefined-class) (%list* instance added-slots discarded-slots property-list initargs)))"# },
     Definition { name: "MAKE-INSTANCES-OBSOLETE", text: r#"(defun make-instances-obsolete (class) (%dispatch (%standard-state 'make-instances-obsolete) (list class)))"# },
     Definition { name: "%compiler-macro-table", text: r#"(defun %compiler-macro-table ()
   (let ((tbl (get 'compiler-macro-function '%table)))
@@ -5951,24 +5964,50 @@ const LIBRARY: [Definition; 1292] = [
       (dolist (n (svref layout 2) nil)
         (if (eq n name) (return (car places)))
         (setq places (cdr places))))))"# },
+    Definition { name: "%struct-slot-index", text: r#"(defun %struct-slot-index (object slot-name)
+  (let ((names (%type-fact (%structure-type object) 0)) (i 0))
+    (dolist (n names nil)
+      (when (%keywordp n) (return-from %struct-slot-index nil))
+      (when (eq n slot-name) (return-from %struct-slot-index i))
+      (setq i (1+ i)))))"# },
     Definition { name: "SLOT-VALUE", text: r#"(defun slot-value (object slot-name)
+  (when (and (not (%structure-p object standard-object)) (not (%is-generic object)) (%structure-name object))
+    (let ((idx (%struct-slot-index object slot-name)))
+      (return-from slot-value
+        (if idx (%slot-of object idx) (values (slot-missing (class-of object) object slot-name 'slot-value))))))
   (let ((place (%place-of object slot-name)))
     (if place
         (let ((value (if (consp place) (car place) (svref (%slot object standard-object 1) place))))
           (if (eq value '%unbound) (values (slot-unbound (class-of object) object slot-name)) value))
         (values (slot-missing (class-of object) object slot-name 'slot-value)))))"# },
     Definition { name: "%set-slot-value", text: r#"(defun %set-slot-value (object slot-name value)
+  (when (and (not (%structure-p object standard-object)) (not (%is-generic object)) (%structure-name object))
+    (let ((idx (%struct-slot-index object slot-name)))
+      (if idx
+          (eval `(%store-slot ',object ,(%structure-type object) ,idx ',value))
+          (slot-missing (class-of object) object slot-name 'setf value))
+      (return-from %set-slot-value value)))
   (let ((place (%place-of object slot-name)))
     (cond ((null place) (slot-missing (class-of object) object slot-name 'setf value))
           ((consp place) (%set-car place value))
           (t (setf (svref (%slot object standard-object 1) place) value)))
     value))"# },
     Definition { name: "SLOT-BOUNDP", text: r#"(defun slot-boundp (instance slot-name)
+  (when (and (not (%structure-p instance standard-object)) (not (%is-generic instance)) (%structure-name instance))
+    (let ((idx (%struct-slot-index instance slot-name)))
+      (return-from slot-boundp
+        (if idx t (if (slot-missing (class-of instance) instance slot-name 'slot-boundp) t nil)))))
   (let ((place (%place-of instance slot-name)))
     (cond ((null place) (if (slot-missing (class-of instance) instance slot-name 'slot-boundp) t nil))
           ((eq (if (consp place) (car place) (svref (%slot instance standard-object 1) place)) '%unbound) nil)
           (t t))))"# },
     Definition { name: "SLOT-MAKUNBOUND", text: r#"(defun slot-makunbound (instance slot-name)
+  (when (and (not (%structure-p instance standard-object)) (not (%is-generic instance)) (%structure-name instance))
+    (let ((idx (%struct-slot-index instance slot-name)))
+      (if idx
+          (eval `(%store-slot ',instance ,(%structure-type instance) ,idx '%unbound))
+          (slot-missing (class-of instance) instance slot-name 'slot-makunbound))
+      (return-from slot-makunbound instance)))
   (let ((place (%place-of instance slot-name)))
     (cond ((null place) (slot-missing (class-of instance) instance slot-name 'slot-makunbound))
           ((consp place) (%set-car place '%unbound))
