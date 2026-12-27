@@ -121,6 +121,15 @@
   (loop for host in (sort (loop for host being the hash-keys of *logical-translation-setups* collect host)
                           #'string< :key #'string)
         collect (gethash host *logical-translation-setups*)))
+(defun private-translation-setups (root)
+  "The setups, with physical translations into the suite moved under ROOT, which holds the test's own copy of the sandbox."
+  (flet ((private (to)
+           (let ((name (and (pathnamep to) (not (typep to 'logical-pathname)) (namestring to))))
+             (if (and name (eql (search *suite* name) 0))
+                 (pathname (concatenate 'string root (subseq name (length *suite*))))
+                 to))))
+    (loop for (operator place (nil translations)) in (logical-translation-setups)
+          collect `(,operator ,place ',(loop for (from to . rest) in translations collect (list* from (private to) rest))))))
 (defun logical-translation-setup-needed-p (forms)
   "Whether these forms use a logical pathname or a suite-registered logical host."
   (let ((hosts (loop for host being the hash-keys of *logical-translation-setups* collect (string host))))
@@ -452,7 +461,9 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
     ;; Two processes for each test and no more, because there are 22,000. HEAD ends a program that prints without end;
     ;; the tests after it then have no result, which stops the report. Standard error is kept apart: its first line says why
     ;; a program was refused, and the reports of errors are no part of the answers.
-    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; timeout $seconds \"$0\" --print-values \"$p\" 2>\"$p.err\"; s=$?; why=
+    ;; Each program runs in a fresh copy of the suite's sandbox, so that tests of files neither race nor see what others left.
+    (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; d=${p%.lisp}.suite; mkdir \"$d\" && cp -R \"$ANSI_SANDBOX\" \"$d/sandbox\" || exit 2
+                  (cd \"$d/sandbox\" && exec timeout $seconds \"$0\" --print-values \"$p\" 2>\"$p.err\"); s=$?; rm -rf -- \"$d\"; why=
                   [ $s -le 1 ] || read -r why <\"$p.err\"; why=${why#*refused: }; why=${why#*reader]: }
                   if [ $s -le 1 ] && [ -s \"$p.err\" ]; then e=$(<\"$p.err\")
                     while [[ $e == *'there is no function '* ]]; do e=${e#*there is no function }; why+=\"${e%%[[:space:]]*} \"; done; fi
@@ -503,7 +514,7 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
                         collect (let* ((own (with-fitting-helpers (slot-of "FORM" entry) (needed (slot-of "FORM" entry))))
                                        (definitions (append (packages-of (cons (slot-of "FORM" entry) own) (cons (slot-of "NAME" entry) (slot-of "VALS" entry)))
                                                             (when (logical-translation-setup-needed-p (cons (slot-of "FORM" entry) own))
-                                                              (logical-translation-setups))
+                                                              (private-translation-setups (format nil "~a/~d.suite/" *work* id)))
                                                             own)))
                                   (list id (slot-of "NAME" entry) (intersection own *helper-forms*) (length definitions) (slot-of "VALS" entry)
                                         (write-program id (one-value (slot-of "FORM" entry)) definitions)))))

@@ -65,6 +65,14 @@ if [ "$cache_current" -eq 0 ]; then
     exit 2
   fi
 fi
+# The tests of files read the files of the suite's sandbox, and write there through the host CLTEST. Every program gets a
+# copy of its own, taken from the suite's commit where there is one: the checkout's sandbox is shared, and tests change it.
+export ANSI_SANDBOX=$tmp/sandbox
+if [ "$suite_revision" != non-git ]; then
+  git -C "$suite_path" archive "$suite_revision" sandbox | tar -x -C "$tmp" || { echo "cannot copy the suite's sandbox"; exit 2; }
+else
+  cp -R "$suite_path/sandbox" "$ANSI_SANDBOX" || { echo "cannot copy the suite's sandbox"; exit 2; }
+fi
 # Two programs run at once in each process.
 "$sbcl" --core "$image" --noinform --end-runtime-options "$arterial" "$tmp" "$results" "$only" $(((${JOBS:-12} + 1) / 2)) "${SECONDS_EACH:-10}" 2>"$tmp/err"
 status=$?
