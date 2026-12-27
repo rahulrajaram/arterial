@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1107] = [
+const LIBRARY: [Definition; 1112] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1446,6 +1446,41 @@ const LIBRARY: [Definition; 1107] = [
                 (and (integerp default-version) (>= default-version 0)))
       (let ((%expected '(or (integer 0 *) (member nil :newest :wild :unspecific)))) (%slot default-version 0 0)))
     (%make-structure pathname directory name type version)))"# },
+    Definition { name: "%enough-directory", text: r#"(defun %enough-directory (path-directory default-directory)
+  (if (and path-directory default-directory
+           (eq (car path-directory) :absolute) (eq (car default-directory) :absolute))
+      (let ((path-parts (cdr path-directory)) (default-parts (cdr default-directory)) (common 0))
+        (tagbody next
+          (when (or (>= common (length path-parts)) (>= common (length default-parts))
+                    (not (equal (nth common path-parts) (nth common default-parts)))) (go done))
+          (setq common (1+ common))
+          (go next)
+          done)
+        (if (= common (length default-parts))
+            (let ((tail (nthcdr common path-parts))) (if tail (cons :relative tail) nil))
+            path-directory))
+      path-directory))"# },
+    Definition { name: "ENOUGH-NAMESTRING", text: r#"(defun enough-namestring (pathname &optional (defaults *default-pathname-defaults*))
+  (let* ((p (pathname pathname)) (d (pathname defaults)))
+    (when (or (typep p 'logical-pathname) (typep d 'logical-pathname)
+              (pathname-host p) (pathname-device p)
+              (pathname-host d) (pathname-device d))
+      (%refuse "ENOUGH-NAMESTRING supports only physical pathnames:" p))
+    (let* ((resolved (merge-pathnames p d))
+           (directory (%enough-directory (pathname-directory p) (pathname-directory d)))
+           (same-file (and (equal (pathname-name p) (pathname-name d))
+                           (equal (pathname-type p) (pathname-type d))))
+           (omit-file (and same-file directory))
+           (candidate (make-pathname :directory directory
+                                     :name (if omit-file nil (pathname-name p))
+                                     :type (if omit-file nil (pathname-type p))))
+           (short (namestring candidate))
+           (short-merge (and short (merge-pathnames (parse-namestring short nil d) d))))
+      (cond ((and short-merge (equal short-merge resolved)) short)
+            (t (let* ((full (namestring p))
+                      (full-merge (and full (merge-pathnames (parse-namestring full nil d) d))))
+                 (if (and full-merge (equal full-merge resolved)) full
+                     (%refuse "ENOUGH-NAMESTRING cannot represent this physical pathname without losing components:" p))))))))"# },
     // CLHS 19.3.1.1.1 requires a previously defined host. There are no predefined hosts, and
     // SETF of LOGICAL-PATHNAME-TRANSLATIONS is still unsupported.
     Definition { name: "LOGICAL-PATHNAME", text: r#"(defun logical-pathname (pathspec)
@@ -1483,6 +1518,46 @@ const LIBRARY: [Definition; 1107] = [
         (and (or (null field) (eq field :version)) (eq (%slot p pathname 3) :wild))
         (and (or (null field) (eq field :directory))
              (dolist (d (%slot p pathname 0) nil) (when (%memq d '(:wild :wild-inferiors)) (return t)))))))"# },
+    Definition { name: "%pathname-match-field", text: r#"(defun %pathname-match-field (pathname-field wildcard-field)
+  (let ((wildcard-field (or wildcard-field :wild)))
+    (cond ((eq pathname-field :wild) (eq wildcard-field :wild))
+          ((eq pathname-field :wild-inferiors) (eq wildcard-field :wild-inferiors))
+          ((eq wildcard-field :wild) t)
+          (t (equal pathname-field wildcard-field)))))"# },
+    // Dynamic programming over directory components bounds matching to O(path × pattern).
+    Definition { name: "%pathname-directory-match-p", text: r#"(defun %pathname-directory-match-p (pathname-directory wildcard-directory)
+  (cond ((null wildcard-directory) t)
+        ((or (null pathname-directory) (not (eq (car pathname-directory) (car wildcard-directory)))) nil)
+        (t (let* ((pathname-parts (coerce (cdr pathname-directory) 'vector))
+                  (wildcard-parts (coerce (cdr wildcard-directory) 'vector))
+                  (columns (length wildcard-parts))
+                  (previous (make-array (1+ columns) :initial-element nil))
+                  (current (make-array (1+ columns) :initial-element nil)))
+             (setf (aref previous 0) t)
+             (dotimes (j columns)
+               (when (and (aref previous j) (eq (aref wildcard-parts j) :wild-inferiors))
+                 (setf (aref previous (1+ j)) t)))
+             (dotimes (i (length pathname-parts))
+               (setf (aref current 0) nil)
+               (dotimes (j columns)
+                 (let ((wildcard-part (aref wildcard-parts j)))
+                   (setf (aref current (1+ j))
+                     (if (eq wildcard-part :wild-inferiors)
+                         (or (aref current j) (aref previous (1+ j)))
+                         (and (aref previous j)
+                              (%pathname-match-field (aref pathname-parts i) wildcard-part))))))
+               (let ((old previous)) (setq previous current current old)))
+             (aref previous columns)))))"# },
+    Definition { name: "PATHNAME-MATCH-P", text: r#"(defun pathname-match-p (pathname wildcard)
+  (let ((pathname (pathname pathname)) (wildcard (pathname wildcard)))
+    (when (or (typep pathname 'logical-pathname) (typep wildcard 'logical-pathname)
+              (pathname-host pathname) (pathname-device pathname)
+              (pathname-host wildcard) (pathname-device wildcard))
+      (%refuse "PATHNAME-MATCH-P does not support nonlocal hosts or devices:" pathname wildcard))
+    (and (%pathname-directory-match-p (pathname-directory pathname) (pathname-directory wildcard))
+         (%pathname-match-field (pathname-name pathname) (pathname-name wildcard))
+         (%pathname-match-field (pathname-type pathname) (pathname-type wildcard))
+         (%pathname-match-field (pathname-version pathname) (pathname-version wildcard)))))"# },
     Definition { name: "READTABLEP", text: r#"(defun readtablep (object) (%structure-p object readtable))"# },
     Definition { name: "COPY-PPRINT-DISPATCH", text: r#"(defun copy-pprint-dispatch (&optional (table *print-pprint-dispatch*))
   (if table (%slot table pprint-dispatch-table 0))
