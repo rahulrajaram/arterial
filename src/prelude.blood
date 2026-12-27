@@ -2037,17 +2037,20 @@ const LIBRARY: [Definition; 1297] = [
           (go next))))
     nil))"# },
     Definition { name: "%call-block", text: r#"(defun %call-block (function stream object is-prefix-of-lines prefix suffix)
-  (defvar *arterial-print-depth* 0)
-  (setq stream (%output stream) prefix (%text-of-block prefix) suffix (%text-of-block suffix))
-  (%write stream "")
-  (cond ((not (listp object)) (write object :stream stream))
-        ((and *print-level* (not *print-readably*) (<= *print-level* *arterial-print-depth*)) (%write stream (string #\#)))
-        ((and *print-circle* object (%has-sharing object))
-         (%show object (if (or *print-readably* *print-escape*) t nil) stream))
-        (t (let ((*arterial-print-depth* (1+ *arterial-print-depth*)) (state (%blocks stream)))
-             (cond ((not *print-pretty*) (%write stream prefix) (funcall function stream) (%write stream suffix))
-                   (state (%inner-block function stream state is-prefix-of-lines prefix suffix))
-                   (t (%outer-block function stream is-prefix-of-lines prefix suffix))))))
+  (let ((%depth (or (get 'pprint-logical-block '%depth) 0)))
+    (setq stream (%output stream) prefix (%text-of-block prefix) suffix (%text-of-block suffix))
+    (%write stream "")
+    (cond ((not (listp object)) (write object :stream stream))
+          ((and *print-level* (not *print-readably*) (<= *print-level* %depth)) (%write stream (string #\#)))
+          ((and *print-circle* object (%has-sharing object))
+           (%show object (if (or *print-readably* *print-escape*) t nil) stream))
+          (t (setf (get 'pprint-logical-block '%depth) (1+ %depth))
+             (unwind-protect
+                 (let ((state (%blocks stream)))
+                   (cond ((not *print-pretty*) (%write stream prefix) (funcall function stream) (%write stream suffix))
+                         (state (%inner-block function stream state is-prefix-of-lines prefix suffix))
+                         (t (%outer-block function stream is-prefix-of-lines prefix suffix))))
+               (setf (get 'pprint-logical-block '%depth) %depth)))))
   nil)"# },
     Definition { name: "PPRINT-LOGICAL-BLOCK", text: r#"(defmacro pprint-logical-block ((stream object &key (prefix "" is-prefix) (per-line-prefix nil is-prefix-of-lines) (suffix "")) &body body)
   (if (not (symbolp stream)) (%refuse "PPRINT-LOGICAL-BLOCK is supported only with a variable for the stream, or NIL, or T, not with" stream))
@@ -2297,12 +2300,15 @@ const LIBRARY: [Definition; 1297] = [
              (unless (gethash name tbl)
                (let ((orig (fdefinition name)))
                  (setf (gethash name tbl) orig)
-                 (setf (fdefinition name)
-                       (lambda (&rest args)
-                         (format *trace-output* "~&  0: (~S~{ ~S~})~%" name args)
-                         (let ((vals (multiple-value-list (apply orig args))))
-                           (format *trace-output* "~&  0: ~S returned~{ ~S~}~%" name vals)
-                           (values-list vals))))))
+                 (let ((gstate (and (%functionp orig) (%generic-state orig nil))))
+                   (if gstate
+                       (%enter-last gstate (list 0) nil)
+                       (setf (fdefinition name)
+                             (lambda (&rest args)
+                               (format *trace-output* "~&  0: (~S~{ ~S~})~%" name args)
+                               (let ((vals (multiple-value-list (apply orig args))))
+                                 (format *trace-output* "~&  0: ~S returned~{ ~S~}~%" name vals)
+                                 (values-list vals))))))))
              (setq added (cons name added)))))))"# },
     Definition { name: "UNTRACE", text: r#"(defmacro untrace (&rest function-names)
   (if (null function-names)
@@ -2355,7 +2361,7 @@ const LIBRARY: [Definition; 1297] = [
   (let ((target (cond ((functionp fn) fn)
                       ((and (consp fn) (eq (car fn) 'lambda)) (compile nil fn))
                       ((or (symbolp fn) (and (consp fn) (eq (car fn) 'setf) (consp (cdr fn)) (null (cddr fn)) (symbolp (second fn)))) (fdefinition fn))
-                      (t (error 'type-error :datum fn :expected-type '(or function symbol cons))))))
+                      (t (error 'type-error :datum fn :expected-type '(or function symbol (cons (eql setf) (cons symbol null))))))))
     (write-string "; Native compiled function " *standard-output*)
     (write-string (let ((*print-pretty* nil)) (write-to-string target)) *standard-output*)
     (terpri *standard-output*)
@@ -5035,7 +5041,8 @@ const LIBRARY: [Definition; 1297] = [
        (block call
          (if (%given ,(1- n)) (if (%given ,n) nil ,fast) nil)
          (prog1 p q r f)
-         (when (and (%given ,(1- n)) (null more))
+         (when (and (%given ,(1- n)) (null more)
+                    (not (let ((tbl (get 'trace '%table))) (and tbl (gethash (svref state 0) tbl)))))
            (let* ((cache (svref state 5)) (keyed (car cache)) (at (cdr cache)) ,@(%reverse keys))
              (tagbody next
                (when at
@@ -5058,19 +5065,27 @@ const LIBRARY: [Definition; 1297] = [
     // Calls the methods for ARGUMENTS, which are a list, and puts an entry into CACHE if it has none.
     Definition { name: "%dispatch", text: r#"(defun %dispatch (state arguments)
   (%no-wrong-count state arguments)
-  (let* ((cache (svref state 5)) (left (%cached cache arguments)))
+  (let* ((cache (svref state 5)) (left (%cached cache arguments))
+         (traced (let ((tbl (get 'trace '%table))) (and tbl (gethash (svref state 0) tbl)))))
     (unless left
       (let ((methods (%applicable state arguments)))
         (unless methods (return-from %dispatch (apply #'no-applicable-method (svref state 8) arguments)))
         (setq left (list (%effective state methods) (%keys-accepted state methods)))
         (if (nthcdr 64 cache) (%set-cdr cache nil))
         (%set-cdr cache (cons (%dispatch-key (car cache) arguments left) (cdr cache)))
-        (if (dolist (k (car cache) t) (if (consp k) (return nil))) (%enter-last state (%dispatch-key (car cache) arguments nil) (car left)))))
+        (when (and (not traced) (dolist (k (car cache) t) (if (consp k) (return nil))))
+          (%enter-last state (%dispatch-key (car cache) arguments nil) (car left)))))
     (let ((accepted (second left)))
       (if accepted
           (let ((bad (%has-bad-key (nthcdr (+ (car (svref state 2)) (nth 1 (svref state 2))) arguments) (cdr accepted) (car accepted))))
             (if bad (%malformed "no keyword of the methods for these arguments, or no value for it:" bad)))))
-    (apply (car left) arguments)))"# },
+    (if traced
+        (let ((name (svref state 0)))
+          (format *trace-output* "~&  0: (~S~{ ~S~})~%" name arguments)
+          (let ((vals (multiple-value-list (apply (car left) arguments))))
+            (format *trace-output* "~&  0: ~S returned~{ ~S~}~%" name vals)
+            (values-list vals)))
+        (apply (car left) arguments))))"# },
     // What the entry of CACHE for ARGUMENTS has after its keys, or NIL.
     Definition { name: "%cached", text: r#"(defun %cached (cache arguments)
   (when (cdr cache)
