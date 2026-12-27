@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1297] = [
+const LIBRARY: [Definition; 1299] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -258,21 +258,67 @@ const LIBRARY: [Definition; 1297] = [
     // read from, or NIL for a string. The values are the object, the position after it, and whether there is an object.
     // The host returns the object and the position after it, or only the position if there is no object.
     // For standard input the reader says -1 if the object can go on after TEXT. Then this gets more, and the third value is :MORE if there was any.
+    Definition { name: "%read-user-macro-at", text: r#"(defun %read-user-macro-at (text start end rt)
+  (let ((syn (%slot rt readtable 1))
+        (org (%slot rt readtable 2))
+        (lim (or end (length text)))
+        (i start))
+    (tagbody again
+      (when (< i lim)
+        (let ((code (char-code (char text i))))
+          (when (< code 128)
+            (let ((s (char syn code)))
+              (cond ((char= s #\w) (setq i (+ i 1)) (go again))
+                    ((and (or (char= s #\t) (char= s #\n))
+                          (stringp org) (char= (char org code) #\;))
+                     (setq i (+ i 1))
+                     (tagbody nl
+                       (when (< i lim)
+                         (let ((c (char text i)))
+                           (setq i (+ i 1))
+                           (unless (char= c #\Newline) (go nl)))))
+                     (go again))
+                    ((or (char= s #\u) (char= s #\v))
+                     (let ((entry (gethash (cons rt code) (%rt-macros))))
+                       (when entry (return-from %read-user-macro-at (list i code (car entry))))))))))))
+    nil))"# },
     Definition { name: "%read-text", text: r#"(defun %read-text (stream state text start end keep eof-error-p closing)
-  (let ((read (let ((%reading stream))
-                (%read-from text start end keep (cond ((not (and state (%can-grow state))) eof-error-p) ((%at-seam state) '%seam-follows) (t '%unfinished)) closing)))
-        (rest nil) (place nil))
-    (when (eql read -1)
-      (if (%more-input state) (return-from %read-text (values nil nil :more)))
-      (setq read (let ((%reading stream)) (%read-from text start end keep eof-error-p closing))))
-    (setq rest (if (consp read) (cdr read) read))
-    (setq place (if (consp rest) (car rest) rest))
-    (if (and read (symbolp read)) (%bad-setting read))
-    ;; What `#.` evaluates can read from this stream itself.
-    (when state (setf (svref state 5) nil) (setf (svref state 3) place))
-    (cond ((not (consp read)) (values nil place nil))
-          ((consp rest) (values (%finish-reading (car read) (make-hash-table :test 'eq)) place t))
-          (t (values (car read) place t)))))"# },
+  (let ((pos start) (read nil) (rest nil) (place nil))
+    (tagbody top
+      (when (and (null closing) *readtable* (stringp (%slot *readtable* readtable 1)) (not *read-suppress*))
+        (let ((hit (%read-user-macro-at text pos end *readtable*)))
+          (when hit
+            (let* ((at (car hit))
+                   (code (car (cdr hit)))
+                   (fn (car (cdr (cdr hit))))
+                   (sub (if stream
+                            (progn (setf (svref state 3) (+ at 1)) stream)
+                            (make-string-input-stream text (+ at 1) end)))
+                   (vals (multiple-value-list (funcall fn sub (code-char code))))
+                   (next (if stream
+                             (svref state 3)
+                             (svref (%slot sub stream 0) 3))))
+              (if (consp vals)
+                  (progn
+                    (when state (setf (svref state 5) nil) (setf (svref state 3) next))
+                    (return-from %read-text (values (car vals) next t)))
+                  (progn
+                    (setq pos next)
+                    (go top)))))))
+      (setq read (let ((%reading stream))
+                   (%read-from text pos end keep (cond ((not (and state (%can-grow state))) eof-error-p) ((%at-seam state) '%seam-follows) (t '%unfinished)) closing)))
+      (when (eql read -1)
+        (if (%more-input state) (return-from %read-text (values nil nil :more)))
+        (setq read (let ((%reading stream)) (%read-from text pos end keep eof-error-p closing))))
+      (setq rest (if (consp read) (cdr read) read))
+      (setq place (if (consp rest) (car rest) rest))
+      (if (and read (symbolp read)) (%bad-setting read))
+      ;; What `#.` evaluates can read from this stream itself.
+      (when state (setf (svref state 5) nil) (setf (svref state 3) place))
+      (return-from %read-text
+        (cond ((not (consp read)) (values nil place nil))
+              ((consp rest) (values (%finish-reading (car read) (make-hash-table :test 'eq)) place t))
+              (t (values (car read) place t)))))))"# },
     Definition { name: "READ-FROM-STRING", text: r#"(defun read-from-string (string &optional (eof-error-p t) eof-value &key (start 0) end preserve-whitespace)
   (multiple-value-bind (object place is-there)
       (%read-text nil nil (if (%textp string) (%name string) string) start end preserve-whitespace eof-error-p nil)
@@ -2229,21 +2275,39 @@ const LIBRARY: [Definition; 1297] = [
         (%store-slot to-readtable readtable 2 to-org))
       (let ((fs (char from-syn from-code)))
         (setf (char to-syn to-code)
-              (if (and (char= fs #\c) (%memq to-code '(8 9 10 12 13 32 127))) #\i fs)))
+              (if (and (char= fs #\c) (%memq to-code '(8 9 10 12 13 32 127))) #\i fs))
+        (if (and from-readtable (or (char= fs #\u) (char= fs #\v)))
+            (let ((entry (gethash (cons from-readtable from-code) (%rt-macros))))
+              (when entry (setf (gethash (cons to-readtable to-code) (%rt-macros)) (cons (car entry) (cdr entry)))))
+            (remhash (cons to-readtable to-code) (%rt-macros))))
       (setf (char to-org to-code) (char from-org from-code))
       t)))"# },
     Definition { name: "COPY-READTABLE", text: r#"(defun copy-readtable (&optional (from *readtable*) to)
-  (let ((mode (if from (%slot from readtable 0) 0))
-        (syn (if (and from (stringp (%slot from readtable 1))) (copy-seq (%slot from readtable 1)) 0))
-        (org (if (and from (stringp (%slot from readtable 2))) (copy-seq (%slot from readtable 2)) 0)))
-    (if to
-        (progn (%store-slot to readtable 0 mode) (%store-slot to readtable 1 syn) (%store-slot to readtable 2 org) to)
-        (%make-structure readtable mode syn org))))"# },
+  (let* ((mode (if from (%slot from readtable 0) 0))
+         (from-syn (and from (stringp (%slot from readtable 1)) (%slot from readtable 1)))
+         (syn (if from-syn (copy-seq from-syn) 0))
+         (org (if (and from (stringp (%slot from readtable 2))) (copy-seq (%slot from readtable 2)) 0))
+         (res (if to
+                  (progn (%store-slot to readtable 0 mode) (%store-slot to readtable 1 syn) (%store-slot to readtable 2 org) to)
+                  (%make-structure readtable mode syn org))))
+    (when (stringp syn)
+      (dotimes (i 128)
+        (let ((ch (char syn i)))
+          (when (or (char= ch #\u) (char= ch #\v))
+            (let ((entry (gethash (cons from i) (%rt-macros))))
+              (when entry (setf (gethash (cons res i) (%rt-macros)) (cons (car entry) (cdr entry)))))))))
+    res))"# },
     Definition { name: "%rt-macros", text: r#"(defun %rt-macros ()
   (let ((tbl (get 'get-macro-character '%table)))
     (unless tbl
       (setq tbl (make-hash-table :test 'equal))
       (setf (get 'get-macro-character '%table) tbl))
+    tbl))"# },
+    Definition { name: "%std-macro-origins", text: r#"(defun %std-macro-origins ()
+  (let ((tbl (get 'set-macro-character '%std-origins)))
+    (unless tbl
+      (setq tbl (make-hash-table :test 'eq))
+      (setf (get 'set-macro-character '%std-origins) tbl))
     tbl))"# },
     Definition { name: "GET-MACRO-CHARACTER", text: r#"(defun get-macro-character (char &optional (readtable *readtable*))
   (unless (characterp char) (%wrong-type char 13 0))
@@ -2253,16 +2317,37 @@ const LIBRARY: [Definition; 1297] = [
     (cond (entry (values (car entry) (cdr entry)))
           ((>= code 128) (values nil nil))
           (t (let* ((syn (if readtable (%rt-syntax readtable) (%std-readtable-syntax)))
+                    (org (if readtable (%rt-origin readtable) (%std-readtable-origin)))
                     (ch (char syn code)))
                (cond ((or (char= ch #\t) (char= ch #\n))
-                      (values (lambda (stream c) (declare (ignore stream c)) (%refuse "calling standard reader macro function is not supported:" char))
-                              (char= ch #\n)))
+                      (let ((fn (lambda (stream c) (declare (ignore stream c)) (%refuse "calling standard reader macro function is not supported:" char))))
+                        (setf (gethash fn (%std-macro-origins)) (char org code))
+                        (values fn (char= ch #\n))))
                      (t (values nil nil))))))))"# },
     Definition { name: "SET-MACRO-CHARACTER", text: r#"(defun set-macro-character (char new-function &optional non-terminating-p (readtable *readtable*))
-  (declare (ignore new-function non-terminating-p))
   (unless (characterp char) (%wrong-type char 13 0))
   (unless (readtablep readtable) (%wrong-type readtable 43 3))
-  (%refuse "SET-MACRO-CHARACTER callback invocation in READ is not supported:" char))"# },
+  (let ((code (char-code char)))
+    (when (>= code 128) (%refuse "SET-MACRO-CHARACTER supports only ASCII characters:" char))
+    (let ((syn (%slot readtable readtable 1))
+          (org (%slot readtable readtable 2)))
+      (unless (stringp syn) (setq syn (%std-readtable-syntax)) (%store-slot readtable readtable 1 syn))
+      (unless (stringp org) (setq org (%std-readtable-origin)) (%store-slot readtable readtable 2 org))
+      (let ((std-origin (and new-function (gethash new-function (%std-macro-origins)))))
+        (cond (std-origin
+               (setf (char syn code) (if non-terminating-p #\n #\t))
+               (setf (char org code) std-origin)
+               (remhash (cons readtable code) (%rt-macros)))
+              ((null new-function)
+               (setf (char syn code) #\c)
+               (setf (char org code) char)
+               (remhash (cons readtable code) (%rt-macros)))
+              (t
+               (setf (char syn code) (if non-terminating-p #\v #\u))
+               (setf (char org code) char)
+               (setf (gethash (cons readtable code) (%rt-macros))
+                     (cons new-function (if non-terminating-p t nil))))))
+      t)))"# },
     Definition { name: "MAKE-DISPATCH-MACRO-CHARACTER", text: r#"(defun make-dispatch-macro-character (char &optional non-terminating-p (readtable *readtable*))
   (unless (characterp char) (%wrong-type char 13 0))
   (unless (readtablep readtable) (%wrong-type readtable 43 2))
