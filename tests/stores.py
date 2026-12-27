@@ -37,6 +37,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('heap','Rt.new','symbol_space.*','an object being made'),
  ('object','write_bytes','.*','characters'),
  ('requests','.*',r'out .*|w\.at','characters of a string being made'),
+ ('requests','answer','at','bytes for the system, outside the heap'),
  ('input','has_input','.*','bytes for the system, outside the heap'),
  ('files','put_cstr|file_write_request|file_write_byte_request','.*','bytes for the system, outside the heap'),
  ('output','put_byte|has_room_to_write','.*','bytes for the system, outside the heap'),
