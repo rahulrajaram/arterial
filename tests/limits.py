@@ -143,12 +143,12 @@ WORKS=[
 ('backquote',"(list #'car #\\a `(1 ,@(list 2)))",'(#<FUNCTION'),
 ]
 
-def run(source,*options):
+def run(source,*options,timeout=120):
     """Exit status, last line of the output, and the reports; with --diagnostics these are what it wrote."""
     with tempfile.TemporaryDirectory() as d:
         open(d+'/p.lisp','w').write(source+'\n')
-        try: r=sp.run([program,'--print-values',*options,'p.lisp'],cwd=d,stdin=sp.DEVNULL,capture_output=True,text=True,timeout=120)
-        except sp.TimeoutExpired: return 'no end after 120 s','',''
+        try: r=sp.run([program,'--print-values',*options,'p.lisp'],cwd=d,stdin=sp.DEVNULL,capture_output=True,text=True,timeout=timeout)
+        except sp.TimeoutExpired: return f'no end after {timeout} s','',''
         report=open(d+'/out').read() if options else r.stderr
     return r.returncode,(r.stdout.splitlines() or [''])[-1],report
 
@@ -189,6 +189,10 @@ r=run(NEST%1000+"(eval (list 'destructuring-bind *l* (list 'quote *l*) ''end))")
 PLACE="(defvar *x* nil) (let ((p '*x*)) (dotimes (i %d) (setq p (list 'getf p ''a))) (eval (list 'setf p 1)))"
 r=run(PLACE%40); check('About 40 places inside each other',r[:2]==(0,'1'),r)
 r=run(PLACE%50); check('About 40 places inside each other',refused(r,'so many places inside'),r)
+# A circular list of vector elements must terminate even if the vector is nested.
+for source in ['#(1 . #1=(x . #1#))','#2(#(1 . #1=(x . #1#)))','#2(1 . #1=(x y . #1#))']:
+    r=run(source,timeout=5)
+    check('a circular list of vector elements',r[:2]==(1,'ERROR READER-ERROR'),r)
 r=run("(let ((a (list 1)) (b (list 1)) (h (make-hash-table :test 'equal))) (setf (cdr a) a (cdr b) b (gethash a h) 1) (gethash b h))"); check('Ends the comparison of circular keys',refused(r,'circular or share too many parts'),r)
 r=run('(defun k (n) (let ((l nil)) (dotimes (i n) (setq l (list l))) l)) (equal (k 1000000) (k 1000000))'); check('nested 1,000,000 deep',r[:2]==(0,'T'),r)
 r=run(DOWN+'(down 9000000)'); check('show 3 calls',r[2].count('  in (DOWN ')==3 and ' more' in r[2],r)

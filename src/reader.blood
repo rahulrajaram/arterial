@@ -146,7 +146,8 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
         return form
     }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 40 {
-        return read_vector(mut rt, mut r)?
+        let at = r.at + 1
+        return read_vector(mut rt, mut r, at)?
     }
     if r.in_vector && (c == 96 || c == 44) { fail refuse_at(r, "a backquote or comma inside #( is not supported") }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 39 {
@@ -192,11 +193,19 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
     x
 }
 
-/// Reads #(...). A function of its own, because its variables would take host stack at every level of nested forms.
-@inline(never) fn read_vector(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
-    r.at += 2
+/// CLHS 2.4.8.3. The opening parenthesis of #(...) or #N(...) is at `at`.
+@inline(never) fn read_vector(mut rt: Rt, mut r: Reader, at: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let from = r.at
+    let is_sized = at > from + 1
+    let n: u64 = 0
+    for i in from + 1..at { n = std.num.min(n * 10 + (r.text[i] - 48).to_u64(), MAX_FIELD) }
+    r.at = at + 1
     let items = read_parts(mut rt, mut r)?
-    vector_from(mut rt, items)?
+    if !is_sized { return vector_from(mut rt, items)? }
+    // The standard leaves these two cases undefined. Like SBCL, signal a reader error.
+    if items.len() > n { fail wrong(mut r, "more objects than the vector length allows", Unread { from, to: at }) }
+    if n > 0 && items.len() == 0 { fail wrong(mut r, "a nonempty vector needs at least one object", Unread { from, to: at }) }
+    vector_of_length(mut rt, items, n)?
 }
 
 /// CLHS 2.4.8.4: `#*` and bits, or `#N*` and at most N of them, of which the last one stands for those that are missing. The star is at `at`.
@@ -232,9 +241,18 @@ fn read_parts(mut rt: Rt, mut r: Reader) -> Vec<u64> needs { std.Unsafe } fails 
     r.quasi = around.0
     r.in_vector = around.1
     r.is_quoted = around.2
+    // A dotted tail can name a list, even a circular one. Check its spine only:
+    // a circular object in an element is fine.
+    let slow = items
     let at = items
-    while is_cons(at) { at = cdr(at) }
-    if at != rt.nil { fail wrong_at(mut r, "a dot is not allowed in a vector") }
+    while is_cons(at) {
+        at = cdr(at)
+        if !is_cons(at) { break }
+        at = cdr(at)
+        slow = cdr(slow)
+        if at == slow { fail wrong(mut r, "a vector cannot have a circular list of elements", Unread { from: r.at - 1, to: r.at }) }
+    }
+    if at != rt.nil { fail wrong(mut r, "a dot is not allowed in a vector", Unread { from: r.at - 1, to: r.at }) }
     elements(rt, items)?
 }
 
@@ -509,7 +527,6 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     if c == 34 { return read_string(mut rt, mut r)? }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 92 { return read_character(mut r)? }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 58 { return read_uninterned(mut rt, mut r)? }
-    if c == 35 && r.at + 1 >= r.text.len() { let from = r.at; fail ended(mut r, "after #", from) }
     // CLHS 2.4.8.20 to 2.4.8.22.
     if c == 35 && r.at + 1 < r.text.len() && (r.text[r.at + 1] == 60 || r.text[r.at + 1] == 41 || is_whitespace(r.text[r.at + 1])) { fail wrong_at(mut r, "# cannot stand before this character") }
     if c == 35 && radix_at(r) is .Some((radix, from)) {
@@ -521,15 +538,16 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     if c == 35 {
         // Those of CLHS 2.4.8 that are missing here. Any other character has no function, for which SET-DISPATCH-MACRO-CHARACTER asks for an error.
         let at = skip_digits(r.text, r.at + 1)
-        let next = if at < r.text.len() { r.text[at] } else { 0 }
+        if at >= r.text.len() { let from = r.at; fail ended(mut r, "after #", from) }
+        let next = r.text[at]
         if next == 61 || next == 35 { return read_label(mut rt, mut r, at)? }
         if next == 42 { return read_bits(mut rt, mut r, at)? }
+        if next == 40 { return read_vector(mut rt, mut r, at)? }
         if next == 67 || next == 99 { return read_complex(mut rt, mut r, at + 1)? }
         let is_known = false
         for k in std.bytes.of_str("APap") { if k == next { is_known = true } }
-        if at > r.at + 1 { for k in std.bytes.of_str("('\\:|+-.BOXSboxs") { if k == next { is_known = true } } }
-        if next == 0 && r.may_grow { let from = r.at; fail ended(mut r, "after #", from) }
-        if is_known || next == 0 { fail refuse_at(r, "this reader macro starting with # is not supported") }
+        if at > r.at + 1 { for k in std.bytes.of_str("'\\:|+-.BOXSboxs") { if k == next { is_known = true } } }
+        if is_known { fail refuse_at(r, "this reader macro starting with # is not supported") }
         r.at = at + 1
         fail wrong_token(mut r, if next == 82 || next == 114 { "#R needs a radix from 2 to 36" } else { "no reader macro starts with # and this character" }, "", "")
     }

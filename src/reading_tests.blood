@@ -27,6 +27,22 @@ test "READ-FROM-STRING at the end of an unfinished object is END-OF-FILE" {
     } }
 }
 
+/// CLHS 2.4.8 and READ: the digits after # still need a dispatch character,
+/// even when an empty input would have returned the supplied EOF value.
+test "a numeric dispatch prefix alone ends in the middle of an object" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for text in ["#3", "#0", "#00012", "#123456789012345678901234567890", "(a #4"] {
+            assert "$text => ${read_twice(text)}" == "$text => (END END)\n"
+        }
+        assert result_of("(handler-case (read-from-string \"#3*1\" nil 0 :end 2) (end-of-file () :end))") == ":END\n"
+        assert result_of("(let ((*read-suppress* t)) (handler-case (read-from-string \"#3\") (end-of-file () :end)))") == ":END\n"
+        // A present NUL is an unknown dispatch character.
+        assert result_of("(handler-case (read-from-string (format nil \"#3~C\" (code-char 0))) (reader-error () :reader))") == ":READER\n"
+        assert read_twice("#3*1") == "((#*111 4) (#*111 4))\n"
+        assert result_of("(read (make-concatenated-stream (make-string-input-stream \"#3\") (make-string-input-stream \"*1\")))") == "#*111\n"
+    } }
+}
+
 test "READ-FROM-STRING of what is no object is READER-ERROR, and what arterial lacks is refused" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         for text in [")", "(a . )", "( . a)", "(a . b c)", ".", "...", ",a", "'(,a)", "nopkg:a", "cl:nosuch", "#<a>", "# a", "#)", "(a #<b>)", "#(a . b)", "`(a . ,@b)", "``(,,,a)"] { assert "$text => ${read_twice(text)}" == "$text => (READER READER)\n" }
@@ -43,9 +59,39 @@ test "a colon or # that no reader takes, and digits that a radix has not, are RE
         }
         for text in ["#x", "#36r"] { assert "$text => ${read_twice(text)}" == "$text => (END END)\n" }
         // What arterial lacks, or what SBCL reads although the standard leaves it undefined.
-        for text in ["::a", "::5", "cl:5", "cl::nosuch", "#:", "#:..", "#:1/2", "#x10.", "#x-10.", "#x 1f", "#p\"a\"", "#3s(a)", "#3(1 2)", "#5'a", "#ab", "``,,@a", "#.*modules*"] { assert "$text => ${read_twice(text)}".starts_with("$text => refused: READ-FROM-STRING: ") }
+        for text in ["::a", "::5", "cl:5", "cl::nosuch", "#:", "#:..", "#:1/2", "#x10.", "#x-10.", "#x 1f", "#p\"a\"", "#3s(a)", "#5'a", "#ab", "``,,@a", "#.*modules*"] { assert "$text => ${read_twice(text)}".starts_with("$text => refused: READ-FROM-STRING: ") }
 
         for (text, want) in [("|a:b:c|", "|a:b:c|"), ("a\\:b", "|A:B|"), ("#:|5|", "#:|5|"), ("#\\:", "#\\:"), ("#1=a", "A"), ("(#1=a #1#)", "(A A)"), ("#x1F", "31"), ("#0010r12", "12"), ("(#+nosuch a:b:c #-nosuch 1 #+nosuch #\\a:b)", "(1)"), ("#.most-positive-fixnum", "4611686018427387903")] { assert "$text => ${result_of("(quote $text)")}" == "$text => $want\n" }
+    } }
+}
+
+test "a vector length repeats the last object without copying it" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert read_twice("#3(1 2) x") == "((#(1 2 2) 8) (#(1 2 2) 7))\n"
+        assert result_of("(list #0() #0002(1 2) #3(nil) #3((1 . 2)) #2(#0()))") == "(#() #(1 2) #(NIL NIL NIL) #((1 . 2) (1 . 2) (1 . 2)) #(#() #()))\n"
+        assert result_of("(let ((v (read-from-string \"#3(0 (1))\"))) (eq (svref v 1) (svref v 2)))") == "T\n"
+        assert result_of("(let ((v (read-from-string \"#3(#.(list 1))\"))) (eq (svref v 0) (svref v 2)))") == "T\n"
+        assert result_of("(let ((v (read-from-string \"#1=#3(#1#)\"))) (eq v (svref v 2)))") == "T\n"
+        assert result_of("(list #(1 . (2 3)) #3(1 . (2)) #2(1 . nil))") == "(#(1 2 3) #(1 2 2) #(1 1))\n"
+        assert result_of("(let ((v #2(#1=(a . #1#)))) (eq (svref v 0) (cdr (svref v 1))))") == "T\n"
+        assert result_of("(let ((*read-base* 2)) (length (read-from-string \"#10(1)\")))") == "10\n"
+        assert result_of("(let ((*read-suppress* t)) (multiple-value-list (read-from-string \"#1(1 2)\")))") == "(NIL 7)\n"
+        assert result_of("#2(#+nosuch 1 2)") == "#(2 2)\n"
+        assert result_of("(read (make-concatenated-stream (make-string-input-stream \"#3(1\") (make-string-input-stream \" 2)\")))") == "#(1 2 2)\n"
+        assert result_of("(char-code (svref (read-from-string (format nil \"#2(#\\\\~C)\" (code-char 0))) 1))") == "0\n"
+    } }
+}
+
+test "vector length errors, unfinished vectors and lengths beyond the header" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for text in ["#1()", "#0(1)", "#1(1 2)", "#2(1 . 2)"] {
+            assert "$text => ${read_twice(text)}" == "$text => (READER READER)\n"
+        }
+        for text in ["#3(", "#3(1", "#0( "] { assert "$text => ${read_twice(text)}" == "$text => (END END)\n" }
+        assert result_of("(with-input-from-string (s \"#1(1 2) 42\") (ignore-errors (read s)) (read s))") == "42\n"
+        for text in ["#268435456(1)", "#99999999999999999999999999999999(1)"] {
+            assert read_twice(text) == "refused: READ-FROM-STRING: a vector can have at most 268435455 elements"
+        }
     } }
 }
 
