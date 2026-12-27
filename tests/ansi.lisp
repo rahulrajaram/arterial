@@ -95,7 +95,8 @@
              (note-names (cons (second form) names) functions form nil)))
           ((definition-p form)
            (multiple-value-bind (names functions) (names-defined-by form)
-             (note-names names functions form (member (car form) '(defun defmacro defvar defparameter defconstant)))))
+             ;; (DEFUN (SETF NAME) ...) is noted under NAME as well, and must not replace NAME's own definition.
+             (note-names names functions form (and (member (car form) '(defun defmacro defvar defparameter defconstant)) (atom (second form))))))
           ((and (macro-function (car form)) (not (standard-p (car form))) (not (eq (symbol-package (car form)) (find-package :rt)))
                 (not (named form '("DEFSTRUCT*" "DEFSTRUCT-WITH-TESTS"))))
            ;; A macro of the suite, whose expansion may define something.
@@ -253,6 +254,15 @@
                (map-symbols f (second x) t) (return))
               ((and (member (car x) '(function quote)) (consp (cdr x)) (symbolp (second x)))
                (map-symbols f (second x) t) (return))
+              ;; SATISFIES, TRACE and UNTRACE name functions too.
+              ((and (member (car x) '(satisfies trace untrace)) (listp (cdr x)) (every #'symbolp (cdr x)))
+               (dolist (name x) (when name (funcall f name t)))
+               (return))
+              ;; The short form of DEFSETF names the function that stores.
+              ((and (eq (car x) 'defsetf) (consp (cdr x)) (consp (cddr x)) (third x) (symbolp (third x)))
+               (funcall f (pop x) t) (funcall f (pop x) t) (funcall f (pop x) t)
+               (loop while (consp x) do (map-symbols f (pop x)))
+               (return))
               ((and (member (car x) '(let let* do do* prog prog*)) (consp (cdr x)) (consp (second x)))
                ;; What stands first in a binding is a variable.
                (let ((operator (pop x)) (bindings (pop x)))
