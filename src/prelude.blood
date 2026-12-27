@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1255] = [
+const LIBRARY: [Definition; 1260] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -956,8 +956,17 @@ const LIBRARY: [Definition; 1255] = [
       (unless (and (consp b) (symbolp (car b)) (consp (cdr b))) (%malformed "malformed binding in RESTART-BIND:" b))
       (setq entries (cons `(%bound-restart ',(car b) ,@(cdr b)) entries)))
     `(let ((%restarts (%list* ,@(%reverse entries) %restarts))) (progn ,@forms))))"# },
+    Definition { name: "%restart-interactive", text: r#"(defun %restart-interactive ()
+  (let ((tbl (get 'invoke-restart-interactively '%table)))
+    (unless tbl
+      (setq tbl (make-hash-table :test 'eq))
+      (setf (get 'invoke-restart-interactively '%table) tbl))
+    tbl))"# },
     Definition { name: "%bound-restart", text: r#"(defun %bound-restart (name function &key interactive-function report-function test-function)
-  (%make-restart name function report-function test-function))"# },
+  (let ((r (%make-restart name function report-function test-function)))
+    (when interactive-function
+      (setf (gethash r (%restart-interactive)) interactive-function))
+    r))"# },
     Definition { name: "%make-restart", text: r#"(defun %make-restart (name function report test) (%make-structure restart name function report test))"# },
     Definition { name: "%signal-with", text: r#"(defun %signal-with (count name control datum &rest arguments)
   (let ((condition (%to-condition datum (cond ((eq name 'signal) 'simple-condition) ((eq name 'warn) 'simple-warning) (t 'simple-error))
@@ -987,6 +996,11 @@ const LIBRARY: [Definition; 1255] = [
     Definition { name: "RESTART-NAME", text: r#"(defun restart-name (restart) (%slot restart restart 0))"# },
     Definition { name: "INVOKE-RESTART", text: r#"(defun invoke-restart (restart &rest arguments)
   (apply (%slot (%active-restart restart nil) restart 1) arguments))"# },
+    Definition { name: "INVOKE-RESTART-INTERACTIVELY", text: r#"(defun invoke-restart-interactively (restart)
+  (let* ((r (%active-restart restart nil))
+         (inter (gethash r (%restart-interactive)))
+         (args (if inter (funcall inter) nil)))
+    (apply (%slot r restart 1) args)))"# },
     // ABORT and MUFFLE-WARNING never return, so a function of RESTART-BIND that does is an error.
     Definition { name: "%leave-by", text: r#"(defun %leave-by (name condition)
   (invoke-restart (%active-restart name condition))
@@ -1379,6 +1393,9 @@ const LIBRARY: [Definition; 1255] = [
              (setq flags (+ flags (if (eq direction :output) 1 2))) ; O_WRONLY or O_RDWR
              (cond ((or (eq if-exists :supersede) (eq if-exists :rename-and-delete) (eq if-exists :new-version))
                     (setq flags (+ flags 512))) ; O_TRUNC
+                   ((eq if-exists :rename)
+                    (when (probe-file path) (%rename name (%join (list name ".bak"))))
+                    (setq flags (+ flags 512)))
                    ((eq if-exists :append) (setq flags (+ flags 1024))) ; O_APPEND
                    ((eq if-exists :overwrite) nil)
                    ((eq if-exists :error)
@@ -1401,30 +1418,53 @@ const LIBRARY: [Definition; 1255] = [
               st))))))"# },
     Definition { name: "FILE-POSITION", text: r#"(defun file-position (stream &optional (position-spec nil pos-p))
   (let ((state (%slot stream stream 0)))
-    (unless (and (simple-vector-p state) (eq (svref state 0) 'file-stream))
-      (%refuse "FILE-POSITION is supported only on file streams:" stream))
-    (let* ((bspec (if (>= (length state) 12) (svref state 11) nil))
-           (width (if bspec (car bspec) 1)))
-      (if (not pos-p)
-          (let ((raw (%file-seek (svref state 7) 0 1))) ; SEEK_CUR
-            (if (< raw 0) nil (floor (- raw (- (svref state 4) (svref state 3))) width)))
-          (let ((target (cond ((eq position-spec :start) (%file-seek (svref state 7) 0 0))
-                              ((eq position-spec :end) (%file-seek (svref state 7) 0 2))
-                              ((and (integerp position-spec) (>= position-spec 0)) (%file-seek (svref state 7) (* position-spec width) 0))
-                              (t (%wrong-type position-spec 19 0)))))
-            (setf (svref state 2) "" (svref state 3) 0 (svref state 4) 0 (svref state 5) nil (svref state 6) 0)
-            (>= target 0))))))"# },
+    (cond ((and (simple-vector-p state) (eq (svref state 0) 'file-stream))
+           (let* ((bspec (if (>= (length state) 12) (svref state 11) nil))
+                  (width (if bspec (car bspec) 1)))
+             (if (not pos-p)
+                 (let ((raw (%file-seek (svref state 7) 0 1))) ; SEEK_CUR
+                   (if (< raw 0) nil (floor (- raw (- (svref state 4) (svref state 3))) width)))
+                 (let ((target (cond ((eq position-spec :start) (%file-seek (svref state 7) 0 0))
+                                     ((eq position-spec :end) (%file-seek (svref state 7) 0 2))
+                                     ((and (integerp position-spec) (>= position-spec 0)) (%file-seek (svref state 7) (* position-spec width) 0))
+                                     (t (%wrong-type position-spec 19 0)))))
+                   (setf (svref state 2) "" (svref state 3) 0 (svref state 4) 0 (svref state 5) nil (svref state 6) 0)
+                   (>= target 0)))))
+          ((and (simple-vector-p state) (eq (svref state 0) :string))
+           (if (not pos-p)
+               (svref state 3)
+               (let ((end (svref state 4)))
+                 (cond ((eq position-spec :start) (setf (svref state 3) 0) t)
+                       ((eq position-spec :end) (setf (svref state 3) end) t)
+                       ((and (integerp position-spec) (<= 0 position-spec end)) (setf (svref state 3) position-spec) t)
+                       (t nil)))))
+          ((consp state)
+           (if (not pos-p)
+               (let ((total 0)) (dolist (s (car state) total) (setq total (+ total (length s)))))
+               (cond ((or (eq position-spec :start) (eql position-spec 0)) (setf (car state) nil) t)
+                     ((eq position-spec :end) t)
+                     (t (%refuse "setting arbitrary FILE-POSITION on output string stream is not supported:" position-spec)))))
+          ((and (simple-vector-p state) (eq (svref state 0) 'broadcast-stream))
+           (let ((streams (svref state 2)))
+             (cond ((null streams) (if pos-p nil 0))
+                   (pos-p (file-position (car (last streams)) position-spec))
+                   (t (file-position (car (last streams)))))))
+          (t (%refuse "FILE-POSITION is supported only on file streams:" stream)))))"# },
     Definition { name: "FILE-LENGTH", text: r#"(defun file-length (stream)
   (let ((state (%slot stream stream 0)))
-    (unless (and (simple-vector-p state) (eq (svref state 0) 'file-stream))
-      (%wrong-type stream 42 0))
-    (let* ((bspec (if (>= (length state) 12) (svref state 11) nil))
-           (width (if bspec (car bspec) 1))
-           (fd (svref state 7))
-           (cur (%file-seek fd 0 1))
-           (end (%file-seek fd 0 2)))
-      (when (>= cur 0) (%file-seek fd cur 0))
-      (if (< end 0) nil (floor end width)))))"# },
+    (cond ((and (simple-vector-p state) (eq (svref state 0) 'broadcast-stream))
+           (let ((streams (svref state 2)))
+             (if (null streams) 0 (file-length (car (last streams))))))
+          ((not (and (simple-vector-p state) (eq (svref state 0) 'file-stream)))
+           (%wrong-type stream 42 0))
+          (t
+           (let* ((bspec (if (>= (length state) 12) (svref state 11) nil))
+                  (width (if bspec (car bspec) 1))
+                  (fd (svref state 7))
+                  (cur (%file-seek fd 0 1))
+                  (end (%file-seek fd 0 2)))
+             (when (>= cur 0) (%file-seek fd cur 0))
+             (if (< end 0) nil (floor end width)))))))"# },
     Definition { name: "READ-BYTE", text: r#"(defun read-byte (stream &optional (eof-error-p t) eof-value)
   (let ((state (%slot stream stream 0)))
     (unless (and (simple-vector-p state) (eq (svref state 0) 'file-stream))
@@ -2341,6 +2381,12 @@ const LIBRARY: [Definition; 1255] = [
                       (%make-structure pathname dir name type version)))))
           (when result (return))))
     (or result (error 'file-error :pathname source))))"# },
+    Definition { name: "LOAD-LOGICAL-PATHNAME-TRANSLATIONS", text: r#"(defun load-logical-pathname-translations (host)
+  (unless (stringp host) (error 'type-error :datum host :expected-type 'string))
+  (let ((key (%logical-host-key host)))
+    (if (gethash key (%logical-host-table))
+        nil
+        (error "Logical host ~S not found" host))))"# },
     Definition { name: "TRANSLATE-LOGICAL-PATHNAME", text: r#"(defun translate-logical-pathname (pathname &key)
   (let ((current (pathname pathname)) (seen nil) (steps 0))
     (loop
@@ -4305,6 +4351,7 @@ const LIBRARY: [Definition; 1255] = [
         ((pathnamep object) 'pathname)
         ((random-state-p object) 'random-state)
         ((%structure-p object stream) (%stream-type object))
+        ((%structure-p object environment) 'environment)
         (t (%refuse "TYPE-OF is not supported for" object))))"# },
     // The classes of CLHS figure 4-8 that are no conditions, by the class they belong to: each with the names after its own in its class precedence list,
     // but without T at the end. spec/classes.tsv has the same from the pages.
@@ -5739,6 +5786,8 @@ const LIBRARY: [Definition; 1255] = [
       (multiple-value-bind (date month year) (%date-of days)
         (values (mod second 60) (mod (floor second 60) 60) (floor second 3600) date month year (mod days 7) saving zone)))))"# },
     Definition { name: "GET-UNIVERSAL-TIME", text: r#"(defun get-universal-time () (+ (%unix-time) 2208988800))"# },
+    Definition { name: "GET-INTERNAL-REAL-TIME", text: r#"(defun get-internal-real-time () (%clock-usec 0))"# },
+    Definition { name: "GET-INTERNAL-RUN-TIME", text: r#"(defun get-internal-run-time () (%clock-usec 1))"# },
     Definition { name: "GET-DECODED-TIME", text: r#"(defun get-decoded-time () (decode-universal-time (+ (%unix-time) 2208988800)))"# },
     Definition { name: "ENCODE-UNIVERSAL-TIME", text: r#"(defun encode-universal-time (second minute hour date month year &optional zone)
   (%time-within second 0 59) (%time-within minute 0 59) (%time-within hour 0 23) (%time-within month 1 12)
