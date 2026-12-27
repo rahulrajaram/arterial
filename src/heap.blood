@@ -338,6 +338,10 @@ struct Rt {
     failed: Map<u64, u64> = Map.new()
     /// See `similar_function`.
     compared: u64 = 0
+    /// See `end_of_form`: the form, where it ends, and how many bytes have been looked at for it so far.
+    last_form: u64 = 0
+    last_form_end: u64 = 0
+    measured: u64 = 0
     /// The types of structures and conditions, by number. There is no number 0, and the first ones are arterial's own: see `OWN_TYPES`.
     structures: Vec<Structure> = []
     /// The condition that ended the form, as the value line names it, or nothing.
@@ -780,8 +784,16 @@ fn print_with(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes, mut labels: 
     // How many elements of each open list have been printed, if that matters.
     let is_counted = length != NO_LIMIT
     let counts: Vec<u64> = []
+    let grids: Vec<GridPrint> = []
+    let first = true
     while out.len() + depth <= limit {
-        if is_labelling && !labels.meet(at, mut out) {
+        // A recursive array at the cutoff is hidden as a whole, before counting
+        // labels. A scalar array adds no axis depth, but its element is recursive.
+        let nested = !first
+        first = false
+        if nested && rt.is_styled && depth >= rt.style.level && !rt.style.hides_vectors && is_grid(at) {
+            out.push_str("#")
+        } else if is_labelling && !labels.meet(at, mut out) {
             // Only #n# stands here.
         } else if rt.is_styled && (is_cons(at) || is_row(at) || is_structure(at) || is_bit_vector(at)) && abbreviate(rt, at, depth, mut out) {
             // Printed already.
@@ -796,12 +808,12 @@ fn print_with(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes, mut labels: 
             let sizes = grid_dimensions(at)
             out.push_str("#${sizes.len()}A")
             if sizes.len() == 0 { at = grid_element(at, 0); continue }
-            if grid_size(at) == 0 { print_empty_grid(sizes, 0, limit, mut out) } else {
-                for _ in sizes { out.push_str("(") }
-                open.push(at)
-                open.push(1 << 4 | TAG_SLOT)
-                depth += sizes.len()
-            }
+            let level = if rt.is_styled { rt.style.level } else { NO_LIMIT }
+            let rank = sizes.len()
+            grids.push(GridPrint.new(sizes, grid_size(at), depth, level, length))
+            open.push(at)
+            open.push(rank << 4 | TAG_SLOT)
+            depth += rank
         } else if is_structure(at) && !is_opaque(rt, at) {
             out.push_str("#S(")
             print_symbol(rt, rt.structures[structure_type(at)].name, mut out)
@@ -841,22 +853,15 @@ fn print_with(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes, mut labels: 
                 at = car(rest)
                 found = true
             } else if slot > 0 && is_grid(rest) {
-                let sizes = grid_dimensions(rest)
-                // How many lists end before this element, and begin again with it.
-                let ending = if slot > grid_size(rest) { sizes.len() } else { 0 }
-                let row: u64 = 1
-                let k = sizes.len()
-                while slot > 1 && ending < sizes.len() && k > 1 { k -= 1; row *= sizes[k]; if (slot - 1) % row == 0 { ending += 1 } else { break } }
-                for _ in 0..ending { out.push_str(")") }
-                if slot <= grid_size(rest) {
-                    if slot > 1 { out.push_str(" ") }
-                    for _ in 0..ending { out.push_str("(") }
-                    open[last + 1] = slot + 1 << 4 | TAG_SLOT
-                    at = grid_element(rest, slot - 1)
+                let grid = grids.pop() ?? { assert false; return false }
+                if grid.next(limit, mut out) is .Some(index) {
+                    at = grid_element(rest, index)
+                    grids.push(move grid)
                     found = true
                 } else {
+                    if out.len() > limit { return false }
                     open.truncate(last)
-                    depth -= sizes.len()
+                    depth -= slot
                 }
             } else if slot > length && slot <= (if is_row(rest) { row_length(rest) } else { rt.structures[structure_type(rest)].slots.len() }) {
                 out.push_str(" ...)")
@@ -905,17 +910,50 @@ fn print_with(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes, mut labels: 
 
 const TAG_SLOT: u64 = 13
 
-/// An array without elements still shows how many lists of nothing it has, up to the first dimension that is zero.
-fn print_empty_grid(sizes: [u64], k: u64, limit: u64, mut out: std.bytes.Bytes) {
-    out.push_str("(")
-    if k + 1 < sizes.len() {
-        for i in 0..sizes[k] {
-            if out.len() > limit { return }
-            if i > 0 { out.push_str(" ") }
-            print_empty_grid(sizes, k + 1, limit, mut out)
-        }
+/// The implicit lists in #nA obey the two printer limits separately at each dimension
+/// (CLHS 22.1.3.8). A row still occupies its full stride when its tail is omitted.
+struct PrintAxis { size: u64, stride: u64, base: u64 = 0, next: u64 = 0 }
+struct GridPrint { axes: Vec<PrintAxis> = [], axis: u64 = 0, levels: u64, length: u64 }
+
+fn GridPrint.new(sizes: [u64], total: u64, depth: u64, level: u64, length: u64) -> GridPrint {
+    let grid = GridPrint { levels: if level > depth { level - depth } else { 0 }, length: length }
+    let stride = total
+    for size in sizes {
+        // Empty grids have no element addresses, but their leading dimensions still print.
+        if size != 0 { stride /= size }
+        grid.axes.push(PrintAxis { size: size, stride: stride })
     }
-    out.push_str(")")
+    grid
+}
+
+/// Write delimiters up to the next visible element, then let the ordinary printer handle it.
+/// The same walk runs while counting labels, so hidden objects never acquire labels.
+fn GridPrint.next(mut grid: GridPrint, limit: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    while out.len() <= limit {
+        let k = grid.axis
+        let i = grid.axes[k].next
+        if k >= grid.levels {
+            out.push_str("#")
+        } else {
+            if i == 0 { out.push_str("(") }
+            let size = grid.axes[k].size
+            if i < size && i < grid.length {
+                if i > 0 { out.push_str(" ") }
+                let at = grid.axes[k].base + i * grid.axes[k].stride
+                grid.axes[k].next = i + 1
+                if k + 1 == grid.axes.len() { return .Some(at) }
+                grid.axis += 1
+                grid.axes[k + 1].base = at
+                grid.axes[k + 1].next = 0
+                continue
+            }
+            if i < size { out.push_str(if i == 0 { "..." } else { " ..." }) }
+            out.push_str(")")
+        }
+        if k == 0 { break }
+        grid.axis -= 1
+    }
+    .None
 }
 
 fn print_dimensions(sizes: [u64], mut out: std.bytes.Bytes) {
@@ -931,7 +969,6 @@ fn abbreviate(rt: Rt, x: u64, depth: u64, mut out: std.bytes.Bytes) -> bool need
     if is_bit_vector(x) && style.hides_vectors { out.push_str("#<BIT-VECTOR :LENGTH ${active_bits(x)}>"); return true }
     if is_bit_vector(x) { return false }
     if is_grid(x) {
-        // Of a length or a level nothing is obeyed here: see `print_obstacle`.
         if style.hides_vectors { out.push_str("#<ARRAY :DIMENSIONS "); print_dimensions(grid_dimensions(x), mut out); out.push_str(">") }
         return style.hides_vectors
     }
@@ -971,7 +1008,8 @@ fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
     if is_bit_vector(v) {
         out.push_str("#*")
         let storage = bit_storage(v)
-        for i in 0..active_bits(v) { out.push_byte(if bit_of(storage, i) == 1 { 49 } else { 48 }) }
+        let start = vector_offset(v)
+        for i in 0..active_bits(v) { out.push_byte(if bit_of(storage, start + i) == 1 { 49 } else { 48 }) }
         return
     }
     if is_table(v) {
@@ -990,6 +1028,7 @@ fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
     }
     if is_structure(v) {
         if is_random_state(v) { print_random_state(rt, v, mut out); return }
+        if is_pathname(v) { print_pathname(rt, v, mut out); return }
         out.push_str("#<")
         if structure_type(v) == STREAM_TYPE {
             let state = slot_of(v, 0)

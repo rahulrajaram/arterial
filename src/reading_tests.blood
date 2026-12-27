@@ -59,7 +59,7 @@ test "a colon or # that no reader takes, and digits that a radix has not, are RE
         }
         for text in ["#x", "#36r"] { assert "$text => ${read_twice(text)}" == "$text => (END END)\n" }
         // What arterial lacks, or what SBCL reads although the standard leaves it undefined.
-        for text in ["::a", "::5", "cl:5", "cl::nosuch", "#:", "#:..", "#:1/2", "#x10.", "#x-10.", "#x 1f", "#p\"a\"", "#3s(a)", "#5'a", "#ab", "``,,@a", "#.*modules*"] { assert "$text => ${read_twice(text)}".starts_with("$text => refused: READ-FROM-STRING: ") }
+        for text in ["::a", "::5", "cl:5", "cl::nosuch", "#:", "#:..", "#:1/2", "#x10.", "#x-10.", "#x 1f", "#1p\"a\"", "#3s(a)", "#5'a", "#ab", "``,,@a", "#.*modules*"] { assert "$text => ${read_twice(text)}".starts_with("$text => refused: READ-FROM-STRING: ") }
 
         for (text, want) in [("|a:b:c|", "|a:b:c|"), ("a\\:b", "|A:B|"), ("#:|5|", "#:|5|"), ("#\\:", "#\\:"), ("#1=a", "A"), ("(#1=a #1#)", "(A A)"), ("#x1F", "31"), ("#0010r12", "12"), ("(#+nosuch a:b:c #-nosuch 1 #+nosuch #\\a:b)", "(1)"), ("#.most-positive-fixnum", "4611686018427387903")] { assert "$text => ${result_of("(quote $text)")}" == "$text => $want\n" }
     } }
@@ -257,5 +257,71 @@ test "a symbol that #. gives is written nowhere, so a message about it marks the
         let s = Session.new("(defparameter *x* 'foo)\n(list 1 #.*x*)") catch { _ => { assert false; return } }
         for _ in 0..2 { let _ = s.next() catch { _ => .None } }
         assert s.rt.reports.len() == 1 && s.rt.reports[0].start == 25 && s.rt.reports[0].end == 38
+    } }
+}
+
+test "readtable case belongs to the table and is copied independently" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(let ((a (copy-readtable nil)) (b (copy-readtable nil))) (setf (readtable-case a) :preserve) (list (eq b (copy-readtable a b)) (readtable-case b) (setf (readtable-case a) :invert) (readtable-case b) (readtable-case (copy-readtable nil))))") == "(T :PRESERVE :INVERT :PRESERVE :UPCASE)\n"
+        assert result_of("(let ((r (copy-readtable))) (handler-case (setf (readtable-case r) :mixed) (type-error (e) (list (type-error-datum e) (typep :mixed (type-error-expected-type e)) (readtable-case r)))))") == "(:MIXED NIL :UPCASE)\n"
+        assert result_of("(readtable-case 3) (setf (readtable-case 3) :upcase) (copy-readtable nil 3)") == "ERROR TYPE-ERROR\nERROR TYPE-ERROR\nERROR TYPE-ERROR\n"
+        assert result_of("(let ((r (copy-readtable)) (order nil)) (setf (readtable-case (progn (push :r order) r)) (progn (push :v order) :downcase)) (list order (readtable-case r)))") == "((:V :R) :DOWNCASE)\n"
+        assert result_of("(let ((*readtable* (copy-readtable))) (setf (readtable-case *readtable*) :preserve) (list (with-standard-io-syntax (readtable-case *readtable*)) (readtable-case *readtable*)))") == "(:UPCASE :PRESERVE)\n"
+        assert result_of("(setf (readtable-case *readtable*) :preserve) (SYMBOL-NAME 'AbC) (SETF (READTABLE-CASE *READTABLE*) :UPCASE) (symbol-name 'AbC)") == ":PRESERVE\n\"AbC\"\n:UPCASE\n\"ABC\"\n"
+    } }
+}
+
+/// CLHS 23.1.2. Escapes neither change nor determine the case in INVERT.
+test "readtable case handles escaped letters, keywords and partial input" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let tokens = r##"(mapcar (lambda (s) (symbol-name (read-from-string s))) '("abc" "ABC" "aBc" "ab|C|" "AB|c|" "ab\\C" "AB\\c" "A1-B"))"##
+        for (mode, want) in [
+            ("upcase", r#"("ABC" "ABC" "ABC" "ABC" "ABc" "ABC" "ABc" "A1-B")"#),
+            ("downcase", r#"("abc" "abc" "abc" "abC" "abc" "abC" "abc" "a1-b")"#),
+            ("preserve", r#"("abc" "ABC" "aBc" "abC" "ABc" "abC" "ABc" "A1-B")"#),
+            ("invert", r#"("ABC" "abc" "aBc" "ABC" "abc" "ABC" "abc" "a1-b")"#),
+        ] {
+            let form = "(let ((*readtable* (copy-readtable))) (setf (readtable-case *readtable*) :$mode) $tokens)"
+            assert "$mode => ${result_of(form)}" == "$mode => $want\n"
+        }
+        for (mode, body, want) in [
+            ("invert", r##"(symbol-name (read (make-concatenated-stream (make-string-input-stream "abc") (make-string-input-stream "D "))))"##, "\"abcD\""),
+            ("invert", r##"(symbol-name (read (make-concatenated-stream (make-string-input-stream "abc|") (make-string-input-stream "D| "))))"##, "\"ABCD\""),
+            ("invert", r##"(handler-case (read-from-string "a|B") (end-of-file () :end))"##, ":END"),
+            ("invert", r##"(handler-case (read-from-string "a\\") (end-of-file () :end))"##, ":END"),
+            ("preserve", r##"(let ((*read-suppress* t)) (read-from-string (format nil "ab~Cc" (code-char 0))))"##, "NIL"),
+            ("downcase", r##"(let ((*read-suppress* t)) (multiple-value-list (read-from-string "NO-PACKAGE:AbC ")))"##, "(NIL 15)"),
+            ("preserve", r##"(let ((*features* '(:abc))) (read-from-string "#+abc 1 #-abc 2"))"##, "2"),
+            ("downcase", r##"(list (symbol-name (read-from-string ":FOO")) (symbol-name (read-from-string "#:FOO")))"##, "(\"foo\" \"foo\")"),
+            ("downcase", r##"(let ((*read-base* 16)) (list (read-from-string "aB") (read-from-string "ff/11") (read-from-string "#xAf")))"##, "(171 15 175)"),
+            ("preserve", r##"(list (read-from-string "2e2") (char-code (read-from-string "#\\a")) (symbol-name (read-from-string "#.(QUOTE AbC)")))"##, "(200.0 97 \"AbC\")"),
+            ("preserve", r##"(list (eq (read-from-string "CL:CAR") 'car) (symbol-name (read-from-string "CL-USER::NaMe")))"##, "(T \"NaMe\")"),
+        ] {
+            let form = "(let ((*readtable* (copy-readtable))) (setf (readtable-case *readtable*) :$mode) $body)"
+            assert "$body => ${result_of(form)}" == "$body => $want\n"
+        }
+        assert result_of(r##"(read-from-string "(#.(setf (readtable-case *readtable*) :preserve) AbC)")"##).contains("changing readtable case")
+    } }
+}
+
+/// CLHS 22.1.3.3.2. Escaping and the conversion requested by *PRINT-CASE* depend on the readtable.
+test "readtable case and print case agree on symbol and package names" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (mode, want) in [
+            ("upcase", r#"("ABC" "|abc|" "|AbC|" "|1E2|")"#),
+            ("downcase", r#"("|ABC|" "ABC" "|AbC|" "|1E2|")"#),
+            ("preserve", r#"("ABC" "abc" "AbC" "|1E2|")"#),
+            ("invert", r#"("abc" "ABC" "AbC" "|1E2|")"#),
+        ] {
+            let opening = "(let ((*readtable* (copy-readtable))) (setf (readtable-case *readtable*) :$mode)"
+            let symbols = r#"(mapcar (lambda (s) (prin1-to-string (intern s))) '("ABC" "abc" "AbC" "1E2"))"#
+            assert "$mode => ${result_of("$opening $symbols)")}" == "$mode => $want\n"
+            let check = r##"(let ((p (make-package "RC-TEST" :use nil)))
+                 (every (lambda (s) (let ((x (intern s p))) (eq x (read-from-string (prin1-to-string x)))))
+                        '("ABC" "abc" "AbC" "AB-C" "123" "A b" "1e2")))"##
+            assert result_of("$opening $check)") == "T\n"
+            let standard = r#"(let* ((x (intern "AbC")) (text (write-to-string x :readably t)) (*readtable* (copy-readtable nil))) (eq x (read-from-string text)))"#
+            assert result_of("$opening $standard)") == "T\n"
+        }
     } }
 }

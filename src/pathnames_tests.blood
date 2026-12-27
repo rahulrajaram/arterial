@@ -1,0 +1,81 @@
+namespace arterial
+
+test "the text of a pathname reads back as the same, including quoted delimiters" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let rt = Rt.new(Memory {}) catch { _ => { assert false; return } }
+        let pieces: Vec<str> = ["a", ".", "..", "*", "**", "?", "[", "\\", "~", "/", " ", "\"", "é", "a.b", ".a", "a."]
+        let texts: Vec<Vec<u32>> = []
+        for x in pieces { for y in pieces { for z in ["", "/", ".", "b"] {
+            let codes: Vec<u32> = []
+            for part in [x.clone(), y.clone(), z.clone()] { for c in part.chars() { codes.push(c.to_u64().to_u32()) } }
+            texts.push(move codes)
+        } } }
+        let checked: u64 = 0
+        for codes in texts {
+            // As they are, and with every character quoted that can be.
+            let quoted: Vec<u32> = []
+            for c in codes { if c != SLASH { quoted.push(BACKSLASH) }; quoted.push(c) }
+            for given in [codes.clone(), quoted] {
+                let p = parse_pathname(given) catch { _ => { continue } }
+                let v = new_pathname(mut rt, p) catch { _ => { assert false; return } }
+                let written = namestring(rt, v) ?? { assert false; return }
+                let again = new_pathname(mut rt, parse_pathname(written) catch { _ => { assert false; return } }) catch { _ => { assert false; return } }
+                assert is_same_pathname(mut rt, v, again) catch { _ => false }
+                checked += 1
+            }
+        }
+        assert checked > 1000
+    } }
+}
+
+test "pathname syntax uses the reader including suppression, labels and incomplete input" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let forms = r###"
+(list (pathnamep #P"") (stringp #P"a") (pathnamep "a") (pathnamep *readtable*) (readtablep #p "a")) ;=> (T NIL NIL NIL NIL)
+(list #p #|skip|# "a" #p#1="b" #P#.(concatenate 'string "ab" ".txt")) ;=> (#P"a" #P"b" #P"ab.txt")
+(let ((p (read-from-string "(#1=#P\"x\" #1#)"))) (eq (first p) (second p))) ;=> T
+(let ((*read-eval* nil)) (multiple-value-list (read-from-string "#p\"A\" z"))) ;=> (#P"A" 6)
+(let ((*read-suppress* t)) (read-from-string (format nil "#P\"a~Cb\"" (code-char 0)))) ;=> NIL
+(list #+(or) #P42 :ok) ;=> (:OK)
+(handler-case (read-from-string "#P123") (type-error (e) (type-error-datum e))) ;=> 123
+(handler-case (read-from-string "#P") (end-of-file () :end)) ;=> :END
+(handler-case (read-from-string "#P\"x") (end-of-file () :end)) ;=> :END
+(read (make-concatenated-stream (make-string-input-stream "#") (make-string-input-stream "P\"folder/") (make-string-input-stream "a.txt\""))) ;=> #P"folder/a.txt"
+"###
+        check_lines(forms, 10)
+    } }
+}
+
+test "pathname components are private and retain their representation across collections" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let forms = r###"
+(let ((p #P"a/b.txt")) (list (typep p '(or stream pathname)) (typep p (find-class 'pathname)) (typep p 'structure-object) (class-name (class-of p)) (typecase p (pathname t)))) ;=> (T T NIL PATHNAME T)
+(let ((p #P"/x/y.z")) (list (pathname-host p) (pathname-device p) (pathname-directory p) (pathname-name p) (pathname-type p) (pathname-version p))) ;=> (NIL NIL (:ABSOLUTE "x") "y" "z" :NEWEST)
+(let* ((s (copy-seq "x/a.b")) (p (pathname s))) (setf (char s 0) #\Y (char (pathname-name p) 0) #\N (char (second (pathname-directory p)) 0) #\R) (namestring p)) ;=> "x/a.b"
+(let ((s (make-array 3 :element-type 'character :displaced-to "za.bZ" :displaced-index-offset 1))) (list (pathname-name s) (pathname-type s))) ;=> ("a" "b")
+(let ((p (make-pathname :directory '(:relative "Tmp" "LOWER") :name "FOO" :type "txt" :case :common))) (list (pathname-directory p) (pathname-name p) (pathname-type p) (pathname-name p :case :common))) ;=> ((:RELATIVE "Tmp" "lower") "foo" "TXT" "FOO")
+(let* ((p #P"/a/b.txt") (q (make-pathname :name "c" :defaults p)) (r (make-pathname :type nil :defaults q))) (list (namestring q) (namestring r) (pathname-type p))) ;=> ("/a/c.txt" "/a/c" "txt")
+(let* ((n (copy-seq "x")) (l (list :absolute n)) (p (make-pathname :name n :directory l))) (setf (char n 0) #\X (second l) nil) (list (pathname-directory p) (pathname-name p))) ;=> ((:ABSOLUTE "x") "x")
+(let ((p (make-pathname :directory :wild :name :wild :version :wild))) (mapcar (lambda (k) (wild-pathname-p p k)) '(:name :type :directory :version))) ;=> (T NIL T T)
+(let ((p (make-pathname :directory '(:relative "a" :back "b") :name "file" :version :newest))) (list (namestring p) (pathname-directory p))) ;=> ("b/file" (:RELATIVE "b"))
+(let ((h (make-hash-table :test 'equal)) (k (make-hash-table :test 'equalp)) (p #P"A.x")) (setf (gethash p h) 1 (gethash p k) 2) (list (gethash (pathname "A.x") h) (gethash #P"A.x" k) (equalp p #P"a.x") (gethash #P"a.x" h) (gethash #P"a.x" k))) ;=> (1 2 NIL NIL NIL)
+(let ((p (make-pathname :name "a.b" :version :newest))) (equal p (read-from-string (write-to-string p :readably t)))) ;=> T
+(let ((p (make-pathname :type "txt"))) (handler-case (write-to-string (list p) :readably t) (print-not-readable (e) (eq p (print-not-readable-object e))))) ;=> T
+(write-to-string (make-pathname :name "foo" :version 2) :readably t) ;=> ERROR PRINT-NOT-READABLE
+(make-pathname :directory '(:absolute :up)) ;=> ERROR FILE-ERROR
+(pathname 23) ;=> ERROR TYPE-ERROR
+(handler-case (logical-pathname "UNDEFINED:FILE.TXT") (type-error (e) (type-error-datum e))) ;=> "UNDEFINED:FILE.TXT"
+(logical-pathname #P"a") ;=> ERROR TYPE-ERROR
+"###
+        check_lines(forms, 17)
+    } }
+}
+
+test "unsupported pathname syntax is refused at both literal and function entry points" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for form in [r#"#P"a*""#, r#"(pathname "a*")"#, r#"(make-pathname :host "remote")"#,
+                     r#"(parse-namestring "abc" nil "" :junk-allowed t)"#, "(pathname (string (code-char 0)))"] {
+            assert result_of(form).starts_with("refused: ")
+        }
+    } }
+}

@@ -12,6 +12,10 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   or there is a `type-error` and the slot keeps its value; a constant that cannot fit is also a warning. The standard leaves the check to the implementation. If a name of `deftype` in it is defined again,
   the slot keeps the old type, except inside `(cons ...)` or if the name was not defined yet at the `defstruct`: then each use looks it up; in SBCL a `setf` that is compiled later takes the new one. The error names the type as the program wrote it. If a structure narrows the type of a slot that it includes, `setf` with the accessor of the included structure checks only the wider type, so the slot can get a value that its own type excludes.
 - **A slot that a constructor leaves unset with `&aux` is `nil`, whatever its type.** The standard leaves reading it undefined; SBCL signals a `type-error`.
+- **A nested array at the print-level limit prints as `#`.** For example, `(write-to-string #2A((#2A((1)))) :level 2)`
+  gives `"#2A((#))"` (CLHS `*print-level*`). SBCL keeps the inner array prefix and prints `"#2A((#2A#))"`.
+  The initial array keeps its prefix. Its implicit lists are truncated by dimension (CLHS 22.1.3.8), so
+  `(write-to-string #2A((1)) :level 0)` gives `"#2A#"`. A rank-zero array adds no list level.
 - **`make-array` takes an `:initial-element` that is not of the `:element-type`,** as in `(make-array 3 :element-type 'fixnum :initial-element nil)`. The page says that it
   must be of that type and names no error. SBCL signals a `type-error`.
 - **A declaration that can mean nothing is refused.** That is one with a list that is no type, an `optimize` quality

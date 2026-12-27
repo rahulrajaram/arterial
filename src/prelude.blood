@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1073] = [
+const LIBRARY: [Definition; 1106] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -232,7 +232,7 @@ const LIBRARY: [Definition; 1073] = [
     Definition { name: "LENGTH", text: r#"(defun length (x)
   (cond ((stringp x) (%string-length x)) ((simple-vector-p x) (%vector-length x)) ((%filled-p x) (%filled x)) ((%bits-p x) (%bits-length x)) (t (let ((n (%conses x))) (when (< n 0) (setq n 0) (dolist (y x) (setq n (1+ n)))) n))))"# },
     Definition { name: "REVERSE", text: r#"(defun reverse (x)
-  (cond ((stringp x) (%reverse-string x)) ((%textp x) (%reverse-string (%copy-filled x)))
+  (cond ((%empty-string-p x) (%make-string 0 nil)) ((stringp x) (%reverse-string x)) ((%textp x) (%reverse-string (%copy-filled x)))
         ((bit-vector-p x) (%bits-of (%reverse (%elements x 0 nil)) (length x)))
         ((vectorp x) (%vector-of (%reverse (%elements x 0 nil)) (length x))) (t (%reverse x))))"# },
     Definition { name: "%reverse", text: r#"(defun %reverse (list) (let ((out nil)) (dolist (x list out) (setq out (cons x out)))))"# },
@@ -277,28 +277,62 @@ const LIBRARY: [Definition; 1073] = [
   (multiple-value-bind (object place is-there)
       (%read-text nil nil (if (%textp string) (%name string) string) start end preserve-whitespace eof-error-p nil)
     (values (if is-there object eof-value) place)))"# },
+    // A constructor or read-time evaluation must not observe the unfinished storage of an outer array.
+    // An earlier label can hide that reference in a shared list or array.
+    Definition { name: "%check-read-arguments", text: r#"(defun %check-read-arguments (args arrays seen)
+  (let ((pending nil))
+    (dolist (mark arrays)
+      (let ((a (gethash mark seen)))
+        (unless (eq a '%make-read) (push a pending))))
+    (when pending
+      (let ((work (list args)) (visited (make-hash-table :test 'eq)))
+        (tagbody next
+          (when work
+            (let ((x (pop work)))
+              (when (%memq x pending) (%refuse "a constructor refers to an unfinished array:" (array-dimensions x)))
+              (unless (gethash x visited)
+                (setf (gethash x visited) t)
+                (cond ((consp x) (push (car x) work) (push (cdr x) work))
+                      ((and (arrayp x) (eq (array-element-type x) t))
+                       (dotimes (i (array-total-size x)) (push (row-major-aref x i) work))))))
+            (go next)))))))"# },
     // Puts the structures and the values of `#.` into an object that the reader has left marks in: see read_structure.blood. SEEN has the lists and vectors
     // that were looked at, since one that came from `#.` can hold itself, and for each mark what stands in its place. That is not looked at for marks.
-    Definition { name: "%finish-reading", text: r#"(defun %finish-reading (x seen)
+    Definition { name: "%finish-reading", text: r#"(defun %finish-reading (x seen &optional arrays)
   (multiple-value-bind (new is-seen) (gethash x seen)
-    (if (eq new '%make-read) (%refuse "an object around itself in #S(...) or #. is not supported:" (svref x 1)))
+    ;; A reference back to an array needs its identity before its elements are known.
+    ;; Reserve the final storage only when that reference is actually encountered.
+    (when (eq new '%make-read)
+      (unless (eq (svref x 1) '%read-array)
+        (%refuse "an object around itself in #S(...) or #. is not supported:" (svref x 1)))
+      (let ((args (svref x 2)))
+        (return-from %finish-reading
+          (setf (gethash x seen) (%read-array (car args) (second args) t)))))
     (if is-seen (return-from %finish-reading new)))
   (cond ((consp x)
          (let ((at x))
            (tagbody next
              (setf (gethash at seen) at)
-             (let ((new (%finish-reading (car at) seen))) (unless (eq new (car at)) (setf (car at) new)))
+             (let ((new (%finish-reading (car at) seen arrays))) (unless (eq new (car at)) (setf (car at) new)))
              (when (and (consp (cdr at)) (not (gethash (cdr at) seen))) (setq at (cdr at)) (go next))
-             (let ((new (%finish-reading (cdr at) seen))) (unless (eq new (cdr at)) (setf (cdr at) new)))))
+             (let ((new (%finish-reading (cdr at) seen arrays))) (unless (eq new (cdr at)) (setf (cdr at) new)))))
          x)
         ((not (simple-vector-p x)) x)
         ((and (= (length x) 3) (eq (svref x 0) '%make-read))
          ;; Until the structure is there, so that a mark inside its own arguments is found.
          (setf (gethash x seen) '%make-read)
-         (setf (gethash x seen) (apply (svref x 1) (%finish-reading (svref x 2) seen))))
+         (let* ((is-array (eq (svref x 1) '%read-array))
+                (args (%finish-reading (svref x 2) seen (if is-array (cons x arrays) arrays)))
+                (reserved (gethash x seen)))
+           (when (and arrays (not is-array)) (%check-read-arguments args arrays seen))
+           (if (eq reserved '%make-read)
+             (setf (gethash x seen) (apply (svref x 1) args))
+             (progn
+               (%fill-array (%array-vector reserved) 0 (array-dimensions reserved) (second args))
+               reserved))))
         (t (setf (gethash x seen) x)
            (dotimes (i (length x) x)
-             (let ((new (%finish-reading (svref x i) seen))) (unless (eq new (svref x i)) (setf (svref x i) new)))))))"# },
+             (let ((new (%finish-reading (svref x i) seen arrays))) (unless (eq new (svref x i)) (setf (svref x i) new)))))))"# },
     // The host makes this call around a top-level form with such marks.
     Definition { name: "%read-in", text: r#"(defmacro %read-in (form) (%finish-reading form (make-hash-table :test 'eq)))"# },
     // The streams that are read from. Such a stream has in its slot a vector #(KIND CLOSED TEXT PLACE END UNREAD START): the characters of TEXT from PLACE to
@@ -691,6 +725,7 @@ const LIBRARY: [Definition; 1073] = [
             ((consp a) (when (and (consp b) (%equal (car a) (car b))) (setq a (cdr a)) (setq b (cdr b)) (go next)))
             ((and (stringp a) (stringp b)) (%equal-strings a b))
             ((and (%textp a) (%textp b)) (%equal-strings (%name a) (%name b)))
+            ((pathnamep a) (%same-pathnames a b))
             ((bit-vector-p a) (and (bit-vector-p b) (%equal-bits a b)))
             (t (eql a b))))))"# },
     Definition { name: "MAPCAR", text: r#"(defun mapcar (f list &rest more)
@@ -1287,7 +1322,7 @@ const LIBRARY: [Definition; 1073] = [
           (t (%write stream (%shown object escape))))))"# },
     // The same as a string.
     Definition { name: "%shown", text: r#"(defun %shown (object escape)
-  (cond (escape (let ((text (%print object t))) (if (stringp text) text (%no-text text))))
+  (cond (escape (let ((text (%print object t))) (if (and (stringp text) (not (%nil-string-p text))) text (%no-text text))))
         ((%textp object) (%copied (%name object)))
         ((%is-condition object (%condition-number 'condition))
          (let ((text (%report-text object)))
@@ -1316,11 +1351,119 @@ const LIBRARY: [Definition; 1073] = [
          (*print-pprint-dispatch* (copy-pprint-dispatch nil)) (*print-pretty* nil) (*print-radix* nil) (*print-readably* t) (*print-right-margin* nil)
          (*read-base* 10) (*read-default-float-format* 'single-float) (*read-eval* t) (*read-suppress* nil) (*readtable* (copy-readtable nil)))
      (progn ,@forms)))"# },
-    // A copy is another object, but nothing can make it differ yet.
+    // See mark_user_call. Ordinary changes between top-level objects are visible to the next READ.
+    Definition { name: "%checked-read-call", text: r#"(defun %checked-read-call (function &rest args)
+  (let* ((before (readtable-case *readtable*)) (result (apply function args)))
+    (unless (eq before (readtable-case *readtable*))
+      (%refuse "changing readtable case while reading a containing object is not supported:" before))
+    result))"# },
+    // The only mutable property so far. See read_case in settings.blood for the same codes.
     Definition { name: "COPY-READTABLE", text: r#"(defun copy-readtable (&optional (from *readtable*) to)
-  (if from (%slot from readtable 0))
-  (if to (%slot to readtable 0))
-  (if to to (%make-structure readtable nil)))"# },
+  (let ((mode (if from (%slot from readtable 0) 0)))
+    (if to (progn (%store-slot to readtable 0 mode) to) (%make-structure readtable mode))))"# },
+    Definition { name: "READTABLE-CASE", text: r#"(defun readtable-case (table)
+  (case (%slot table readtable 0) (0 :upcase) (1 :downcase) (2 :preserve) (3 :invert)))"# },
+    Definition { name: "%set-readtable-case", text: r#"(defun %set-readtable-case (table value)
+  (%store-slot table readtable 0
+    (case value (:upcase 0) (:downcase 1) (:preserve 2) (:invert 3)
+      (otherwise (error 'type-error :datum value :expected-type '(member :upcase :downcase :preserve :invert)))))
+  value)"# },
+    // Physical pathnames. Keep their component strings and directory lists private.
+    Definition { name: "PATHNAMEP", text: r#"(defun pathnamep (object) (%structure-p object pathname))"# },
+    Definition { name: "%read-pathname", text: r#"(defun %read-pathname (text)
+  (unless (%textp text) (%wrong-type text 6 0))
+  (%parse-pathname text))"# },
+    Definition { name: "PATHNAME", text: r#"(defun pathname (pathspec)
+  (cond ((pathnamep pathspec) pathspec) ((%textp pathspec) (%parse-pathname pathspec))
+        (t (let ((%expected '(or string pathname file-stream))) (%slot pathspec 0 0)))))"# },
+    Definition { name: "PARSE-NAMESTRING", text: r#"(defun parse-namestring (thing &optional host defaults &key (start 0) end junk-allowed)
+  (when host (%refuse "PARSE-NAMESTRING does not support a host:" host))
+  (when junk-allowed (%refuse "PARSE-NAMESTRING does not support :JUNK-ALLOWED:" junk-allowed))
+  (when defaults (pathname defaults))
+  (if (%textp thing)
+      (let ((text (subseq thing start end))) (values (%parse-pathname text) (+ start (length text))))
+      (values (pathname thing) start)))"# },
+    // The local convention is lower case. CLHS 19.2.2.1.2.2 exchanges uniform upper and lower
+    // case in either direction and leaves mixed case alone.
+    Definition { name: "%pathname-case", text: r#"(defun %pathname-case (mode)
+  (unless (%memq mode '(:local :common)) (let ((%expected '(member :local :common))) (%slot mode 0 0))))"# },
+    Definition { name: "%pathname-part", text: r#"(defun %pathname-part (part mode)
+  (cond ((not (%textp part)) part)
+        ((eq mode :local) (copy-seq part))
+        ((not (some #'lower-case-p part)) (string-downcase part))
+        ((not (some #'upper-case-p part)) (string-upcase part))
+        (t (copy-seq part))))"# },
+    Definition { name: "%pathname-file-part", text: r#"(defun %pathname-file-part (part mode)
+  (cond ((or (null part) (eq part :wild) (%textp part)) (%pathname-part part mode))
+        ((eq part :unspecific) (%refuse "An unspecific name or type is not supported:" part))
+        (t (let ((%expected '(or string null (member :wild :unspecific)))) (%slot part 0 0)))))"# },
+    Definition { name: "%pathname-directory", text: r#"(defun %pathname-directory (directory mode)
+  (cond ((null directory) nil)
+        ((eq directory :wild) (list :absolute :wild-inferiors))
+        ((%textp directory) (list :absolute (%pathname-part directory mode)))
+        ((eq directory :unspecific) (%refuse "An unspecific directory is not supported:" directory))
+        (t (%check-list directory)
+           (unless (%memq (car directory) '(:absolute :relative)) (error "A directory must begin with :ABSOLUTE or :RELATIVE"))
+           (let ((out (list (car directory))))
+             (dolist (part (cdr directory))
+               (cond ((%textp part) (push (%pathname-part part mode) out))
+                     ((%memq part '(:wild :wild-inferiors)) (push part out))
+                     ((%memq part '(:up :back))
+                      (when (%memq (car out) '(:absolute :wild-inferiors)) (error 'file-error))
+                      (if (and (eq part :back) (or (stringp (car out)) (eq (car out) :wild)))
+                          (setq out (cdr out)) (push part out)))
+                     (t (%refuse "Unsupported directory component:" part))))
+             (unless (equal out '(:relative)) (%reverse out))))))"# },
+    Definition { name: "MAKE-PATHNAME", text: r#"(defun make-pathname (&key host device (directory nil dir-p) (name nil name-p)
+                                  (type nil type-p) (version nil version-p) (defaults nil defaults-p) (case :local))
+  (%pathname-case case)
+  (when host (%refuse "No physical or logical host is configured for MAKE-PATHNAME:" host))
+  (when device (%refuse "MAKE-PATHNAME does not support a device:" device))
+  (unless (or (%memq version '(nil :wild :newest :unspecific)) (and (integerp version) (> version 0)))
+    (let ((%expected '(or (integer 1 *) (member nil :newest :wild :unspecific)))) (%slot version 0 0)))
+  (let ((p (when defaults-p (pathname defaults))))
+    (%make-structure pathname
+       (if dir-p (%pathname-directory directory case) (and p (%slot p pathname 0)))
+       (if name-p (%pathname-file-part name case) (and p (%slot p pathname 1)))
+       (if type-p (%pathname-file-part type case) (and p (%slot p pathname 2)))
+       (if version-p version (and p (%slot p pathname 3))))))"# },
+    // CLHS 19.3.1.1.1 requires a previously defined host. There are no predefined hosts, and
+    // SETF of LOGICAL-PATHNAME-TRANSLATIONS is still unsupported.
+    Definition { name: "LOGICAL-PATHNAME", text: r#"(defun logical-pathname (pathspec)
+  (cond ((typep pathspec 'logical-pathname) pathspec)
+        ((%textp pathspec)
+         (let ((end (position #\: pathspec)))
+           (error 'simple-type-error :datum pathspec :expected-type 'logical-pathname
+                  :format-control (if (and end (plusp end)) "Undefined logical pathname host in ~S" "Missing logical pathname host in ~S")
+                  :format-arguments (list pathspec))))
+        (t (let ((%expected '(or string logical-pathname file-stream))) (%slot pathspec 0 0)))))"# },
+    Definition { name: "PATHNAME-HOST", text: r#"(defun pathname-host (pathname &key (case :local))
+  (%pathname-case case) (pathname pathname) nil)"# },
+    Definition { name: "PATHNAME-DEVICE", text: r#"(defun pathname-device (pathname &key (case :local))
+  (%pathname-case case) (pathname pathname) nil)"# },
+    Definition { name: "PATHNAME-DIRECTORY", text: r#"(defun pathname-directory (pathname &key (case :local))
+  (%pathname-case case)
+  (mapcar (lambda (part) (%pathname-part part case)) (%slot (pathname pathname) pathname 0)))"# },
+    Definition { name: "PATHNAME-NAME", text: r#"(defun pathname-name (pathname &key (case :local))
+  (%pathname-case case) (%pathname-part (%slot (pathname pathname) pathname 1) case))"# },
+    Definition { name: "PATHNAME-TYPE", text: r#"(defun pathname-type (pathname &key (case :local))
+  (%pathname-case case) (%pathname-part (%slot (pathname pathname) pathname 2) case))"# },
+    Definition { name: "PATHNAME-VERSION", text: r#"(defun pathname-version (pathname) (%slot (pathname pathname) pathname 3))"# },
+    Definition { name: "NAMESTRING", text: r#"(defun namestring (pathname) (%namestring (pathname pathname)))"# },
+    Definition { name: "FILE-NAMESTRING", text: r#"(defun file-namestring (pathname)
+  (let ((p (pathname pathname))) (%namestring (%make-structure pathname nil (%slot p pathname 1) (%slot p pathname 2) nil))))"# },
+    Definition { name: "DIRECTORY-NAMESTRING", text: r#"(defun directory-namestring (pathname)
+  (%namestring (%make-structure pathname (%slot (pathname pathname) pathname 0) nil nil nil)))"# },
+    Definition { name: "HOST-NAMESTRING", text: r#"(defun host-namestring (pathname) (pathname pathname) "")"# },
+    Definition { name: "WILD-PATHNAME-P", text: r#"(defun wild-pathname-p (pathname &optional field)
+  (let ((p (pathname pathname)))
+    (unless (%memq field '(nil :host :device :directory :name :type :version))
+      (let ((%expected '(member nil :host :device :directory :name :type :version))) (%slot field 0 0)))
+    (or (and (or (null field) (eq field :name)) (eq (%slot p pathname 1) :wild))
+        (and (or (null field) (eq field :type)) (eq (%slot p pathname 2) :wild))
+        (and (or (null field) (eq field :version)) (eq (%slot p pathname 3) :wild))
+        (and (or (null field) (eq field :directory))
+             (dolist (d (%slot p pathname 0) nil) (when (%memq d '(:wild :wild-inferiors)) (return t)))))))"# },
     Definition { name: "READTABLEP", text: r#"(defun readtablep (object) (%structure-p object readtable))"# },
     Definition { name: "COPY-PPRINT-DISPATCH", text: r#"(defun copy-pprint-dispatch (&optional (table *print-pprint-dispatch*))
   (if table (%slot table pprint-dispatch-table 0))
@@ -2538,6 +2681,7 @@ const LIBRARY: [Definition; 1073] = [
                ((eq type 'hash-table) '(hash-table-p %key))
                ((eq type 'restart) '(%structure-p %key restart))
                ((eq type 'readtable) '(%structure-p %key readtable))
+               ((eq type 'pathname) '(pathnamep %key))
                ((eq type 'random-state) '(random-state-p %key))
                ((%condition-number type) (list '%is-condition '%key (%condition-number type)))
                ((%structure-number type nil) (list '%structure-p '%key (%structure-number type nil)))
@@ -2634,6 +2778,7 @@ const LIBRARY: [Definition; 1073] = [
                ((eq type 'hash-table) (hash-table-p object))
                ((eq type 'restart) (%structure-p object restart))
                ((eq type 'readtable) (%structure-p object readtable))
+               ((eq type 'pathname) (pathnamep object))
                ((eq type 'random-state) (random-state-p object))
                ((%memq type '(string-stream synonym-stream two-way-stream echo-stream broadcast-stream concatenated-stream))
                 (and (%structure-p object stream) (eq (%stream-type object) type)))
@@ -2707,14 +2852,20 @@ const LIBRARY: [Definition; 1073] = [
     Definition { name: "%rationals", text: r#"(defun %rationals (arguments) (list 'or (%integers arguments) (%interval '%ratios arguments)))"# },
     Definition { name: "%array-form", text: r#"(defun %array-form (simple element dimensions)
   (list '%arrays simple (if (eq element '*) '* (%upgrade element)) (if (integerp dimensions) (let ((out nil)) (dotimes (i dimensions out) (setq out (cons '* out)))) dimensions)))"# },
-    // What an array for elements of this type has for its element type.
-    Definition { name: "%upgrade", text: r#"(defun %upgrade (type)
-  (cond ((eq type t) t)
-        ((eq type 'character) type)
-        ((%is-under type nil) nil)
-        ((%is-under type 'bit) 'bit)
-        ((%is-under type 'character) 'character)
-        (t t)))"# },
+    // The global type definitions are the same in all lexical environments we support.
+    Definition { name: "UPGRADED-ARRAY-ELEMENT-TYPE", text: r#"(defun upgraded-array-element-type (type &optional environment)
+  (if (or (null environment) (%structure-p environment environment)) nil (%wrong-type environment 31 0))
+  (let ((element (catch '%work (%upgrade type t))))
+    (if (eq element :work) (%refuse "upgrading this array element type takes too long:" type) element)))"# },
+    // CLHS 15.1.2.1: creation and type discrimination use the same storage classes.
+    // NIL is below both BIT and CHARACTER. A constructor can fall back to wider
+    // storage when inclusion is unknown. A query must not claim a proof of it.
+    Definition { name: "%upgrade", text: r#"(defun %upgrade (type &optional certain)
+  (when (%memq type '(t nil bit character)) (return-from %upgrade type))
+  (dolist (element '(nil bit character) t)
+    (let ((outside (%can-hold (list type) (list element) nil nil (list 0))))
+      (when (null outside) (return element))
+      (when (and certain (eq outside :maybe)) (%refuse "the array element type is uncertain for:" type)))))"# },
     Definition { name: "%is-under", text: r#"(defun %is-under (a b) (null (%can-hold (list a) (list b) nil nil (list 0))))"# },
     Definition { name: "%strings", text: r#"(defun %strings (simple size)
   (list 'or (list '%arrays simple 'character (list size)) (list '%arrays simple nil (list size))))"# },
@@ -2927,7 +3078,7 @@ const LIBRARY: [Definition; 1073] = [
        (dolist (x no t) (if (and (eq (car x) '%objects) (%is-name-under name (second x))) (return nil)))))"# },
     // The types that have a name but no other form here, except those a program defines and the conditions, each with all its supertypes.
     Definition { name: "%object-types", text: r#"(defun %object-types ()
-  '((function) (compiled-function function) (generic-function function) (standard-generic-function generic-function function)
+  '((function) (compiled-function function) (generic-function function standard-object) (standard-generic-function generic-function function standard-object)
     (package) (hash-table) (restart) (readtable) (random-state) (pathname) (logical-pathname pathname) (method-combination) (structure-object)
     (stream) (broadcast-stream stream) (concatenated-stream stream) (echo-stream stream) (file-stream stream) (string-stream stream) (synonym-stream stream) (two-way-stream stream)
     (standard-object) (class standard-object) (built-in-class class standard-object) (structure-class class standard-object) (standard-class class standard-object)
@@ -2941,19 +3092,21 @@ const LIBRARY: [Definition; 1073] = [
         ((%supers-of a) (%memq b (%supers-of a)))
         ((eq b 'structure-object) (not (%condition-number a)))
         (t (%type-fact a b))))"# },
-    // Which of the other types of streams a stream has is not known here, but one to a string has none of them.
+    // Standard I/O endpoints have type STREAM. Classify the Lisp stream, even when the host redirects a channel.
     Definition { name: "%is-object", text: r#"(defun %is-object (object name)
   (cond ((%is-class name) (%is-of-class object name))
         ((%memq name '(function compiled-function)) (%functionp object))
         ((%memq name '(generic-function standard-generic-function)) (%is-generic object))
         ((%memq name '(package hash-table restart)) (typep object name))
+        ((eq name 'pathname) (pathnamep object))
         ((eq name 'structure-object) (and (%structure-name object) (not (%is-condition object (%condition-number 'condition)))))
         ((eq name 'stream) (%structure-p object stream))
-        ((%structure-p object standard-object) (dolist (class (%classes-of-class (class-of object)) nil) (if (eq (%name-of-class class) name) (return t))))
-        ;; Whether a stream of the terminal is a file stream is not said.
+        ;; A generic function has a function header but its class is an instance of STANDARD-CLASS.
+        ((or (%structure-p object standard-object) (%is-generic object))
+         (dolist (class (%classes-of-class (class-of object)) nil) (if (eq (%name-of-class class) name) (return t))))
         ((%supers-of name)
          (if (and (%structure-p object stream) (%memq 'stream (%supers-of name)))
-           (if (and (eq name 'file-stream) (integerp (%slot object stream 0))) (%refuse "TYPEP does not support this type for a stream:" name) (eq (%stream-type object) name))
+           (eq (%stream-type object) name)
            nil))
         (t (typep object name))))"# },
     // Numbers: what is left of the interval, in pieces (LOW IS-OPEN HIGH IS-OPEN); no limit is NIL.
@@ -3065,12 +3218,13 @@ const LIBRARY: [Definition; 1073] = [
         ((%keywordp object) 'keyword)
         ((symbolp object) 'symbol)
         ((consp object) 'cons)
+        ((%empty-string-p object) (list (if (stringp object) 'simple-array 'array) nil '(0)))
         ((stringp object) 'string)
-        ((%textp object) (list 'vector 'character (length (%storage object))))
+        ((%textp object) (list 'vector 'character (array-total-size object)))
         ((simple-vector-p object) 'simple-vector)
         ((%bits-p object) 'simple-bit-vector)
-        ((bit-vector-p object) (list 'vector 'bit (length (%storage object))))
-        ((vectorp object) (list 'vector t (length (%storage object))))
+        ((bit-vector-p object) (list 'vector 'bit (array-total-size object)))
+        ((vectorp object) (list 'vector t (array-total-size object)))
         ((%structure-p object array) (list 'simple-array (array-element-type object) (array-dimensions object)))
         ((integerp object) 'integer)
         ((%ratiop object) 'ratio)
@@ -3085,6 +3239,7 @@ const LIBRARY: [Definition; 1073] = [
         ((%structure-p object standard-object)
          (let* ((class (class-of object)) (name (%name-of-class class))) (if (and name (eq (find-class name nil) class)) name class)))
         ((%structure-p object readtable) 'readtable)
+        ((pathnamep object) 'pathname)
         ((random-state-p object) 'random-state)
         ((%structure-p object stream) (%stream-type object))
         (t (%refuse "TYPE-OF is not supported for" object))))"# },
@@ -3099,8 +3254,8 @@ const LIBRARY: [Definition; 1073] = [
      (ratio rational real number) (rational real number) (readtable) (real number) (restart) (sequence) (stream) (string vector array sequence)
      (string-stream stream) (symbol) (synonym-stream stream) (t) (two-way-stream stream) (vector array sequence))
     (standard-class
-     (built-in-class class standard-object) (class standard-object) (generic-function function) (method standard-object)
-     (standard-class class standard-object) (standard-generic-function generic-function function) (standard-method method standard-object)
+     (built-in-class class standard-object) (class standard-object) (generic-function function standard-object) (method standard-object)
+     (standard-class class standard-object) (standard-generic-function generic-function function standard-object) (standard-method method standard-object)
      (standard-object) (structure-class class standard-object))
     (structure-class
      (structure-object))))"# },
@@ -3155,6 +3310,7 @@ const LIBRARY: [Definition; 1073] = [
         ((%functionp object) (if (%is-generic object) 'standard-generic-function 'function))
         ((packagep object) 'package)
         ((hash-table-p object) 'hash-table)
+        ((pathnamep object) 'pathname)
         (t (let ((type (%structure-type object)))
              (cond ((null type) (%refuse "CLASS-OF is not supported for" object))
                    ((eq type 1) (%stream-type object))
@@ -4568,11 +4724,20 @@ const LIBRARY: [Definition; 1073] = [
     (let ((n (if (stringp s) (%string-length s) (%filled s))))
       (unless end (setq end n))
       (%check-bounds start end n)
-      (%part (if (stringp s) s (%storage s)) start end))
+      (cond ((%empty-string-p s) (%make-string 0 nil))
+            ((stringp s) (%part s start end))
+            ((= start end) (%make-string 0 (code-char 0)))
+            (t (let ((at (%array-offset s))) (%part (%elements-of s) (+ at start) (+ at end))))))
     (if (vectorp s) (%like s (%elements s start end))
       (progn
         (%check-list s)
         (if (and (eq start 0) (null end)) (%append2 s nil) (%elements s start end))))))"# },
+    // CLHS Figure 5-5. REPLACE handles overlap and unequal lengths. SETF returns the whole new sequence.
+    Definition { name: "%set-subseq", text: r#"(defun %set-subseq (s start end new)
+  (when (listp s) (%check-list s))
+  (when (listp new) (%check-list new))
+  (replace s new :start1 start :end1 end)
+  new)"# },
     // A new list of the elements of all these sequences.
     Definition { name: "%all-elements", text: r#"(defun %all-elements (sequences)
   (let ((out nil)) (dolist (s sequences (nreverse out)) (dolist (x (%elements s 0 nil)) (setq out (cons x out))))))"# },
@@ -4698,10 +4863,8 @@ const LIBRARY: [Definition; 1073] = [
             ((numberp a) (and (numberp b) (= a b)))
             ((%structure-p a array)
              (when (and (%structure-p b array) (equal (%slot a array 1) (%slot b array 1)))
-               (unless (or (%slot a array 2) (%slot b array 2))
-                 (setq a (%slot a array 0) b (%slot b array 0)) (go next))
-               (dotimes (i (array-total-size a) t)
-                 (unless (%equalp (row-major-aref a i) (row-major-aref b i)) (return nil)))))
+               (setq a (%slot a array 0) b (%slot b array 0)) (go next)))
+            ((pathnamep a) (%same-pathnames a b))
             ((hash-table-p a) (%same-tables a b nil))
             (t (let ((n (%same-structures a b)))
                  (when n
@@ -4874,29 +5037,43 @@ const LIBRARY: [Definition; 1073] = [
                  (return-from %next-symbol (values t symbol (car (cdr group)) (car (cdr (cdr group)))))))))))"# },
     Definition { name: "SYMBOL-NAME", text: r#"(defun symbol-name (symbol) (%symbol-package symbol) (%string symbol))"# },
     Definition { name: "KEYWORDP", text: r#"(defun keywordp (object) (%keywordp object))"# },
+    Definition { name: "%empty-string-p", text: r#"(defun %empty-string-p (x)
+  (and (%textp x) (%nil-string-p (%elements-of x))))"# },
+    Definition { name: "SIMPLE-STRING-P", text: r#"(defun simple-string-p (x) (stringp x))"# },
     Definition { name: "STRINGP", text: r#"(defun stringp (x) (%textp x))"# },
     Definition { name: "ARRAYP", text: r#"(defun arrayp (x) (or (vectorp x) (%structure-p x array)))"# },
     Definition { name: "AREF", text: r#"(defun aref (array &rest indices)
   (if (and indices (null (cdr indices)) (not (%structure-p array array))) (aref array (car indices))
     (row-major-aref array (%row-major-index array indices))))"# },
-    // Arrays with another number of dimensions than one: see ARRAY in structures.blood.
+    // Grids have a private row-major vector, which, like any vector, can be displaced.
+    Definition { name: "%array-vector", text: r#"(defun %array-vector (array)
+  (cond ((%structure-p array array) (%slot array array 0)) ((vectorp array) array) (t (%wrong-type array 47 0))))"# },
+    // Resolve each link at the point of use. ADJUST-ARRAY may have moved an intermediate target.
     Definition { name: "%elements-of", text: r#"(defun %elements-of (array)
-  (when (%structure-p array array) (setq array (%slot array array 0)))
-  (cond ((%filled-p array) (%storage array)) ((vectorp array) array) (t (%wrong-type array 47 0))))"# },
-    Definition { name: "%array-offset", text: r#"(defun %array-offset (array) (if (%structure-p array array) (%slot array array 4) 0))"# },
+  (let ((v (%array-vector array)))
+    (tagbody next (when (%filled-p v) (setq v (%storage v)) (go next)))
+    v))"# },
+    Definition { name: "%array-offset", text: r#"(defun %array-offset (array)
+  (let ((v (%array-vector array)) (at 0))
+    (tagbody next
+      (when (%filled-p v)
+        (setq at (+ at (%view-offset v)) v (%storage v))
+        (go next)))
+    at))"# },
     Definition { name: "ARRAY-DIMENSIONS", text: r#"(defun array-dimensions (array)
-  (if (%structure-p array array) (copy-list (%slot array array 1)) (list (length (%elements-of array)))))"# },
+  (if (%structure-p array array) (copy-list (%slot array array 1)) (list (array-total-size array))))"# },
     Definition { name: "ARRAY-RANK", text: r#"(defun array-rank (array)
   (if (%structure-p array array) (length (%slot array array 1)) (progn (%elements-of array) 1)))"# },
     Definition { name: "ARRAY-DIMENSION", text: r#"(defun array-dimension (array axis)
   (let ((rank (array-rank array)))
     (unless (and (integerp axis) (< -1 axis rank)) (%wrong-type axis 10 rank))
-    (if (%structure-p array array) (nth axis (%slot array array 1)) (length (%elements-of array)))))"# },
+    (if (%structure-p array array) (nth axis (%slot array array 1)) (array-total-size array))))"# },
     Definition { name: "ARRAY-TOTAL-SIZE", text: r#"(defun array-total-size (array)
-  (if (%structure-p array array) (%slot array array 5) (length (%elements-of array))))"# },
+  (let ((v (%array-vector array)))
+    (if (%filled-p v) (or (%view-size v) (length (%storage v))) (length v))))"# },
     Definition { name: "ARRAY-ELEMENT-TYPE", text: r#"(defun array-element-type (array)
   (let ((storage (%elements-of array)))
-    (cond ((%textp storage) 'character) ((%bits-p storage) 'bit) (t t))))"# },
+    (cond ((%nil-string-p storage) nil) ((%textp storage) 'character) ((%bits-p storage) 'bit) (t t))))"# },
     Definition { name: "%wrong-indices", text: r#"(defun %wrong-indices (array indices)
   (error "~A indices are given for an array with ~A dimension~:P" (length indices) (array-rank array)))"# },
     // The number of the element with these indices, the last of which changes first.
@@ -4917,7 +5094,7 @@ const LIBRARY: [Definition; 1073] = [
       (let ((rows (car sizes)) (columns (car (cdr sizes))))
         (unless (and (%fixnump i) (< -1 i rows)) (%wrong-type i 10 rows))
         (unless (and (%fixnump j) (< -1 j columns)) (%wrong-type j 10 columns))
-        (+ (%slot array array 4) (+ (* i columns) j))))))"# },
+        (+ (* i columns) j)))))"# },
     Definition { name: "%aref-2", text: r#"(defun %aref-2 (array i j) (let ((at (%index-2 array i j))) (aref (%slot array array 0) at)))"# },
     Definition { name: "%set-aref-2", text: r#"(defun %set-aref-2 (array i j new) (let ((at (%index-2 array i j))) (%set-aref (%slot array array 0) at new)))"# },
     // The indices, and behind them the new element.
@@ -4933,24 +5110,29 @@ const LIBRARY: [Definition; 1073] = [
       (unless (< -1 i (car sizes)) (setq is-in nil))
       (setq sizes (cdr sizes)))))"# },
     Definition { name: "ARRAY-DISPLACEMENT", text: r#"(defun array-displacement (array)
-  (if (%structure-p array array) (values (%slot array array 2) (%slot array array 3))
-    (progn (%elements-of array) (values nil 0))))"# },
-    // Validate against this array before translating into the root vector.
-    Definition { name: "%check-row-major", text: r#"(defun %check-row-major (array i)
-  (let ((size (array-total-size array)))
-    (unless (and (integerp i) (< -1 i size)) (%wrong-type i 10 size))
-    (+ (%array-offset array) i)))"# },
+  (let ((v (%array-vector array)))
+    (if (%filled-p v) (values (%view-target v) (%view-offset v)) (values nil 0))))"# },
+    // AREF checks the logical index at every displacement link.
     Definition { name: "ROW-MAJOR-AREF", text: r#"(defun row-major-aref (array index)
-  (aref (%elements-of array) (%check-row-major array index)))"# },
+  (aref (%array-vector array) index))"# },
     Definition { name: "%set-row-major-aref", text: r#"(defun %set-row-major-aref (array index new)
-  (%set-aref (%elements-of array) (%check-row-major array index) new))"# },
+  (%set-aref (%array-vector array) index new))"# },
     // Puts CONTENTS, sequences in each other as SIZES says, into ELEMENTS from AT on, and gives the place after them.
     Definition { name: "%fill-array", text: r#"(defun %fill-array (elements at sizes contents)
   (if (null sizes) (progn (%set-aref elements at contents) (1+ at))
     (let ((parts (%elements contents 0 nil)))
       (unless (= (length parts) (car sizes)) (error "~A elements are given for a dimension of ~A" (length parts) (car sizes)))
       (dolist (part parts at) (setq at (%fill-array elements at (cdr sizes) part))))))"# },
-    Definition { name: "%make-grid", text: r#"(defun %make-grid (sizes kind given element listed contents &optional target (offset 0) adjustable)
+    // Each parent needs to retain only its own children's spans.
+    Definition { name: "%make-view", text: r#"(defun %make-view (n kind target offset fill)
+  (unless (eq kind (array-element-type target)) (error "Displaced arrays must have the same element type"))
+  (unless (and (integerp offset) (<= 0 offset)) (%wrong-type offset 19 0))
+  (when (> (+ offset n) (array-total-size target)) (error "The displaced array would extend past its target"))
+  (let* ((parent (%array-vector target)) (view (%new-filled parent fill target offset n)))
+    (when (and (%filled-p parent) (> n 0) (> (+ offset n) (%reach parent)))
+      (%set-reach parent (+ offset n)))
+    view))"# },
+    Definition { name: "%size-product", text: r#"(defun %size-product (sizes)
   (let ((n 1))
     (if (>= (length sizes) array-rank-limit) (%refuse "an array can have at most 63 dimensions, not" (length sizes)))
     (dolist (size sizes)
@@ -4958,34 +5140,35 @@ const LIBRARY: [Definition; 1073] = [
       (when (>= size array-dimension-limit) (%refuse "array dimension too large:" size))
       (setq n (* n size)))
     (when (>= n array-total-size-limit) (%refuse "array total size too large:" n))
+    n))"# },
+    Definition { name: "%make-grid", text: r#"(defun %make-grid (sizes kind given element listed contents &optional target (offset 0) adjustable)
+  (let ((n (%size-product sizes)))
+    (when (and (null kind) (or given (plusp n))) (%refuse "a nonempty or initialized array of element type NIL is not supported:" sizes))
     (when target
-      (unless (eq kind (array-element-type target)) (error "Displaced arrays must have the same element type"))
-      (unless (and (integerp offset) (<= 0 offset)) (%wrong-type offset 19 0))
-      (when (> (+ offset n) (array-total-size target)) (error "The displaced array would extend past its target"))
-      (when adjustable (%refuse "MAKE-ARRAY does not support an adjustable displaced array:" adjustable))
-      (let* ((root (if (%structure-p target array) (%slot target array 0) target))
-             (start (+ (%array-offset target) offset))
-             (view (%make-structure array root (copy-list sizes) target offset start n nil)))
-        (when (and (%filled-p root) (> n 0) (> (+ start n) (%reach root)))
-          (%set-reach root (+ start n)))
-        (return-from %make-grid view)))
+      (return-from %make-grid
+        (%make-structure array (%make-view n kind target offset nil) (copy-list sizes) (not (null adjustable)))))
     (if (and given listed) (error "MAKE-ARRAY takes only one of :INITIAL-ELEMENT and :INITIAL-CONTENTS"))
     (if (and (eq kind 'character) given (not (%characterp element))) (%wrong-type element 13 0))
-    (let ((elements (cond ((eq kind 'character) (%make-string n (if given element (code-char 0))))
+    (let ((elements (cond ((null kind) (%make-string 0 nil))
+                          ((eq kind 'character) (%make-string n (if given element (code-char 0))))
                           ((eq kind 'bit) (%make-bits n (if given element 0)))
                           (t (%make-vector n element)))))
       (if listed (%fill-array elements 0 sizes contents))
-      (%make-structure array (if adjustable (%new-filled elements nil) elements)
-                       (copy-list sizes) nil 0 0 n (not (null adjustable))))))"# },
+      (%make-structure array (if adjustable (%new-filled elements nil nil 0 nil) elements)
+                       (copy-list sizes) (not (null adjustable))))))"# },
     // What #nA has read. The first sequence at each depth gives the dimension there.
-    Definition { name: "%read-array", text: r#"(defun %read-array (rank contents)
+    Definition { name: "%read-array", text: r#"(defun %read-array (rank contents &optional reserve)
   (when (>= rank array-rank-limit) (%refuse "an array can have at most 63 dimensions, not" rank))
   (let ((sizes nil) (at contents))
     (dotimes (i rank)
+      (when (and reserve (simple-vector-p at) (= 3 (length at)) (eq (svref at 0) '%make-read))
+        (%refuse "a circular array needs its dimensions before its elements:" rank))
       (let ((parts (%elements at 0 nil)))
         (setq sizes (cons (length parts) sizes))
         (setq at (car parts))))
-    (if (= rank 1) (make-array (car sizes) :initial-contents contents) (%make-grid (%reverse sizes) t nil nil t contents))))"# },
+    (cond (reserve (make-array (%reverse sizes)))
+          ((= rank 1) (make-array (car sizes) :initial-contents contents))
+          (t (%make-grid (%reverse sizes) t nil nil t contents)))))"# },
     Definition { name: "ELT", text: r#"(defun elt (s i)
   (if (listp s)
     (let ((n i))
@@ -5040,7 +5223,7 @@ const LIBRARY: [Definition; 1073] = [
             (go next))))
       (tagbody next (when (and new (< start1 end1)) (%set-aref a start1 (car new)) (setq new (cdr new)) (setq start1 (1+ start1)) (go next))))
     a))"# },
-    Definition { name: "COPY-SEQ", text: r#"(defun copy-seq (s) (if (and (%filled-p s) (%bits-p (%storage s))) (%copy-filled s) (subseq s 0)))"# },
+    Definition { name: "COPY-SEQ", text: r#"(defun copy-seq (s) (if (and (%filled-p s) (%bits-p (%elements-of s))) (%copy-filled s) (subseq s 0)))"# },
     Definition { name: "%string-of", text: r#"(defun %string-of (list)
   (let ((s (%make-string (length list) #\Space))) (%fill-from s list 0)))"# },
     Definition { name: "COERCE", text: r#"(defun coerce (object type)
@@ -5106,44 +5289,48 @@ const LIBRARY: [Definition; 1073] = [
   (if (if (consp type) (and (not (%memq (car type) '(array simple-array))) (%no-sequences-p (car type))) (%no-sequences-p type))
     (%wrong-type type 29 0)
     (%refuse text type)))"# },
-    // What an array for elements of this type can hold: T, CHARACTER or BIT.
+    // NIL storage is available to array constructors only when the total size is zero.
     // No DEFTYPE can define T or CHARACTER, so these need no search for one.
-    Definition { name: "%upgraded", text: r#"(defun %upgraded (type)
+    Definition { name: "%upgraded", text: r#"(defun %upgraded (type &optional allow-empty)
   (cond ((eq type t) t)
         ((eq type 'character) type)
-        (t (let ((element (%upgrade type))) (if (%memq element '(t character bit)) element (%refuse "an array with this element type is not supported:" type))))))"# },
+        (t (let ((element (%upgrade type))) (if (or (and allow-empty (null element)) (%memq element '(t character bit))) element (%refuse "an array with this element type is not supported:" type))))))"# },
     Definition { name: "MAKE-ARRAY", text: r#"(defun make-array (dimensions &key (element-type t) (initial-element nil given) (initial-contents nil listed) adjustable fill-pointer displaced-to (displaced-index-offset 0 offset-given))
   (when (and offset-given (not displaced-to)) (error ":DISPLACED-INDEX-OFFSET needs a displacement target"))
   (when (and displaced-to (or given listed)) (error "A displaced array cannot have initial values"))
-  (let* ((n dimensions) (element (%upgraded element-type)) (characters (eq element 'character)) (bits (eq element 'bit)))
+  (let* ((n dimensions) (element (%upgraded element-type t)) (characters (eq element 'character)) (bits (eq element 'bit)))
     (when (listp n)
       (when (or (null n) (cdr n))
         (if (%improper n) (%wrong-type n 4 0))
         (if fill-pointer (error "only an array with one dimension can have a fill pointer, and not one with ~A" (length n)))
         (return-from make-array (%make-grid n element given initial-element listed initial-contents displaced-to displaced-index-offset adjustable)))
       (setq n (car n)))
-    (when displaced-to (%refuse "MAKE-ARRAY does not support a displaced vector:" :displaced-to))
     (unless (and (integerp n) (<= 0 n)) (%wrong-type n 19 0))
     (unless (or (%memq fill-pointer '(nil t)) (and (integerp fill-pointer) (<= 0 fill-pointer))) (%wrong-type fill-pointer 19 0))
     (if (and (integerp fill-pointer) (< n fill-pointer)) (error "the fill pointer ~A is beyond the ~A elements of the array" fill-pointer n))
     (if (and given listed) (error "MAKE-ARRAY takes only one of :INITIAL-ELEMENT and :INITIAL-CONTENTS"))
+    (when (and (null element) (or given (plusp n))) (%refuse "a nonempty or initialized array of element type NIL is not supported:" n))
+    (when (eq fill-pointer t) (setq fill-pointer n))
+    (when displaced-to
+      (return-from make-array (%make-view n element displaced-to displaced-index-offset fill-pointer)))
     (%with-fill-pointer (cond (listed
            (let ((l (%elements initial-contents 0 nil)))
              (unless (= (length l) n) (error "~A elements are given for an array of ~A" (length l) n))
-             (cond (characters (%string-of l)) (bits (%bits-of l n)) (t (%vector-of l n)))))
+             (cond ((null element) (%make-string 0 nil)) (characters (%string-of l)) (bits (%bits-of l n)) (t (%vector-of l n)))))
+          ((null element) (%make-string 0 nil))
           (bits (%make-bits n (if given initial-element 0)))
           (characters
            (unless (or (not given) (%characterp initial-element)) (%wrong-type initial-element 13 0))
            (%make-string n (if given initial-element (code-char 0))))
-          (t (%make-vector n initial-element))) (if (eq fill-pointer t) n fill-pointer) adjustable)))"# },
-    // Arrays with a fill pointer: see filled.blood. All of them can grow.
-    Definition { name: "%with-fill-pointer", text: r#"(defun %with-fill-pointer (array n adjustable) (if (or n adjustable) (%new-filled array n) array))"# },
+          (t (%make-vector n initial-element))) fill-pointer adjustable)))"# },
+    // Owners use their whole storage. A displaced vector has a fixed span in its target.
+    Definition { name: "%with-fill-pointer", text: r#"(defun %with-fill-pointer (array n adjustable) (if (or n adjustable) (%new-filled array n nil 0 nil) array))"# },
     Definition { name: "ARRAY-HAS-FILL-POINTER-P", text: r#"(defun array-has-fill-pointer-p (array)
   (unless (arrayp array) (%wrong-type array 47 0))
   (and (%filled-p array) (%has-fill array)))"# },
     Definition { name: "ADJUSTABLE-ARRAY-P", text: r#"(defun adjustable-array-p (array)
   (unless (arrayp array) (%wrong-type array 47 0))
-  (or (%filled-p array) (and (%structure-p array array) (%slot array array 6))))"# },
+  (or (%filled-p array) (and (%structure-p array array) (%slot array array 2))))"# },
     // CLHS ADJUST-ARRAY preserves coordinates. Each axis has a different stride in the two arrays.
     Definition { name: "%copy-overlap", text: r#"(defun %copy-overlap (from to old new start dest old-size new-size)
   (cond ((or (zerop old-size) (zerop new-size)) nil)
@@ -5152,48 +5339,59 @@ const LIBRARY: [Definition; 1073] = [
         (t (let ((a (%quotient old-size (car old))) (b (%quotient new-size (car new))))
              (dotimes (i (min (car old) (car new)))
                (%copy-overlap from to (cdr old) (cdr new) (+ start (* i a)) (+ dest (* i b)) a b))))))"# },
+    // Only an in-place adjustment can introduce a cycle. Check before registering any new span.
+    Definition { name: "%check-target", text: r#"(defun %check-target (array target)
+  (tagbody next
+    (when target
+      (when (eq target array) (error "An array cannot be displaced to itself, even indirectly"))
+      (setq target (array-displacement target))
+      (go next))))"# },
+    // All argument checks and copying precede this update. Children continue to use the same vector.
+    Definition { name: "%install-array", text: r#"(defun %install-array (array fresh active)
+  (let* ((v (%array-vector array)) (next (%array-vector fresh)) (view (%filled-p next))
+         (storage (if view (%storage next) next)) (target (and view (%view-target next)))
+         (offset (if view (%view-offset next) 0)) (size (and view (%view-size next)))
+         (grid (%structure-p array array)) (sizes (and grid (%slot fresh array 1))))
+    (%set-storage v storage)
+    (%set-view-target v target)
+    (%set-view-offset v offset)
+    (%set-view-size v size)
+    (%set-filled v active)
+    (when grid (%store-slot array array 1 sizes))
+    array))"# },
     Definition { name: "ADJUST-ARRAY", text: r#"(defun adjust-array (array dimensions &key (element-type nil typed) (initial-element nil given)
                                                     (initial-contents nil listed) fill-pointer displaced-to (displaced-index-offset 0 offset-given))
   (unless (arrayp array) (%wrong-type array 47 0))
-  (when (or displaced-to offset-given (array-displacement array))
-    (%refuse "ADJUST-ARRAY does not support displacement:" array))
+  (when (and offset-given (not displaced-to)) (error ":DISPLACED-INDEX-OFFSET needs a displacement target"))
+  (when (and displaced-to (or given listed)) (error "A displaced array cannot have initial values"))
   (when (and given listed) (error "ADJUST-ARRAY takes only one of :INITIAL-ELEMENT and :INITIAL-CONTENTS"))
   (let* ((kind (array-element-type array)) (old (array-dimensions array))
          (new (if (integerp dimensions) (list dimensions) dimensions))
-         (has-fill (array-has-fill-pointer-p array))
-         (grid (%structure-p array array))
-         (root (if grid (%slot array array 0) array)))
-    (when (and typed (not (eq kind (%upgraded element-type)))) (error "ADJUST-ARRAY cannot change the element type"))
+         (has-fill (array-has-fill-pointer-p array)) (same (adjustable-array-p array)))
+    (when (and typed (not (eq kind (%upgraded element-type t)))) (error "ADJUST-ARRAY cannot change the element type"))
     (unless (and (listp new) (not (%improper new))) (%wrong-type dimensions 4 0))
     (unless (= (length new) (length old)) (error "ADJUST-ARRAY cannot change the rank"))
     (when (and fill-pointer (not has-fill)) (error "The array has no fill pointer"))
-    (let* ((fresh (cond (listed (make-array new :element-type kind :initial-contents initial-contents))
-                        (given (make-array new :element-type kind :initial-element initial-element))
-                        (t (make-array new :element-type kind))))
-           (n (array-total-size fresh))
+    (let* ((n (%size-product new))
            (active (cond ((or (not has-fill) (eq fill-pointer t)) n)
                          (fill-pointer fill-pointer) (t (fill-pointer array)))))
       (unless (and (integerp active) (<= 0 active n)) (%wrong-type active 9 n))
-      ;; A displaced grid can be read directly by the printer, collector checks and EQUALP.
-      ;; Retain its full span even if its own target has a shorter active length.
-      (when (and (%filled-p root) (< n (%reach root)))
-        (%refuse "ADJUST-ARRAY would shrink below a displaced view's extent:" n))
-      (unless listed
-        (%copy-overlap (%elements-of array) (%elements-of fresh) old new 0 0 (array-total-size array) n))
-      (unless (%filled-p root) (return-from adjust-array fresh))
-      ;; Prepare everything before publishing the storage through the shared root.
-      (let ((storage (%elements-of fresh)) (sizes (if grid (%slot fresh array 1))))
-        (%set-storage root storage)
-        (%set-filled root active)
-        (when grid
-          (%store-slot array array 1 sizes)
-          (%store-slot array array 5 n)))
-      array)))"# },
+      (when same
+        (when (< n (%reach (%array-vector array)))
+          (%refuse "ADJUST-ARRAY would shrink below a displaced view's extent:" n))
+        (%check-target array displaced-to))
+      (let ((fresh (cond (displaced-to (make-array new :element-type kind :displaced-to displaced-to :displaced-index-offset displaced-index-offset))
+                         (listed (make-array new :element-type kind :initial-contents initial-contents))
+                         (given (make-array new :element-type kind :initial-element initial-element))
+                         (t (make-array new :element-type kind)))))
+        (unless (or displaced-to listed)
+          (%copy-overlap (%array-vector array) (%array-vector fresh) old new 0 0 (array-total-size array) n))
+        (if same (%install-array array fresh active) fresh)))))"# },
     Definition { name: "%check-filled", text: r#"(defun %check-filled (vector) (unless (and (%filled-p vector) (%has-fill vector)) (%wrong-type vector 27 0)))"# },
     Definition { name: "FILL-POINTER", text: r#"(defun fill-pointer (vector) (%check-filled vector) (%filled vector))"# },
     Definition { name: "%set-fill-pointer", text: r#"(defun %set-fill-pointer (vector n)
   (%check-filled vector)
-  (let ((size (length (%storage vector))))
+  (let ((size (array-total-size vector)))
     (unless (and (integerp n) (<= 0 n size)) (%wrong-type n 9 size)))
   (%set-filled vector n))"# },
     // The element comes first, so that one of the wrong type changes nothing.
@@ -5201,29 +5399,33 @@ const LIBRARY: [Definition; 1073] = [
   (let ((n (%filled vector))) (%set-aref vector n new) (%set-filled vector (1+ n)) n))"# },
     Definition { name: "VECTOR-PUSH", text: r#"(defun vector-push (new vector)
   (%check-filled vector)
-  (if (< (%filled vector) (length (%storage vector))) (%push-element new vector)))"# },
+  (if (< (%filled vector) (array-total-size vector)) (%push-element new vector)))"# },
     // A vector that is full gets twice its room, so that adding many elements takes time for each only once.
     Definition { name: "VECTOR-PUSH-EXTEND", text: r#"(defun vector-push-extend (new vector &optional (extension nil given))
   (%check-filled vector)
   (if given (cond ((not (integerp extension)) (%wrong-type extension 2 0)) ((< extension 1) (%wrong-type extension 20 0))))
-  (let ((size (length (%storage vector))))
+  (let ((size (array-total-size vector)))
     (when (= (%filled vector) size)
       (if (and (%textp vector) (not (%characterp new))) (%wrong-type new 13 0))
-      (if (and (%bits-p (%storage vector)) (not (or (eql new 0) (eql new 1)))) (%wrong-type new 45 0))
+      (if (and (%bits-p (%elements-of vector)) (not (or (eql new 0) (eql new 1)))) (%wrong-type new 45 0))
       (%grow vector (if given extension (if (= size 0) 1 size)))))
   (%push-element new vector))"# },
     Definition { name: "VECTOR-POP", text: r#"(defun vector-pop (vector)
   (%check-filled vector)
   (if (= (%filled vector) 0) (error "there is no element to pop from ~S" vector))
   (aref vector (%set-filled vector (1- (%filled vector)))))"# },
-    Definition { name: "MAKE-STRING", text: r#"(defun make-string (n &key (initial-element (code-char 0)) (element-type 'character))
-  (unless (eq (%upgraded element-type) 'character) (%refuse "a string cannot have the element type" element-type))
+    Definition { name: "MAKE-STRING", text: r#"(defun make-string (n &key (initial-element (code-char 0) given) (element-type 'character))
   (unless (and (integerp n) (<= 0 n)) (%wrong-type n 19 0))
+  (let ((kind (%upgraded element-type t)))
+    (when (null kind)
+      (return-from make-string
+        (if given (make-array n :element-type nil :initial-element initial-element) (make-array n :element-type nil))))
+    (unless (eq kind 'character) (%refuse "a string cannot have the element type" element-type)))
   (unless (%characterp initial-element) (%wrong-type initial-element 13 0))
   (%make-string n initial-element))"# },
     Definition { name: "SIMPLE-VECTOR-P", text: r#"(defun simple-vector-p (x) (simple-vector-p x))"# },
     // Bit vectors and grids share packed storage (bits.blood). Only simple bit vectors have the raw header themselves.
-    Definition { name: "BIT-VECTOR-P", text: r#"(defun bit-vector-p (object) (or (%bits-p object) (and (%filled-p object) (%bits-p (%storage object)))))"# },
+    Definition { name: "BIT-VECTOR-P", text: r#"(defun bit-vector-p (object) (or (%bits-p object) (and (%filled-p object) (%bits-p (%elements-of object)))))"# },
     Definition { name: "SIMPLE-BIT-VECTOR-P", text: r#"(defun simple-bit-vector-p (object) (%bits-p object))"# },
     Definition { name: "%check-bits", text: r#"(defun %check-bits (array)
   (unless (or (bit-vector-p array) (and (%structure-p array array) (%bits-p (%elements-of array)))) (%wrong-type array 46 0)))"# },
@@ -5243,7 +5445,12 @@ const LIBRARY: [Definition; 1073] = [
           ((plusp delta) -1) (t 1))))"# },
     Definition { name: "%combine-displaced-bits", text: r#"(defun %combine-displaced-bits (table a b result)
   (let ((x (%bit-direction a result)) (y (%bit-direction b result)) (n (array-total-size a)))
-    (when (minusp (* x y)) (%refuse "Overlapping bit arrays require opposite traversal orders:" 'bit))
+    ;; Opposite directions: save B before any store into RESULT, then follow A.
+    ;; Copy the full row-major extent, even for vectors with a fill pointer.
+    (when (minusp (* x y))
+      (let ((saved (%make-bits n 0)))
+        (dotimes (i n) (%set-aref saved i (row-major-aref b i)))
+        (setq b saved y 0)))
     (let ((backwards (minusp (+ x y))))
       (dotimes (k n result)
         (let* ((i (if backwards (- n 1 k) k))
@@ -5697,7 +5904,7 @@ const LIBRARY: [Definition; 1073] = [
         (test (lambda (x) (funcall test item x)))
         (t (lambda (x) (eql item x)))))"# },
     // LIST as a sequence like S.
-    Definition { name: "%like", text: r#"(defun %like (s list) (cond ((listp s) list) ((%textp s) (%string-of list)) ((bit-vector-p s) (%bits-of list (length list))) (t (%vector-of list (length list)))))"# },
+    Definition { name: "%like", text: r#"(defun %like (s list) (cond ((listp s) list) ((%empty-string-p s) (%make-string 0 nil)) ((%textp s) (%string-of list)) ((bit-vector-p s) (%bits-of list (length list))) (t (%vector-of list (length list)))))"# },
     // S without the elements for which F is true, at most COUNT of them, or with NEW in their place if REPLACE.
     // IS-NOT means the elements for which F is false.
     Definition { name: "%edit", text: r#"(defun %edit (f is-not s key from-end start end count replace new)
@@ -5922,8 +6129,8 @@ const LIBRARY: [Definition; 1073] = [
                    ((and more (%memq head '(bit-vector simple-bit-vector))) (values 'bit-vector (%size-of (car more) type)))
                    ((%vector-of-array known) (%sequence-kind name (%vector-of-array known)))
                    ((and more (eq head 'vector))
-                    (values (let ((element (if (eq (car more) '*) t (%upgraded (car more)))))
-                              (cond ((eq element t) 'vector) ((eq element 'character) 'string) (t 'bit-vector)))
+                    (values (let ((element (if (eq (car more) '*) t (%upgraded (car more) t))))
+                              (cond ((null element) '%nil-vector) ((eq element t) 'vector) ((eq element 'character) 'string) (t 'bit-vector)))
                             (%size-of (car (cdr more)) type)))
                    (t (%no-sequence-type (%join (list " does not support this type:" name)) known)))))))"# },
     // For a type of arrays with one dimension, the same as a type of vectors, else NIL.
@@ -5938,7 +6145,12 @@ const LIBRARY: [Definition; 1073] = [
     Definition { name: "%check-size", text: r#"(defun %check-size (n size type)
   (if (and size (not (if (eq size t) (< 0 n) (= n size)))) (%wrong-type n 0 (%own-text "a sequence of the type ~S cannot have this length:" type)))
   n)"# },
-    Definition { name: "%as-kind", text: r#"(defun %as-kind (kind list) (cond ((eq kind 'list) list) ((eq kind 'string) (%string-of list)) ((eq kind 'bit-vector) (%bits-of list (length list))) (t (%vector-of list (length list)))))"# },
+    Definition { name: "%as-kind", text: r#"(defun %as-kind (kind list)
+  (cond ((eq kind 'list) list)
+        ((eq kind 'string) (%string-of list))
+        ((eq kind 'bit-vector) (%bits-of list (length list)))
+        ((eq kind '%nil-vector) (make-array (length list) :element-type nil))
+        (t (%vector-of list (length list)))))"# },
     Definition { name: "MAKE-SEQUENCE", text: r#"(defun make-sequence (type size &key (initial-element nil given))
   (unless (and (integerp size) (<= 0 size)) (%wrong-type size 19 0))
   (multiple-value-bind (kind length) (%sequence-kind "MAKE-SEQUENCE" type)
@@ -5946,6 +6158,8 @@ const LIBRARY: [Definition; 1073] = [
     (cond ((eq kind 'list) (make-list size :initial-element initial-element))
           ((eq kind 'string) (if given (make-string size :initial-element initial-element) (make-string size)))
           ((eq kind 'bit-vector) (%make-bits size (if given initial-element 0)))
+          ((eq kind '%nil-vector)
+           (if given (make-array size :element-type nil :initial-element initial-element) (make-array size :element-type nil)))
           (given (make-array size :initial-element initial-element))
           (t (make-array size)))))"# },
     Definition { name: "MERGE", text: r#"(defun merge (type a b f &key key)
@@ -5960,7 +6174,7 @@ const LIBRARY: [Definition; 1073] = [
     Definition { name: "MAP-INTO", text: r#"(defun map-into (result f &rest more)
   (%check-function f)
   (if (null result) (return-from map-into nil))
-  (let ((lists nil) (n (cond ((consp result) nil) ((%filled-p result) (length (%storage result))) ((vectorp result) (length result)) (t (%wrong-type result 4 0)))) (at result) (i 0))
+  (let ((lists nil) (n (cond ((consp result) nil) ((%filled-p result) (array-total-size result)) ((vectorp result) (length result)) (t (%wrong-type result 4 0)))) (at result) (i 0))
     (dolist (s more) (setq lists (cons (%elements s 0 nil) lists)))
     (setq lists (nreverse lists))
     (tagbody next
@@ -6198,11 +6412,14 @@ fn compile_library(mut rt: Rt, s: u64) needs { Sys, execmem.Sys, std.Unsafe } fa
     let nesting = rt.nesting
     let loading = rt.loading
     let place = rt.place
+    // Expanding a place in the library must not consume the caller's temporary names.
+    let place_variables = rt.place_variables
     let package = load(value_cell_of(rt.package))
     // Nothing moves meanwhile. The handlers of the program are not for this.
     let handlers = load(value_cell_of(rt.handlers))
     set_cell(value_cell_of(rt.handlers), rt.nil)
     rt.place = 0
+    rt.place_variables = 0
     set_package(rt, INTERNAL_PACKAGE)
     // Its depth is small, and must not depend on who needs it.
     rt.nesting = 0
@@ -6213,6 +6430,7 @@ fn compile_library(mut rt: Rt, s: u64) needs { Sys, execmem.Sys, std.Unsafe } fa
         rt.holding -= 1
         rt.loading = loading
         rt.place = place
+        rt.place_variables = place_variables
         set_cell(value_cell_of(rt.package), package)
         rt.nesting = nesting
     }

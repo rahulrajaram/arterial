@@ -1,0 +1,278 @@
+/// Physical pathnames (CLHS 19). No filesystem lookup is needed to read, compare or print them.
+/// Unix-style slashes separate directories. The last unquoted dot after the first character
+/// separates the type. A backslash quotes the following character.
+namespace arterial
+
+/// The type of a pathname. Its slots hold the directory, the name, the type and the version. There are no hosts and no
+/// devices.
+const PATHNAME_TYPE: u64 = own_type("PATHNAME")
+const PATHNAME_SLOTS: u64 = 4
+
+fn is_pathname(v: u64) -> bool needs { std.Unsafe } { is_structure(v) && structure_type(v) == PATHNAME_TYPE }
+
+enum Component {
+    /// Not there, which is NIL.
+    None
+    Text(Vec<u32>)
+    /// The keyword with this name.
+    Word(str)
+}
+
+struct Parsed {
+    /// Without :ABSOLUTE or :RELATIVE in front.
+    directory: Vec<Component> = []
+    has_directory: bool = false
+    is_absolute: bool = false
+    name: Component = .None
+    type_: Component = .None
+}
+
+/// A character of the text, and whether a backslash was before it.
+@derive(Copy) struct Letter { code: u32, quoted: bool }
+
+fn is_plain(x: Letter, code: u32) -> bool { x.code == code && !x.quoted }
+
+const DOT: u32 = 46
+const SLASH: u32 = 47
+const STAR: u32 = 42
+const TILDE: u32 = 126
+const BACKSLASH: u32 = 92
+
+/// The parts of the text `codes`. What is an error in it, or stands for more than one name in a way that is not
+/// supported, is refused.
+fn parse_pathname(codes: [u32]) -> Parsed fails { Refused } {
+    let segments: Vec<Vec<Letter>> = [[]]
+    let i: u64 = 0
+    while i < codes.len() {
+        let x = Letter { code: codes[i], quoted: false }
+        if x.code == BACKSLASH {
+            i += 1
+            if i == codes.len() { fail refuse("a backslash at the end of a pathname") }
+            x = Letter { code: codes[i], quoted: true }
+            if x.code == SLASH { fail refuse("a name in a pathname cannot contain a slash") }
+        }
+        if x.code == 0 { fail refuse("a pathname cannot contain the character with code 0") }
+        i += 1
+        if x.code == SLASH { segments.push([]) } else { segments[segments.len() - 1].push(x) }
+    }
+    let out = Parsed {}
+    let last = segments.len() - 1
+    out.has_directory = last > 0
+    out.is_absolute = last > 0 && segments[0].len() == 0
+    for i in 0..last {
+        let s = segments[i]
+        // As the system does, two slashes together count as one.
+        if s.len() == 0 { continue }
+        if i == 0 && is_plain(s[0], TILDE) {
+            fail refuse("home directory expansion in pathnames is not supported")
+        } else if is_path_word(s, STAR, 2) { out.directory.push(.Word("WILD-INFERIORS")) }
+        else if is_path_word(s, DOT, 2) { out.directory.push(.Word("UP")) }
+        else { out.directory.push(component(s)?) }
+    }
+    let file = segments[last]
+    let dot = file.len()
+    for i in 1..file.len() { if is_plain(file[i], DOT) { dot = i } }
+    if file.len() > 0 {
+        out.name = component(file[0..dot])?
+        if dot < file.len() { out.type_ = component(file[dot + 1..file.len()])? }
+    }
+    out
+}
+
+/// Whether `s` is this character `n` times.
+fn is_path_word(s: [Letter], code: u32, n: u64) -> bool {
+    if s.len() != n { return false }
+    for x in s { if !is_plain(x, code) { return false } }
+    true
+}
+
+fn component(s: [Letter]) -> Component fails { Refused } {
+    if is_path_word(s, STAR, 1) { return .Word("WILD") }
+    let text: Vec<u32> = []
+    for x in s {
+        if !x.quoted && is_wild(x.code) { fail refuse("a pathname with a wild part of a name is not supported") }
+        text.push(x.code)
+    }
+    .Text(text)
+}
+
+/// `*`, `?` and `[`.
+fn is_wild(code: u32) -> bool { code == STAR || code == 63 || code == 91 }
+
+/// What the object for `p` takes in the heap.
+fn Parsed.size(p: Parsed) -> u64 {
+    let bytes = object_size(header(KIND_STRUCTURE, PATHNAME_SLOTS + 1, 0))
+    if p.has_directory { bytes += 16 }
+    for c in p.directory { bytes += 16 + c.size() }
+    bytes + p.name.size() + p.type_.size()
+}
+fn Component.size(c: Component) -> u64 { if c is .Text(s) { object_size(header(KIND_STRING, 0, s.len() * 4)) } else { 0 } }
+
+fn Component.object(c: Component, mut rt: Rt) -> u64 needs { std.Unsafe } fails { Refused } {
+    match c {
+        .None => rt.nil
+        .Text(s) => new_string(mut rt, s)?
+        .Word(name) => intern_keyword(mut rt, name)?
+    }
+}
+
+/// Nothing is collected before it is done.
+fn new_pathname(mut rt: Rt, p: Parsed) -> u64 needs { std.Unsafe } fails { Refused } {
+    let directory = rt.nil
+    if p.has_directory {
+        let i = p.directory.len()
+        while i > 0 {
+            i -= 1
+            let x = p.directory[i].object(mut rt)?
+            directory = cons(rt, x, directory)?
+        }
+        let kind = intern_keyword(mut rt, if p.is_absolute { "ABSOLUTE" } else { "RELATIVE" })?
+        directory = cons(rt, kind, directory)?
+    }
+    let name = p.name.object(mut rt)?
+    let type_ = p.type_.object(mut rt)?
+    let version = if p.name is .None { rt.nil } else { intern_keyword(mut rt, "NEWEST")? }
+    let at = alloc_object(mut rt, KIND_STRUCTURE, PATHNAME_SLOTS + 1, 0)?
+    set_cell(at + STRUCTURE_TYPE, PATHNAME_TYPE * 2)
+    set_cell(at + STRUCTURE_SLOTS, directory)
+    set_cell(at + STRUCTURE_SLOTS + 8, name)
+    set_cell(at + STRUCTURE_SLOTS + 16, type_)
+    set_cell(at + STRUCTURE_SLOTS + 24, version)
+    at + TAG_OBJECT
+}
+
+fn string_codes(v: u64) -> Vec<u32> needs { std.Unsafe } {
+    let out: Vec<u32> = []
+    for i in 0..text_length(v) { out.push(text_code(v, i)) }
+    out
+}
+
+/// (%parse-pathname STRING)
+fn parse_request(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let p = parse_pathname(string_codes(argument(rt, 1, 0)))?
+    if !has_room(mut rt, p.size()) { return heap_error(rt) }
+    .Value(new_pathname(mut rt, p)?)
+}
+
+/// (%namestring PATHNAME) returns the text, or NIL if there is none.
+fn namestring_request(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let codes = namestring(rt, argument(rt, 1, 0)) ?? return .Value(rt.nil)
+    if !has_room_for_string(mut rt, codes.len())? { return heap_error(rt) }
+    .Value(new_string(mut rt, codes)?)
+}
+
+/// The text of the pathname `v`, if there is one that reads back as the same.
+fn namestring(rt: Rt, v: u64) -> Option<Vec<u32>> needs { std.Unsafe } {
+    let out: Vec<u32> = []
+    let directory = slot_of(v, 0)
+    if is_cons(directory) {
+        let is_absolute = symbol_name(car(directory)) == "ABSOLUTE"
+        let at = cdr(directory)
+        if is_absolute { out.push(SLASH) }
+        let is_first = !is_absolute
+        while is_cons(at) {
+            let x = car(at)
+            if is_keyword(x, "UP") { out.push(DOT); out.push(DOT) }
+            else if is_keyword(x, "WILD") { out.push(STAR) }
+            else if is_keyword(x, "WILD-INFERIORS") { out.push(STAR); out.push(STAR) }
+            else if is_string(x) {
+                let s = string_codes(x)
+                // A literal .. is distinct from :UP, and an initial tilde can name a home directory.
+                if s.len() == 2 && s[0] == DOT && s[1] == DOT { out.push(BACKSLASH) }
+                if is_first && s.len() > 0 && s[0] == TILDE { out.push(BACKSLASH) }
+                if !push_component(mut out, s) { return .None }
+            } else { return .None }
+            out.push(SLASH)
+            is_first = false
+            at = cdr(at)
+        }
+    }
+    let name = slot_of(v, 1)
+    let type_ = slot_of(v, 2)
+    if name == rt.nil { return if type_ == rt.nil { .Some(out) } else { .None } }
+    if is_string(name) {
+        let s = string_codes(name)
+        if type_ == rt.nil {
+            // A dot would begin a type.
+            let from = out.len()
+            if !push_component(mut out, s) { return .None }
+            let escaped: Vec<u32> = []
+            for i in from..out.len() {
+                if out[i] == DOT && i > from { escaped.push(BACKSLASH) }
+                escaped.push(out[i])
+            }
+            out.truncate(from)
+            for c in escaped { out.push(c) }
+        } else if !push_component(mut out, s) { return .None }
+    } else { out.push(STAR) }
+    if type_ == rt.nil { return .Some(out) }
+    out.push(DOT)
+    if is_string(type_) {
+        for c in string_codes(type_) {
+            if c == SLASH || c == 0 { return .None }
+            if c == BACKSLASH || is_wild(c) || c == DOT { out.push(BACKSLASH) }
+            out.push(c)
+        }
+    } else { out.push(STAR) }
+    .Some(out)
+}
+
+/// Appends a name with a backslash where it is needed. An empty one, or one with a slash, cannot be written.
+fn push_component(mut out: Vec<u32>, s: [u32]) -> bool {
+    if s.len() == 0 { return false }
+    for c in s {
+        if c == SLASH || c == 0 { return false }
+        if c == BACKSLASH || is_wild(c) { out.push(BACKSLASH) }
+        out.push(c)
+    }
+    true
+}
+
+fn is_keyword(v: u64, name: str) -> bool needs { std.Unsafe } { is_symbol(v) && flags(v) & KEYWORD != 0 && symbol_name(v) == name }
+
+/// CLHS 3.2.4.2.2 requires the same components on reading back, including the version.
+/// The physical syntax carries no explicit version. Parsing supplies :NEWEST for files.
+fn pathname_reads_back(rt: Rt, v: u64) -> bool needs { std.Unsafe } {
+    let version = slot_of(v, 3)
+    if slot_of(v, 1) == rt.nil {
+        if version != rt.nil { return false }
+    } else if !is_keyword(version, "NEWEST") { return false }
+    namestring(rt, v) is .Some(_)
+}
+
+/// PRIN1 writes what the reader makes the same pathname of; PRINC only the text.
+fn print_pathname(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+    let codes = namestring(rt, v) ?? { out.push_str("#<PATHNAME without a namestring>"); return }
+    if !rt.plain { out.push_str("#P\"") }
+    for c in codes {
+        if !rt.plain && (c == 34 || c == BACKSLASH) { out.push_byte(BACKSLASH.to_u8()) }
+        let _ = out.push_scalar(c)
+    }
+    if !rt.plain { out.push_str("\"") }
+}
+
+/// Both EQUAL and EQUALP compare the pathname components with case preserved.
+fn is_same_pathname(mut rt: Rt, a: u64, b: u64) -> bool needs { std.Unsafe } fails { Refused } {
+    if !is_pathname(b) { return false }
+    for i in 0..PATHNAME_SLOTS { if !is_same(mut rt, .Equal, slot_of(a, i), slot_of(b, i), 0)? { return false } }
+    true
+}
+
+/// #P takes a Lisp object, not a token. Delayed #. forms and non-strings get the same string
+/// check when %finish-reading resolves the marks. The suppression path is in skip_sharp.
+@inline(never) fn read_pathname(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+    let from = r.at
+    r.at += 2
+    let quoted = r.is_quoted
+    r.is_quoted = true
+    let x = read_datum(mut rt, mut r)?
+    r.is_quoted = quoted
+    r.token_at = NOWHERE
+    if is_text(x) {
+        let p = parse_pathname(string_codes(x)) catch { Refused { what, .. } => { r.at = from; fail refuse_at(r, what) } }
+        return new_pathname(mut rt, p)?
+    }
+    if r.is_test || r.quasi > 0 { r.at = from; fail wrong_at(mut r, "#P needs a string") }
+    let args = cons(rt, x, rt.nil)?
+    mark_of(mut rt, mut r, internal(mut rt, "%read-pathname")?, args)?
+}

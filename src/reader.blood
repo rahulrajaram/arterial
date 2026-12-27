@@ -8,6 +8,7 @@ struct Reader {
     text: Vec<u8>, at: u64 = 0, quasi: u64 = 0, in_vector: bool = false, internal: bool = false, nesting: u64 = 0
     /// The template being read has another one in it, which has been expanded already.
     holds_template: bool = false
+    read_case: ReadCase = .Upcase
     form_at: u64 = 0
     /// Where the innermost list begins that is being read, or that form if there is none.
     list_at: u64 = 0
@@ -97,6 +98,7 @@ fn unfinished(mut r: Reader) -> Refused {
 
 /// The next datum, or `.None` at the end of the text.
 fn read(mut rt: Rt, mut r: Reader) -> Option<u64> needs { std.Unsafe } fails { Refused } {
+    r.read_case = if r.internal { .Upcase } else { read_case(rt) }
     r.is_over = !r.internal && reads_over(rt)
     r.is_between = true
     if r.is_over { skip_unread(mut rt, mut r)? } else { skip_blank(mut rt, mut r)? }
@@ -383,9 +385,34 @@ struct Token {
     apart: bool = false
 }
 
+/// CLHS 23.1.2. INVERT considers the whole token, including the package prefix.
+/// In printed names every letter counts. Only the reader interprets escapes.
+fn inverse_case(text: [u8], token: bool) -> ReadCase {
+    let upper = false
+    let lower = false
+    let multiple = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        i += 1
+        if token {
+            if c == 92 { i += 1; continue }
+            if c == 124 { multiple = !multiple; continue }
+            if multiple { continue }
+            if is_delimiter(c) { break }
+        }
+        if c >= 65 && c <= 90 { upper = true }
+        if c >= 97 && c <= 122 { lower = true }
+        if upper && lower { return .Preserve }
+    }
+    if upper { .Downcase } else if lower { .Upcase } else { .Preserve }
+}
+
 fn read_token(mut r: Reader) -> Token fails { Refused } {
     let t = Token { text: std.bytes.Bytes.new() }
-    let keep_case = r.internal && r.text[r.at] == 37
+    let mode = if r.internal && r.at < r.text.len() && r.text[r.at] == 37 { ReadCase.Preserve }
+        else if r.read_case == ReadCase.Invert { inverse_case(r.text[r.at..r.text.len()], true) }
+        else { r.read_case }
     let from = r.at
     let multiple = false // inside |...|
     while r.at < r.text.len() && (multiple || !is_delimiter(r.text[r.at])) {
@@ -411,7 +438,8 @@ fn read_token(mut r: Reader) -> Token fails { Refused } {
             t.colon_end = r.at + 1
         } else {
             let p = plain_character(mut r)?
-            t.text.push_byte(if p >= 97 && p <= 122 && !keep_case { p - 32 } else { p })
+            t.text.push_byte(if mode == ReadCase.Upcase && p >= 97 && p <= 122 { p - 32 }
+                else if mode == ReadCase.Downcase && p >= 65 && p <= 90 { p + 32 } else { p })
         }
         r.at += 1
     }
@@ -545,8 +573,8 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
         if next == 40 { return read_vector(mut rt, mut r, at)? }
         if next == 65 || next == 97 { return read_grid(mut rt, mut r, at)? }
         if next == 67 || next == 99 { return read_complex(mut rt, mut r, at + 1)? }
-        let is_known = false
-        for k in std.bytes.of_str("Pp") { if k == next { is_known = true } }
+        if at == r.at + 1 && (next == 80 || next == 112) { return read_pathname(mut rt, mut r)? }
+        let is_known = next == 80 || next == 112
         if at > r.at + 1 { for k in std.bytes.of_str("'\\:|+-.BOXSboxs") { if k == next { is_known = true } } }
         if is_known { fail refuse_at(r, "this reader macro starting with # is not supported") }
         r.at = at + 1
@@ -560,19 +588,23 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     if t.escaped { return read_name(mut rt, r, text)? }
     // The text of the library is read whenever it is needed, whatever the program has made of the variables by then.
     let base = if r.internal || rt.settings.len() == 0 { 10 } else { base_from(rt, READ_BASE) ?? 10 }
-    if base != 10 && !is_decimal(t.text) {
-        match rational_syntax(t.text, base) {
-            .Integer => return read_integer(mut rt, text, base)?,
-            .Ratio => return read_ratio(mut rt, mut r, text, base)?,
+    if base == 10 && text.len() > 0 && text.byte(0) > 57 { return read_name(mut rt, r, text)? }
+    // Readtable case changes symbol names. Radix digits and exponent markers ignore case.
+    let number = if r.read_case == ReadCase.Upcase { text } else { std.text.ascii_upper_str(text) }
+    let digits = std.bytes.of_str(number)
+    if base != 10 && !is_decimal(digits) {
+        match rational_syntax(digits, base) {
+            .Integer => return read_integer(mut rt, number, base)?,
+            .Ratio => return read_ratio(mut rt, mut r, number, base)?,
             _ => {}
         }
         // The standard leaves a token open that is a number only in base ten.
-        if numeric_syntax(t.text) is .Integer { fail refuse_at(r, "a number with other digits than those of *READ-BASE* is not supported") }
+        if numeric_syntax(digits) is .Integer { fail refuse_at(r, "a number with other digits than those of *READ-BASE* is not supported") }
     }
-    match numeric_syntax(t.text) {
-        .Integer => return read_integer(mut rt, text, 10)?,
-        .Ratio => return read_ratio(mut rt, mut r, text, 10)?,
-        .Float => return read_float(mut rt, mut r, t.text)?,
+    match numeric_syntax(digits) {
+        .Integer => return read_integer(mut rt, number, 10)?,
+        .Ratio => return read_ratio(mut rt, mut r, number, 10)?,
+        .Float => return read_float(mut rt, mut r, digits)?,
         .None => {}
     }
     if is_only_dots(text) { fail wrong_token(mut r, "a dot is not allowed here", "", "") }
@@ -601,7 +633,7 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     if is_cons(x) && (car(x) != rt.quote || !is_pair(rt, x)) || is_symbol(x) && x != rt.nil && r.has_marks || is_unset {
         if is_test || quasi > 1 { r.at = from; fail refuse_at(r, "#. before a form other than a variable with a value, a literal or a quoted object is not supported ${if is_test { "after #+ and #-" } else { "in a backquote inside another one" }}") }
         let arguments = cons(rt, x, rt.nil)?
-        let mark = mark_of(mut rt, mut r, standard_symbol(mut rt, "EVAL")?, arguments)?
+        let mark = mark_user_call(mut rt, mut r, standard_symbol(mut rt, "EVAL")?, arguments)?
         if quasi == 0 { return mark }
         let quoted = wrap(mut rt, "QUOTE", mark)?
         return helper(mut rt, "%unquote", [quoted, 0])?
@@ -644,6 +676,9 @@ fn radix_at(r: Reader) -> Option<(u64, u64)> {
 fn read_rational(mut rt: Rt, mut r: Reader, radix: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     if radix < 2 || radix > 36 { fail wrong_token(mut r, "a radix must be from 2 to 36", "", "") }
     if r.at >= r.text.len() { let from = r.token_at; fail ended(mut r, "after #", from) }
+    let mode = r.read_case
+    r.read_case = .Upcase
+    defer { r.read_case = mode }
     let t = read_token(mut r)?
     // The standard leaves these undefined, and SBCL reads them.
     if !t.escaped && t.colons == 0 && (t.text.len() == 0 || is_decimal(t.text)) { fail refuse_at(r, "a space after the radix, or a dot after the digits, is not supported") }
@@ -745,7 +780,7 @@ fn numeric_syntax(b: [u8]) -> Numeric {
     }
     // [sign] {digit}* . {digit}+ [exponent], or [sign] {digit}+ [. {digit}*] exponent
     if whole == 0 && fraction == 0 { return .None }
-    let c = b[i]
+    let c = b[i] & 223
     if c != 69 && c != 83 && c != 70 && c != 68 && c != 76 { return .None }
     i += 1
     if i < n && is_sign(b[i]) { i += 1 }

@@ -23,6 +23,7 @@ KINDS={ # the constant: pairs of an object and its class, or why there are none
  'KIND_TABLE':[("(make-hash-table)",'hash-table'),("(make-hash-table :test 'equalp)",'hash-table')],
  'KIND_STRUCTURE':[("(make-s)",'s'),("(make-s2)",'s2'),("(make-condition 'error)",'error'),("(make-condition 'c)",'c')],
  'own STREAM':[("(make-string-output-stream)",'string-stream'),("(make-string-input-stream \"a\")",'string-stream'),("*standard-output*",'stream')],
+ 'own PATHNAME':[('#P"file.txt"','pathname')],
  'own RESTART':[("(with-simple-restart (r \"r\") (find-restart 'r))",'restart')],
  'own READTABLE':[("*readtable*",'readtable'),("(copy-readtable)",'readtable')],
  'own RANDOM-STATE':[("*random-state*",'random-state'),("(make-random-state t)",'random-state')],

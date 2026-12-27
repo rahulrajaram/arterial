@@ -32,7 +32,7 @@ fn begin_setting(mut rt: Rt, s: u64, name: str) needs { std.Unsafe } fails { Ref
         if SETTINGS[i] != name { continue }
         let value = if name == "*PRINT-BASE*" || name == "*READ-BASE*" { TEN }
             else if name == "*PRINT-CASE*" { intern_keyword(mut rt, "UPCASE")? }
-            else if name == "*READTABLE*" { fixed_structure(mut rt, READTABLE_TYPE, [rt.nil])? }
+            else if name == "*READTABLE*" { fixed_structure(mut rt, READTABLE_TYPE, [0])? }
             else if name == "*PRINT-PPRINT-DISPATCH*" { fixed_structure(mut rt, DISPATCH_TYPE, [rt.nil])? }
             else if name == "*PRINT-ARRAY*" || name == "*PRINT-ESCAPE*" || name == "*PRINT-GENSYM*" || name == "*READ-EVAL*" { rt.t }
             else { rt.nil }
@@ -54,11 +54,24 @@ fn is_other(rt: Rt, which: u64, obeyed: u64) -> bool needs { std.Unsafe } {
 
 const NO_LIMIT: u64 = 0xffff_ffff_ffff_ffff
 
+/// READTABLE slot zero holds a fixnum. No moving object may be stored in the initial readtable.
+@derive(Copy, Eq) enum ReadCase { Upcase, Downcase, Preserve, Invert }
+
+fn read_case(rt: Rt) -> ReadCase needs { std.Unsafe } {
+    if rt.settings.len() == 0 { return .Upcase }
+    let s = setting(rt, READTABLE)
+    if s == 0 { return .Upcase }
+    let table = load(value_cell_of(s))
+    if !is_structure(table) || structure_type(table) != READTABLE_TYPE { return .Upcase }
+    match slot_of(table, 0) { 2 => .Downcase, 4 => .Preserve, 6 => .Invert, _ => .Upcase }
+}
+
 /// How to print: what the variables say, or as WITH-STANDARD-IO-SYNTAX would have them.
 @derive(Copy) struct Style {
     base: u64 = 10
     shows_radix: bool = false
     letters: Letters = .Upper
+    read_case: ReadCase = .Upcase
     length: u64 = 0xffff_ffff_ffff_ffff
     level: u64 = 0xffff_ffff_ffff_ffff
     hides_vectors: bool = false
@@ -76,6 +89,8 @@ fn style_of(rt: Rt, is_plain: bool) -> Style needs { std.Unsafe } {
     style.letters = letters_from(rt) ?? .Upper
     style.labels = is_other(rt, PRINT_CIRCLE, rt.nil)
     if !is_plain && is_other(rt, PRINT_READABLY, rt.nil) { return style }
+    // Readable output must work with the standard readtable.
+    style.read_case = read_case(rt)
     style.length = limit_from(rt, PRINT_LENGTH) ?? NO_LIMIT
     style.level = limit_from(rt, PRINT_LEVEL) ?? NO_LIMIT
     style.hides_vectors = is_false(rt, PRINT_ARRAY)
@@ -111,7 +126,7 @@ fn letters_from(rt: Rt) -> Option<Letters> needs { std.Unsafe } {
 fn is_negative(v: u64) -> bool needs { std.Unsafe } { number_text(words_of(v), 16)[0] == 45 }
 
 /// What parts of an object a variable is about.
-@derive(Copy, Eq) enum Sought { Conditions, Integers, Symbols, Compounds, Unreadable, Grids }
+@derive(Copy, Eq) enum Sought { Conditions, Integers, Symbols, Compounds, Unreadable }
 
 /// Why the program cannot have the text of `x`: the variable with a value that is not obeyed, or the part of `x` that would not be readable.
 /// `.None` if it can.
@@ -123,10 +138,6 @@ fn print_obstacle(rt: Rt, x: u64, is_plain: bool) -> Option<u64> needs { std.Uns
     if is_other(rt, PRINT_PRETTY, rt.nil) { about.push((PRINT_PRETTY, .Compounds)) }
     if base_from(rt, PRINT_BASE) is .None { about.push((PRINT_BASE, .Integers)) }
     if letters_from(rt) is .None { about.push((PRINT_CASE, .Symbols)) }
-    // How these two cut an array of several dimensions is still missing.
-    if !is_readably {
-        for which in [PRINT_LENGTH, PRINT_LEVEL] { if limit_from(rt, which) is .Some(n) { if n != NO_LIMIT { about.push((which, .Grids)) } } }
-    }
     if limit_from(rt, PRINT_LENGTH) is .None { about.push((PRINT_LENGTH, .Compounds)) }
     if limit_from(rt, PRINT_LEVEL) is .None { about.push((PRINT_LEVEL, .Compounds)) }
     for (which, sought) in about { if part_like(rt, x, sought, MAX_PRINTED, whole) is .Found(_) { return .Some(setting(rt, which)) } }
@@ -155,8 +166,8 @@ fn is_like(rt: Rt, x: u64, sought: Sought) -> bool needs { std.Unsafe } {
         // The name of a structure and those of its slots are symbols.
         .Symbols => is_symbol(x) || is_open
         .Compounds => is_cons(x) || is_row(x) || is_open || is_grid(x)
-        .Grids => is_grid(x)
-        .Unreadable => is_table(x) || is_package(x) || is_function(x) || is_structure(x) && is_opaque(rt, x) && !is_random_state(x) && (!is_grid(x) || !grid_reads_back(x))
+        // Ordinary empty string syntax would read back with element type CHARACTER.
+        .Unreadable => is_nil_string(x) || is_filled_string(x) && is_nil_string(storage_of(x)) || is_table(x) || is_package(x) || is_function(x) || is_structure(x) && is_opaque(rt, x) && !is_random_state(x) && (!is_pathname(x) || !pathname_reads_back(rt, x)) && (!is_grid(x) || !grid_reads_back(x))
     }
 }
 
@@ -181,10 +192,13 @@ fn part_like(rt: Rt, x: u64, sought: Sought, limit: u64, style: Style) -> Part n
         steps += 1
         let at = open.pop() ?? rt.nil
         let (level, before): (u64, u64) = if is_limited { places.pop() ?? (0u64, 0u64) } else { (0u64, 0u64) }
-        if level >= style.level { continue }
+        // Only the initial rank-zero array can show its element at the cutoff.
+        // A nested array is abbreviated before its contents are visited.
+        if level >= style.level && !(steps == 1 && is_grid(at) && !is_cons(slot_of(at, 1))) { continue }
         if style.labels && !seen.insert(at) { continue }
         let parts: Vec<u64> = []
         let has_rest = false
+        let next_level = level + 1
         if is_cons(at) {
             if before >= style.length { continue }
             // The end of a list is no part of it.
@@ -198,9 +212,18 @@ fn part_like(rt: Rt, x: u64, sought: Sought, limit: u64, style: Style) -> Part n
         } else if is_grid(at) {
             if style.hides_vectors { continue }
             let n = grid_size(at)
-            if steps > limit || n > limit - steps { return .Endless }
-            steps += n
-            for i in 0..n { parts.push(grid_element(at, i)) }
+            if n == 0 { continue }
+            let sizes = grid_dimensions(at)
+            next_level = level + sizes.len()
+            if next_level > style.level { continue }
+            let visible = n
+            for size in sizes { visible = visible / size * std.num.min(style.length, size) }
+            if steps > limit || visible > limit - steps { return .Endless }
+            steps += visible
+            for i in 0..visible {
+                let index = if visible == n { i } else { visible_index(sizes, style.length, i) }
+                parts.push(grid_element(at, index))
+            }
         } else if is_structure(at) && !is_opaque(rt, at) {
             let n = std.num.min(rt.structures[structure_type(at)].slots.len(), style.length)
             steps += n
@@ -218,11 +241,28 @@ fn part_like(rt: Rt, x: u64, sought: Sought, limit: u64, style: Style) -> Part n
             let is_rest = has_rest && i == 0
             if is_cons(part) || is_structure(part) || is_row(part) {
                 open.push(part)
-                if is_limited { places.push(if is_rest && is_cons(part) { (level, before + 1) } else { (level + 1, 0) }) }
+                if is_limited { places.push(if is_rest && is_cons(part) { (level, before + 1) } else { (next_level, 0) }) }
             }
         }
     }
     .Missing
+}
+
+/// Convert an index in a nonempty truncated grid to an index in the original array.
+/// This walk lets PRINC ignore conditions in the omitted tails of rows.
+fn visible_index(sizes: [u64], length: u64, index: u64) -> u64 {
+    let k = sizes.len()
+    let stride: u64 = 1
+    let at: u64 = 0
+    let rest = index
+    while k > 0 {
+        k -= 1
+        let width = std.num.min(length, sizes[k])
+        at += rest % width * stride
+        rest /= width
+        stride *= sizes[k]
+    }
+    at
 }
 
 /// Whether printing `x` meets a condition, or `.None` if it takes more than `limit` steps to tell.

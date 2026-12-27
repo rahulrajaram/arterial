@@ -57,9 +57,6 @@ REFUSED=[
 ('`(expt -8 1/3)`','(expt -8 1/3)','EXPT of a number below zero is not supported'),
 ('`(log -8 2)`','(log -8 2)','LOG with a base is not supported if one of the two is below zero'),
 ('`(log -8 2)`','(log 8 -2)','LOG with a base is not supported if one of the two is below zero'),
-('a vector with `:displaced-to`',"(make-array 2 :displaced-to (make-array 4))",'MAKE-ARRAY does not support a displaced vector'),
-('`adjust-array` with displacement',"(adjust-array (vector 1) 1 :displaced-to (vector 2))",'ADJUST-ARRAY does not support displacement'),
-('an adjustable displaced array',"(make-array '(1 1) :adjustable t :displaced-to #(1))",'MAKE-ARRAY does not support an adjustable displaced array'),
 ('shrinking storage below the end',"(let ((v (make-array 3 :adjustable t))) (make-array '(1 2) :displaced-to v) (adjust-array v 1))",'ADJUST-ARRAY would shrink below'),
 ('as the destination of `format`',"(format (make-array 3 :element-type 'character :fill-pointer 0) \"a\")",'FORMAT to a string is not supported'),
 ('first argument of a function that signals',"(error (make-array 3 :element-type 'character :fill-pointer 0))",'this operation on an array with a fill pointer is not supported'),
@@ -82,7 +79,7 @@ EVERYDAY=[('closing the terminal','(close *standard-output*)','closing the termi
   
 ('`deftype` with parameters',"(deftype n (x) (list 'integer 0 x))",'DEFTYPE with parameters is not supported'),
 ('`subtypep` for types so large that it takes too long',"(defun nest (n) (let ((x 'integer)) (dotimes (i n x) (setq x (list 'cons x t))))) (subtypep (nest 60000) (nest 60000))",'takes too long to find out'),
-('`setf` of a part of a string','(let ((s (string-upcase "ab"))) (setf (subseq s 0 1) "b"))','SETF of a (SUBSEQ ...) place'),
+('`(setf (values ...))`','(let ((x 0) (y 1)) (setf (values x y) (values 1 2)))','SETF of a (VALUES ...) place'),
 ('that another condition type or a function has',READERS,'MSG cannot be a reader of B, as it is one of A already'),
 ('that another condition type or a function has','(defun msg (x) (list x)) '+READERS,'MSG cannot be a reader of A, as it is a function already'),
 ('a global symbol macro with a standard name','(define-symbol-macro car 1)','the standard name CAR cannot be a symbol macro'),
@@ -98,10 +95,11 @@ EVERYDAY=[('closing the terminal','(close *standard-output*)','closing the termi
 ('`~/name/`','(format nil "~/car/" 1)','FORMAT does not support this directive'),('a scale factor beyond 100,000','(format nil "~,,100001f" 1)','FORMAT supports a scale factor only from -100000 to 100000'),
 ('`*print-pretty*`',"(let ((*print-pretty* t)) (prin1-to-string '(1)))",'do not support this value of this variable: (*PRINT-PRETTY* '),
 ('`*modules*`','(let ((*modules* 1)) 1)','binding the standard variable'),
-*[('`%s`'%m,m+' 1','reader macro starting with #') for m in ('#p',)],
+('a wildcard inside a name', '#P"a*"', 'a wild part of a name is not supported'),
 ]
 # What the third column says works, one program for each row that has it.
 WORKS=[
+('`(setf (subseq ...))`','(let ((s (string-upcase "ab"))) (list (setf (subseq s 0 1) "b") s))','("b" "bB")'),
 ('`deftype` without parameters',"(deftype small () '(integer 0 9)) (let ((l nil)) (deftype few () '(or null (cons small few)))) (let ((l nil)) (list (typep '(1 2) 'few) (typep '(1 12) 'few) (typecase l (small 1) (few 2))))",'(T NIL 2)'),
 ('`defun` and `defmacro` anywhere','(let ((n 0)) (defun bump () (setq n (1+ n))) (defun now () n)) (defun g () (defmacro m () 5)) (when t (defun h () 7)) (g) (bump) (list (now) (m) (h) (eval-when (:execute) 8))','(1 5 7 8)'),
 ('Output to the terminal: `print`, `princ`, `write-line`, `(format t "a")` ✓','(list (print 1) (princ 2) (write-line "b") (format t "a"))','(1 2 "b" NIL)'),

@@ -34,11 +34,14 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 
 ## What works
 
-- Arrays of rank 0 through 63. A displaced array of rank 0 or at least 2 shares its target's elements in row-major order.
+- Arrays of rank 0 through 63. A displaced array shares its target's elements in row-major order.
   For example, if `v` is a vector of four elements, `(make-array '(1 2) :displaced-to v :displaced-index-offset 1)`
   shares the middle two. Changing either array changes what the other sees.
-  `adjust-array` preserves the common coordinates. A displaced grid follows the storage of an adjustable parent
-  when it grows. Shrinking below the end of a previous nonempty view is refused, even if the view is gone.
+  General vectors, strings and bit vectors can also be displaced, with or without a fill pointer.
+  When `adjust-array` moves an adjustable array to a new target, its existing views follow it.
+  Omitting `:displaced-to` detaches the array and preserves the common coordinates unless new contents
+  are supplied. Extending a full displaced vector also detaches it. Shrinking below the end of a previous
+  nonempty view is refused, even if the view is gone.
 - Integers of any size up to 1,048,575 bits: `+`, `-`, `*`, comparisons, printing in any base and `parse-integer`. Symbols, keywords, conses, lists, and backquote. Symbol escapes (`\a`, `|a b|`).
 - Characters and strings of any Unicode characters: `char`, `stringp`, `string`, `string-upcase`, and `length` and
   `reverse` of strings. `fill` and `replace` change them.
@@ -49,6 +52,10 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - Type, arity, undefined-name and division errors, plus heap and stack exhaustion.
 - An error or a refusal is reported on standard error with its file, line and column, the source line, the calls that led to it and their arguments.
   `--diagnostics OUT` also writes it to a file as JSON, and `arterial --explain CODE` says what a code means. See `spec/reports.md`.
+- Physical pathnames use Unix-style directory separators and the final non-leading dot for the file type.
+  `#P"src/main.lisp"`, `pathname`, `parse-namestring` and `make-pathname` work on names without opening files.
+  Local host and device components are `nil`. Common case exchanges all-uppercase and all-lowercase components
+  and preserves mixed case. No logical hosts are defined.
 - A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
 - Packages: all functions and macros of the standard's chapter 11, names with `:` and `::`, and `*package*`.

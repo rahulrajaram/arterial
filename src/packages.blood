@@ -145,32 +145,60 @@ fn print_symbol_from(rt: Rt, p: u64, s: u64, mut out: std.bytes.Bytes) needs { s
     let name = symbol_name(s)
     let home = home_of(s)
     if home == 0 && rt.set_by.lookup(s) is .Some(f) { out.push_str("("); push_styled(rt, "SETF", mut out); out.push_str(" "); print_symbol_from(rt, p, f, mut out); out.push_str(")"); return }
-    if rt.plain { if rt.is_styled { push_letters(name, rt.style.letters, mut out) } else { out.push_str(name) }; return }
+    if rt.plain { if rt.is_styled { push_letters(name, rt.style, mut out) } else { out.push_str(name) }; return }
     if flags(s) & KEYWORD != 0 { out.push_str(":") }
     else if home == 0 || home == INTERNAL_PACKAGE { if !rt.style.hides_homelessness { out.push_str("#:") } }
     else if !is_symbol_of(find_entry(rt, p, name) ?? .Unmade, s) {
-        push_styled(rt, rt.packages[home].name, mut out)
+        let prefix = rt.packages[home].name
+        // Under INVERT the reader considers both names together. Escaping the
+        // prefix keeps it out of the decision when they need different folds.
+        if rt.is_styled && rt.style.read_case == ReadCase.Invert &&
+            inverse_case(std.bytes.of_str(prefix), false) != inverse_case(std.bytes.of_str(name), false) {
+            push_escaped(prefix, mut out)
+        } else { push_styled(rt, prefix, mut out) }
         let e = rt.packages[home].names.lookup_str(name) ?? 0
         out.push_str(if e & EXPORTED != 0 { ":" } else { "::" })
     }
     push_styled(rt, name, mut out)
 }
 
-/// The same as `push_name`, as *PRINT-CASE* and *PRINT-BASE* say.
+/// CLHS 22.1.3.3.2. Escape a name if the reader would change its case
+/// or interpret it as something other than a symbol.
 fn push_styled(rt: Rt, name: str, mut out: std.bytes.Bytes) {
     if !rt.is_styled { push_name(name, mut out); return }
-    if rt.style.base == 10 { if rt.style.letters == .Upper || needs_escape(name) { push_name(name, mut out); return } }
-    else if needs_escape_in(name, rt.style.base) { push_escaped(name, mut out); return }
-    push_letters(name, rt.style.letters, mut out)
+    let mode = rt.style.read_case
+    if mode == ReadCase.Upcase {
+        if rt.style.base == 10 && rt.style.letters == Letters.Upper { push_name(name, mut out); return }
+        if needs_escape_in(name, rt.style.base) { push_escaped(name, mut out); return }
+    } else {
+        let upper = std.text.ascii_upper_str(name)
+        if needs_escape_in(upper, rt.style.base) ||
+            mode == ReadCase.Downcase && std.bytes.of_str(name).any(|c| c >= 65 && c <= 90) {
+            push_escaped(name, mut out)
+            return
+        }
+    }
+    push_letters(name, rt.style, mut out)
 }
 
-/// CLHS 22.1.3.3.2, for the only case that a readtable has here: it is about the letters in upper case. A word is letters and digits.
-fn push_letters(name: str, letters: Letters, mut out: std.bytes.Bytes) {
-    if letters == .Upper { out.push_str(name); return }
+/// In UPCASE only upper-case letters follow *PRINT-CASE*. DOWNCASE is the converse.
+fn push_letters(name: str, style: Style, mut out: std.bytes.Bytes) {
+    let mode = style.read_case
+    if mode == ReadCase.Preserve || mode == ReadCase.Upcase && style.letters == Letters.Upper ||
+        mode == ReadCase.Downcase && style.letters == Letters.Lower { out.push_str(name); return }
+    let bytes = std.bytes.of_str(name)
+    if mode == ReadCase.Invert {
+        let change = inverse_case(bytes, false) != ReadCase.Preserve
+        for c in bytes { out.push_byte(if change && is_letter(c) { c ^ 32 } else { c }) }
+        return
+    }
     let in_word = false
-    for c in std.bytes.of_str(name) {
-        out.push_byte(if c >= 65 && c <= 90 && (letters == .Lower || in_word) { c + 32 } else { c })
-        in_word = is_digit(c) || is_letter(c) || c >= 97 && c <= 122 || c >= 128
+    for c in bytes {
+        let lower = style.letters == Letters.Lower || style.letters == Letters.Capital && in_word
+        if mode == ReadCase.Upcase && lower && c >= 65 && c <= 90 { out.push_byte(c + 32) }
+        else if mode == ReadCase.Downcase && !lower && c >= 97 && c <= 122 { out.push_byte(c - 32) }
+        else { out.push_byte(c) }
+        in_word = is_digit(c) || is_letter(c) || c >= 128
     }
 }
 

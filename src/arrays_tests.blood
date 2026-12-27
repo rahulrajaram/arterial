@@ -132,15 +132,45 @@ test "arrays with more dimensions than one, and with none" {
 
 test "what is missing for these arrays is refused by name" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
-        for (form, what) in [("(let ((*print-length* 1)) (prin1-to-string (make-array '(2 2))))", "*PRINT-LENGTH*"), ("(let ((*print-level* 1)) (prin1-to-string (list (make-array '(2 2)))))", "*PRINT-LEVEL*"),
-            ("(make-array 2 :displaced-to (vector 1 2))", ":DISPLACED-TO"),
-            ("(let* ((v (copy-seq #*110010)) (a (make-array '(1 4) :element-type 'bit :displaced-to v)) (b (make-array '(1 4) :element-type 'bit :displaced-to v :displaced-index-offset 2)) (r (make-array '(1 4) :element-type 'bit :displaced-to v :displaced-index-offset 1))) (bit-xor a b r))", "opposite traversal"),
-            ("(make-array '(1 1) :adjustable t :displaced-to #(1))", "adjustable displaced array"),
-            ("(adjust-array (vector 1) 1 :displaced-to (vector 2))", "displacement"),
+        for (form, what) in [
+            ("(let ((*print-level* 0)) (princ-to-string (make-array nil :initial-element (make-condition 'warning))))", "contains a condition"),
+            ("(let* ((a (make-array 4 :adjustable t)) (b (make-array 3 :displaced-to a)) (v (make-array 2 :displaced-to b :displaced-index-offset 1))) (adjust-array b 2) v)", "displaced view"),
+            ("(let ((a (make-array 4 :adjustable t))) (make-array 2 :displaced-to a :displaced-index-offset 2 :fill-pointer 0) (adjust-array a 3))", "displaced view"),
             ("(let ((a (make-array 3 :adjustable t))) (make-array nil :displaced-to a :displaced-index-offset 2) (adjust-array a 2))", "displaced view"),
             ("(let ((a (make-array '(1 2) :adjustable t))) (make-array '(1 2) :displaced-to a) (adjust-array a '(1 1)))", "displaced view"), ("`#2A((1 ,(+ 1 1)))", "backquote")] {
             let r = result_of(form)
             assert "$form $r".starts_with("$form refused: ") && r.contains(what)
+        }
+    } }
+}
+
+/// The result begins between the inputs. Each expected vector includes the
+/// untouched neighbors and nine bits computed from the two original slices.
+test "displaced bit operations preserve both inputs until their bits are read" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let start = r#"(let* ((v (copy-seq #*0010110110100001))
+                              (base (make-array 15 :element-type 'bit :displaced-to v :displaced-index-offset 1))
+                              (a (make-array '(3 3) :element-type 'bit :displaced-to base))
+                              (b (make-array '(3 3) :element-type 'bit :displaced-to base :displaced-index-offset 4))
+                              (r (make-array '(3 3) :element-type 'bit :displaced-to base :displaced-index-offset 2)))"#
+        for (op, ab, ba) in [
+            ("bit-and", "0010001000000001", "0010001000000001"),
+            ("bit-andc1", "0011010010000001", "0010100101100001"),
+            ("bit-andc2", "0010100101100001", "0011010010000001"),
+            ("bit-eqv", "0010001000010001", "0010001000010001"),
+            ("bit-ior", "0011111111100001", "0011111111100001"),
+            ("bit-nand", "0011110111110001", "0011110111110001"),
+            ("bit-nor", "0010000000010001", "0010000000010001"),
+            ("bit-orc1", "0011011010010001", "0010101101110001"),
+            ("bit-orc2", "0010101101110001", "0011011010010001"),
+            ("bit-xor", "0011110111100001", "0011110111100001"),
+            ("bit-not", "0011010010010001", "0010100101110001")
+        ] {
+            for (inputs, want) in [("a b", ab.clone()), ("b a", ba.clone())] {
+                let args = if op == "bit-not" { inputs[0..1].clone() } else { inputs.clone() }
+                let form = "$start (list (eq r ($op $args r)) v))"
+                assert "$op $args ${result_of(form)}" == "$op $args (T #*$want)\n"
+            }
         }
     } }
 }
@@ -185,5 +215,233 @@ test "adjusting arrays preserves identity, coordinates and inactive elements" {
 (adjust-array (vector 1 2) 3 :initial-contents '(1 2 3) :initial-element 4) ;=> ERROR SIMPLE-ERROR
 "#
         check_lines(examples, 14)
+    } }
+}
+
+/// A view uses its own dimensions, the target for ARRAY-DISPLACEMENT and the root for storage.
+test "displaced vectors share storage across offsets, fill pointers and changes of capacity" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let examples = r##"
+(let* ((r (vector 0 1 2 3)) (v (make-array '(2) :displaced-to r :displaced-index-offset 1))) (setf (aref v 0) 7 (row-major-aref r 2) 8) (list r v (apply #'aref v '(1)) (array-row-major-index v 1) (array-dimensions v) (array-has-fill-pointer-p v))) ;=> (#(0 7 8 3) #(7 8) 8 1 (2) NIL)
+(let* ((r (vector 9 1 2 3 8)) (v (make-array 3 :displaced-to r :displaced-index-offset 1 :fill-pointer 1))) (setf (aref v 2) 6) (list (typep v '(vector t 3)) (length v) (array-total-size v) (aref v 2) (vector-push 5 v) (copy-seq v) r)) ;=> (T 1 3 6 1 #(1 5) #(9 1 5 6 8))
+(let* ((r (vector 1 2 3 4)) (v (make-array 2 :displaced-to r :displaced-index-offset 1 :fill-pointer 0))) (map-into v #'1+ #(5 6 7)) (list (fill-pointer v) v r)) ;=> (2 #(6 7) #(1 6 7 4))
+(let* ((v (make-array 2 :displaced-to (vector 1 2 3)))) (map-into v #'1+ #(8)) (list (array-has-fill-pointer-p v) (typep v (type-of v)) (simple-vector-p v) v)) ;=> (NIL T NIL #(9 2))
+(let* ((v (make-array 1 :displaced-to (vector 1 2 3) :displaced-index-offset 1))) (setf (aref v 0) v) (write-to-string v :circle t)) ;=> "#1=#(#1#)"
+(let* ((r (make-array 4 :adjustable t :initial-contents '(1 2 3 4))) (v (make-array 2 :displaced-to r :displaced-index-offset 1))) (adjust-array r 6 :initial-element 9) (setf (aref r 1) 5 (aref v 1) 7) (list v r (eq r (array-displacement v)))) ;=> (#(5 7) #(1 5 7 4 9 9) T)
+(let* ((r (make-array '(1 3) :adjustable t :initial-element 1)) (v (make-array 2 :displaced-to r :displaced-index-offset 1))) (adjust-array r '(1 4) :initial-element 5) (setf (aref r 0 1) 8 (aref v 1) 9) (list v r)) ;=> (#(8 9) #2A((1 8 9 5)))
+(let* ((r (vector 1 2 3 4)) (s (make-array 2 :displaced-to r :displaced-index-offset 1))) (list (handler-case (aref s -1) (type-error () :out)) (handler-case (setf (aref s 2) 9) (type-error () :out)) r)) ;=> (:OUT :OUT #(1 2 3 4))
+(let* ((r (copy-seq "abcd")) (s (make-array 2 :element-type 'character :displaced-to r :displaced-index-offset 1))) (list (handler-case (char s -1) (type-error () :out)) (handler-case (setf (char s 2) #\!) (type-error () :out)) r)) ;=> (:OUT :OUT "abcd")
+(let* ((r (copy-seq "ABCDEF")) (v (make-array 4 :element-type 'character :displaced-to r :displaced-index-offset 1)) (g (make-array '(1 3) :element-type 'character :displaced-to v :displaced-index-offset 1)) (w (make-array 2 :element-type 'character :displaced-to g :displaced-index-offset 1))) (setf (char w 0) #\x (aref g 0 2) #\z) (list r v w (eq g (array-displacement w)) (nth-value 1 (array-displacement w)) (eq v (array-displacement g)))) ;=> ("ABCxzF" "BCxz" "xz" T 1 T)
+(let* ((s (make-array 3 :element-type 'character :displaced-to "aλ界é" :displaced-index-offset 1)) (h (make-hash-table :test 'equal))) (setf (gethash s h) :yes) (list (gethash "λ界é" h) (string= s "λ界é") (subseq s 1) (reverse s) (char-code (char s 2)))) ;=> (:YES T "界é" "é界λ" 233)
+(let* ((s (make-array 3 :element-type 'character :fill-pointer 1 :initial-contents "abc")) (v (make-array 2 :element-type 'character :displaced-to s :displaced-index-offset 1 :fill-pointer 1))) (setf (fill-pointer s) 3) (vector-push-extend #\d s 2) (setf (char s 1) #\X (char v 1) #\Y) (list s v (char v 1) (copy-seq v))) ;=> ("aXYd" "X" #\Y "X")
+(let* ((r (make-array 4 :adjustable t :element-type 'character :initial-contents "abcd")) (a (make-array 0 :element-type 'character :displaced-to r :displaced-index-offset 3))) (adjust-array r 1) (list (copy-seq a) (string= a "") (length r))) ;=> ("" T 1)
+(let* ((r (make-array 130 :element-type 'bit :initial-element 1 :fill-pointer 0)) (v (make-array 66 :element-type 'bit :displaced-to r :displaced-index-offset 63 :fill-pointer 65)) (h (make-hash-table :test 'equal))) (setf (bit v 1) 0 (gethash v h) :hit) (let ((copy (copy-seq v))) (setf (bit r 128) 0) (list (bit r 64) (bit copy 1) (length copy) (gethash copy h) (bit v 65) (bit-vector-p v) (simple-bit-vector-p v)))) ;=> (0 0 65 :HIT 0 T NIL)
+(let* ((r (copy-seq #*100001)) (v (make-array 4 :element-type 'bit :displaced-to r :displaced-index-offset 1 :fill-pointer 0))) (list (eq v (bit-andc1 #*1100 #*1010 v)) r (length v) (bit-not v))) ;=> (T #*100101 0 #*1101)
+(make-array 2 :displaced-to (make-array 2 :displaced-to #(1 2 3)) :displaced-index-offset 1) ;=> ERROR SIMPLE-ERROR
+(make-array 1 :displaced-to "a") ;=> ERROR SIMPLE-ERROR
+(make-array 1 :displaced-to #(1) :displaced-index-offset -1) ;=> ERROR TYPE-ERROR
+(elt (make-array 2 :displaced-to #(1 2 3) :fill-pointer 1) 1) ;=> ERROR TYPE-ERROR
+(sbit (make-array 1 :displaced-to #*1 :element-type 'bit) 0) ;=> ERROR TYPE-ERROR
+"##
+        check_lines(examples, 20)
+    } }
+}
+
+test "UPGRADED-ARRAY-ELEMENT-TYPE predicts storage independently of array shape" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let forms = r#"(deftype flag () '(integer 0 1))
+(defmacro in-env (name &environment env) (list 'quote (upgraded-array-element-type name env)))
+(list (in-env flag) (upgraded-array-element-type 'base-char nil)
+      (mapcar #'upgraded-array-element-type '(nil extended-char (integer 2 1) (member 1 0) (eql 2) (member #\a #\b)))
+      (every (lambda (ty)
+               (let ((kind (upgraded-array-element-type ty)))
+                 (and (subtypep ty kind)
+                      (eq kind (upgraded-array-element-type kind))
+                      (eq kind (array-element-type (make-array 0 :element-type ty)))
+                      (eq kind (array-element-type (make-array '(2 0) :element-type ty :adjustable t)))
+                      (typep (make-array 0 :element-type ty) (list 'array kind)))))
+             '(bit base-char standard-char character t symbol flag (mod 2) (unsigned-byte 8)
+               (or symbol bit) (and integer (member 0 1 2) (not (eql 2))) (complex double-float))))"#
+        let want = "FLAG\nIN-ENV\n(BIT CHARACTER (NIL NIL NIL BIT T CHARACTER) T)\n"
+        assert result_of(forms) == want
+        assert result_with(forms, STRESS) == want
+        for form in ["(upgraded-array-element-type 'unknown-name)", "(upgraded-array-element-type 'bit 3)"] {
+            assert result_of(form) == "ERROR TYPE-ERROR\n"
+        }
+        assert result_of("(upgraded-array-element-type '(satisfies oddp))").contains("array element type is uncertain")
+        assert result_of("(upgraded-array-element-type (cons 'and (append (make-list 18 :initial-element '(or t t)) '((or bit bit)))))").contains("takes too long")
+    } }
+}
+
+/// CLHS ADJUST-ARRAY requires descendants to keep following the same immediate target.
+test "retargeting, detaching and growing displaced arrays preserve child links" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let examples = r##"
+(let* ((a (vector 1 2)) (r (vector 3 4)) (b (adjust-array a 2 :displaced-to r))) (setf (aref b 1) 7) (list (eq a b) a r b)) ;=> (NIL #(1 2) #(3 7) #(3 7))
+(let* ((old (vector 0 1 2 3)) (new (vector 4 5 6 7)) (v (make-array 2 :adjustable t :displaced-to old :displaced-index-offset 1)) (c (make-array 1 :displaced-to v :displaced-index-offset 1))) (let ((r (adjust-array v 2 :displaced-to new :displaced-index-offset 2))) (setf (aref c 0) 9) (list (eq v r) (eq v (array-displacement c)) (eq new (array-displacement v)) old new v c))) ;=> (T T T #(0 1 2 3) #(4 5 6 9) #(6 9) #(9))
+(let* ((r (vector 0 1 2 3)) (v (make-array 2 :displaced-to r :adjustable t :displaced-index-offset 2))) (adjust-array v 2 :displaced-to r) (list (nth-value 1 (array-displacement v)) v)) ;=> (0 #(0 1))
+(let* ((r (vector 0 1 2 3 4)) (v (make-array 3 :adjustable t :displaced-to r :displaced-index-offset 1 :fill-pointer 1))) (adjust-array v 4 :initial-element 8) (list (fill-pointer v) (aref v 2) (aref v 3) (multiple-value-list (array-displacement v)))) ;=> (1 3 8 (NIL 0))
+(let* ((r (vector 1 2 3)) (v (make-array 2 :displaced-to r :adjustable t))) (adjust-array v 2 :initial-contents '(8 9)) (list v r (array-displacement v))) ;=> (#(8 9) #(1 2 3) NIL)
+(let* ((r (vector 0 1 2 3 4 5 6 7)) (a (make-array '(2 3) :adjustable t :displaced-to r :displaced-index-offset 1)) (v (make-array 2 :displaced-to a :displaced-index-offset 1))) (adjust-array a '(3 2) :initial-element 8) (setf (aref v 0) 7) (list (aref a 1 0) (array-displacement a) v a r)) ;=> (4 NIL #(7 4) #2A((1 7) (4 5) (8 8)) #(0 1 2 3 4 5 6 7))
+(let* ((r (vector 0 1 2 3 4)) (a (make-array '(2 2) :initial-element 0 :adjustable t)) (v (make-array '(1 2) :displaced-to a :displaced-index-offset 1))) (adjust-array a '(1 4) :displaced-to r :displaced-index-offset 1) (setf (aref v 0 0) 7) (list (eq a (array-displacement v)) (eq r (array-displacement a)) v a r)) ;=> (T T #2A((7 3)) #2A((1 7 3 4)) #(0 1 7 3 4))
+(let* ((r (vector 1 2 3)) (a (make-array nil :initial-element 0 :adjustable t))) (adjust-array a nil :displaced-to r :displaced-index-offset 2) (incf (aref a)) (adjust-array a nil :displaced-to nil) (incf (aref a)) (list a r)) ;=> (#0A5 #(1 2 4))
+(let* ((s (copy-seq "abcdef")) (r (copy-seq "ABCDEFG")) (v (make-array 4 :element-type 'character :adjustable t :displaced-to s :displaced-index-offset 1)) (c (make-array 3 :element-type 'character :displaced-to v :displaced-index-offset 1)) (h (make-hash-table :test 'equal))) (adjust-array v 4 :displaced-to r :displaced-index-offset 2) (setf (char c 1) #\x (gethash c h) :hit) (list c v s r (subseq c 1) (copy-seq c) (gethash "DxF" h))) ;=> ("DxF" "CDxF" "abcdef" "ABCDxFG" "xF" "DxF" :HIT)
+(let* ((r (make-array 70 :element-type 'bit :initial-element 1)) (a (make-array 6 :element-type 'bit :adjustable t :initial-element 0)) (v (make-array 4 :element-type 'bit :displaced-to a :displaced-index-offset 1))) (adjust-array a 6 :displaced-to r :displaced-index-offset 62) (setf (bit v 1) 0) (let ((copy (copy-seq v))) (adjust-array a 7 :initial-element 0) (bit-not v t) (list (bit r 64) (bit r 63) copy v a (array-displacement a)))) ;=> (0 1 #*1011 #*0100 #*1010010 NIL)
+(let* ((r (vector 0 1 2 3)) (a (make-array 2 :displaced-to r :adjustable t :fill-pointer t :displaced-index-offset 1)) (v (make-array 1 :displaced-to a :displaced-index-offset 1))) (vector-push-extend 9 a) (setf (aref v 0) 8) (list r a v (array-displacement a))) ;=> (#(0 1 2 3) #(1 8 9) #(8) NIL)
+(let* ((s (copy-seq "ABCDEF")) (a (make-array 3 :element-type 'character :adjustable t :fill-pointer t :displaced-to s :displaced-index-offset 1)) (c (make-array 2 :element-type 'character :displaced-to a :displaced-index-offset 1))) (vector-push-extend #\z a) (setf (char c 1) #\x) (list a c s (array-displacement a))) ;=> ("BCxz" "Cx" "ABCDEF" NIL)
+(let* ((r (make-array 130 :element-type 'bit :initial-element 1)) (v (make-array 65 :element-type 'bit :displaced-to r :displaced-index-offset 63 :adjustable t :fill-pointer t)) (c (make-array 3 :element-type 'bit :displaced-to v :displaced-index-offset 62))) (setf (bit r 64) 0 (bit r 127) 0) (vector-push-extend 1 v) (setf (bit c 0) 0) (list (bit r 125) (bit v 62) (bit v 1) (bit v 64) (bit v 65) c (array-displacement v))) ;=> (1 0 0 0 1 #*010 NIL)
+(let* ((a (make-array 3 :adjustable t :initial-element 2)) (g (make-array '(1 3) :displaced-to a)) (v (make-array 3 :displaced-to g))) (list (handler-case (adjust-array a 3 :displaced-to v) (error () :cycle)) (eq a (array-displacement g)) (eq g (array-displacement v)) (array-displacement a) (aref v 1))) ;=> (:CYCLE T T NIL 2)
+(let* ((r (vector 1 2 3)) (v (make-array 2 :displaced-to r :displaced-index-offset 1 :fill-pointer 1))) (list (handler-case (adjust-array v 2 :displaced-to #(5 6) :displaced-index-offset 1 :fill-pointer 2) (error () :bad)) (length v) (eq r (array-displacement v)) (aref v 1))) ;=> (:BAD 1 T 3)
+"##
+        check_lines(examples, 15)
+    } }
+}
+
+/// NIL is a subtype of CHARACTER and BIT. Its array storage must remain distinct
+/// from both. CLHS STRING and SIMPLE-STRING include all subtypes of CHARACTER.
+test "zero-sized arrays of NIL retain their element type without any accessible element" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let start = "(let ((a (make-array '(0) :element-type nil)))"
+        for (form, want) in [
+            ("(list (length a) (array-element-type a) (array-dimensions a) (array-rank a) (array-total-size a) (type-of a) (class-name (class-of a)))", "(0 NIL (0) 1 0 (SIMPLE-ARRAY NIL (0)) STRING)"),
+            ("(list (typep a (type-of a)) (stringp a) (simple-string-p a) (vectorp a) (bit-vector-p a) (simple-vector-p a))", "(T T T T NIL NIL)"),
+            ("(mapcar (lambda (ty) (typep a ty)) '(string simple-string base-string simple-base-string (array nil (*)) (array character (*)) (array t (*)) (array bit (*)) (vector nil) sequence))", "(T T NIL NIL T NIL NIL NIL T T)"),
+            ("(list (array-in-bounds-p a 0) (handler-case (char a 0) (type-error () :out)) (handler-case (aref a 0) (type-error () :out)) (handler-case (setf (aref a 0) #\\x) (type-error () :out)))", "(NIL :OUT :OUT :OUT)"),
+            ("(mapcar (lambda (x) (list (eq x a) (simple-string-p x) (array-element-type x))) (list (copy-seq a) (subseq a 0) (reverse a) (remove 1 a)))", "((NIL T NIL) (NIL T NIL) (NIL T NIL) (NIL T NIL))"),
+            ("(let ((h (make-hash-table :test 'equal)) (g (make-hash-table :test 'equalp))) (setf (gethash a h) 1 (gethash \"\" g) 2) (list (equal a \"\") (equal \"\" a) (string= a \"\") (equalp a #()) (gethash \"\" h) (gethash a g)))", "(T T T T 1 2)"),
+            ("(multiple-value-list (read-from-string a nil :empty))", "(:EMPTY 0)"),
+            ("(list (length (prin1-to-string a)) (length (princ-to-string a)) (array-element-type (read-from-string (prin1-to-string a))))", "(2 0 CHARACTER)"),
+            ("(handler-case (write-to-string a :readably t) (print-not-readable (c) (eq a (print-not-readable-object c))))", "T"),
+            ("(handler-case (write-to-string (list a) :readably t) (print-not-readable (c) (eq a (print-not-readable-object c))))", "T"),
+            ("(let ((w (make-array 0 :element-type nil :displaced-to a))) (list (eq a (array-displacement w)) (array-element-type w) (array-element-type (copy-seq w))))", "(T NIL NIL)"),
+        ] {
+            let text = "$start $form)"
+            assert "$form => ${result_of(text)}" == "$form => $want\n"
+        }
+        assert result_of("(let ((a (make-array '(2 0 3) :element-type nil))) (list (array-element-type a) (array-total-size a) (array-dimensions a) (typep a (type-of a)) (stringp a)))") == "(NIL 0 (2 0 3) T NIL)\n"
+        assert result_of("(mapcar (lambda (x) (array-element-type (make-array 0 :element-type x))) '(nil (or) extended-char (integer 2 1) null t bit character))") == "(NIL NIL NIL NIL T T BIT CHARACTER)\n"
+        for form in ["(make-array nil :element-type nil)", "(make-array '(1 1) :element-type nil)", "(vector-push-extend #\\A (make-array 0 :element-type nil :fill-pointer 0 :adjustable t))"] {
+            assert result_of(form).starts_with("refused: ")
+        }
+    } }
+}
+
+test "empty arrays of NIL keep their storage type through retargeting and detachment" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let* ((a (make-array 0 :element-type nil :adjustable t :fill-pointer 0))
+       (v (make-array '(2 0) :element-type nil :displaced-to a))
+       (target (make-array 0 :element-type nil)))
+  (list (eq a (adjust-array a 0 :element-type nil :displaced-to target))
+        (eq target (array-displacement a))
+        (eq a (array-displacement v))
+        (array-element-type v)
+        (handler-case (setf (char a 0) #\x) (type-error () :blocked))
+        (handler-case (row-major-aref v 0) (type-error () :blocked))
+        (eq a (adjust-array a 0 :initial-contents nil))
+        (array-displacement a)
+        (handler-case (adjust-array a 0 :element-type 'character) (error () :unchanged))
+        (handler-case (adjust-array a 0 :displaced-to "") (error () :unchanged))
+        (array-element-type a) (array-element-type v) (fill-pointer a)))"#
+        let want = "(T T T NIL :BLOCKED :BLOCKED T NIL :UNCHANGED :UNCHANGED NIL NIL 0)\n"
+        assert result_of(program) == want
+        assert result_with(program, STRESS) == want
+        for form in ["(adjust-array (make-array 0 :element-type nil :adjustable t) 1)",
+                     "(adjust-array (make-array '(0 2) :element-type nil :adjustable t) '(1 2))",
+                     "(make-array 0 :element-type nil :initial-element nil)"] {
+            assert result_of(form).starts_with("refused: ")
+        }
+    } }
+}
+
+test "readable arrays retain circular references and sharing" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, want) in [
+            ("(let ((a (make-array '(1 1)))) (setf (aref a 0 0) a) (let ((b (read-from-string (write-to-string a :readably t :circle t)))) (eq b (aref b 0 0))))", "T"),
+            ("(let ((a (make-array nil))) (setf (aref a) a) (let ((b (read-from-string (write-to-string a :readably t :circle t)))) (eq b (aref b))))", "T"),
+            ("(let ((a #1=#1A(#1#))) (eq a (aref a 0)))", "T"),
+            ("(let ((a #1=#2A((#1# #1#)))) (list (eq a (aref a 0 0)) (eq a (aref a 0 1))))", "(T T)"),
+            ("(let ((a #1=#2A(((x . #1#))))) (eq a (cdr (aref a 0 0))))", "T"),
+            ("(let ((a #1=#2A((#2=#0A#1# #2#)))) (list (eq a (aref (aref a 0 0))) (eq (aref a 0 0) (aref a 0 1))))", "(T T)"),
+            ("(let ((a #1=#2A((#.(+ 4 5) #1#)))) (list (aref a 0 0) (eq a (aref a 0 1))))", "(9 T)"),
+            ("(let ((a #2A(#.(list 5 6)))) (aref a 0 1))", "6"),
+            ("(let ((a (read (make-concatenated-stream (make-string-input-stream \"#1=#2A((#\") (make-string-input-stream \"1#))\"))))) (eq a (aref a 0 0)))", "T"),
+            ("(let ((a (read-from-string (format nil \"#1=#2A((#1# #\\\\~C))\" (code-char 0))))) (list (eq a (aref a 0 0)) (char-code (aref a 0 1))))", "(T 0)"),
+            ("(handler-case (read-from-string \"#1=#2A((#1#)\") (end-of-file () :end))", ":END"),
+            ("(handler-case (read-from-string \"#1=#2A((#1#) (1 2))\") (error () :bad))", ":BAD"),
+        ] {
+            assert "$form => ${result_of(form)}" == "$form => $want\n"
+        }
+    } }
+}
+
+test "sequence constructors preserve NIL element storage at size zero" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for form in [
+            "(make-string 0 :element-type nil)", "(make-sequence '(vector nil) 0)", "(make-sequence '(simple-array nil (0)) 0)",
+            "(make-sequence '(vector (or)) 0)", "(coerce nil '(vector nil 0))", "(map '(vector nil 0) #'identity nil)",
+            "(concatenate '(vector nil 0) #() nil)", "(merge '(vector nil 0) nil nil #'<)",
+        ] {
+            let text = "(let ((v $form)) (list (array-element-type v) (length v) (simple-string-p v)))"
+            assert "$form => ${result_of(text)}" == "$form => (NIL 0 T)\n"
+        }
+        for form in ["(make-string 1 :element-type nil)", "(make-sequence '(vector nil) 1)", "(map '(vector nil) #'identity '(1))"] {
+            assert result_of(form).starts_with("refused: ")
+        }
+    } }
+}
+
+test "read-time code cannot inspect an array before its elements are installed" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for text in ["#1=#2A((1 #.(aref '#1# 0 0)))", "#1=#2A((1 #1# #.(aref '#1# 0 0)))", "#1=#2A((1 #2=(#1#) #.(car '#2#)))"] {
+            assert result_of("(read-from-string \"$text\")").contains("unfinished array")
+        }
+        assert result_of("(let ((v (read-from-string \"(#1=#2A((1 #1#)) #.(aref (quote #1#) 0 0))\"))) (second v))") == "1\n"
+    } }
+}
+
+/// Each implicit list in #nA syntax is subject to both limits (CLHS 22.1.3.8).
+test "array print limits apply to each dimension and count only visible elements" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let examples = r###"
+(let ((*print-length* 1)) (prin1-to-string (make-array '(2 2) :initial-element 0))) ;=> "#2A((0 ...) ...)"
+(let ((*print-level* 1)) (prin1-to-string (list (make-array '(2 2) :initial-element 0)))) ;=> "(#)"
+(write-to-string #2A((1 2) (3 4)) :level 0) ;=> "#2A#"
+(write-to-string #2A((1 2) (3 4)) :length 0) ;=> "#2A(...)"
+(write-to-string #3A(((1 2) (3 4)) ((5 6) (7 8))) :length 1 :level 2) ;=> "#3A((# ...) ...)"
+(write-to-string #2A((1 2 3) (4 5 6) (7 8 9)) :length 2) ;=> "#2A((1 2 ...) (4 5 ...) ...)"
+(write-to-string (make-array '(2 3 2) :displaced-to #(0 1 2 3 4 5 6 7 8 9 10 11 12 13) :displaced-index-offset 1) :length 2) ;=> "#3A(((1 2) (3 4) ...) ((7 8) (9 10) ...))"
+(write-to-string #0A1 :level 0 :length 0) ;=> "#0A1"
+(write-to-string #0A(1 2) :level 0) ;=> "#0A#"
+(write-to-string #0A(1 2) :length 1) ;=> "#0A(1 ...)"
+(write-to-string #2A() :length 0) ;=> "#2A()"
+(write-to-string (make-array '(2 0 3)) :length 1) ;=> "#3A(() ...)"
+(write-to-string #2A(() ()) :level 1) ;=> "#2A(# #)"
+(write-to-string #2A((#(1 2) (a b))) :level 2) ;=> "#2A((# #))"
+(write-to-string #2A((#2A((1 2)))) :level 2) ;=> "#2A((#))"
+(write-to-string #2A((#2A((1 2)))) :level 3) ;=> "#2A((#2A(#)))"
+(write-to-string #2A((#0A1)) :level 2) ;=> "#2A((#))"
+(write-to-string #0A#2A((1)) :level 0) ;=> "#0A#"
+(write-to-string #0A#0A1 :level 1) ;=> "#0A#0A1"
+(write-to-string (list #2A((1 2))) :level 1 :array nil) ;=> "(#<ARRAY :DIMENSIONS (1 2)>)"
+(write-to-string (list #2A((1 2))) :level 1 :readably t :array nil) ;=> "(#2A((1 2)))"
+(let ((a (make-array nil))) (setf (aref a) a) (write-to-string a :level 0 :circle t)) ;=> "#0A#"
+(let ((a (make-array nil :initial-element (make-condition 'warning)))) (let ((*print-level* 1)) (princ-to-string (list a)))) ;=> "(#)"
+(write-to-string #2A((#2A((1 2) (3 4)) (a b))) :level 3) ;=> "#2A((#2A(# #) (A B)))"
+(write-to-string (list #2A((1 2) (3 4)) :after) :length 1 :level 2) ;=> "(#2A(# ...) ...)"
+(write-to-string (cons 1 #2A((1 2))) :level 1) ;=> "(1 . #)"
+(write-to-string #2A((1 2) (3 4)) :readably t :level 0 :length 0 :array nil) ;=> "#2A((1 2) (3 4))"
+(write-to-string #2A((1 2) (3 4)) :level 0 :array nil) ;=> "#<ARRAY :DIMENSIONS (2 2)>"
+(write-to-string (make-array '(1 2) :element-type 'bit :initial-element 1) :length 1) ;=> "#2A((1 ...))"
+(write-to-string (make-array '(1 2) :element-type 'bit :initial-element 1) :level 0 :readably t) ;=> ERROR PRINT-NOT-READABLE
+(write-to-string #2A((1)) :length -1) ;=> ERROR SIMPLE-TYPE-ERROR
+(write-to-string #2A((1)) :level 'bad) ;=> ERROR SIMPLE-TYPE-ERROR
+(let ((a (make-array '(2 2) :initial-element 0))) (setf (aref a 0 0) a) (write-to-string a :length 1 :circle t)) ;=> "#1=#2A((#1# ...) ...)"
+(let ((a (make-array '(2 2) :initial-element 0))) (setf (aref a 0 1) a) (write-to-string a :length 1 :circle t)) ;=> "#2A((0 ...) ...)"
+(let ((a (make-array '(1 1)))) (setf (aref a 0 0) a) (write-to-string a :level 2)) ;=> "#2A((#))"
+(let ((a (make-array nil))) (setf (aref a) a) (write-to-string a :length 0 :circle t)) ;=> "#1=#0A#1#"
+(let ((a (make-array '(2 2) :initial-element 1))) (setf (aref a 0 1) (make-condition 'warning)) (let ((*print-length* 1)) (princ-to-string a))) ;=> "#2A((1 ...) ...)"
+(let ((a (make-array '(2 2) :initial-element 1))) (setf (aref a 0 0) (make-condition 'warning)) (let ((*print-level* 1)) (princ-to-string a))) ;=> "#2A(# #)"
+"###
+        check_lines(examples, 38)
     } }
 }

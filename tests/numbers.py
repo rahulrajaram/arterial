@@ -10,9 +10,13 @@ import glob, re, sys
 def below(limit): return lambda n, _: n < limit
 def cell(n, _): return n % 8 == 0 and n > 0
 
+# Owners and views use the same object layout, so their offsets must be distinct.
+WRAPPER_FIELDS = r'FILLED_(STORAGE|COUNT|POINTER|REACH)|VIEW_(TARGET|OFFSET|SIZE)'
+
 # Name: which constants, what else must hold for each.
 FAMILIES = {
     'tags': (r'TAG_\w+|CHARACTER', lambda n, _: n < 16 and n % 2),
+    'pathname syntax': (r'DOT|SLASH|STAR|TILDE|BACKSLASH', lambda n, _: 32 < n < 127),
     'kinds of objects': (r'KIND_\w+', below(16)),
     'cells of a ratio': (r'RATIO_(TOP|BOTTOM)', cell),
     'cells of a complex number': (r'(REAL|IMAGINARY)_PART', cell),
@@ -20,7 +24,7 @@ FAMILIES = {
     'cells of a symbol': (r'SYMBOL_(NAME|FUNCTION|MACRO|FLAGS|VALUE)', lambda n, all: cell(n, all) and n <= all['SYMBOL_VALUES'] * 8),
     'cells of a structure': (r'STRUCTURE_(TYPE|SLOTS)', cell),
     'cells of a table': (r'TABLE_(TEST|COUNT|USED|INDEXED|STORE)', lambda n, all: cell(n, all) and n <= all['TABLE_VALUES'] * 8),
-    'cells of an adjustable vector': (r'FILLED_(STORAGE|COUNT|POINTER|REACH)', lambda n, all: cell(n, all) and n <= 32),
+    'cells of a vector wrapper': (WRAPPER_FIELDS, lambda n, all: cell(n, all) and n <= all.get('WRAPPER_CELLS', 0) * 8),
     'cells of a bit vector': (r'RAW_(LENGTH|DATA)', lambda n, all: cell(n, all) and n <= 16),
     'cells of a record': (r'RECORD_(KIND|FIRST|SECOND)', lambda n, all: cell(n, all) and n < all['RECORD_WORDS'] * 8),
     'kinds of records': (r'RECORD_(?!KIND$|FIRST$|SECOND$|WORDS$)\w+', lambda n, _: n % 2 == 0),
@@ -44,7 +48,7 @@ FAMILIES = {
 }
 # Sizes, limits, shifts, masks, and values that stand alone.
 ALONE = r'''NOWHERE | COMPARED_CLOSELY | MINUS_ONE | SMALLEST_FIXNUM | PUSHED_HERE | MAX_\w+ | MOST_\w+ | FEWEST_\w+ | LARGEST_\w+ | DEEPEST_\w+ | HASHED_PARTS | \w+_BYTES | \w+_MARGIN | \w+_SHIFT | \w+_BITS | \w+_VALUES
-    | LIBRARY_STACK | OUTPUT_BUFFER | PARENTS | POLL_OUT | POLL_IN | OUTPUT_FAILED | ACTION_FLAGS | HANDLER_FLAGS | SIGNAL_IGNORED | INTERRUPTED | WOULD_WAIT | PATIENCE | HANDLER_DATA | POLL_REQUEST | TIMER_\w+ | KILL_SIGNAL | BACKGROUND_WRITE | LIBRARY_HEAP | COLLECT_AFTER | STRESS_\w+ | PAGE | PROT_\w+ | MADV_\w+ | NEAR_EXITS | FAR_EXITS | FIXED_CONSTANTS | RECORD_WORDS | USE_KIND
+    | PATHNAME_SLOTS | WRAPPER_CELLS | LIBRARY_STACK | OUTPUT_BUFFER | PARENTS | POLL_OUT | POLL_IN | OUTPUT_FAILED | ACTION_FLAGS | HANDLER_FLAGS | SIGNAL_IGNORED | INTERRUPTED | WOULD_WAIT | PATIENCE | HANDLER_DATA | POLL_REQUEST | TIMER_\w+ | KILL_SIGNAL | BACKGROUND_WRITE | LIBRARY_HEAP | COLLECT_AFTER | STRESS_\w+ | PAGE | PROT_\w+ | MADV_\w+ | NEAR_EXITS | FAR_EXITS | FIXED_CONSTANTS | RECORD_WORDS | USE_KIND
     | BOX_VALUE | EXIT_TARGET | STORE_ENTRIES | NO_\w+ | VALUES_LOST | ONE_VALUE | NOT_ASCII | SLOTS_APART | POSITION_STEP | TEXT_FRAMES
     | GENERIC_CAPTURES | EXPANDER_NESTING | UNMADE | SINGLE_FLOAT | LAST_OWN_TYPE | LIBRARY_SLOTS | TEN | RANDOM_HALVES | NUMBERED | READ_ARGUMENTS | FIRST_PART | NOT_WHOLE | IMAGE_END | SHAPE_WORDS | UNIT_WORDS'''.replace('\n', '').replace(' ', '')
 
@@ -62,6 +66,8 @@ families = 0
 for family, (names, holds) in FAMILIES.items():
     members = [n for n in numbers if re.fullmatch(names, n)]
     if len(members) < 2: wrong.append(f'{family}: only {len(members)} found, has something been renamed?')
+    if names == WRAPPER_FIELDS and len(members) != numbers.get('WRAPPER_CELLS'):
+        wrong.append(f'{family}: WRAPPER_CELLS must match the {len(members)} field offsets')
     taken = {}
     for name in members:
         n = numbers[name]
