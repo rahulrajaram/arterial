@@ -83,13 +83,17 @@ fn new_words_hash(words: [u64]) -> u64 {
 
 /// Installs definition `d` of LIBRARY, whose symbol is `s`, and returns whether it was in the image. Nothing is collected meanwhile.
 fn install_definition(mut rt: Rt, d: u64, s: u64) -> bool needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    if rt.image is .Unread { rt.image = find_image()? }
+    if rt.image is .Unread { find_image(mut rt)? }
     let .At(image) = rt.image else { return false }
     let entry = load(image + (IMAGE_RECORDS + d) * 8)
     if entry == 0 { return false }
     let record = image + (entry & 0xffff_ffff) * 8
     let length = entry >> 32
-    if load(record + READY_CHECK * 8) != words_hash(record, length) || load(record + READY_TEXT * 8) != definition_hash(LIBRARY[d].text) { fail wrong_image() }
+    if load(record + READY_CHECK * 8) != words_hash(record, length) || load(record + READY_TEXT * 8) != definition_hash(LIBRARY[d].text) {
+        // Nothing asked for one kept apart, so the text is compiled instead.
+        if rt.is_image_apart { return false }
+        fail wrong_image()
+    }
     let at = record + READY_START * 8
     for _ in 0..load(record + READY_BEFORE * 8) {
         let before = library_symbol(mut rt, LIBRARY[load(at)])?
@@ -178,15 +182,22 @@ fn named_by(mut rt: Rt, image: u64, n: u64) -> u64 needs { std.Unsafe } fails { 
 
 fn wrong_image() -> Refused { refuse("the ready-made library in this program is damaged or belongs to another one: build it again") }
 
-/// Looks behind the program that is running. The file stays mapped, for reading only.
-fn find_image() -> Image needs { Sys, std.Unsafe } fails { Refused } {
+/// Looks behind the program that is running, then in `rt.ready_cache` if that isn't "": see ready_cache.blood. The file stays mapped, for reading only.
+fn find_image(mut rt: Rt) needs { Sys, std.Unsafe } fails { Refused } {
     let fd = Sys.open(c"/proc/self/exe", 0x80000) // O_CLOEXEC
-    if fd < 0 { return .Absent }
+    if fd < 0 { rt.image = .Absent; return }
     let size = Sys.seek(fd, 0, 2)
     let at = if size > 0 { Sys.map(0, size.to_u64(), 1, 2, fd, 0) } else { std.u64.MAX } // PROT_READ, MAP_PRIVATE
     let _ = Sys.close(fd)
-    if at == std.u64.MAX { return .Absent }
-    image_in(at, size.to_u64())?
+    if at == std.u64.MAX { rt.image = .Absent; return }
+    let found = image_in(at, size.to_u64())?
+    if found is .Absent && rt.ready_cache != "" {
+        let apart = cached_image(rt.ready_cache, at, size.to_u64())
+        rt.is_image_apart = apart is .At(_)
+        rt.image = apart
+        return
+    }
+    rt.image = found
 }
 
 /// The image at the end of the file of `size` bytes that lies at `at`.
@@ -398,12 +409,8 @@ pub fn precompile(memory: Memory, out: str) -> str needs { Sys, execmem.Sys, std
     if n >= 16 && word_in(bytes, n - 8) == IMAGE_END { bytes.truncate(n - 16 - std.num.min(word_in(bytes, n - 16) * 8, n - 16)) }
     while bytes.len() % 16 != 0 { bytes.push(0) }
     if bytes.len() < SHAPE_WORDS * 8 { return "$own is no program" }
-    let shape: u64 = 2
-    for i in 0..SHAPE_WORDS { shape = mixed(shape, word_in(bytes, i * 8)) }
-    let words = try { let w = ImageWriter {}; make_image(memory, mut w, bytes.len(), shape)? } catch { Refused { what, .. } => { return what } }
-    words.push(words.len())
-    words.push(IMAGE_END)
-    for word in words { for k in 0..8u64 { bytes.push((word >> k * 8 & 255).to_u8()) } }
+    let words = try { image_words(memory, mut bytes)? } catch { Refused { what, .. } => { return what } }
+    for word in words { push_word(mut bytes, word) }
     try {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(out), .Truncate, 0o755)?
         let written = try std.sys.Fs.write_all(fd, bytes)
@@ -411,6 +418,23 @@ pub fn precompile(memory: Memory, out: str) -> str needs { Sys, execmem.Sys, std
         written?
     } catch { _ => { return "cannot write $out" } }
     ""
+}
+
+/// Pads the file of a program to whole pairs of words and gives the image for it, with its count and `IMAGE_END`: what goes behind it.
+fn image_words(memory: Memory, mut program: Vec<u8>) -> Vec<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    while program.len() % 16 != 0 { program.push(0) }
+    let w = ImageWriter {}
+    let words = make_image(memory, mut w, program.len(), shape_in(program))?
+    words.push(words.len())
+    words.push(IMAGE_END)
+    words
+}
+
+/// `shape_of` for a file that is not in memory of its own.
+fn shape_in(bytes: [u8]) -> u64 {
+    let shape: u64 = 2
+    for i in 0..SHAPE_WORDS { shape = mixed(shape, word_in(bytes, i * 8)) }
+    shape
 }
 
 fn word_in(bytes: [u8], at: u64) -> u64 {

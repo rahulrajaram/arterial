@@ -1,0 +1,128 @@
+/// The command line: what each form asks for, without doing any of it. `run_file` in main.blood does it.
+///
+/// The forms that came first stay as they were, word for word, status and all: `arterial [--print-values] [--diagnostics OUT] FILE`,
+/// `arterial --explain CODE` and `arterial --precompile OUT`. Commands are added before them: `run`, `eval`, `check`, `explain`, `build` and `help`.
+/// A command word alone is still the name of a file when there is such a file, so that no program that worked before changes.
+namespace arterial
+
+/// What a command line asks for. `Usage`: nothing, it is wrong, and `Command.arg` says how to write it.
+@derive(Copy, Eq) enum Task { Run, Check, Explain, Precompile, Build, Help, Usage }
+
+/// Where the text of a program comes from: a file, standard input, or the command line itself.
+@derive(Copy, Eq) enum Source { File, Stdin, Text }
+
+/// `arg` is the file, the text of the forms, the code to explain, the file to write, or the usage line. `out` is the file of diagnostics, or "".
+struct Command { task: Task, arg: str = "", source: Source = .File, out: str = "", shows_values: bool = false }
+
+/// What a wrong command line of the first forms gives. tests/output.sh has it word for word.
+const LEGACY_USAGE: str = "usage: arterial [--print-values] [--diagnostics OUT] FILE, or arterial --explain CODE, or arterial --precompile OUT"
+
+const RUN_USAGE: str = "usage: arterial run [-p|--print-values] [-d|--diagnostics OUT] FILE|-"
+const EVAL_USAGE: str = "usage: arterial eval [-p|--print-values] [-d|--diagnostics OUT] EXPR"
+const CHECK_USAGE: str = "usage: arterial check [-d|--diagnostics OUT] FILE|-"
+const EXPLAIN_USAGE: str = "usage: arterial explain CODE"
+const BUILD_USAGE: str = "usage: arterial build [-o|--output OUT]"
+
+/// What `arterial help` writes to standard output.
+const HELP: str = "arterial: a Common Lisp compiler
+
+  arterial run [-p] [-d OUT] FILE|-   evaluate each form of FILE; - reads standard input
+  arterial eval [-p] [-d OUT] EXPR    evaluate the forms in EXPR
+  arterial check [-d OUT] FILE|-      read every form without running it (only IN-PACKAGE and DEFPACKAGE run)
+  arterial explain CODE               say what the code of an error means
+  arterial build                      make the library ready-made for this program; every later run uses it
+  arterial build -o OUT               write a copy of this program with its library ready-made inside to OUT
+  arterial help                       this text
+
+  -p, --print-values      also print the value or the error of each form
+  -d, --diagnostics OUT   also write each report to OUT, one line of JSON each
+  --                      the next word is the file or the expression, even if it starts with -
+
+  The first forms work as before: arterial [--print-values] [--diagnostics OUT] FILE, arterial -e EXPR,
+  arterial --explain CODE, arterial --precompile OUT.
+
+Exit status: 0 all well, 1 a form ended in an error, 2 bad usage or input or output, 3 something unsupported.
+The ready-made library goes to $$ARTERIAL_CACHE_DIR, else $$XDG_CACHE_HOME/arterial, else ~/.cache/arterial, and only a run of the very
+program that made it uses it; without it the same answers take longer. ARTERIAL_CACHE=off ignores it."
+
+/// Whether `word` names a command when it comes first.
+fn is_command_word(word: str) -> bool {
+    word == "run" || word == "eval" || word == "check" || word == "explain" || word == "build" || word == "help"
+}
+
+fn usage(text: str) -> Command { Command { task: .Usage, arg: text.clone() } }
+
+/// What `args` ask for, `args` being the words after the name of the program. `lone_is_file`: the only word names a file that exists.
+fn parse_command(args: [str], lone_is_file: bool) -> Command {
+    if args.len() == 2 && args[0] == "--explain" { return Command { task: .Explain, arg: args[1].clone() } }
+    if args.len() == 2 && args[0] == "--precompile" { return Command { task: .Precompile, arg: args[1].clone() } }
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { return Command { task: .Help } }
+    if args.len() > 0 && is_command_word(args[0]) && (args.len() > 1 || !lone_is_file) { return parse_subcommand(args) }
+    parse_legacy(args)
+}
+
+/// The first form, and `-e EXPR` in the place of FILE. Each option at most once, before the file.
+fn parse_legacy(args: [str]) -> Command {
+    let shows_values = false
+    let out = ""
+    let at: u64 = 0
+    while at + 1 < args.len() {
+        if args[at] == "--print-values" && !shows_values { shows_values = true; at += 1 }
+        else if args[at] == "--diagnostics" && out == "" && at + 2 < args.len() { out = args[at + 1].clone(); at += 2 }
+        else { break }
+    }
+    if at + 2 == args.len() && args[at] == "-e" {
+        return Command { task: .Run, arg: args[at + 1].clone(), source: .Text, out: out, shows_values: shows_values }
+    }
+    if at + 1 != args.len() || args[at].starts_with("-") { return usage(LEGACY_USAGE) }
+    Command { task: .Run, arg: args[at].clone(), out: out, shows_values: shows_values }
+}
+
+/// A command and what follows it.
+fn parse_subcommand(args: [str]) -> Command {
+    let word = args[0].clone()
+    let rest = args.len() - 1
+    if word == "help" { return Command { task: .Help } }
+    if word == "explain" { return if rest == 1 && !args[1].starts_with("-") { Command { task: .Explain, arg: args[1].clone() } } else { usage(EXPLAIN_USAGE) } }
+    if word == "build" {
+        if rest == 0 { return Command { task: .Build } }
+        if rest == 2 && (args[1] == "-o" || args[1] == "--output") { return Command { task: .Precompile, arg: args[2].clone() } }
+        return usage(BUILD_USAGE)
+    }
+    let is_eval = word == "eval"
+    let is_check = word == "check"
+    let text = if is_eval { EVAL_USAGE } else if is_check { CHECK_USAGE } else { RUN_USAGE }
+    let shows_values = false
+    let has_out = false
+    let out = ""
+    let at: u64 = 1
+    while at < args.len() {
+        let a = args[at].clone()
+        if a == "--" { at += 1; break }
+        if (a == "-p" || a == "--print-values") && !is_check {
+            if shows_values { return usage(text) }
+            shows_values = true
+            at += 1
+        } else if a == "-d" || a == "--diagnostics" {
+            if has_out || at + 1 >= args.len() || args[at + 1] == "" { return usage(text) }
+            has_out = true
+            out = args[at + 1].clone()
+            at += 2
+        } else if a.starts_with("-") && a != "-" { return usage(text) }
+        else { break }
+    }
+    if at + 1 != args.len() { return usage(text) }
+    let operand = args[at].clone()
+    let source = if is_eval { Source.Text } else if operand == "-" { Source.Stdin } else { Source.File }
+    if source == Source.File && operand == "" { return usage(text) }
+    Command { task: if is_check { .Check } else { .Run }, arg: operand, source: source, out: out, shows_values: shows_values }
+}
+
+/// The name a program has in its reports.
+fn source_name(c: Command) -> str {
+    match c.source {
+        .File => c.arg.clone()
+        .Stdin => "<stdin>"
+        .Text => "<eval>"
+    }
+}

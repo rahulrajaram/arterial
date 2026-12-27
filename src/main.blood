@@ -302,11 +302,12 @@ fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Evaluates the program in `file`, writing each result, if asked to, before the next form starts. Reports go to standard error and to `out`.
-fn run(file: str, text: str, out: str, memory: Memory, shows_values: bool) -> u8 needs { Sys, execmem.Sys, std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+fn run(file: str, text: str, out: str, memory: Memory, shows_values: bool, cache: str) -> u8 needs { Sys, execmem.Sys, std.Unsafe, std.sys.Stdio, std.sys.Fs } {
     let s = try { Session.with(text, memory)? } catch {
         Refused { what, .. } => { std.sys.Stdio.eprintln("arterial: $what"); return 3 }
     }
     s.rt.image = .Unread
+    s.rt.ready_cache = cache.clone()
     s.rt.file = file.clone()
     s.shows_values = shows_values
     if out != "" {
@@ -386,36 +387,111 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     status
 }
 
+/// Does what the command line asks for: see cli.blood.
 pub fn run_file(memory: Memory) -> u8 needs { Sys, execmem.Sys, std.Unsafe, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
-    if args.len() == 2 && args[0] == "--explain" {
-        let .Some(text) = explanation(args[1]) else {
-            std.sys.Stdio.eprintln("arterial: there is no code ${args[1]}")
-            return 2
+    let lone_is_file = args.len() == 1 && is_command_word(args[0]) && (try { std.sys.Fs.exists(args[0])? } catch { _ => false })
+    let c = parse_command(args, lone_is_file)
+    match c.task {
+        .Usage => { std.sys.Stdio.eprintln(c.arg); 2 }
+        .Help => print_line(HELP)
+        .Explain => {
+            let .Some(text) = explanation(c.arg) else {
+                std.sys.Stdio.eprintln("arterial: there is no code ${c.arg}")
+                return 2
+            }
+            print_line(text)
         }
-        try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { _ => { std.sys.Stdio.eprintln("arterial: $OUTPUT_FAILED"); return 2 } }
-        return 0
+        .Build => {
+            let dir = ready_cache_dir()
+            if dir == "" { std.sys.Stdio.eprintln("arterial: there is no place for the ready-made library: set ARTERIAL_CACHE_DIR, XDG_CACHE_HOME or HOME, and not ARTERIAL_CACHE=off"); return 2 }
+            let b = build_cache(memory, dir)
+            if b.problem != "" { std.sys.Stdio.eprintln("arterial: ${b.problem}"); return 2 }
+            print_line(if b.is_inside { "this program has its library ready-made inside" } else { b.path.clone() })
+        }
+        .Precompile => {
+            let what = precompile(memory, c.arg)
+            if what != "" { std.sys.Stdio.eprintln("arterial: $what"); return 2 }
+            0
+        }
+        .Run | .Check => {
+            let file = source_name(c)
+            let text = program_text(c) ?? {
+                std.sys.Stdio.eprintln(if c.source == Source.Stdin { "arterial: cannot read standard input" } else { "arterial: cannot read $file" })
+                return 2
+            }
+            let cache = ready_cache_dir()
+            if c.task == Task.Check { check(file, text, c.out, memory, cache) } else { run(file, text, c.out, memory, c.shows_values, cache) }
+        }
     }
-    if args.len() == 2 && args[0] == "--precompile" {
-        let what = precompile(memory, args[1])
-        if what != "" { std.sys.Stdio.eprintln("arterial: $what"); return 2 }
-        return 0
+}
+
+/// Writes `text` and a newline to standard output. 2 if it cannot be written.
+fn print_line(text: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { _ => { std.sys.Stdio.eprintln("arterial: $OUTPUT_FAILED"); return 2 } }
+    0
+}
+
+/// The text of the program that `c` names, or nothing if it cannot be read or is not UTF-8.
+fn program_text(c: Command) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    match c.source {
+        .Text => .Some(c.arg.clone())
+        .File => try { .Some(std.sys.Fs.read_text(c.arg)?) } catch { _ => .None }
+        .Stdin => try { let b = std.sys.Stdio.read_all_bytes(STDIN_LIMIT)?; .Some(b.to_str()?) } catch { _ => .None }
     }
-    let shows_values = false
-    let out = ""
-    let at: u64 = 0
-    while at + 1 < args.len() {
-        if args[at] == "--print-values" && !shows_values { shows_values = true; at += 1 }
-        else if args[at] == "--diagnostics" && out == "" && at + 2 < args.len() { out = args[at + 1].clone(); at += 2 }
-        else { break }
+}
+
+/// The most that a program on standard input can have, as for a file of the largest program arterial reads.
+const STDIN_LIMIT: u64 = 1073741824
+
+/// Whether the form at `at` changes how the rest is read, so that `check` must run it: IN-PACKAGE and DEFPACKAGE, which also take effect
+/// when a file is compiled (CLHS 3.2.3.1.1 and the entries of the two macros).
+fn changes_reading(text: [u8], at: u64) -> bool {
+    if at >= text.len() || text[at] != 40 { return false }
+    let head = name_in(text, Span { from: at + 1, to: after_token(text, at + 1) })
+    head == "IN-PACKAGE" || head == "DEFPACKAGE"
+}
+
+/// Reads the program in `file` without running it, but for the forms that change how the rest is read. Reports what cannot be read as `run`
+/// would, to standard error and to `out`. The status is that of `run`: 1 if text cannot be read or a form that ran ended in an error.
+///
+/// It does not expand macros or compile: a form that reads well can still fail when it runs.
+fn check(file: str, text: str, out: str, memory: Memory, cache: str) -> u8 needs { Sys, execmem.Sys, std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+    let s = try { Session.with(text, memory)? } catch {
+        Refused { what, .. } => { std.sys.Stdio.eprintln("arterial: $what"); return 3 }
     }
-    if at + 1 != args.len() || args[at].starts_with("-") {
-        std.sys.Stdio.eprintln("usage: arterial [--print-values] [--diagnostics OUT] FILE, or arterial --explain CODE, or arterial --precompile OUT")
-        return 2
+    s.rt.image = .Unread
+    s.rt.ready_cache = cache.clone()
+    s.rt.file = file.clone()
+    s.shows_values = false
+    if out != "" {
+        if is_same_file(file, out) { std.sys.Stdio.eprintln("arterial: $out is the program itself"); return 2 }
+        try { std.sys.Fs.write(out, std.bytes.of_str(run_event(s.rt)))? } catch { _ => { std.sys.Stdio.eprintln("arterial: cannot write $out"); return 2 } }
     }
-    let file = args[at].clone()
-    let text = try { std.sys.Fs.read_text(file)? } catch {
-        _ => { std.sys.Stdio.eprintln("arterial: cannot read $file"); return 2 }
+    s.rt.says_mistakes = true
+    s.rt.has_one_output = is_same_file("/dev/fd/1", "/dev/fd/2")
+    s.rt.is_terminal = std.sys.Stdio.is_tty(1)
+    s.rt.asks_user = std.sys.Stdio.is_tty(0)
+    let handled = try { handle_signals(mut s.rt)?; "" } catch { Refused { what, .. } => what }
+    if handled != "" { std.sys.Stdio.eprintln("arterial: $handled"); return 3 }
+    while true {
+        let form: Option<u64> = try {
+            let f = s.next_form()?
+            if f is .Some(x) {
+                if changes_reading(s.rt.live, s.reader.form_at) { let _ = s.evaluate(x)? } else { s.reader.has_marks = false }
+            }
+            f
+        } catch {
+            Refused { what, .. } => {
+                if what != OUTPUT_FAILED { add_refusal(mut s.rt, what) }
+                for i in 0..s.rt.reports.len() { let d = s.rt.reports[i].clone(); publish(mut s.rt, d, out) }
+                if s.rt.output_failed { return end_without_output(mut s.rt, out) }
+                return if s.rt.diagnostics_failed { 2 } else { 3 }
+            }
+        }
+        for i in 0..s.rt.reports.len() { let d = s.rt.reports[i].clone(); publish(mut s.rt, d, out) }
+        if s.rt.output_failed { return end_without_output(mut s.rt, out) }
+        if form is .None { break }
     }
-    run(file, text, out, memory, shows_values)
+    if s.rt.diagnostics_failed { 2 } else if s.failed { 1 } else { 0 }
 }

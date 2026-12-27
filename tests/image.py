@@ -5,6 +5,8 @@ It also checks that the library is used, that a wrong one is refused, and that w
 import concurrent.futures as cf,glob,os,re,struct,subprocess as sp,sys,tempfile
 here=os.path.dirname(os.path.abspath(__file__)); plain=os.path.abspath(sys.argv[1] if len(sys.argv)>1 else here+'/../arterial')
 if not os.access(plain,os.X_OK): sys.exit('build first: blood build arterial.main -o arterial')
+# The programs without the library must not find one that `arterial build` keeps apart.
+os.environ['ARTERIAL_CACHE']='off'
 bad=[]
 def check(name,is_right):
     if not is_right: bad.append(name); print('FAIL',name)

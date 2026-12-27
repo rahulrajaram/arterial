@@ -1,0 +1,187 @@
+/// The ready-made library kept apart from the program, so that a program that was just built has it without a copy of itself.
+///
+/// `arterial build` writes it to a directory of its own (`ready_cache_dir`), in a file named after the size and the shape of the program, and every run of
+/// that same program uses it when it has no image behind it. The file has CACHE_MAGIC, the size of the program's file, a hash of all of that file, the
+/// `Stamp` of that file and whether it can stand for the hash, and then an image as `--precompile` writes it behind a program, with its count and
+/// IMAGE_END at the end.
+///
+/// It is used only if it was made by the program that is running, and the checksum of its head holds. Which program made it, the hash says. Reading
+/// all of the program for it takes about as long as compiling a few definitions from their text, so the stamp says it instead when nothing about the file has
+/// changed since: the same file (device and inode), size and times. The kernel sets the time of the last change, and a running program cannot be
+/// written to, so a file with the stamp has the contents it had. Only a stamp whose time of change was over a second old when the library was made counts
+/// (two over a file system that keeps whole seconds), since two changes within one tick of the clock have the same time, as in Git's racy index. Otherwise it is as if there were none: the
+/// definitions are compiled from their text, with the same answers. A record is checked when it is first needed, as one behind the program is, and
+/// one that is wrong is compiled from its text instead (see `install_definition`). It is never refused, as nothing in the command line asked for it.
+///
+/// What comes later plugs in here, behind the same commands: files that COMPILE-FILE writes would be kept beside it under a hash of their source and of
+/// this program, and a program built with its library inside (a fast start) needs none of this, as `find_image` finds its image first.
+namespace arterial
+
+const CACHE_MAGIC: u64 = 0x3265_6761_6d69_6461
+/// The words before the image: the magic number, the size and the hash of the program, its stamp, and 1 if the stamp can stand for the hash.
+const CACHE_HEAD: u64 = 10
+const CACHE_STAMP: u64 = 3
+const CACHE_TRUSTED: u64 = 9
+
+/// What the system says of a file: its device and inode, its size, and the times of the last change of its contents and of the last change at all,
+/// in seconds and nanoseconds, as in `struct stat` on Linux x86-64.
+@derive(Copy, Eq) struct Stamp { device: u64, inode: u64, size: u64, modified: u64, modified_ns: u64, changed: u64, changed_ns: u64 }
+
+/// The stamp of the file of the program that is running. `scratch` has room for the 144 bytes of `struct stat`.
+fn program_stamp(scratch: u64) -> Option<Stamp> needs { Sys, std.Unsafe } {
+    if Sys.stat(c"/proc/self/exe".as_ptr(), scratch) != 0 { return .None }
+    .Some(Stamp { device: load(scratch), inode: load(scratch + 8), size: load(scratch + 48), modified: load(scratch + 88), modified_ns: load(scratch + 96), changed: load(scratch + 104), changed_ns: load(scratch + 112) })
+}
+
+fn stamp_words(s: Stamp) -> Vec<u64> { [s.device, s.inode, s.modified, s.modified_ns, s.changed, s.changed_ns] }
+
+/// The head of the file for a program of `size` bytes with this hash, and its stamp if that can stand for the hash.
+fn cache_head(size: u64, hash: u64, stamp: Option<Stamp>) -> Vec<u64> {
+    let out: Vec<u64> = [CACHE_MAGIC, size, hash]
+    if stamp is .Some(s) { for w in stamp_words(s) { out.push(w) }; out.push(1) } else { for _ in 0..7u64 { out.push(0) } }
+    out
+}
+
+/// Whether the file of `stamp` changed long enough before `now` (seconds and nanoseconds) that a later change would have another time.
+fn is_stamp_settled(stamp: Stamp, now: u64, now_ns: u64) -> bool {
+    let margin: u64 = if stamp.changed_ns == 0 && stamp.modified_ns == 0 { 2 } else { 1 }
+    if now < stamp.changed { return false }
+    let age = now - stamp.changed
+    age > margin || age == margin && now_ns > stamp.changed_ns
+}
+
+/// The directory for ready-made libraries: ARTERIAL_CACHE_DIR, else XDG_CACHE_HOME/arterial, else HOME/.cache/arterial, each only if it is an
+/// absolute path, so that nothing ends up where a program happens to run. "" for none, and with ARTERIAL_CACHE=off.
+fn ready_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ARTERIAL_CACHE") is .Some(v) && v == "off" { return "" }
+    if std.sys.Env.var_non_empty("ARTERIAL_CACHE_DIR") is .Some(d) && d.starts_with("/") { return d }
+    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(d) && d.starts_with("/") { return "$d/arterial" }
+    if std.sys.Env.var_non_empty("HOME") is .Some(d) && d.starts_with("/") { return "$d/.cache/arterial" }
+    ""
+}
+
+/// The file in `dir` for a program of `size` bytes with this shape. Two programs can share it, but only one can use it.
+fn cache_file(dir: str, size: u64, shape: u64) -> str { "$dir/ready-$size-$shape.image" }
+
+/// A hash of the `size` bytes at `at`, read a word at a time. The bytes after the last one, to the end of its word, count as 0.
+fn program_hash(at: u64, size: u64) -> u64 needs { std.Unsafe } {
+    let h = mixed(3, size)
+    for i in 0..size / 8 { h = mixed(h, load(at + i * 8)) }
+    let rest = size % 8
+    if rest != 0 { h = mixed(h, load(at + size / 8 * 8) & ((1 << (rest * 8)) - 1)) }
+    h
+}
+
+/// The same for bytes that are not in memory of their own.
+fn program_hash_of(bytes: [u8]) -> u64 {
+    let size = bytes.len()
+    let h = mixed(3, size)
+    for i in 0..size / 8 { h = mixed(h, word_in(bytes, i * 8)) }
+    let rest = size % 8
+    if rest != 0 {
+        let word: u64 = 0
+        for k in 0..rest { word |= bytes[size / 8 * 8 + k].to_u64() << (k * 8) }
+        h = mixed(h, word)
+    }
+    h
+}
+
+/// The ready-made library in `dir` for the program whose file of `program_size` bytes lies at `program`, if there is one that fits it.
+fn cached_image(dir: str, program: u64, program_size: u64) -> Image needs { Sys, std.Unsafe } {
+    if program_size < SHAPE_WORDS * 8 { return .Absent }
+    let path = cache_file(dir, program_size, shape_of(program))
+    if path.len() >= 4096 { return .Absent }
+    // The name, ended by 0, and the record of `stat` behind it. These pages are not given back: they are needed once in a process.
+    let name = Sys.map(0, 8192, 3, 0x22, -1, 0) // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
+    if name == std.u64.MAX { return .Absent }
+    for i in 0..path.len() { std.ffi.MutPtr.from_raw<u8>(name + i).write(path.byte(i)) }
+    std.ffi.MutPtr.from_raw<u8>(name + path.len()).write(0u8)
+    let fd = Sys.open_mode(name, 0x80000, 0) // O_RDONLY | O_CLOEXEC
+    if fd < 0 { return .Absent }
+    let size = Sys.seek(fd, 0, 2)
+    let at = if size > 0 { Sys.map(0, size.to_u64(), 1, 2, fd, 0) } else { std.u64.MAX } // PROT_READ, MAP_PRIVATE
+    let _ = Sys.close(fd)
+    if at == std.u64.MAX { return .Absent }
+    cached_image_in(at, size.to_u64(), program, program_size, program_stamp(name + 4096))
+}
+
+/// The image in the file of `size` bytes at `at`, if it was made by the program of `program_size` bytes at `program`, whose file has `stamp`, and its head
+/// is whole.
+fn cached_image_in(at: u64, size: u64, program: u64, program_size: u64, stamp: Option<Stamp>) -> Image needs { std.Unsafe } {
+    if size % 8 != 0 || size < (CACHE_HEAD + IMAGE_RECORDS + LIBRARY.len() + 2) * 8 { return .Absent }
+    if load(at) != CACHE_MAGIC || load(at + 8) != program_size || load(at + size - 8) != IMAGE_END { return .Absent }
+    let words = (size - 16) / 8 - CACHE_HEAD
+    if load(at + size - 16) != words { return .Absent }
+    let image = at + CACHE_HEAD * 8
+    if load(image + IMAGE_PROGRAM * 8) != (program_size + 15) / 16 * 16 || load(image + IMAGE_SHAPE * 8) != shape_of(program) { return .Absent }
+    if !has_sound_head(image, words) { return .Absent }
+    let is_stamped = load(at + CACHE_TRUSTED * 8) == 1 && stamp is .Some(s) && s.size == program_size && words_at(at + CACHE_STAMP * 8, 6) == stamp_words(s)
+    if !is_stamped && load(at + 16) != program_hash(program, program_size) { return .Absent }
+    .At(image)
+}
+
+fn words_at(at: u64, count: u64) -> Vec<u64> needs { std.Unsafe } {
+    let out: Vec<u64> = []
+    for i in 0..count { out.push(load(at + i * 8)) }
+    out
+}
+
+/// Whether the head of the image of `words` words at `image` has its checksum right, and every record it gives lies inside the image.
+fn has_sound_head(image: u64, words: u64) -> bool needs { std.Unsafe } {
+    let names = load(image + IMAGE_NAMES * 8)
+    let list = load(image + IMAGE_NAME_LIST * 8)
+    if list > words || names > words { return false }
+    let head = list + names
+    if head > words || head < IMAGE_RECORDS + LIBRARY.len() { return false }
+    if load(image + IMAGE_CHECK * 8) != words_hash(image + IMAGE_CHECK * 8, head - IMAGE_CHECK) { return false }
+    for d in 0..LIBRARY.len() {
+        let entry = load(image + (IMAGE_RECORDS + d) * 8)
+        if entry == 0 { continue }
+        let start = entry & 0xffff_ffff
+        let length = entry >> 32
+        if start < head || length <= READY_START || start + length > words { return false }
+    }
+    true
+}
+
+/// What `build_cache` did: wrote `path`, found the library inside the program already, or could not because of `problem`.
+struct Built { path: str = "", is_inside: bool = false, problem: str = "" }
+
+/// Writes the ready-made library of the running program to its file in `dir`, which is made if need be, all at once.
+fn build_cache(memory: Memory, dir: str) -> Built needs { Sys, execmem.Sys, std.Unsafe, std.sys.Fs } {
+    let own = "/proc/self/exe"
+    let scratch = Sys.map(0, 4096, 3, 0x22, -1, 0) // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
+    if scratch == std.u64.MAX { return Built { problem: "out of memory" } }
+    let before = program_stamp(scratch)
+    let file = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(own, mut file)? } catch { _ => { return Built { problem: "cannot read $own" } } }
+    let bytes = file.into_vec()
+    let n = bytes.len()
+    if n >= 16 && word_in(bytes, n - 8) == IMAGE_END { return Built { is_inside: true } }
+    if n < SHAPE_WORDS * 8 { return Built { problem: "$own is no program" } }
+    let hash = program_hash_of(bytes)
+    let path = cache_file(dir, n, shape_in(bytes))
+    let words = try { image_words(memory, mut bytes)? } catch { Refused { what, .. } => { return Built { problem: what } } }
+    let stamp = settled_stamp(scratch, before, n)
+    let out: Vec<u8> = []
+    for word in cache_head(n, hash, stamp) { push_word(mut out, word) }
+    for word in words { push_word(mut out, word) }
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic(path, out)? } catch { _ => { return Built { problem: "cannot write $path" } } }
+    Built { path: path }
+}
+
+/// The stamp of the program if it is still `before`, of `size` bytes, and settled, after waiting for that if need be; nothing otherwise.
+fn settled_stamp(scratch: u64, before: Option<Stamp>, size: u64) -> Option<Stamp> needs { Sys, std.Unsafe } {
+    let .Some(b) = before else { return .None }
+    if b.size != size { return .None }
+    for _ in 0..30u64 {
+        if Sys.clock_gettime(0, scratch + 2048) != 0 { return .None } // CLOCK_REALTIME
+        if is_stamp_settled(b, load(scratch + 2048), load(scratch + 2056)) { break }
+        let _ = Sys.usleep(100000)
+    }
+    if !is_stamp_settled(b, load(scratch + 2048), load(scratch + 2056)) { return .None }
+    let after = program_stamp(scratch)
+    if after is .Some(a) && a == b { .Some(b) } else { .None }
+}
+
+fn push_word(mut out: Vec<u8>, word: u64) { for k in 0..8u64 { out.push((word >> k * 8 & 255).to_u8()) } }
