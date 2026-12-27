@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1269] = [
+const LIBRARY: [Definition; 1281] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1374,6 +1374,8 @@ const LIBRARY: [Definition; 1269] = [
     Definition { name: "%byte-spec", text: r#"(defun %byte-spec (etype)
   (cond ((%memq etype '(character base-char standard-char :default)) (values 0 nil 'character))
         ((eq etype 'bit) (values 1 nil '(unsigned-byte 8)))
+        ((eq etype 'unsigned-byte) (values 1 nil '(unsigned-byte 8)))
+        ((eq etype 'signed-byte) (values 1 t '(signed-byte 8)))
         ((and (consp etype) (eq (car etype) 'unsigned-byte) (integerp (second etype)) (>= (second etype) 1))
          (let ((w (ceiling (second etype) 8))) (values w nil (list 'unsigned-byte (* 8 w)))))
         ((and (consp etype) (eq (car etype) 'signed-byte) (integerp (second etype)) (>= (second etype) 1))
@@ -1657,7 +1659,7 @@ const LIBRARY: [Definition; 1269] = [
     Definition { name: "%finish", text: r#"(defun %finish (stream)
   (let ((text (%stream-text stream))) (%set-cdr (%slot stream stream 0) t) text))"# },
     Definition { name: "MAKE-STRING-OUTPUT-STREAM", text: r#"(defun make-string-output-stream (&key (element-type 'character))
-  (unless (eq (%known-type element-type) 'character) (%refuse "this element type of a string stream is not supported:" element-type))
+  (unless (%memq (%known-type element-type) '(character base-char standard-char)) (%refuse "this element type of a string stream is not supported:" element-type))
   (%string-stream))"# },
     Definition { name: "GET-OUTPUT-STREAM-STRING", text: r#"(defun get-output-stream-string (stream)
   (let ((text (%stream-text stream))) (%set-car (%slot stream stream 0) nil) text))"# },
@@ -2686,7 +2688,7 @@ const LIBRARY: [Definition; 1269] = [
     (tagbody next
       (when (< i end)
         (unless (eq (char control i) #\~) (setq i (1+ i)) (go next))
-        (if (< from i) (%format-write state (%part control from i)))
+        (if (< from i) (if %format-fill-mode (%format-fill-write state (%part control from i)) (%format-write state (%part control from i))))
         (multiple-value-bind (at colon atsign) (%format-prefix control (1+ i) end)
           (let ((parameters (%format-parameters control (1+ i) at state)) (c (char control at)))
             (setq i (1+ at))
@@ -2699,7 +2701,9 @@ const LIBRARY: [Definition; 1269] = [
                  (let ((ended (case c
                        (#\{ (%format-iterate control (car clauses) parameters colon atsign once state))
                        (#\[ (%format-choose control clauses parameters colon atsign state))
-                       (#\< (%format-justify control clauses parameters colon atsign state))
+                       (#\< (if (%memq once '(:colon :both))
+                                (%format-logical-block control clauses parameters colon atsign (eq once :both) state)
+                                (%format-justify control clauses parameters colon atsign state)))
                        (t (%format-recase control (car clauses) parameters colon atsign state)))))
                    (if ended (return-from %format-part ended)))
                  (setq i after)))
@@ -2718,7 +2722,7 @@ const LIBRARY: [Definition; 1269] = [
               (t (%format-simple control c parameters colon atsign state)))))
         (setq from i)
         (go next)))
-    (if (< from end) (%format-write state (%part control from end)))
+    (if (< from end) (if %format-fill-mode (%format-fill-write state (%part control from end)) (%format-write state (%part control from end))))
     nil))"# },
     // Where the character of the directive is whose parameters begin at I, and whether it has : and @.
     Definition { name: "%format-prefix", text: r#"(defun %format-prefix (control i end)
@@ -2835,7 +2839,7 @@ const LIBRARY: [Definition; 1269] = [
      (pprint-newline (cond ((and colon at) :mandatory) (colon :fill) (at :miser) (t :linear)) (car state)))
     ((#\I #\i)
      (%format-check parameters 1 control)
-     (pprint-indent (if colon :current :block) (%format-count (car parameters) 0 control) (car state)))
+     (pprint-indent (if colon :current :block) (%format-scale (car parameters) 0 control) (car state)))
     (#\/ (%refuse "FORMAT does not support this directive:" (list c control)))
     (t (%format-mistake "FORMAT has no such directive here:" (list c control)))))"# },
     Definition { name: "%format-call-user", text: r#"(defun %format-call-user (control name parameters colon at state)
@@ -3128,9 +3132,55 @@ const LIBRARY: [Definition; 1269] = [
         ((= step 0) 0)
         (t (- step (mod (- column to) step)))))"# },
     // ~<...~> (CLHS 22.3.6.2). Each part but those that a ~^ ends has its text. The first one, if a ~:; is behind it, is written only if the others do not fit on the line.
+    Definition { name: "%format-fill-write", text: r#"(defun %format-fill-write (state text)
+  (let ((i 0) (n (%string-length text)) (start 0))
+    (tagbody next
+      (when (< i n)
+        (cond ((eq (char text i) #\Space)
+               (let ((j i))
+                 (tagbody sp (when (and (< j n) (eq (char text j) #\Space)) (setq j (1+ j)) (go sp)))
+                 (if (< start i) (%format-write state (%part text start i)))
+                 (%format-write state (%part text i j))
+                 (pprint-newline :fill (car state))
+                 (setq i j start j)))
+              (t (setq i (1+ i))))
+        (go next)))
+    (if (< start n) (%format-write state (%part text start n)))))"# },
+    Definition { name: "%format-logical-block", text: r#"(defun %format-logical-block (control clauses parameters colon at fill state)
+  (%format-check parameters 0 control)
+  (let ((n (length clauses)) (prefix (if colon "(" "")) (suffix (if colon ")" "")) (per-line nil) (body nil))
+    (cond ((= n 1) (setq body (car clauses)))
+          ((= n 2)
+           (let ((c0 (car clauses)))
+             (setq prefix (%part control (car c0) (car (cdr c0))))
+             (setq per-line (eq (cdr (cdr c0)) :per-line))
+             (setq body (car (cdr clauses)))))
+          ((= n 3)
+           (let ((c0 (car clauses)) (c2 (car (cdr (cdr clauses)))))
+             (setq prefix (%part control (car c0) (car (cdr c0))))
+             (setq per-line (eq (cdr (cdr c0)) :per-line))
+             (setq body (car (cdr clauses)))
+             (setq suffix (%part control (car c2) (car (cdr c2))))))
+          (t (%format-mistake "too many clauses in ~<...~:> of FORMAT:" control)))
+    (when (position #\~ prefix) (%format-mistake "prefix of ~<...~:> cannot contain format directives:" control))
+    (when (position #\~ suffix) (%format-mistake "suffix of ~<...~:> cannot contain format directives:" control))
+    (let ((obj (if at
+                   (prog1 (car (cdr state)) (%set-car (cdr state) nil))
+                   (%format-argument state))))
+      (when (and (not at) (not (listp obj)))
+        (let ((%format-fill-mode nil))
+          (write obj :stream (car state)))
+        (return-from %format-logical-block nil))
+      (let ((%format-fill-mode fill))
+        (%call-block (lambda (%to)
+                       (%format-clause control body (%list* %to obj nil obj)))
+                     (car state) obj per-line prefix suffix))
+      nil)))"# },
     Definition { name: "%format-justify", text: r#"(defun %format-justify (control clauses parameters colon at state)
   (%format-check parameters 4 control)
   (%format-no-layout control)
+  (dolist (cl clauses)
+    (if (eq (cdr (cdr cl)) :per-line) (%format-mistake "FORMAT does not allow ~@; in ~<...~>:" control)))
   (let* ((width (%format-width (car parameters) control))
          (step (%format-count (nth 1 parameters) 1 control))
          (least (%format-width (nth 2 parameters) control))
@@ -3233,12 +3283,16 @@ const LIBRARY: [Definition; 1269] = [
             ((#\{ #\[ #\( #\<) (setq depth (1+ depth)))
             ((#\} #\] #\) #\> #\;)
              (when (= depth 0)
-               (if (or atsign (and (< (1+ i) (if colon (1- at) at)) (not (and colon (eq c #\;) (eq open #\<))))) (%refuse "FORMAT does not support parameters or @ at the end of a clause:" control))
+               (if (or (and atsign (not (and (eq open #\<) (or (eq c #\;) (and (eq c #\>) colon)))))
+                       (and (< (1+ i) (if (and colon atsign) (- at 2) (if (or colon atsign) (1- at) at))) (not (and colon (eq c #\;) (eq open #\<)))))
+                   (%refuse "FORMAT does not support parameters or @ at the end of a clause:" control))
                (cond ((and (eq c #\;) (eq open #\<))
                       (if (and colon clauses) (%format-mistake "~:; stands behind the first part of a ~< of FORMAT only:" control))
-                      (setq clauses (cons (%list* from i (if colon (cons (1+ i) at) nil)) clauses))
+                      (setq clauses (cons (%list* from i (cond (atsign :per-line) (colon (cons (1+ i) at)) (t nil))) clauses))
                       (setq from (1+ at)))
-                     ((and (eq c #\>) colon (eq open #\<)) (%refuse "FORMAT does not support this directive:" (list "~:>" control)))
+                     ((and (eq c #\>) colon (eq open #\<))
+                      (setq clauses (cons (%list* from i is-default) clauses))
+                      (return-from %format-clauses (values (%reverse clauses) (1+ at) (if atsign :both :colon))))
                      ((eq c #\;)
                       (unless (eq open #\[) (%format-mistake "a ~; stands where FORMAT does not allow it in" control))
                       (if is-default (%refuse "a clause of ~[ after the one for all other numbers is not supported in FORMAT:" control))
@@ -3981,6 +4035,7 @@ const LIBRARY: [Definition; 1269] = [
                ((eq type 'hash-table) (hash-table-p object))
                ((eq type 'restart) (%structure-p object restart))
                ((eq type 'readtable) (%structure-p object readtable))
+               ((eq type 'environment) (%structure-p object environment))
                ((eq type 'pathname) (pathnamep object))
                ((eq type 'logical-pathname) (%structure-p object logical-pathname))
                ((eq type 'random-state) (random-state-p object))
@@ -4283,7 +4338,7 @@ const LIBRARY: [Definition; 1269] = [
     // The types that have a name but no other form here, except those a program defines and the conditions, each with all its supertypes.
     Definition { name: "%object-types", text: r#"(defun %object-types ()
   '((function) (compiled-function function) (generic-function function standard-object) (standard-generic-function generic-function function standard-object)
-    (package) (hash-table) (restart) (readtable) (random-state) (pathname) (logical-pathname pathname) (method-combination) (structure-object)
+    (package) (hash-table) (restart) (readtable) (environment) (random-state) (pathname) (logical-pathname pathname) (method-combination) (structure-object)
     (stream) (broadcast-stream stream) (concatenated-stream stream) (echo-stream stream) (file-stream stream) (string-stream stream) (synonym-stream stream) (two-way-stream stream)
     (standard-object) (class standard-object) (built-in-class class standard-object) (structure-class class standard-object) (standard-class class standard-object)
     (%condition-class class standard-object) (method standard-object) (standard-method method standard-object)))"# },
@@ -4457,7 +4512,7 @@ const LIBRARY: [Definition; 1269] = [
      (array) (bit-vector vector array sequence) (broadcast-stream stream) (character) (complex number) (concatenated-stream stream)
      (cons list sequence) (echo-stream stream) (file-stream stream) (float real number) (function) (hash-table) (integer rational real number)
      (list sequence) (logical-pathname pathname) (method-combination) (null symbol list sequence) (number) (package) (pathname) (random-state)
-     (ratio rational real number) (rational real number) (readtable) (real number) (restart) (sequence) (stream) (string vector array sequence)
+     (ratio rational real number) (rational real number) (readtable) (environment) (real number) (restart) (sequence) (stream) (string vector array sequence)
      (string-stream stream) (symbol) (synonym-stream stream) (t) (two-way-stream stream) (vector array sequence))
     (standard-class
      (built-in-class class standard-object) (class standard-object) (generic-function function standard-object) (method standard-object)
@@ -5841,6 +5896,18 @@ const LIBRARY: [Definition; 1269] = [
     Definition { name: "HASH-TABLE-REHASH-THRESHOLD", text: r#"(defun hash-table-rehash-threshold (table)
   (unless (hash-table-p table) (error 'type-error :datum table :expected-type 'hash-table))
   1.0)"# },
+    Definition { name: "HASH-TABLE-SIZE", text: r#"(defun hash-table-size (table)
+  (unless (hash-table-p table) (error 'type-error :datum table :expected-type 'hash-table))
+  (max 8 (%table-used table)))"# },
+    Definition { name: "LISP-IMPLEMENTATION-TYPE", text: r#"(defun lisp-implementation-type () "Arterial")"# },
+    Definition { name: "LISP-IMPLEMENTATION-VERSION", text: r#"(defun lisp-implementation-version () "0.1")"# },
+    Definition { name: "SHORT-SITE-NAME", text: r#"(defun short-site-name () nil)"# },
+    Definition { name: "LONG-SITE-NAME", text: r#"(defun long-site-name () nil)"# },
+    Definition { name: "MACHINE-INSTANCE", text: r#"(defun machine-instance () nil)"# },
+    Definition { name: "MACHINE-TYPE", text: r#"(defun machine-type () "X86-64")"# },
+    Definition { name: "MACHINE-VERSION", text: r#"(defun machine-version () nil)"# },
+    Definition { name: "SOFTWARE-TYPE", text: r#"(defun software-type () "Linux")"# },
+    Definition { name: "SOFTWARE-VERSION", text: r#"(defun software-version () nil)"# },
     Definition { name: "STREAM-EXTERNAL-FORMAT", text: r#"(defun stream-external-format (stream)
   (unless (streamp stream) (error 'type-error :datum stream :expected-type 'stream))
   :default)"# },
