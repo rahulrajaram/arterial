@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1260] = [
+const LIBRARY: [Definition; 1269] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -710,7 +710,28 @@ const LIBRARY: [Definition; 1260] = [
     // The macros of Lisp expand to forms with names that no program knows, so their functions are not shown. These stand for them, always the same for a name.
     Definition { name: "%standard-macro", text: r#"(defun %standard-macro (name)
   (cdr (or (dolist (x %macro-functions nil) (if (eq (car x) name) (return x)))
-           (let ((new (cons name (lambda (form environment) (%refuse "expanding a call of this is not supported:" name)))))
+           (let ((new (cons name
+                            (cond ((eq name 'pop)
+                                   (lambda (form environment)
+                                     (unless (and (consp (cdr form)) (null (cdr (cdr form)))) (%wrong-arguments (cdr form)))
+                                     (let ((place (car (cdr form))))
+                                       (multiple-value-bind (temps vals stores set-form get-form)
+                                           (get-setf-expansion place environment)
+                                         (let ((lv (gensym)))
+                                           `(let* (,@(mapcar #'list temps vals) (,lv ,get-form) (,(car stores) (cdr ,lv)))
+                                              ,set-form
+                                              (car ,lv)))))))
+                                  ((or (eq name 'incf) (eq name 'decf))
+                                   (let ((op (if (eq name 'incf) '+ '-)))
+                                     (lambda (form environment)
+                                       (let ((args (cdr form)))
+                                         (unless (and (consp args) (or (null (cdr args)) (null (cdr (cdr args))))) (%wrong-arguments args))
+                                         (let ((place (car args)) (delta (if (consp (cdr args)) (car (cdr args)) 1)))
+                                           (multiple-value-bind (temps vals stores set-form get-form)
+                                               (get-setf-expansion place environment)
+                                             `(let* (,@(mapcar #'list temps vals) (,(car stores) (,op ,get-form ,delta)))
+                                                ,set-form)))))))
+                                  (t (lambda (form environment) (%refuse "expanding a call of this is not supported:" name)))))))
              (setq %macro-functions (cons new %macro-functions))
              new))))"# },
     Definition { name: "%set-macro-function", text: r#"(defun %set-macro-function (symbol environment function)
@@ -1441,12 +1462,23 @@ const LIBRARY: [Definition; 1260] = [
                            ((and (integerp position-spec) (<= 0 position-spec end)) (setf (svref state 3) position-spec) t)
                            (t nil))))))
             ((consp state)
-             (if (not pos-p)
-                 (let ((total 0)) (dolist (s (car state)) (setq total (+ total (length s)))) (return-from file-position total))
-                 (return-from file-position
-                   (cond ((or (eq position-spec :start) (eql position-spec 0)) (setf (car state) nil) t)
-                         ((eq position-spec :end) t)
-                         (t (%refuse "setting arbitrary FILE-POSITION on output string stream is not supported:" position-spec))))))
+             (let ((total 0))
+               (dolist (s (car state)) (setq total (+ total (length s))))
+               (if (not pos-p)
+                   (return-from file-position total)
+                   (return-from file-position
+                     (cond ((or (eq position-spec :start) (eql position-spec 0)) (setf (car state) nil) t)
+                           ((or (eq position-spec :end) (eql position-spec total)) t)
+                           ((and (integerp position-spec) (<= 0 position-spec total))
+                            (let ((kept nil) (seen 0))
+                              (dolist (s (reverse (car state)))
+                                (let ((len (length s)))
+                                  (cond ((>= seen position-spec) nil)
+                                        ((<= (+ seen len) position-spec) (setq kept (cons s kept) seen (+ seen len)))
+                                        (t (setq kept (cons (subseq s 0 (- position-spec seen)) kept) seen position-spec)))))
+                              (setf (car state) kept)
+                              t))
+                           (t nil))))))
             ((and (simple-vector-p state) (eq (svref state 0) 'broadcast-stream))
              (let ((streams (svref state 2)))
                (if (null streams)
@@ -2671,6 +2703,11 @@ const LIBRARY: [Definition; 1260] = [
                        (t (%format-recase control (car clauses) parameters colon atsign state)))))
                    (if ended (return-from %format-part ended)))
                  (setq i after)))
+              (#\/
+               (let ((slash (position #\/ control :start i :end end)))
+                 (unless slash (%format-mistake "unterminated ~/ directive in FORMAT:" control))
+                 (%format-call-user control (%part control i slash) parameters colon atsign state)
+                 (setq i (1+ slash))))
               (#\Newline
                (%format-check parameters 0 control)
                (if (and colon atsign) (%format-mistake "~ at the end of a line cannot have both : and @ in FORMAT:" control))
@@ -2801,6 +2838,17 @@ const LIBRARY: [Definition; 1260] = [
      (pprint-indent (if colon :current :block) (%format-count (car parameters) 0 control) (car state)))
     (#\/ (%refuse "FORMAT does not support this directive:" (list c control)))
     (t (%format-mistake "FORMAT has no such directive here:" (list c control)))))"# },
+    Definition { name: "%format-call-user", text: r#"(defun %format-call-user (control name parameters colon at state)
+  (let* ((sep (position #\: name))
+         (pkg-name (if sep (string-upcase (%part name 0 sep)) "COMMON-LISP-USER"))
+         (sym-start (if sep (if (and (< (1+ sep) (length name)) (eq (char name (1+ sep)) #\:)) (+ sep 2) (1+ sep)) 0))
+         (sym-name (string-upcase (%part name sym-start (length name))))
+         (pkg (find-package pkg-name)))
+    (unless pkg (%format-mistake "no such package in ~/ directive:" name))
+    (multiple-value-bind (sym found) (find-symbol sym-name pkg)
+      (unless found (%format-mistake "no such symbol in ~/ directive:" name))
+      (let ((fn (symbol-function sym)) (arg (%format-argument state)))
+        (apply fn (car state) arg colon at parameters)))))"# },
     // Whether ~^ ends what it stands in (CLHS 22.3.9.2). A parameter that is NIL counts as left out.
     Definition { name: "%format-ends", text: r#"(defun %format-ends (control parameters colon state)
   (%format-check parameters 3 control)
@@ -3839,16 +3887,51 @@ const LIBRARY: [Definition; 1260] = [
         (list 'and (if (and (%fixnump low) (%fixnump high)) '(%fixnump %key) '(integerp %key))
               (if (eq low '*) t (list '<= low '%key)) (if (eq high '*) t (list '<= '%key high)))))))"# },
     // The same as %TYPE-TEST, for a type that is known only when the program runs.
+    Definition { name: "%deftype-lambda-list", text: r#"(defun %deftype-lambda-list (ll)
+  (if (not (consp ll))
+      ll
+      (let ((mode nil) (out nil) (rest ll))
+        (tagbody next
+          (when (consp rest)
+            (let ((item (car rest)))
+              (cond ((%memq item '(&optional &key &rest &body &aux &allow-other-keys &whole &environment))
+                     (setq mode item)
+                     (setq out (cons item out)))
+                    ((eq mode '&optional)
+                     (setq out (cons (cond ((symbolp item) (list item ''*))
+                                           ((and (consp item) (null (cdr item))) (list (car item) ''*))
+                                           (t item))
+                                     out)))
+                    ((eq mode '&key)
+                     (setq out (cons (cond ((symbolp item) (list item ''*))
+                                           ((and (consp item) (null (cdr item))) (list (car item) ''*))
+                                           (t item))
+                                     out)))
+                    ((and (null mode) (consp item))
+                     (setq out (cons (%deftype-lambda-list item) out)))
+                    (t (setq out (cons item out)))))
+            (setq rest (cdr rest))
+            (go next)))
+        (if rest
+            (let ((res rest)) (dolist (x out res) (setq res (cons x res))))
+            (%reverse out)))))"# },
     Definition { name: "DEFTYPE", text: r#"(defmacro deftype (name lambda-list &body body)
   (%check-type-name name)
-  (if lambda-list (%refuse "DEFTYPE with parameters is not supported:" lambda-list))
   (let ((head nil) (documentation nil))
     (tagbody next
       (when (and (consp body) (or (and (consp (car body)) (eq (car (car body)) 'declare)) (and (%textp (car body)) (cdr body) (not documentation))))
-        (if (%textp (car body)) (setq documentation t) (setq head (cons (car body) head)))
+        (if (%textp (car body)) (setq documentation (car body)) (setq head (cons (car body) head)))
         (setq body (cdr body))
         (go next)))
-    `(%define-type ',name (function (lambda () ,@(%reverse head) (block ,name ,@body))))))"# },
+    (let ((fixed (%deftype-lambda-list lambda-list)) (args (gensym)))
+      `(progn
+         (%define-type ',name
+                       (function (lambda (&rest ,args)
+                                   (destructuring-bind ,fixed ,args
+                                     ,@(%reverse head)
+                                     (block ,name ,@body)))))
+         (%set-documentation ',name 'type ,documentation)
+         ',name))))"# },
     // `%types` holds (NAME . FUNCTION) for each type of DEFTYPE. The function returns the type that the name stands for, and is
     // called whenever that is asked, so that defining the type again also changes what is compiled already.
     Definition { name: "%define-type", text: r#"(defun %define-type (name function)
@@ -5907,9 +5990,9 @@ const LIBRARY: [Definition; 1260] = [
   *arterial-documentation*)"# },
     Definition { name: "DOCUMENTATION", text: r#"(defun documentation (x doc-type)
   (let ((found (gethash (cons doc-type x) (%doc-table))))
-    (or found
-        (when (and (eq doc-type 'type) (symbolp x))
-          (gethash (cons 'structure x) (%doc-table))))))"# },
+    (values (or found
+                (when (and (eq doc-type 'type) (symbolp x))
+                  (gethash (cons 'structure x) (%doc-table)))))))"# },
     Definition { name: "%set-documentation", text: r#"(defun %set-documentation (x doc-type new-value)
   (unless (or (null new-value) (%textp new-value))
     (%wrong-type new-value 6 0))
@@ -6693,17 +6776,23 @@ const LIBRARY: [Definition; 1260] = [
                       symbol-macrolet tagbody the throw unwind-protect))
       t nil))"# },
     Definition { name: "FILE-STRING-LENGTH", text: r#"(defun file-string-length (stream object)
-  (let ((state (%slot stream stream 0)))
-    (declare (ignore state))
-    (cond ((characterp object)
-           (let ((c (char-code object)))
-             (cond ((< c 128) 1) ((< c 2048) 2) ((< c 65536) 3) (t 4))))
-          ((stringp object)
-           (let ((n 0))
-             (dotimes (i (length object) n)
-               (let ((c (char-code (char object i))))
-                 (setq n (+ n (cond ((< c 128) 1) ((< c 2048) 2) ((< c 65536) 3) (t 4))))))))
-          (t (%wrong-type object 6 0)))))"# },
+  (tagbody next
+    (let ((state (%slot stream stream 0)))
+      (when (and (simple-vector-p state) (eq (svref state 0) 'broadcast-stream))
+        (let ((streams (svref state 2)))
+          (if (null streams)
+              (return-from file-string-length 1)
+              (progn (setq stream (car (last streams))) (go next)))))
+      (return-from file-string-length
+        (cond ((characterp object)
+               (let ((c (char-code object)))
+                 (cond ((< c 128) 1) ((< c 2048) 2) ((< c 65536) 3) (t 4))))
+              ((stringp object)
+               (let ((n 0))
+                 (dotimes (i (length object) n)
+                   (let ((c (char-code (char object i))))
+                     (setq n (+ n (cond ((< c 128) 1) ((< c 2048) 2) ((< c 65536) 3) (t 4))))))))
+              (t (%wrong-type object 6 0)))))))"# },
     Definition { name: "DO-ALL-SYMBOLS", text: r#"(defmacro do-all-symbols ((variable &optional result) &body body)
   `(dolist (,variable (%package-list nil 512) ,result) ,@body))"# },
     Definition { name: "WITH-PACKAGE-ITERATOR", text: r#"(defmacro with-package-iterator ((name packages &rest types) &body body)
@@ -6872,6 +6961,110 @@ const LIBRARY: [Definition; 1260] = [
     Definition { name: "%set-char", text: r#"(defun %set-char (s i new) (if (%textp s) (%set-aref s i new) (%wrong-type s 6 0)))"# },
     Definition { name: "SCHAR", text: r#"(defun schar (s i) (if (simple-string-p s) (char s i) (%wrong-type s 6 0)))"# },
     Definition { name: "%set-schar", text: r#"(defun %set-schar (s i new) (if (simple-string-p s) (%set-aref s i new) (%wrong-type s 6 0)))"# },
+    Definition { name: "%setf-expander", text: r#"(defun %setf-expander (name)
+  (dolist (x %setf-expanders nil) (if (eq (car x) name) (return (cdr x)))))"# },
+    Definition { name: "%define-setf-expander", text: r#"(defun %define-setf-expander (name fn)
+  (let ((old (dolist (x %setf-expanders nil) (if (eq (car x) name) (return x)))))
+    (if old (%set-cdr old fn) (setq %setf-expanders (cons (cons name fn) %setf-expanders)))
+    name))"# },
+    Definition { name: "%extract-env-param", text: r#"(defun %extract-env-param (ll)
+  (let ((env-var nil) (out nil) (rest ll))
+    (tagbody next
+      (when (consp rest)
+        (cond ((eq (car rest) '&environment)
+               (unless (and (consp (cdr rest)) (symbolp (car (cdr rest)))) (%malformed "bad &ENVIRONMENT in lambda list:" ll))
+               (setq env-var (car (cdr rest)))
+               (setq rest (cdr (cdr rest))))
+              (t (setq out (cons (car rest) out))
+                 (setq rest (cdr rest))))
+        (go next)))
+    (values (if rest (let ((r rest)) (dolist (x out r) (setq r (cons x r)))) (%reverse out)) env-var)))"# },
+    Definition { name: "%apply-setf-expander", text: r#"(defun %apply-setf-expander (call env)
+  (let ((exp (car call)) (place (car (cdr call))) (value (car (cdr (cdr call)))))
+    (multiple-value-bind (temps vals stores store-form access-form)
+        (funcall exp place env)
+      (declare (ignore access-form))
+      `(let* ,(mapcar #'list temps vals)
+         (multiple-value-bind ,stores ,value
+           ,store-form)))))"# },
+    Definition { name: "DEFINE-SETF-EXPANDER", text: r#"(defmacro define-setf-expander (access-fn lambda-list &body body)
+  (unless (symbolp access-fn) (%malformed "DEFINE-SETF-EXPANDER needs a symbol:" access-fn))
+  (unless (listp lambda-list) (%malformed "DEFINE-SETF-EXPANDER needs a lambda list:" lambda-list))
+  (let ((head nil) (doc nil))
+    (tagbody next
+      (when (and (consp body) (or (and (consp (car body)) (eq (car (car body)) 'declare)) (and (%textp (car body)) (cdr body) (not doc))))
+        (if (%textp (car body)) (setq doc (car body)) (setq head (cons (car body) head)))
+        (setq body (cdr body))
+        (go next)))
+    (multiple-value-bind (clean-ll env-var) (%extract-env-param lambda-list)
+      (let ((fvar (gensym)) (evar (or env-var (gensym))))
+        `(progn
+           (%define-setf-expander
+            ',access-fn
+            (function (lambda (,fvar ,evar)
+                        ,@(if env-var nil `((declare (ignore ,evar))))
+                        (destructuring-bind ,clean-ll (cdr ,fvar)
+                          ,@(%reverse head)
+                          (block ,access-fn ,@body)))))
+           ,(when doc `(%set-documentation ',access-fn 'setf ,doc))
+           ',access-fn)))))"# },
+    Definition { name: "GET-SETF-EXPANSION", text: r#"(defun get-setf-expansion (place &optional environment)
+  (tagbody next
+    (cond ((symbolp place)
+           (let ((sm (%symbol-form place environment)))
+             (if sm
+                 (progn (setq place (car sm)) (go next))
+                 (let ((store (gensym)))
+                   (return-from get-setf-expansion
+                     (values nil nil (list store) `(setq ,place ,store) place))))))
+          ((consp place)
+           (let* ((head (car place))
+                  (exp (and (symbolp head) (not (%local-macro head environment)) (%setf-expander head))))
+             (cond (exp (return-from get-setf-expansion (funcall exp place environment)))
+                   ((and (symbolp head) (macro-function head environment))
+                    (setq place (macroexpand-1 place environment))
+                    (go next))
+                   ((%memq head '(car first))
+                    (let ((temp (gensym)) (store (gensym)))
+                      (return-from get-setf-expansion
+                        (values (list temp) (list (car (cdr place))) (list store) `(progn (rplaca ,temp ,store) ,store) `(,head ,temp)))))
+                   ((%memq head '(cdr rest))
+                    (let ((temp (gensym)) (store (gensym)))
+                      (return-from get-setf-expansion
+                        (values (list temp) (list (car (cdr place))) (list store) `(progn (rplacd ,temp ,store) ,store) `(,head ,temp)))))
+                   (t
+                    (let ((temps nil) (vals (cdr place)) (store (gensym)))
+                      (dolist (v vals) (declare (ignore v)) (setq temps (cons (gensym) temps)))
+                      (setq temps (%reverse temps))
+                      (return-from get-setf-expansion
+                        (values temps vals (list store) `(funcall (function (setf ,head)) ,store ,@temps) `(,head ,@temps))))))))
+          (t (%malformed "invalid place in GET-SETF-EXPANSION:" place)))))"# },
+    Definition { name: "%defsetf-long", text: r#"(defun %defsetf-long (access-fn lambda-list stores body)
+  (let ((head nil) (doc nil))
+    (tagbody next
+      (when (and (consp body) (or (and (consp (car body)) (eq (car (car body)) 'declare)) (and (%textp (car body)) (cdr body) (not doc))))
+        (if (%textp (car body)) (setq doc (car body)) (setq head (cons (car body) head)))
+        (setq body (cdr body))
+        (go next)))
+    (multiple-value-bind (clean-ll env-var) (%extract-env-param lambda-list)
+      (let ((fvar (gensym)) (evar (or env-var (gensym)))
+            (tvars (gensym)) (vvars (gensym)) (svars (gensym)))
+        `(progn
+           (%define-setf-expander
+            ',access-fn
+            (function (lambda (,fvar ,evar)
+                        ,@(if env-var nil `((declare (ignore ,evar))))
+                        (let* ((,vvars (cdr ,fvar))
+                               (,tvars (mapcar (lambda (x) (declare (ignore x)) (gensym)) ,vvars))
+                               (,svars (mapcar (lambda (x) (declare (ignore x)) (gensym)) ',stores)))
+                          (values ,tvars ,vvars ,svars
+                                  (destructuring-bind ,clean-ll ,tvars
+                                    (destructuring-bind ,stores ,svars
+                                      ,@(%reverse head)
+                                      (block ,access-fn ,@body)))
+                                  (cons ',access-fn ,tvars))))))
+           ,(when doc `(%set-documentation ',access-fn 'setf ,doc))
+           ',access-fn)))))"# },
     Definition { name: "DEFSETF", text: r#"(defmacro defsetf (access-fn update-fn &rest rest)
   (unless (symbolp access-fn) (%malformed "DEFSETF needs a symbol access function:" access-fn))
   (cond ((symbolp update-fn)
@@ -6883,7 +7076,10 @@ const LIBRARY: [Definition; 1260] = [
                 (apply #',update-fn (append %args (list %new))))
               ,(when doc `(%set-documentation ',access-fn 'setf ,doc))
               ',access-fn)))
-        (t (%refuse "long form of DEFSETF is not supported:" access-fn))))"# },
+        ((listp update-fn)
+         (unless (and (consp rest) (listp (car rest))) (%malformed "long form of DEFSETF needs store variables:" access-fn))
+         (%defsetf-long access-fn update-fn (car rest) (cdr rest)))
+        (t (%malformed "bad DEFSETF form:" access-fn))))"# },
     Definition { name: "%set-elt", text: r#"(defun %set-elt (s i new)
   (if (listp s)
     (let ((n i) (at s))

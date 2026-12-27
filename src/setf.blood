@@ -35,6 +35,7 @@ fn expand_place(mut rt: Rt, mut t: Tree, args: Parts, i: u64) needs { Sys, execm
             continue
         }
         if find_name(t.function_names, car(place)) is .Some(_) { return }
+        if has_setf_expander(mut rt, car(place))? != 0 { return }
         if is_cons(place) && is_symbol(car(place)) && operator_name(rt, car(place)) == "VALUES" {
             let whole = elements(rt, place)?
             for j in 1..whole.len() {
@@ -183,8 +184,35 @@ fn setter_form(mut rt: Rt, t: Tree, parts: Vec<u64>, value: u64) -> u64 needs { 
 }
 
 /// The form that stores into any place.
-fn any_store_form(mut rt: Rt, t: Tree, place: u64, value: u64) -> u64 needs { std.Unsafe } fails { Refused } {
-    if is_cons(place) { store_form(mut rt, t, place, value)? } else { standard(mut rt, "SETQ", [place, value])? }
+fn any_store_form(mut rt: Rt, mut t: Tree, place: u64, value: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if is_cons(place) { store_form(mut rt, mut t, place, value)? } else { standard(mut rt, "SETQ", [place, value])? }
+}
+
+/// The user-defined setf expander function for `head`, or 0.
+fn has_setf_expander(mut rt: Rt, head: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    let sym = internal(mut rt, "%setf-expanders")?
+    let at = load(value_cell_of(sym))
+    while is_cons(at) {
+        let entry = car(at)
+        if is_cons(entry) && car(entry) == head { return cdr(entry) }
+        at = cdr(at)
+    }
+    0
+}
+
+/// Expands a place with a registered DEFINE-SETF-EXPANDER function.
+fn expand_setf_place(mut rt: Rt, mut t: Tree, exp: u64, place: u64, value: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let saved = rt.held.len()
+    rt.held.push(exp)
+    rt.held.push(place)
+    rt.held.push(value)
+    defer { rt.held.truncate(saved) }
+    let env = t.environment(mut rt)?
+    let applier = internal(mut rt, "%apply-setf-expander")?
+    if is_library_function(applier) { compile_library(mut rt, applier)? }
+    let call_form = list_of(rt, [rt.held[saved], rt.held[saved + 1], rt.held[saved + 2]])?
+    let wrapper = function_of(applier)
+    expand(mut rt, call_form, wrapper, env, t.nesting, !t.is_outermost())?
 }
 
 /// The places of the standard that `store_form` has no form for (CLHS figure 5-7, 5.1.2.3, 5.1.2.5), and SYMBOL-VALUE, which comes last there. No program can
@@ -196,7 +224,7 @@ SYMBOL-VALUE VALUES
 
 /// The form that stores the value of `value` into a place that is no variable, and returns it. All subforms are
 /// evaluated from left to right, and `value` last.
-fn store_form(mut rt: Rt, t: Tree, place: u64, value: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+fn store_form(mut rt: Rt, mut t: Tree, place: u64, value: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let parts = elements(rt, place)?
     let head = parts[0]
     if !is_symbol(head) { fail malformed("a place must be a variable or a form that begins with a symbol") }
@@ -205,13 +233,17 @@ fn store_form(mut rt: Rt, t: Tree, place: u64, value: u64) -> u64 needs { std.Un
     let n = parts.len() - 1
     // A local function F is none of the places below, and a local (SETF F) comes before them.
     let is_local = find_name(t.function_names, head) is .Some(_) || rt.setters.lookup(head) is .Some(s) && find_name(t.function_names, s) is .Some(_)
+    if !is_local {
+        let exp = has_setf_expander(mut rt, head)?
+        if exp != 0 { return expand_setf_place(mut rt, mut t, exp, place, value)? }
+    }
     if is_local || !is_lisps_name(rt, head) && !is_accessor(rt, head) { return setter_form(mut rt, t, parts, value)? }
     if (rt.typed_readers.get(head) ?? (false, 0, false)).2 { return missing_setter_form(mut rt, place, value)? }
     if name == "THE" {
         if n != 2 { fail malformed("THE needs 2 arguments") }
         // The value is checked before it is stored.
         let checked = standard(mut rt, "THE", [parts[1], value])?
-        return any_store_form(mut rt, t, parts[2], checked)?
+        return any_store_form(mut rt, mut t, parts[2], checked)?
     }
     let (type_, i) = rt.readers.get(head) ?? (0, 0)
     if type_ != 0 {
@@ -225,11 +257,11 @@ fn store_form(mut rt: Rt, t: Tree, place: u64, value: u64) -> u64 needs { std.Un
     if name == "GETHASH" || name == "GETF" {
         if n != 2 && n != 3 { fail malformed("$name needs 2 or 3 arguments") }
         if name == "GETHASH" { return helper(mut rt, "%set-gethash", [parts[1], parts[2], if n == 3 { parts[3] } else { rt.nil }, value])? }
-        return property_form(mut rt, t, parts, value)?
+        return property_form(mut rt, mut t, parts, value)?
     }
     if name == "LDB" || name == "MASK-FIELD" {
         if n != 2 { fail malformed("$name needs 2 arguments") }
-        return field_form(mut rt, t, parts, if name == "LDB" { "DPB" } else { "DEPOSIT-FIELD" }, value)?
+        return field_form(mut rt, mut t, parts, if name == "LDB" { "DPB" } else { "DEPOSIT-FIELD" }, value)?
     }
     if name == "SYMBOL-FUNCTION" || name == "FDEFINITION" {
         if n != 1 { fail malformed("$name needs 1 argument") }
@@ -294,7 +326,7 @@ fn store_form(mut rt: Rt, t: Tree, place: u64, value: u64) -> u64 needs { std.Un
         if n != 2 { fail malformed("$name needs 2 arguments") }
         return helper(mut rt, "%set-${std.text.ascii_lower_str(name)}", [parts[1], parts[2], value])?
     }
-    if name == "VALUES" { return values_form(mut rt, t, parts, value)? }
+    if name == "VALUES" { return values_form(mut rt, mut t, parts, value)? }
     if name == "APPLY" { return apply_form(mut rt, t, parts, value)? }
     if name == "ROW-MAJOR-AREF" {
         if n != 2 { fail malformed("$name needs 2 arguments") }
@@ -367,7 +399,7 @@ fn apply_form(mut rt: Rt, t: Tree, parts: [u64], value: u64) -> u64 needs { std.
 
 /// `(setf (values p1 ... pk) value)`. Subforms of each place are evaluated left to right, then `value` is evaluated,
 /// and each place receives its corresponding value (or NIL if fewer values are returned).
-fn values_form(mut rt: Rt, t: Tree, parts: [u64], value: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+fn values_form(mut rt: Rt, mut t: Tree, parts: [u64], value: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if parts.len() == 1 {
         let empty = standard(mut rt, "VALUES", [])?
         return standard(mut rt, "PROGN", [value, empty])?
@@ -385,34 +417,34 @@ fn values_form(mut rt: Rt, t: Tree, parts: [u64], value: u64) -> u64 needs { std
         temps.push(v)
     }
     let stores: Vec<u64> = []
-    for i in 0..places.len() { stores.push(any_store_form(mut rt, t, places[i], temps[i])?) }
+    for i in 0..places.len() { stores.push(any_store_form(mut rt, mut t, places[i], temps[i])?) }
     let ret = standard(mut rt, "VALUES", stores)?
     let mvb = standard(mut rt, "MULTIPLE-VALUE-BIND", [list_of(rt, temps)?, value, ret])?
     p.around(mut rt, mvb)?
 }
 
 /// `(setf (getf place indicator default) value)`. The place is read after everything is evaluated.
-fn property_form(mut rt: Rt, t: Tree, parts: [u64], value: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+fn property_form(mut rt: Rt, mut t: Tree, parts: [u64], value: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let p = BoundPlace {}
     let list = p.simplify(mut rt, parts[1], false)?
     let indicator = p.once(mut rt, parts[2], false)?
     if parts.len() == 4 { let _ = p.once(mut rt, parts[3], false)? }
     let v = p.once(mut rt, value, false)?
     let changed = helper(mut rt, "%put-property", [list, indicator, v])?
-    let store = any_store_form(mut rt, t, list, changed)?
+    let store = any_store_form(mut rt, mut t, list, changed)?
     let both = standard(mut rt, "PROGN", [store, v])?
     p.around(mut rt, both)?
 }
 
 /// `(setf (ldb byte place) value)`, where `deposit` is the function that gives the integer with its new bits. The place is read after everything
 /// is evaluated.
-fn field_form(mut rt: Rt, t: Tree, parts: [u64], deposit: str, value: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+fn field_form(mut rt: Rt, mut t: Tree, parts: [u64], deposit: str, value: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let p = BoundPlace {}
     let byte = p.once(mut rt, parts[1], false)?
     let place = p.simplify(mut rt, parts[2], false)?
     let v = p.once(mut rt, value, false)?
     let changed = standard(mut rt, deposit, [v, byte, place])?
-    let store = any_store_form(mut rt, t, place, changed)?
+    let store = any_store_form(mut rt, mut t, place, changed)?
     let both = standard(mut rt, "PROGN", [store, v])?
     p.around(mut rt, both)?
 }
@@ -428,7 +460,7 @@ fn field_form(mut rt: Rt, t: Tree, parts: [u64], deposit: str, value: u64) -> u6
     let place = part(rt, args, i)
     check_inner_variable(rt, t, "SETF", place)?
     let value = part(rt, args, i + 1)
-    any_store_form(mut rt, t, place, value)?
+    any_store_form(mut rt, mut t, place, value)?
 }
 
 /// PSETF, ROTATEF and SHIFTF.
@@ -478,7 +510,7 @@ fn is_place_at(name: str, i: u64, n: u64) -> bool {
     }
     // Place `i` gets value `i` of a PSETF, and otherwise the next one, which for the last of a ROTATEF is the first.
     let body: Vec<u64> = []
-    for i in 0..places.len() { body.push(any_store_form(mut rt, t, places[i], values[if is_pairs { i } else { (i + 1) % values.len() }])?) }
+    for i in 0..places.len() { body.push(any_store_form(mut rt, mut t, places[i], values[if is_pairs { i } else { (i + 1) % values.len() }])?) }
     body.push(if name == "SHIFTF" { values[0] } else { rt.nil })
     let all = standard(mut rt, "PROGN", body)?
     p.around(mut rt, all)?
@@ -501,7 +533,7 @@ fn is_place_at(name: str, i: u64, n: u64) -> bool {
     let looked = helper(mut rt, "%without-property", [simple, indicator])?
     let found = p.once(mut rt, looked, false)?
     let rest = standard(mut rt, "CDR", [found])?
-    let store = any_store_form(mut rt, t, simple, rest)?
+    let store = any_store_form(mut rt, mut t, simple, rest)?
     let both = standard(mut rt, "PROGN", [store, rt.t])?
     let form = standard(mut rt, "IF", [found, both, rt.nil])?
     p.around(mut rt, form)?
@@ -529,7 +561,7 @@ fn is_place_at(name: str, i: u64, n: u64) -> bool {
     for place in places {
         let v = p.once(mut rt, rt.nil, false)?
         values.push(v)
-        stores.push(any_store_form(mut rt, t, place, v)?)
+        stores.push(any_store_form(mut rt, mut t, place, v)?)
     }
     stores.push(values[0])
     p.bindings.truncate(subforms)
@@ -571,7 +603,7 @@ fn is_place_at(name: str, i: u64, n: u64) -> bool {
             standard(mut rt, "ADJOIN", given)?
          }
         else { standard(mut rt, if name == "INCF" { "+" } else { "-" }, [old, if rest.len() == 1 { rest[0] } else { 2 }])? }
-    let form = any_store_form(mut rt, t, simple, new)?
+    let form = any_store_form(mut rt, mut t, simple, new)?
     if name == "POP" {
         let first = standard(mut rt, "CAR", [old])?
         form = standard(mut rt, "PROGN", [form, first])?
