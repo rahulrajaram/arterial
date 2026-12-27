@@ -61,13 +61,17 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 
   Logical hosts have no predefined names; register one with
   `(setf (logical-pathname-translations "HOST") ...)`. Registered logical pathnames use semicolon directory
-  separators, uppercase components, and positive numeric or `:NEWEST` versions. The translation list is stored but not
-  applied. Logical translation and filesystem operations, logical inputs to `merge-pathnames`, and logical inputs
-  to `enough-namestring` remain refused. `pathname-match-p` compares logical pathnames only when both use the same
-  registered host. `make-pathname` accepts a registered logical `:host` and inherits the logical host from logical
-  `:defaults` or a dynamically bound `*default-pathname-defaults*`; other dynamic-default components are not inherited.
-  An explicit logical host overrides the host in `:defaults` while other default components are kept. A slash inside a logical namestring signals
-  `parse-error`. `make-pathname` without `:defaults` supplies no path components. Local physical host and device components are `nil`. Common case exchanges all-uppercase and
+  separators, uppercase components, and positive numeric or `:NEWEST` versions. Registered translations are
+  normalized and applied by `translate-logical-pathname`, including chained logical targets when their hosts are
+  registered. A whole-component `*` wildcard in a logical name or type is supported; partial wildcard words and
+  wildcard directory components in translation targets are refused. Physical inputs are returned unchanged.
+  Filesystem operations, logical inputs to `merge-pathnames`, and logical inputs to
+  `enough-namestring` remain refused. `pathname-match-p` compares logical pathnames only when both use the same
+  registered host. `make-pathname` accepts a registered logical `:host`, inherits logical host and components from
+  logical `:defaults`, and inherits the logical host when `*default-pathname-defaults*` is dynamically bound (other
+  dynamic-default components are not inherited). An explicit host overrides a logical default host and keeps its
+  components. A slash inside a logical namestring signals `parse-error`. `make-pathname` without `:defaults` supplies no
+  path components. Local physical host and device components are `nil`. Common case exchanges all-uppercase and
   all-lowercase components and preserves mixed case.
 - A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
