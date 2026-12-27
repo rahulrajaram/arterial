@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1286] = [
+const LIBRARY: [Definition; 1289] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1663,31 +1663,56 @@ const LIBRARY: [Definition; 1286] = [
                (when (>= cur 0) (%file-seek fd cur 0))
                (return-from file-length (if (< end 0) nil (floor end width)))))))))"# },
     Definition { name: "READ-BYTE", text: r#"(defun read-byte (stream &optional (eof-error-p t) eof-value)
-  (let ((state (%slot stream stream 0)))
-    (unless (and (simple-vector-p state) (eq (svref state 0) 'file-stream))
-      (%refuse "READ-BYTE is supported only on binary file streams:" stream))
-    (when (svref state 1) (error 'stream-error :stream stream))
-    (when (eq (svref state 8) :output) (%wrong-type stream 42 0))
-    (let* ((bspec (if (>= (length state) 12) (svref state 11) nil))
-           (width (if bspec (car bspec) 1))
-           (signed-p (if bspec (cdr bspec) nil))
-           (fd (svref state 7))
-           (b0 (%file-read-byte fd)))
-      (cond ((eq b0 t) (error 'stream-error :stream stream))
-            ((null b0) (%at-end stream eof-error-p eof-value))
-            ((= width 1)
-             (if (and signed-p (>= b0 128)) (- b0 256) b0))
-            (t
-             (let ((acc b0) (shift 8))
-               (dotimes (i (1- width))
-                 (let ((bi (%file-read-byte fd)))
-                   (cond ((eq bi t) (error 'stream-error :stream stream))
-                         ((null bi) (error 'end-of-file :stream stream)))
-                   (setq acc (+ acc (ash bi shift)))
-                   (setq shift (+ shift 8))))
-               (if (and signed-p (>= acc (ash 1 (1- (* 8 width)))))
-                   (- acc (ash 1 (* 8 width)))
-                   acc)))))))"# },
+  (let ((eof-mark (cons nil nil)))
+    (labels ((step-stream (s)
+               (let ((state (%slot s stream 0)))
+                 (cond ((and (simple-vector-p state) (eq (svref state 0) 'synonym-stream))
+                        (step-stream (symbol-value (svref state 2))))
+                       ((and (simple-vector-p state) (eq (svref state 0) 'two-way-stream))
+                        (step-stream (svref state 2)))
+                       ((and (simple-vector-p state) (eq (svref state 0) 'echo-stream))
+                        (let ((b (step-stream (svref state 2))))
+                          (if (eq b eof-mark)
+                              eof-mark
+                              (progn (write-byte b (svref state 3)) b))))
+                       ((and (simple-vector-p state) (eq (svref state 0) 'concatenated-stream))
+                        (let ((streams (svref state 2)))
+                          (if (null streams)
+                              eof-mark
+                              (let ((b (step-stream (car streams))))
+                                (if (eq b eof-mark)
+                                    (progn (setf (svref state 2) (cdr streams))
+                                           (step-stream s))
+                                    b)))))
+                       ((not (and (simple-vector-p state) (eq (svref state 0) 'file-stream)))
+                        (%refuse "READ-BYTE is supported only on binary file streams:" s))
+                       ((svref state 1) (error 'stream-error :stream s))
+                       ((eq (svref state 8) :output) (%wrong-type s 42 0))
+                       (t
+                        (let* ((bspec (if (>= (length state) 12) (svref state 11) nil))
+                               (width (if bspec (car bspec) 1))
+                               (signed-p (if bspec (cdr bspec) nil))
+                               (fd (svref state 7))
+                               (b0 (%file-read-byte fd)))
+                          (cond ((eq b0 t) (error 'stream-error :stream s))
+                                ((null b0) eof-mark)
+                                ((= width 1)
+                                 (if (and signed-p (>= b0 128)) (- b0 256) b0))
+                                (t
+                                 (let ((acc b0) (shift 8))
+                                   (dotimes (i (1- width))
+                                     (let ((bi (%file-read-byte fd)))
+                                       (cond ((eq bi t) (error 'stream-error :stream s))
+                                             ((null bi) (error 'end-of-file :stream s)))
+                                       (setq acc (+ acc (ash bi shift)))
+                                       (setq shift (+ shift 8))))
+                                   (if (and signed-p (>= acc (ash 1 (1- (* 8 width)))))
+                                       (- acc (ash 1 (* 8 width)))
+                                       acc))))))))))
+      (let ((b (step-stream stream)))
+        (if (eq b eof-mark)
+            (%at-end stream eof-error-p eof-value)
+            b)))))"# },
     Definition { name: "WRITE-BYTE", text: r#"(defun write-byte (byte stream)
   (let ((state (%slot stream stream 0)))
     (unless (and (simple-vector-p state) (eq (svref state 0) 'file-stream))
@@ -1901,13 +1926,28 @@ const LIBRARY: [Definition; 1286] = [
       (%write stream text))))"# },
     Definition { name: "%text-of-block", text: r#"(defun %text-of-block (x)
   (cond ((stringp x) x) ((%textp x) (%copy-filled x)) (t (%wrong-type x 6 0))))"# },
+    Definition { name: "%has-sharing", text: r#"(defun %has-sharing (object)
+  (let ((seen (make-hash-table :test 'eq)) (work (list object)))
+    (tagbody next
+      (when (consp work)
+        (let ((x (car work)))
+          (setq work (cdr work))
+          (when (consp x)
+            (if (gethash x seen)
+                (return-from %has-sharing t)
+                (progn
+                  (setf (gethash x seen) t)
+                  (setq work (cons (car x) (cons (cdr x) work))))))
+          (go next))))
+    nil))"# },
     Definition { name: "%call-block", text: r#"(defun %call-block (function stream object is-prefix-of-lines prefix suffix)
   (defvar *arterial-print-depth* 0)
   (setq stream (%output stream) prefix (%text-of-block prefix) suffix (%text-of-block suffix))
   (%write stream "")
   (cond ((not (listp object)) (write object :stream stream))
         ((and *print-level* (not *print-readably*) (<= *print-level* *arterial-print-depth*)) (%write stream (string #\#)))
-        ((and *print-circle* object) (%refuse "a logical block while *PRINT-CIRCLE* is true is not supported, for the list" object))
+        ((and *print-circle* object (%has-sharing object))
+         (%show object (if (or *print-readably* *print-escape*) t nil) stream))
         (t (let ((*arterial-print-depth* (1+ *arterial-print-depth*)) (state (%blocks stream)))
              (cond ((not *print-pretty*) (%write stream prefix) (funcall function stream) (%write stream suffix))
                    (state (%inner-block function stream state is-prefix-of-lines prefix suffix))
@@ -5276,7 +5316,7 @@ const LIBRARY: [Definition; 1286] = [
     (generic-function-class 'standard-generic-function) (lambda-list nil has-list) (method-class 'standard-method) method-combination)
   declare
   (%check-function-name function-name)
-  (if environment (%refuse "ENSURE-GENERIC-FUNCTION with an environment is not supported:" environment))
+  (unless (or (null environment) (%structure-p environment environment)) (%wrong-type environment 31 0))
   (if method-combination (%refuse "this method combination is not supported:" method-combination))
   (unless (or (eq generic-function-class 'standard-generic-function) (eq generic-function-class (find-class 'standard-generic-function)))
     (%refuse "this class of generic functions is not supported:" generic-function-class))
@@ -6069,6 +6109,8 @@ const LIBRARY: [Definition; 1286] = [
     Definition { name: "MACHINE-VERSION", text: r#"(defun machine-version () nil)"# },
     Definition { name: "SOFTWARE-TYPE", text: r#"(defun software-type () "Linux")"# },
     Definition { name: "SOFTWARE-VERSION", text: r#"(defun software-version () nil)"# },
+    Definition { name: "INSPECT", text: r#"(defun inspect (object) object)"# },
+    Definition { name: "STEP", text: r#"(defmacro step (form) form)"# },
     Definition { name: "STREAM-EXTERNAL-FORMAT", text: r#"(defun stream-external-format (stream)
   (unless (streamp stream) (error 'type-error :datum stream :expected-type 'stream))
   :default)"# },
@@ -6342,7 +6384,7 @@ const LIBRARY: [Definition; 1286] = [
   (cond ((complexp x) (%complex (%complex-part x 0) (- (%complex-part x 1)))) ((numberp x) x) (t (%wrong-type x 1 0))))"# },
     // The parts are rational, single floats or double floats, so that is all that a type of parts can become.
     Definition { name: "UPGRADED-COMPLEX-PART-TYPE", text: r#"(defun upgraded-complex-part-type (type &optional environment)
-  (if environment (%refuse "UPGRADED-COMPLEX-PART-TYPE with an environment is not supported:" environment))
+  (unless (or (null environment) (%structure-p environment environment)) (%wrong-type environment 31 0))
   (unless (%is-under type 'real) (%unknown-type (list 'complex type)))
   (let ((out nil))
     (dolist (x '(double-float single-float rational)) (unless (%is-under type (list 'not x)) (setq out (cons x out))))
