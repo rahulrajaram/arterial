@@ -1,0 +1,275 @@
+/// The layout of the pretty printer (CLHS 22.2.1.1): where the lines of a logical block end.
+///
+/// The library records what a program writes inside the outermost PPRINT-LOGICAL-BLOCK: see `%call-block` in prelude.blood. When that block ends,
+/// `lay_out` makes the text of it. All sections are known by then, so whether one fits on its line is never a guess.
+namespace arterial
+
+enum Break { Linear, Miser, Fill, Mandatory
+    /// A newline that is a character of the text. It takes no blanks away, and only the prefixes of each line stand after it.
+    Literal
+}
+
+enum Event {
+    Text(Vec<u32>)
+    Newline(Break)
+    /// A block, after its prefix has been written. `prefix` begins each further line of it.
+    Start { prefix: Vec<u32>, suffix: Vec<u32> }
+    /// Before the suffix is written.
+    End
+    Indent { from_here: bool, by: i64 }
+    Tab { in_section: bool, is_relative: bool, to: i64, step: i64 }
+}
+
+/// What the variables say: *PRINT-RIGHT-MARGIN*, *PRINT-MISER-WIDTH*, *PRINT-LINES*. `column` is where the text begins.
+@derive(Copy) struct Page { column: i64 = 0, margin: i64 = 80, miser: Option<i64> = .None, lines: Option<i64> = .None }
+
+struct LogicalBlock {
+    /// The column behind its prefix.
+    start: i64
+    /// Where the present section began, and on which line.
+    section: i64
+    section_line: i64
+    /// The line after the last break by a conditional newline of this block, or its first line. If it is not the present one, the section before a newline has been broken.
+    unbroken_line: i64
+    /// How much of `Layout.prefix` belongs to prefixes of lines, and how much of it begins the next line.
+    prefix_end: i64
+    indentation: i64
+    suffix: Vec<u32>
+}
+
+struct Layout {
+    page: Page
+    /// Whether nothing comes after the last event.
+    is_complete: bool
+    out: Vec<u32> = []
+    /// Where the present line begins in `out`.
+    line_start: u64 = 0
+    column: i64
+    line: i64 = 0
+    /// What the next line begins with.
+    prefix: Vec<u32> = []
+    blocks: Vec<LogicalBlock> = []
+    /// If the present block is part of a section that fits on its line: how many blocks are around the outermost such one.
+    fits_from: Option<u64> = .None
+}
+
+enum Laid {
+    Whole(Layout)
+    /// *PRINT-LINES* has ended it.
+    Cut(Layout)
+    /// What is there doesn't decide where the lines end.
+    Open
+}
+
+enum Fit { Yes, No, Unknown }
+
+const BLANK: u32 = 32
+const LINE_END: u32 = 10
+
+fn lay_out(events: [Event], page: Page, is_complete: bool) -> Laid {
+    let l = Layout { page: page, is_complete: is_complete, column: page.column }
+    for i in 0..events.len() {
+        match events[i] {
+            .Text(codes) => l.write(codes)
+            .Start { prefix, suffix } => {
+                if l.fits_from is .None {
+                    let fit = if l.section_is_broken() { Fit.No } else { l.fits(events, i + 1, [l.column]) }
+                    if fit is .Unknown { return .Open }
+                    if fit is .Yes { l.fits_from = .Some(l.blocks.len()) }
+                }
+                l.start(prefix, suffix.clone())
+            }
+            .End => l.end()
+            .Newline(kind) => {
+                let breaks = match l.breaks(events, i, kind) { .Unknown => { return .Open }, .Yes => false, .No => true }
+                if breaks && !l.end_line(kind is .Literal) { return .Cut(l) }
+                l.begin_section(breaks && !(kind is .Literal))
+            }
+            .Indent { from_here, by } => l.indent(from_here, by)
+            .Tab { in_section, is_relative, to, step } => {
+                let origin = if in_section { l.block().section } else { 0 }
+                l.write_blanks(tab_size(l.column - origin, is_relative, to, step))
+            }
+        }
+    }
+    .Whole(l)
+}
+
+/// The blanks of ~T (CLHS 22.3.6.1), from a column that is counted from where the line or the section begins.
+fn tab_size(column: i64, is_relative: bool, to: i64, step: i64) -> i64 {
+    if is_relative { return if step == 0 { to } else { to + (step - (column + to) % step) % step } }
+    if column < to { return to - column }
+    if step == 0 { 0 } else { step - (column - to) % step }
+}
+
+fn Layout.block(l: Layout) -> view LogicalBlock from { l } { l.blocks[l.blocks.len() - 1] }
+
+/// Whether the section that the next block is part of has a line break already.
+fn Layout.section_is_broken(l: Layout) -> bool { l.blocks.len() > 0 && l.line > l.blocks[l.blocks.len() - 1].section_line }
+
+fn Layout.is_miser(l: Layout) -> bool {
+    let width = l.page.miser ?? return false
+    l.page.margin - l.blocks[l.blocks.len() - 1].start <= width
+}
+
+/// Whether what stands from `from` to the end of the section fits on the line. `first` has the column where the section of each block began that
+/// is open there and ends in it: none for what follows a newline, and one for a block. The section ends with the next newline outside of these.
+fn Layout.fits(l: Layout, events: [Event], from: u64, first: [i64]) -> Fit {
+    let column = l.column
+    let sections: Vec<i64> = []
+    for x in first { sections.push(x) }
+    let ended: u64 = 0
+    for i in from..events.len() {
+        if column > l.page.margin { return .No }
+        match events[i] {
+            .Text(codes) => { column += codes.len().to_i64() }
+            .Start { .. } => sections.push(column)
+            .End => { if sections.len() > 0 { let _ = sections.pop() ?? 0 } else { ended += 1 } }
+            .Newline(kind) => {
+                if sections.len() == 0 { return .Yes }
+                if kind is .Mandatory || kind is .Literal { return .No }
+                sections[sections.len() - 1] = column
+            }
+            .Indent { .. } => ()
+            .Tab { in_section, is_relative, to, step } => {
+                let origin = if !in_section { 0 } else if sections.len() > 0 { sections[sections.len() - 1] } else { l.blocks[l.blocks.len() - 1 - ended].section }
+                column += tab_size(column - origin, is_relative, to, step)
+            }
+        }
+    }
+    if column > l.page.margin { .No } else if l.is_complete { .Yes } else { .Unknown }
+}
+
+/// Whether the line goes on after this newline.
+fn Layout.breaks(l: Layout, events: [Event], at: u64, kind: Break) -> Fit {
+    if l.fits_from is .Some(_) { return .Yes }
+    match kind {
+        .Linear | .Mandatory | .Literal => .No
+        .Miser => if l.is_miser() { .No } else { .Yes }
+        .Fill => if l.is_miser() || l.line > l.blocks[l.blocks.len() - 1].unbroken_line { .No } else { l.fits(events, at + 1, []) }
+    }
+}
+
+fn Layout.write(mut l: Layout, codes: [u32]) {
+    for c in codes { l.out.push(c) }
+    l.column += codes.len().to_i64()
+}
+
+fn Layout.write_blanks(mut l: Layout, n: i64) {
+    for _ in 0..n { l.out.push(BLANK) }
+    l.column += n
+}
+
+fn Layout.start(mut l: Layout, prefix: [u32], move suffix: Vec<u32>) {
+    let (prefix_end, indentation) = if l.blocks.len() == 0 { (0i64, 0i64) } else { (l.blocks[l.blocks.len() - 1].prefix_end, l.blocks[l.blocks.len() - 1].indentation) }
+    l.blocks.push(LogicalBlock { start: l.column, section: l.column, section_line: l.line, unbroken_line: l.line, prefix_end: prefix_end, indentation: indentation, suffix: suffix })
+    if l.fits_from is .Some(_) { return }
+    l.set_indentation(l.column)
+    if prefix.len() == 0 { return }
+    l.blocks[l.blocks.len() - 1].prefix_end = l.column
+    let from = l.column.to_u64() - prefix.len()
+    for i in 0..prefix.len() { l.prefix[from + i] = prefix[i] }
+}
+
+fn Layout.end(mut l: Layout) {
+    l.blocks.truncate(l.blocks.len() - 1)
+    if l.fits_from is .Some(n) { if n == l.blocks.len() { l.fits_from = .None }; return }
+    // The block may have had a prefix where the lines of the one around it have blanks.
+    if l.blocks.len() > 0 { for i in l.blocks[l.blocks.len() - 1].prefix_end..l.blocks[l.blocks.len() - 1].indentation { l.prefix[i.to_u64()] = BLANK } }
+}
+
+fn Layout.indent(mut l: Layout, from_here: bool, by: i64) {
+    if l.fits_from is .Some(_) || l.is_miser() { return }
+    l.set_indentation((if from_here { l.column } else { l.blocks[l.blocks.len() - 1].start }) + by)
+}
+
+/// The further lines of the block begin at `column`, or behind the prefixes if that is further to the right.
+fn Layout.set_indentation(mut l: Layout, column: i64) {
+    let last = l.blocks.len() - 1
+    let to = if column < l.blocks[last].prefix_end { l.blocks[last].prefix_end } else { column }
+    for i in l.blocks[last].indentation..to { if i.to_u64() < l.prefix.len() { l.prefix[i.to_u64()] = BLANK } else { l.prefix.push(BLANK) } }
+    l.blocks[last].indentation = to
+}
+
+/// Ends the line and begins the next, or says that no more lines are allowed.
+fn Layout.end_line(mut l: Layout, is_literal: bool) -> bool {
+    if !is_literal { while l.out.len() > l.line_start && l.out[l.out.len() - 1] == BLANK { let _ = l.out.pop() ?? 0 } }
+    l.line += 1
+    if l.page.lines is .Some(n) { if l.line >= n {
+        for c in [32u32, 46, 46] { l.out.push(c) }
+        for i in 0..l.blocks.len() {
+            let b = l.blocks.len() - 1 - i
+            for j in 0..l.blocks[b].suffix.len() { let c = l.blocks[b].suffix[j]; l.out.push(c) }
+        }
+        return false
+    } }
+    l.out.push(LINE_END)
+    l.line_start = l.out.len()
+    l.column = if is_literal { l.blocks[l.blocks.len() - 1].prefix_end } else { l.blocks[l.blocks.len() - 1].indentation }
+    for i in 0..l.column { l.out.push(l.prefix[i.to_u64()]) }
+    true
+}
+
+fn Layout.begin_section(mut l: Layout, is_broken: bool) {
+    let last = l.blocks.len() - 1
+    l.blocks[last].section = l.column
+    l.blocks[last].section_line = l.line
+    if is_broken { l.blocks[last].unbroken_line = l.line }
+}
+
+/// (%lay-out EVENTS PAGE HOW). EVENTS has the last one first: a string; a number for a newline or the end of a block (see `event_from`); or a cons
+/// that begins with a number. PAGE is a list of the column, the margin, the miser width and the most lines. HOW is 0 for the text of the
+/// whole, 1 for the text if *PRINT-LINES* has ended it already and NIL otherwise, and 2 for the column that has been reached.
+fn lay_out_request(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let numbers = elements(rt, argument(rt, 3, 1))?
+    let how = argument(rt, 3, 2) / 2
+    let page = Page { column: number_or_nil(rt, numbers[0]) ?? 0, margin: number_or_nil(rt, numbers[1]) ?? 80, miser: number_or_nil(rt, numbers[2]), lines: number_or_nil(rt, numbers[3]) }
+    let laid = lay_out(events_from(rt, argument(rt, 3, 0))?, page, how != 1)
+    match laid {
+        .Open => .Value(rt.nil)
+        .Whole(l) => if how == 1 { .Value(rt.nil) } else if how == 2 { .Value(l.column.to_u64() * 2) } else { laid_text(mut rt, l.out)? }
+        .Cut(l) => if how == 2 { .Value(l.column.to_u64() * 2) } else { laid_text(mut rt, l.out)? }
+    }
+}
+
+fn number_or_nil(rt: Rt, v: u64) -> Option<i64> { if v == rt.nil { .None } else { .Some(v.to_i64() / 2) } }
+
+fn laid_text(mut rt: Rt, codes: [u32]) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    if !has_room_for_string(mut rt, codes.len())? { return heap_error(rt) }
+    .Value(new_string(mut rt, codes)?)
+}
+
+fn events_from(rt: Rt, list: u64) -> Vec<Event> needs { std.Unsafe } fails { Refused } {
+    let parts = elements(rt, list)?
+    let out: Vec<Event> = []
+    for i in 0..parts.len() {
+        let x = parts[parts.len() - 1 - i]
+        if !is_string(x) { out.push(event_from(rt, x)); continue }
+        let codes: Vec<u32> = []
+        for c in codes_of(rt, x) {
+            if c != LINE_END { codes.push(c); continue }
+            if codes.len() > 0 { out.push(.Text(codes)); codes = [] }
+            out.push(.Newline(.Literal))
+        }
+        if codes.len() > 0 { out.push(.Text(codes)) }
+    }
+    out
+}
+
+/// The characters of a string, or none of NIL.
+fn codes_of(rt: Rt, s: u64) -> Vec<u32> needs { std.Unsafe } {
+    let out: Vec<u32> = []
+    if s != rt.nil { for i in 0..string_length(s) { out.push(string_code(s, i)) } }
+    out
+}
+
+fn event_from(rt: Rt, x: u64) -> Event needs { std.Unsafe } {
+    if is_fixnum(x) {
+        return match x / 2 { 0 => .End, 1 => .Newline(.Linear), 2 => .Newline(.Miser), 3 => .Newline(.Fill), _ => .Newline(.Mandatory) }
+    }
+    let kind = car(x) / 2
+    let (a, b) = (car(cdr(x)), cdr(cdr(x)))
+    if kind == 0 { return .Start { prefix: codes_of(rt, a), suffix: codes_of(rt, b) } }
+    if kind < 3 { return .Indent { from_here: kind == 2, by: a.to_i64() / 2 } }
+    .Tab { in_section: kind == 4 || kind == 6, is_relative: kind >= 5, to: a.to_i64() / 2, step: b.to_i64() / 2 }
+}
