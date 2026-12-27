@@ -177,7 +177,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defclass','slot-value','defgeneric','defmethod','defstruct','typep','find-class','subtypep','pathname','upgraded-array-element-type','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','adjust-array','compile','macroexpand'}
+above={'defun','defclass','slot-value','defgeneric','defmethod','defstruct','typep','find-class','subtypep','pathname','pathname-match-p','upgraded-array-element-type','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','adjust-array','compile','macroexpand'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)
@@ -203,6 +203,7 @@ r=run("(let ((l (list 1 2))) (setf (cdr (cdr l)) l) (print (length (list (find 2
 for form in ['(every (function identity) l)','(some (function null) l)']: r=run("(let ((l (list 1 2))) (setf (cdr (cdr l)) l) %s)"%form); check('`every`, `some` and `subseq` with an end signal a `type-error`',r[:2]==(1,'ERROR TYPE-ERROR'),r)
 r=run('(car 1) 2'); check('The exit status at the end is 1',r[:2]==(1,'2'),r)
 r=run('(upgraded-array-element-type)'); check('`upgraded-array-element-type` when the subtype test is uncertain',r[:2]==(1,'ERROR PROGRAM-ERROR'),r)
+r=run('(pathname-match-p)'); check('PATHNAME-MATCH-P arity',r[:2]==(1,'ERROR PROGRAM-ERROR'),r)
 r=run('(car (format nil "~300a" 1))'); check('200 characters of each value',re.search('1 {190,199}\\.\\.\\.',r[2]) is not None,r)
 ASKS="(defpackage p (:use cl)) (defun f () (helper)) "
 r=run(ASKS+"(fboundp 'p::helper)"); q=run(ASKS+"(fboundp 'p::other)")
