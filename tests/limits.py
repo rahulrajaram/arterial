@@ -96,9 +96,11 @@ EVERYDAY=[('closing the terminal','(close *standard-output*)','closing the termi
 ('`*print-pretty*`',"(let ((*print-pretty* t)) (prin1-to-string '(1)))",'do not support this value of this variable: (*PRINT-PRETTY* '),
 ('`*modules*`','(let ((*modules* 1)) 1)','binding the standard variable'),
 ('a wildcard inside a name', '#P"a*"', 'a wild part of a name is not supported'),
+('`upgraded-array-element-type` when the subtype test is uncertain', "(upgraded-array-element-type '(satisfies oddp))", 'array element type is uncertain'),
 ]
 # What the third column says works, one program for each row that has it.
 WORKS=[
+('`upgraded-array-element-type` when the subtype test is uncertain', "(upgraded-array-element-type 'character)", 'CHARACTER'),
 ('`(setf (subseq ...))`','(let ((s (string-upcase "ab"))) (list (setf (subseq s 0 1) "b") s))','("b" "bB")'),
 ('`deftype` without parameters',"(deftype small () '(integer 0 9)) (let ((l nil)) (deftype few () '(or null (cons small few)))) (let ((l nil)) (list (typep '(1 2) 'few) (typep '(1 12) 'few) (typecase l (small 1) (few 2))))",'(T NIL 2)'),
 ('`defun` and `defmacro` anywhere','(let ((n 0)) (defun bump () (setq n (1+ n))) (defun now () n)) (defun g () (defmacro m () 5)) (when t (defun h () 7)) (g) (bump) (list (now) (m) (h) (eval-when (:execute) 8))','(1 5 7 8)'),
@@ -175,7 +177,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defclass','slot-value','defgeneric','defmethod','defstruct','typep','find-class','subtypep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','adjust-array','compile','macroexpand'}
+above={'defun','defclass','slot-value','defgeneric','defmethod','defstruct','typep','find-class','subtypep','pathname','upgraded-array-element-type','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','adjust-array','compile','macroexpand'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)
@@ -200,6 +202,7 @@ r=run(DOWN+'(down 9000000)','--diagnostics','out'); check('or 50 in the file tha
 r=run("(let ((l (list 1 2))) (setf (cdr (cdr l)) l) (print (length (list (find 2 l) (subseq '(1 2 3) 0 2)))) (subseq l 0 3))"); check('`every`, `some` and `subseq` with an end signal a `type-error`',r[:2]==(1,'ERROR TYPE-ERROR'),r)
 for form in ['(every (function identity) l)','(some (function null) l)']: r=run("(let ((l (list 1 2))) (setf (cdr (cdr l)) l) %s)"%form); check('`every`, `some` and `subseq` with an end signal a `type-error`',r[:2]==(1,'ERROR TYPE-ERROR'),r)
 r=run('(car 1) 2'); check('The exit status at the end is 1',r[:2]==(1,'2'),r)
+r=run('(upgraded-array-element-type)'); check('`upgraded-array-element-type` when the subtype test is uncertain',r[:2]==(1,'ERROR PROGRAM-ERROR'),r)
 r=run('(car (format nil "~300a" 1))'); check('200 characters of each value',re.search('1 {190,199}\\.\\.\\.',r[2]) is not None,r)
 ASKS="(defpackage p (:use cl)) (defun f () (helper)) "
 r=run(ASKS+"(fboundp 'p::helper)"); q=run(ASKS+"(fboundp 'p::other)")
