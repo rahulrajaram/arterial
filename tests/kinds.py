@@ -28,7 +28,7 @@ KINDS={ # the constant: pairs of an object and its class, or why there are none
  'own RANDOM-STATE':[("*random-state*",'random-state'),("(make-random-state t)",'random-state')],
  'own STANDARD-OBJECT':[("(make-instance 'cs)",'cs'),("(make-instance 'cs2)",'cs2'),("(find-class 'cs)",'standard-class'),("(find-class 'cons)",'built-in-class'),("(find-class 's)",'structure-class'),("(find-class 'standard-class)",'standard-class'),
                   ("(car (compute-applicable-methods #'g '(1)))",'standard-method'),("(find-method #'cs-a nil (list (find-class 'cs)))",'standard-method')],
- 'own PPRINT-DISPATCH-TABLE':NONE,'own ENVIRONMENT':NONE,'own ARRAY':'nothing makes one yet',
+ 'own PPRINT-DISPATCH-TABLE':NONE,'own ENVIRONMENT':NONE,"own ARRAY":[("(make-array nil :initial-element 1)",'array'),("#2A((1 2))",'array'),("(make-array '(1 2) :element-type 'bit)",'array')],
  'KIND_BYTES':INNER,'KIND_BOX':INNER,'KIND_STORE':INNER,'KIND_EXIT':INNER,'TAG_FORWARDED':INNER,'TAG_HEADER':INNER}
 def constants(file,pattern): return {m[1]:int(m[2]) for m in re.finditer(r'(?m)^const (%s): u64 = (\d+)'%pattern,open(f'{top}/src/{file}.blood').read())}
 found=set(constants('object','TAG_[A-Z]+|KIND_[A-Z_]+|CHARACTER|SINGLE_FLOAT'))

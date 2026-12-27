@@ -57,7 +57,7 @@ REFUSED=[
 ('`(expt -8 1/3)`','(expt -8 1/3)','EXPT of a number below zero is not supported'),
 ('`(log -8 2)`','(log -8 2)','LOG with a base is not supported if one of the two is below zero'),
 ('`(log -8 2)`','(log 8 -2)','LOG with a base is not supported if one of the two is below zero'),
-('with other than one dimension',"(make-array '(2 2))",'only arrays with one dimension are supported'),
+('with `:displaced-to`',"(make-array '(2 2) :displaced-to (make-array 4))",'MAKE-ARRAY does not support (:DISPLACED-TO'),
 ('`:adjustable` alone','(make-array 3 :adjustable t)','MAKE-ARRAY supports :ADJUSTABLE only with :FILL-POINTER'),
 ('as the destination of `format`',"(format (make-array 3 :element-type 'character :fill-pointer 0) \"a\")",'FORMAT to a string is not supported'),
 ('first argument of a function that signals',"(error (make-array 3 :element-type 'character :fill-pointer 0))",'this operation on an array with a fill pointer is not supported'),

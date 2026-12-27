@@ -64,7 +64,7 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - Hash tables, conditions (`define-condition`, `handler-case`, `handler-bind`, `restart-case`), `setf`,
   `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format`, `intern`, `eval-when`, and `loop`.
 
-Not yet: arrays with other than one dimension, CLOS, input, files, `load`,
+Not yet: CLOS, input, files, `load`,
 threads and compiled files. `spec/symbols.tsv` lists every standard name.
 
 ## Test
