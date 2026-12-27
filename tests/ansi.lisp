@@ -55,7 +55,7 @@
            ;; A method on a standard function belongs to the suite's classes that it is for.
            (loop for parameter in (find-if #'listp (cddr form)) until (member parameter lambda-list-keywords)
                  when (and (consp parameter) (symbolp (second parameter)) (not (standard-p (second parameter)))) collect (second parameter)))
-          ((member (car form) '(defun defmacro defgeneric defmethod)) (values '() (list name)))
+          ((member (car form) '(defun defmacro defgeneric defmethod defsetf)) (values '() (list name)))
           (t (values (list name) (slot-functions form))))))
 (defun names-defined-inside (forms)
   "The same for what stands in FORMS, however deep."
