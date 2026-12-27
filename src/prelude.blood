@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1131] = [
+const LIBRARY: [Definition; 1139] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -533,10 +533,11 @@ const LIBRARY: [Definition; 1131] = [
     // Text is all that a stream can have so far, but a broadcast stream to nowhere has T (CLHS BROADCAST-STREAM).
     Definition { name: "STREAM-ELEMENT-TYPE", text: r#"(defun stream-element-type (stream) (%element-type-of stream))"# },
     Definition { name: "%element-type-of", text: r#"(defun %element-type-of (stream)
-  (let ((behind (%streams-behind stream)))
+  (let ((behind (%streams-behind stream)) (state (%slot stream stream 0)))
     (case (%stream-type stream)
       (broadcast-stream (if behind (%element-type-of (car (last behind))) t))
       (synonym-stream (%element-type-of (car behind)))
+      (file-stream (if (>= (length state) 11) (svref state 10) 'character))
       (t 'character))))"# },
 
     Definition { name: "STREAMP", text: r#"(defun streamp (object) (%structure-p object stream))"# },
@@ -1219,37 +1220,56 @@ const LIBRARY: [Definition; 1131] = [
     // terminal have a number where others have a list: 0 for *STANDARD-INPUT*, 1 for *STANDARD-OUTPUT*, 2 for *ERROR-OUTPUT*, 3 for *TERMINAL-IO*.
     Definition { name: "%output", text: r#"(defun %output (stream)
   (cond ((null stream) *standard-output*) ((eq stream t) *terminal-io*) (t stream)))"# },
+    Definition { name: "%physical-pathname", text: r#"(defun %physical-pathname (filespec)
+  (let ((p (pathname filespec)))
+    (if (typep p 'logical-pathname) (translate-logical-pathname p) p)))"# },
+    Definition { name: "TRUENAME", text: r#"(defun truename (filespec)
+  (let* ((path (%physical-pathname filespec))
+         (name (namestring path))
+         (real (and name (%file-truename name))))
+    (if real (pathname real) (error 'file-error :pathname path))))"# },
+    Definition { name: "PROBE-FILE", text: r#"(defun probe-file (pathspec)
+  (let* ((path (%physical-pathname pathspec))
+         (name (namestring path))
+         (real (and name (%file-truename name))))
+    (if real (pathname real) nil)))"# },
+    Definition { name: "DELETE-FILE", text: r#"(defun delete-file (filespec)
+  (let* ((path (%physical-pathname filespec))
+         (name (namestring path)))
+    (when (or (null name) (< (%file-delete name) 0))
+      (error 'file-error :pathname path))
+    t))"# },
     Definition { name: "OPEN", text: r#"(defun open (filespec &key (direction :input) (element-type 'character) (if-exists :error if-exists-p) (if-does-not-exist :error if-dne-p) (external-format :default))
   (declare (ignore if-exists-p))
-  (unless (%memq direction '(:input :output :io))
+  (unless (%memq direction '(:input :output :io :probe))
     (%refuse "OPEN direction is not supported:" direction))
-  (unless (or (eq element-type 'character) (eq element-type 'base-char))
-    (%refuse "OPEN element-type is not supported:" element-type))
+  (let ((etype (%known-type element-type)))
+    (unless (or (eq etype 'character) (eq etype 'base-char) (equal etype '(unsigned-byte 8)))
+      (%refuse "OPEN element-type is not supported:" element-type)))
   (unless (eq external-format :default)
     (%refuse "OPEN external-format is not supported:" external-format))
-  (let* ((path (pathname filespec))
+  (let* ((path (%physical-pathname filespec))
          (name (namestring path))
          (flags 524288)) ; O_CLOEXEC
     (when (null name) (error 'file-error :pathname path))
     (unless if-dne-p
       (setq if-does-not-exist
             (cond ((eq direction :input) :error)
+                  ((eq direction :probe) nil)
                   ((or (eq if-exists :overwrite) (eq if-exists :append)) :error)
                   (t :create))))
-    (cond ((eq direction :input) (setq flags (+ flags 0)))
-          ((eq direction :output)
-           (setq flags (+ flags 1)) ; O_WRONLY
+    (cond ((or (eq direction :input) (eq direction :probe)) (setq flags (+ flags 0)))
+          ((or (eq direction :output) (eq direction :io))
+           (setq flags (+ flags (if (eq direction :output) 1 2))) ; O_WRONLY or O_RDWR
            (cond ((or (eq if-exists :supersede) (eq if-exists :rename-and-delete) (eq if-exists :new-version))
                   (setq flags (+ flags 512))) ; O_TRUNC
                  ((eq if-exists :append) (setq flags (+ flags 1024))) ; O_APPEND
                  ((eq if-exists :overwrite) nil)
                  ((eq if-exists :error)
-                  (if (eq if-does-not-exist :create)
-                      (setq flags (+ flags 128)) ; O_EXCL with O_CREAT below
-                      (%refuse "OPEN :if-exists :error without :create is not supported:" filespec)))
-                 ((null if-exists) nil)
-                 (t (%refuse "OPEN :if-exists is not supported:" if-exists))))
-          ((eq direction :io) (setq flags (+ flags 2)))) ; O_RDWR
+                  (when (probe-file path) (error 'file-error :pathname path)))
+                 ((null if-exists)
+                  (when (probe-file path) (return-from open nil)))
+                 (t (%refuse "OPEN :if-exists is not supported:" if-exists)))))
     (cond ((eq if-does-not-exist :create) (setq flags (+ flags 64))) ; O_CREAT
           ((eq if-does-not-exist :error) nil)
           ((null if-does-not-exist) nil)
@@ -1259,7 +1279,51 @@ const LIBRARY: [Definition; 1131] = [
           (if (or (null if-does-not-exist) (null if-exists))
               nil
               (error 'file-error :pathname path))
-          (%make-structure stream (vector 'file-stream nil "" 0 0 nil 0 fd direction path))))))"# },
+          (let ((st (%make-structure stream (vector 'file-stream nil "" 0 0 nil 0 fd direction path element-type))))
+            (when (eq direction :probe) (close st))
+            st)))))"# },
+    Definition { name: "FILE-POSITION", text: r#"(defun file-position (stream &optional (position-spec nil pos-p))
+  (let ((state (%slot stream stream 0)))
+    (unless (and (simple-vector-p state) (eq (svref state 0) 'file-stream))
+      (%refuse "FILE-POSITION is supported only on file streams:" stream))
+    (if (not pos-p)
+        (let ((raw (%file-seek (svref state 7) 0 1))) ; SEEK_CUR
+          (if (< raw 0) nil (- raw (- (svref state 4) (svref state 3)))))
+        (let ((target (cond ((eq position-spec :start) (%file-seek (svref state 7) 0 0))
+                            ((eq position-spec :end) (%file-seek (svref state 7) 0 2))
+                            ((and (integerp position-spec) (>= position-spec 0)) (%file-seek (svref state 7) position-spec 0))
+                            (t (%wrong-type position-spec 19 0)))))
+          (setf (svref state 2) "" (svref state 3) 0 (svref state 4) 0 (svref state 5) nil (svref state 6) 0)
+          (>= target 0)))))"# },
+    Definition { name: "FILE-LENGTH", text: r#"(defun file-length (stream)
+  (let ((state (%slot stream stream 0)))
+    (unless (and (simple-vector-p state) (eq (svref state 0) 'file-stream))
+      (%wrong-type stream 42 0))
+    (let* ((fd (svref state 7))
+           (cur (%file-seek fd 0 1))
+           (end (%file-seek fd 0 2)))
+      (when (>= cur 0) (%file-seek fd cur 0))
+      (if (< end 0) nil end))))"# },
+    Definition { name: "READ-BYTE", text: r#"(defun read-byte (stream &optional (eof-error-p t) eof-value)
+  (let ((state (%slot stream stream 0)))
+    (unless (and (simple-vector-p state) (eq (svref state 0) 'file-stream))
+      (%refuse "READ-BYTE is supported only on binary file streams:" stream))
+    (when (svref state 1) (error 'stream-error :stream stream))
+    (when (eq (svref state 8) :output) (%wrong-type stream 42 0))
+    (let ((b (%file-read-byte (svref state 7))))
+      (cond ((eq b t) (error 'stream-error :stream stream))
+            ((null b) (%at-end stream eof-error-p eof-value))
+            (t b)))))"# },
+    Definition { name: "WRITE-BYTE", text: r#"(defun write-byte (byte stream)
+  (let ((state (%slot stream stream 0)))
+    (unless (and (simple-vector-p state) (eq (svref state 0) 'file-stream))
+      (%refuse "WRITE-BYTE is supported only on binary file streams:" stream))
+    (when (svref state 1) (error 'stream-error :stream stream))
+    (when (eq (svref state 8) :input) (%wrong-type stream 43 0))
+    (unless (and (integerp byte) (<= 0 byte 255)) (%wrong-type byte 19 0))
+    (if (eq (%file-write-byte (svref state 7) byte) t)
+        (error 'stream-error :stream stream)
+        byte)))"# },
     Definition { name: "WITH-OPEN-FILE", text: r#"(defmacro with-open-file ((stream filespec &rest options) &body body)
   (let ((forms (%without-declarations body)))
     `(let* ((%stream (open ,filespec ,@options)) (,stream %stream))
@@ -1272,26 +1336,31 @@ const LIBRARY: [Definition; 1131] = [
   (let ((len (length sequence)))
     (if (null end) (setq end len))
     (%check-bounds start end len)
-    (if (stringp sequence)
-        (%write stream (%part sequence start end))
-        (do ((i start (+ i 1))) ((>= i end))
-          (write-char (elt sequence i) stream)))
+    (cond ((equal (%known-type (stream-element-type stream)) '(unsigned-byte 8))
+           (do ((i start (+ i 1))) ((>= i end))
+             (write-byte (elt sequence i) stream)))
+          ((stringp sequence)
+           (%write stream (%part sequence start end)))
+          (t
+           (do ((i start (+ i 1))) ((>= i end))
+             (write-char (elt sequence i) stream))))
     sequence))"# },
     Definition { name: "READ-SEQUENCE", text: r#"(defun read-sequence (sequence stream &key (start 0) end)
-  (let ((len (length sequence)))
+  (let ((len (length sequence))
+        (binary (equal (%known-type (stream-element-type stream)) '(unsigned-byte 8))))
     (if (null end) (setq end len))
     (%check-bounds start end len)
     (let ((i start))
       (tagbody next
         (when (< i end)
-          (let ((ch (read-char stream nil :eof)))
-            (when (eq ch :eof) (return-from read-sequence i))
-            (setf (elt sequence i) ch)
+          (let ((item (if binary (read-byte stream nil :eof) (read-char stream nil :eof))))
+            (when (eq item :eof) (return-from read-sequence i))
+            (setf (elt sequence i) item)
             (setq i (+ i 1))
             (go next))))
       i)))"# },
     Definition { name: "DIRECTORY", text: r#"(defun directory (pathspec &key)
-  (let* ((pat (pathname pathspec))
+  (let* ((pat (%physical-pathname pathspec))
          (dir-only (make-pathname :directory (pathname-directory pat)))
          (dir-str (or (namestring dir-only) ".")))
     (let ((entries (if (equal dir-str "") (%list-dir ".") (%list-dir dir-str))))
@@ -1301,7 +1370,9 @@ const LIBRARY: [Definition; 1131] = [
             (dolist (name entries (%reverse out))
               (let ((cand (merge-pathnames (pathname name) dir-only)))
                 (when (or (not (wild-pathname-p pat)) (pathname-match-p cand pat))
-                  (push cand out)))))))))"# },
+                  (let* ((cname (namestring cand))
+                         (real (and cname (%file-truename cname))))
+                    (push (if real (pathname real) cand) out))))))))))"# },
     Definition { name: "FINISH-OUTPUT", text: r#"(defun finish-output (&optional stream) (%write stream "") (%send-out nil) nil)"# },
     Definition { name: "FORCE-OUTPUT", text: r#"(defun force-output (&optional stream) (%write stream "") (%send-out nil) nil)"# },
     // A stream that collects a string is a structure with a list of the parts, the last one first. The stream of a ~( has
@@ -1491,6 +1562,10 @@ const LIBRARY: [Definition; 1131] = [
           (if (and colon (plusp colon)
                    (nth-value 1 (gethash (string-upcase (subseq pathspec 0 colon)) (%logical-host-table))))
               (logical-pathname pathspec) (%parse-pathname pathspec))))
+        ((and (%structure-p pathspec stream)
+              (simple-vector-p (%slot pathspec stream 0))
+              (eq (svref (%slot pathspec stream 0) 0) 'file-stream))
+         (svref (%slot pathspec stream 0) 9))
         (t (let ((%expected '(or string pathname file-stream))) (%slot pathspec 0 0)))))"# },
     Definition { name: "PARSE-NAMESTRING", text: r#"(defun parse-namestring (thing &optional host (defaults *default-pathname-defaults*) &key (start 0) end junk-allowed)
   (when junk-allowed (%refuse "PARSE-NAMESTRING does not support :JUNK-ALLOWED:" junk-allowed))
