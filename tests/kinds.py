@@ -18,7 +18,7 @@ KINDS={ # the constant: pairs of an object and its class, or why there are none
  'KIND_VECTOR':[("#(1 2)",'vector'),("(vector)",'vector')],
  'KIND_RAW':[("#*101",'bit-vector'),("#*",'bit-vector'),("(make-array 70 :element-type 'bit)",'bit-vector'),("(bit-not #*01)",'bit-vector')],
  'KIND_FILLED_STRING':[("(make-array 3 :element-type 'character :fill-pointer 1)",'string')],
- 'KIND_FILLED_VECTOR':[("(make-array 3 :fill-pointer 1)",'vector')],
+ 'KIND_FILLED_VECTOR':[("(make-array 3 :fill-pointer 1)",'vector'),("(make-array 3 :element-type 'bit :fill-pointer 1)",'bit-vector')],
  'KIND_PACKAGE':[("*package*",'package')],
  'KIND_TABLE':[("(make-hash-table)",'hash-table'),("(make-hash-table :test 'equalp)",'hash-table')],
  'KIND_STRUCTURE':[("(make-s)",'s'),("(make-s2)",'s2'),("(make-condition 'error)",'error'),("(make-condition 'c)",'c')],

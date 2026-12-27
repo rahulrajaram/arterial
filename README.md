@@ -34,6 +34,11 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 
 ## What works
 
+- Arrays of rank 0 through 63. A displaced array of rank 0 or at least 2 shares its target's elements in row-major order.
+  For example, if `v` is a vector of four elements, `(make-array '(1 2) :displaced-to v :displaced-index-offset 1)`
+  shares the middle two. Changing either array changes what the other sees.
+  `adjust-array` preserves the common coordinates. A displaced grid follows the storage of an adjustable parent
+  when it grows. Shrinking below the end of a previous nonempty view is refused, even if the view is gone.
 - Integers of any size up to 1,048,575 bits: `+`, `-`, `*`, comparisons, printing in any base and `parse-integer`. Symbols, keywords, conses, lists, and backquote. Symbol escapes (`\a`, `|a b|`).
 - Characters and strings of any Unicode characters: `char`, `stringp`, `string`, `string-upcase`, and `length` and
   `reverse` of strings. `fill` and `replace` change them.

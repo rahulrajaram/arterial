@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1067] = [
+const LIBRARY: [Definition; 1073] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -233,7 +233,7 @@ const LIBRARY: [Definition; 1067] = [
   (cond ((stringp x) (%string-length x)) ((simple-vector-p x) (%vector-length x)) ((%filled-p x) (%filled x)) ((%bits-p x) (%bits-length x)) (t (let ((n (%conses x))) (when (< n 0) (setq n 0) (dolist (y x) (setq n (1+ n)))) n))))"# },
     Definition { name: "REVERSE", text: r#"(defun reverse (x)
   (cond ((stringp x) (%reverse-string x)) ((%textp x) (%reverse-string (%copy-filled x)))
-        ((%bits-p x) (%bits-of (%reverse (%elements x 0 nil)) (length x)))
+        ((bit-vector-p x) (%bits-of (%reverse (%elements x 0 nil)) (length x)))
         ((vectorp x) (%vector-of (%reverse (%elements x 0 nil)) (length x))) (t (%reverse x))))"# },
     Definition { name: "%reverse", text: r#"(defun %reverse (list) (let ((out nil)) (dolist (x list out) (setq out (cons x out)))))"# },
     Definition { name: "%append2", text: r#"(defun %append2 (a b) (dolist (x (%reverse a) b) (setq b (cons x b))))"# },
@@ -691,7 +691,7 @@ const LIBRARY: [Definition; 1067] = [
             ((consp a) (when (and (consp b) (%equal (car a) (car b))) (setq a (cdr a)) (setq b (cdr b)) (go next)))
             ((and (stringp a) (stringp b)) (%equal-strings a b))
             ((and (%textp a) (%textp b)) (%equal-strings (%name a) (%name b)))
-            ((%bits-p a) (and (%bits-p b) (%equal-bits a b)))
+            ((bit-vector-p a) (and (bit-vector-p b) (%equal-bits a b)))
             (t (eql a b))))))"# },
     Definition { name: "MAPCAR", text: r#"(defun mapcar (f list &rest more)
   (let ((out nil))
@@ -3069,6 +3069,7 @@ const LIBRARY: [Definition; 1067] = [
         ((%textp object) (list 'vector 'character (length (%storage object))))
         ((simple-vector-p object) 'simple-vector)
         ((%bits-p object) 'simple-bit-vector)
+        ((bit-vector-p object) (list 'vector 'bit (length (%storage object))))
         ((vectorp object) (list 'vector t (length (%storage object))))
         ((%structure-p object array) (list 'simple-array (array-element-type object) (array-dimensions object)))
         ((integerp object) 'integer)
@@ -3145,7 +3146,7 @@ const LIBRARY: [Definition; 1067] = [
         ((symbolp object) 'symbol)
         ((consp object) 'cons)
         ((%textp object) 'string)
-        ((%bits-p object) 'bit-vector)
+        ((bit-vector-p object) 'bit-vector)
         ((vectorp object) 'vector)
         ((%ratiop object) 'ratio)
         ((floatp object) 'float)
@@ -4429,13 +4430,17 @@ const LIBRARY: [Definition; 1067] = [
   (if (complexp power) (%refuse "EXPT with a complex number for the power is not supported:" power))
   (if (and (eq power 0) (complexp x)) (return-from expt (1+ (* 0 x)))) ; a one with the same kind of parts
   (if (or (floatp x) (not (integerp power))) (return-from expt (%irrational 'expt x power)))
-  (let ((out 1) (turned (< power 0)))
+  (let ((out 1) (turned (< power 0)) (base x))
     (if turned (setq power (- power)))
     (tagbody next
       (if (oddp power) (setq out (* out x)))
       (setq power (%quotient power 2))
       (when (< 0 power) (setq x (* x x)) (go next)))
-    (if turned (/ out) out)))"# },
+    ;; A positive integer power of a nonzero complex number cannot be zero.
+    ;; Either component alone can cancel exactly.
+    (cond (turned (/ out))
+          ((and (complexp base) (zerop out) (not (zerop base))) (%underflow out))
+          (t out))))"# },
     Definition { name: "CHAR<", text: r#"(defun char< (x &rest more) (apply #'< (char-code x) (mapcar #'char-code more)))"# },
     Definition { name: "CHAR>", text: r#"(defun char> (x &rest more) (apply #'> (char-code x) (mapcar #'char-code more)))"# },
     Definition { name: "CHAR<=", text: r#"(defun char<= (x &rest more) (apply #'<= (char-code x) (mapcar #'char-code more)))"# },
@@ -4692,7 +4697,11 @@ const LIBRARY: [Definition; 1067] = [
                   (dotimes (i (length a) t) (unless (%equalp (aref a i) (aref b i)) (return nil)))))
             ((numberp a) (and (numberp b) (= a b)))
             ((%structure-p a array)
-             (when (and (%structure-p b array) (equal (%slot a array 1) (%slot b array 1))) (setq a (%slot a array 0)) (setq b (%slot b array 0)) (go next)))
+             (when (and (%structure-p b array) (equal (%slot a array 1) (%slot b array 1)))
+               (unless (or (%slot a array 2) (%slot b array 2))
+                 (setq a (%slot a array 0) b (%slot b array 0)) (go next))
+               (dotimes (i (array-total-size a) t)
+                 (unless (%equalp (row-major-aref a i) (row-major-aref b i)) (return nil)))))
             ((hash-table-p a) (%same-tables a b nil))
             (t (let ((n (%same-structures a b)))
                  (when n
@@ -4869,10 +4878,12 @@ const LIBRARY: [Definition; 1067] = [
     Definition { name: "ARRAYP", text: r#"(defun arrayp (x) (or (vectorp x) (%structure-p x array)))"# },
     Definition { name: "AREF", text: r#"(defun aref (array &rest indices)
   (if (and indices (null (cdr indices)) (not (%structure-p array array))) (aref array (car indices))
-    (aref (%elements-of array) (%row-major-index array indices))))"# },
+    (row-major-aref array (%row-major-index array indices))))"# },
     // Arrays with another number of dimensions than one: see ARRAY in structures.blood.
     Definition { name: "%elements-of", text: r#"(defun %elements-of (array)
-  (cond ((%structure-p array array) (%slot array array 0)) ((%filled-p array) (%storage array)) ((vectorp array) array) (t (%wrong-type array 47 0))))"# },
+  (when (%structure-p array array) (setq array (%slot array array 0)))
+  (cond ((%filled-p array) (%storage array)) ((vectorp array) array) (t (%wrong-type array 47 0))))"# },
+    Definition { name: "%array-offset", text: r#"(defun %array-offset (array) (if (%structure-p array array) (%slot array array 4) 0))"# },
     Definition { name: "ARRAY-DIMENSIONS", text: r#"(defun array-dimensions (array)
   (if (%structure-p array array) (copy-list (%slot array array 1)) (list (length (%elements-of array)))))"# },
     Definition { name: "ARRAY-RANK", text: r#"(defun array-rank (array)
@@ -4881,7 +4892,8 @@ const LIBRARY: [Definition; 1067] = [
   (let ((rank (array-rank array)))
     (unless (and (integerp axis) (< -1 axis rank)) (%wrong-type axis 10 rank))
     (if (%structure-p array array) (nth axis (%slot array array 1)) (length (%elements-of array)))))"# },
-    Definition { name: "ARRAY-TOTAL-SIZE", text: r#"(defun array-total-size (array) (length (%elements-of array)))"# },
+    Definition { name: "ARRAY-TOTAL-SIZE", text: r#"(defun array-total-size (array)
+  (if (%structure-p array array) (%slot array array 5) (length (%elements-of array))))"# },
     Definition { name: "ARRAY-ELEMENT-TYPE", text: r#"(defun array-element-type (array)
   (let ((storage (%elements-of array)))
     (cond ((%textp storage) 'character) ((%bits-p storage) 'bit) (t t))))"# },
@@ -4898,20 +4910,20 @@ const LIBRARY: [Definition; 1067] = [
         (setq rest (cdr rest))))
     (if rest (%wrong-indices array indices))
     at))"# },
-    // The same for two indices, without a list of them.
+    // The storage index for two subscripts, without a list of them.
     Definition { name: "%index-2", text: r#"(defun %index-2 (array i j)
   (let ((sizes (if (%structure-p array array) (%slot array array 1) nil)))
     (if (or (null sizes) (null (cdr sizes)) (cdr (cdr sizes))) (%row-major-index array (list i j))
       (let ((rows (car sizes)) (columns (car (cdr sizes))))
         (unless (and (%fixnump i) (< -1 i rows)) (%wrong-type i 10 rows))
         (unless (and (%fixnump j) (< -1 j columns)) (%wrong-type j 10 columns))
-        (+ (* i columns) j)))))"# },
+        (+ (%slot array array 4) (+ (* i columns) j))))))"# },
     Definition { name: "%aref-2", text: r#"(defun %aref-2 (array i j) (let ((at (%index-2 array i j))) (aref (%slot array array 0) at)))"# },
     Definition { name: "%set-aref-2", text: r#"(defun %set-aref-2 (array i j new) (let ((at (%index-2 array i j))) (%set-aref (%slot array array 0) at new)))"# },
     // The indices, and behind them the new element.
     Definition { name: "%set-element", text: r#"(defun %set-element (array &rest arguments)
   (let ((new (car (last arguments))))
-    (%set-aref (%elements-of array) (%row-major-index array (butlast arguments)) new)))"# },
+    (%set-row-major-aref array (%row-major-index array (butlast arguments)) new)))"# },
     Definition { name: "ARRAY-ROW-MAJOR-INDEX", text: r#"(defun array-row-major-index (array &rest subscripts) (%row-major-index array subscripts))"# },
     Definition { name: "ARRAY-IN-BOUNDS-P", text: r#"(defun array-in-bounds-p (array &rest subscripts)
   (let ((sizes (array-dimensions array)) (is-in t))
@@ -4920,21 +4932,25 @@ const LIBRARY: [Definition; 1067] = [
       (unless (integerp i) (%wrong-type i 2 0))
       (unless (< -1 i (car sizes)) (setq is-in nil))
       (setq sizes (cdr sizes)))))"# },
-    // No array has the elements of another one.
-    Definition { name: "ARRAY-DISPLACEMENT", text: r#"(defun array-displacement (array) (%elements-of array) (values nil 0))"# },
-    Definition { name: "%check-row-major", text: r#"(defun %check-row-major (elements i)
-  (unless (and (integerp i) (< -1 i (length elements))) (%wrong-type i 10 (length elements))))"# },
+    Definition { name: "ARRAY-DISPLACEMENT", text: r#"(defun array-displacement (array)
+  (if (%structure-p array array) (values (%slot array array 2) (%slot array array 3))
+    (progn (%elements-of array) (values nil 0))))"# },
+    // Validate against this array before translating into the root vector.
+    Definition { name: "%check-row-major", text: r#"(defun %check-row-major (array i)
+  (let ((size (array-total-size array)))
+    (unless (and (integerp i) (< -1 i size)) (%wrong-type i 10 size))
+    (+ (%array-offset array) i)))"# },
     Definition { name: "ROW-MAJOR-AREF", text: r#"(defun row-major-aref (array index)
-  (let ((elements (%elements-of array))) (%check-row-major elements index) (aref elements index)))"# },
+  (aref (%elements-of array) (%check-row-major array index)))"# },
     Definition { name: "%set-row-major-aref", text: r#"(defun %set-row-major-aref (array index new)
-  (let ((elements (%elements-of array))) (%check-row-major elements index) (%set-aref elements index new)))"# },
+  (%set-aref (%elements-of array) (%check-row-major array index) new))"# },
     // Puts CONTENTS, sequences in each other as SIZES says, into ELEMENTS from AT on, and gives the place after them.
     Definition { name: "%fill-array", text: r#"(defun %fill-array (elements at sizes contents)
   (if (null sizes) (progn (%set-aref elements at contents) (1+ at))
     (let ((parts (%elements contents 0 nil)))
       (unless (= (length parts) (car sizes)) (error "~A elements are given for a dimension of ~A" (length parts) (car sizes)))
       (dolist (part parts at) (setq at (%fill-array elements at (cdr sizes) part))))))"# },
-    Definition { name: "%make-grid", text: r#"(defun %make-grid (sizes kind given element listed contents)
+    Definition { name: "%make-grid", text: r#"(defun %make-grid (sizes kind given element listed contents &optional target (offset 0) adjustable)
   (let ((n 1))
     (if (>= (length sizes) array-rank-limit) (%refuse "an array can have at most 63 dimensions, not" (length sizes)))
     (dolist (size sizes)
@@ -4942,13 +4958,25 @@ const LIBRARY: [Definition; 1067] = [
       (when (>= size array-dimension-limit) (%refuse "array dimension too large:" size))
       (setq n (* n size)))
     (when (>= n array-total-size-limit) (%refuse "array total size too large:" n))
+    (when target
+      (unless (eq kind (array-element-type target)) (error "Displaced arrays must have the same element type"))
+      (unless (and (integerp offset) (<= 0 offset)) (%wrong-type offset 19 0))
+      (when (> (+ offset n) (array-total-size target)) (error "The displaced array would extend past its target"))
+      (when adjustable (%refuse "MAKE-ARRAY does not support an adjustable displaced array:" adjustable))
+      (let* ((root (if (%structure-p target array) (%slot target array 0) target))
+             (start (+ (%array-offset target) offset))
+             (view (%make-structure array root (copy-list sizes) target offset start n nil)))
+        (when (and (%filled-p root) (> n 0) (> (+ start n) (%reach root)))
+          (%set-reach root (+ start n)))
+        (return-from %make-grid view)))
     (if (and given listed) (error "MAKE-ARRAY takes only one of :INITIAL-ELEMENT and :INITIAL-CONTENTS"))
     (if (and (eq kind 'character) given (not (%characterp element))) (%wrong-type element 13 0))
     (let ((elements (cond ((eq kind 'character) (%make-string n (if given element (code-char 0))))
                           ((eq kind 'bit) (%make-bits n (if given element 0)))
                           (t (%make-vector n element)))))
       (if listed (%fill-array elements 0 sizes contents))
-      (%make-structure array elements (copy-list sizes)))))"# },
+      (%make-structure array (if adjustable (%new-filled elements nil) elements)
+                       (copy-list sizes) nil 0 0 n (not (null adjustable))))))"# },
     // What #nA has read. The first sequence at each depth gives the dimension there.
     Definition { name: "%read-array", text: r#"(defun %read-array (rank contents)
   (when (>= rank array-rank-limit) (%refuse "an array can have at most 63 dimensions, not" rank))
@@ -5012,7 +5040,7 @@ const LIBRARY: [Definition; 1067] = [
             (go next))))
       (tagbody next (when (and new (< start1 end1)) (%set-aref a start1 (car new)) (setq new (cdr new)) (setq start1 (1+ start1)) (go next))))
     a))"# },
-    Definition { name: "COPY-SEQ", text: r#"(defun copy-seq (s) (subseq s 0))"# },
+    Definition { name: "COPY-SEQ", text: r#"(defun copy-seq (s) (if (and (%filled-p s) (%bits-p (%storage s))) (%copy-filled s) (subseq s 0)))"# },
     Definition { name: "%string-of", text: r#"(defun %string-of (list)
   (let ((s (%make-string (length list) #\Space))) (%fill-from s list 0)))"# },
     Definition { name: "COERCE", text: r#"(defun coerce (object type)
@@ -5084,17 +5112,17 @@ const LIBRARY: [Definition; 1067] = [
   (cond ((eq type t) t)
         ((eq type 'character) type)
         (t (let ((element (%upgrade type))) (if (%memq element '(t character bit)) element (%refuse "an array with this element type is not supported:" type))))))"# },
-    Definition { name: "MAKE-ARRAY", text: r#"(defun make-array (dimensions &key (element-type t) (initial-element nil given) (initial-contents nil listed) adjustable fill-pointer displaced-to displaced-index-offset)
-  (if (or displaced-to displaced-index-offset) (%refuse "MAKE-ARRAY does not support" '(:displaced-to :displaced-index-offset)))
-  (if (and adjustable (not fill-pointer)) (%refuse "MAKE-ARRAY supports :ADJUSTABLE only with :FILL-POINTER, not alone:" adjustable))
+    Definition { name: "MAKE-ARRAY", text: r#"(defun make-array (dimensions &key (element-type t) (initial-element nil given) (initial-contents nil listed) adjustable fill-pointer displaced-to (displaced-index-offset 0 offset-given))
+  (when (and offset-given (not displaced-to)) (error ":DISPLACED-INDEX-OFFSET needs a displacement target"))
+  (when (and displaced-to (or given listed)) (error "A displaced array cannot have initial values"))
   (let* ((n dimensions) (element (%upgraded element-type)) (characters (eq element 'character)) (bits (eq element 'bit)))
-    (if (and bits fill-pointer) (%refuse "MAKE-ARRAY supports :FILL-POINTER only without bits:" fill-pointer))
     (when (listp n)
       (when (or (null n) (cdr n))
         (if (%improper n) (%wrong-type n 4 0))
         (if fill-pointer (error "only an array with one dimension can have a fill pointer, and not one with ~A" (length n)))
-        (return-from make-array (%make-grid n element given initial-element listed initial-contents)))
+        (return-from make-array (%make-grid n element given initial-element listed initial-contents displaced-to displaced-index-offset adjustable)))
       (setq n (car n)))
+    (when displaced-to (%refuse "MAKE-ARRAY does not support a displaced vector:" :displaced-to))
     (unless (and (integerp n) (<= 0 n)) (%wrong-type n 19 0))
     (unless (or (%memq fill-pointer '(nil t)) (and (integerp fill-pointer) (<= 0 fill-pointer))) (%wrong-type fill-pointer 19 0))
     (if (and (integerp fill-pointer) (< n fill-pointer)) (error "the fill pointer ~A is beyond the ~A elements of the array" fill-pointer n))
@@ -5107,16 +5135,61 @@ const LIBRARY: [Definition; 1067] = [
           (characters
            (unless (or (not given) (%characterp initial-element)) (%wrong-type initial-element 13 0))
            (%make-string n (if given initial-element (code-char 0))))
-          (t (%make-vector n initial-element))) (if (eq fill-pointer t) n fill-pointer))))"# },
+          (t (%make-vector n initial-element))) (if (eq fill-pointer t) n fill-pointer) adjustable)))"# },
     // Arrays with a fill pointer: see filled.blood. All of them can grow.
-    Definition { name: "%with-fill-pointer", text: r#"(defun %with-fill-pointer (array n) (if n (%new-filled array n) array))"# },
+    Definition { name: "%with-fill-pointer", text: r#"(defun %with-fill-pointer (array n adjustable) (if (or n adjustable) (%new-filled array n) array))"# },
     Definition { name: "ARRAY-HAS-FILL-POINTER-P", text: r#"(defun array-has-fill-pointer-p (array)
   (unless (arrayp array) (%wrong-type array 47 0))
-  (%filled-p array))"# },
+  (and (%filled-p array) (%has-fill array)))"# },
     Definition { name: "ADJUSTABLE-ARRAY-P", text: r#"(defun adjustable-array-p (array)
   (unless (arrayp array) (%wrong-type array 47 0))
-  (%filled-p array))"# },
-    Definition { name: "%check-filled", text: r#"(defun %check-filled (vector) (unless (%filled-p vector) (%wrong-type vector 27 0)))"# },
+  (or (%filled-p array) (and (%structure-p array array) (%slot array array 6))))"# },
+    // CLHS ADJUST-ARRAY preserves coordinates. Each axis has a different stride in the two arrays.
+    Definition { name: "%copy-overlap", text: r#"(defun %copy-overlap (from to old new start dest old-size new-size)
+  (cond ((or (zerop old-size) (zerop new-size)) nil)
+        ((null (cdr old))
+         (dotimes (i (min old-size new-size)) (%set-aref to (+ dest i) (aref from (+ start i)))))
+        (t (let ((a (%quotient old-size (car old))) (b (%quotient new-size (car new))))
+             (dotimes (i (min (car old) (car new)))
+               (%copy-overlap from to (cdr old) (cdr new) (+ start (* i a)) (+ dest (* i b)) a b))))))"# },
+    Definition { name: "ADJUST-ARRAY", text: r#"(defun adjust-array (array dimensions &key (element-type nil typed) (initial-element nil given)
+                                                    (initial-contents nil listed) fill-pointer displaced-to (displaced-index-offset 0 offset-given))
+  (unless (arrayp array) (%wrong-type array 47 0))
+  (when (or displaced-to offset-given (array-displacement array))
+    (%refuse "ADJUST-ARRAY does not support displacement:" array))
+  (when (and given listed) (error "ADJUST-ARRAY takes only one of :INITIAL-ELEMENT and :INITIAL-CONTENTS"))
+  (let* ((kind (array-element-type array)) (old (array-dimensions array))
+         (new (if (integerp dimensions) (list dimensions) dimensions))
+         (has-fill (array-has-fill-pointer-p array))
+         (grid (%structure-p array array))
+         (root (if grid (%slot array array 0) array)))
+    (when (and typed (not (eq kind (%upgraded element-type)))) (error "ADJUST-ARRAY cannot change the element type"))
+    (unless (and (listp new) (not (%improper new))) (%wrong-type dimensions 4 0))
+    (unless (= (length new) (length old)) (error "ADJUST-ARRAY cannot change the rank"))
+    (when (and fill-pointer (not has-fill)) (error "The array has no fill pointer"))
+    (let* ((fresh (cond (listed (make-array new :element-type kind :initial-contents initial-contents))
+                        (given (make-array new :element-type kind :initial-element initial-element))
+                        (t (make-array new :element-type kind))))
+           (n (array-total-size fresh))
+           (active (cond ((or (not has-fill) (eq fill-pointer t)) n)
+                         (fill-pointer fill-pointer) (t (fill-pointer array)))))
+      (unless (and (integerp active) (<= 0 active n)) (%wrong-type active 9 n))
+      ;; A displaced grid can be read directly by the printer, collector checks and EQUALP.
+      ;; Retain its full span even if its own target has a shorter active length.
+      (when (and (%filled-p root) (< n (%reach root)))
+        (%refuse "ADJUST-ARRAY would shrink below a displaced view's extent:" n))
+      (unless listed
+        (%copy-overlap (%elements-of array) (%elements-of fresh) old new 0 0 (array-total-size array) n))
+      (unless (%filled-p root) (return-from adjust-array fresh))
+      ;; Prepare everything before publishing the storage through the shared root.
+      (let ((storage (%elements-of fresh)) (sizes (if grid (%slot fresh array 1))))
+        (%set-storage root storage)
+        (%set-filled root active)
+        (when grid
+          (%store-slot array array 1 sizes)
+          (%store-slot array array 5 n)))
+      array)))"# },
+    Definition { name: "%check-filled", text: r#"(defun %check-filled (vector) (unless (and (%filled-p vector) (%has-fill vector)) (%wrong-type vector 27 0)))"# },
     Definition { name: "FILL-POINTER", text: r#"(defun fill-pointer (vector) (%check-filled vector) (%filled vector))"# },
     Definition { name: "%set-fill-pointer", text: r#"(defun %set-fill-pointer (vector n)
   (%check-filled vector)
@@ -5136,6 +5209,7 @@ const LIBRARY: [Definition; 1067] = [
   (let ((size (length (%storage vector))))
     (when (= (%filled vector) size)
       (if (and (%textp vector) (not (%characterp new))) (%wrong-type new 13 0))
+      (if (and (%bits-p (%storage vector)) (not (or (eql new 0) (eql new 1)))) (%wrong-type new 45 0))
       (%grow vector (if given extension (if (= size 0) 1 size)))))
   (%push-element new vector))"# },
     Definition { name: "VECTOR-POP", text: r#"(defun vector-pop (vector)
@@ -5148,29 +5222,48 @@ const LIBRARY: [Definition; 1067] = [
   (unless (%characterp initial-element) (%wrong-type initial-element 13 0))
   (%make-string n initial-element))"# },
     Definition { name: "SIMPLE-VECTOR-P", text: r#"(defun simple-vector-p (x) (simple-vector-p x))"# },
-    // Bit vectors and grids share packed storage (bits.blood). All are simple so far.
-    Definition { name: "BIT-VECTOR-P", text: r#"(defun bit-vector-p (object) (%bits-p object))"# },
+    // Bit vectors and grids share packed storage (bits.blood). Only simple bit vectors have the raw header themselves.
+    Definition { name: "BIT-VECTOR-P", text: r#"(defun bit-vector-p (object) (or (%bits-p object) (and (%filled-p object) (%bits-p (%storage object)))))"# },
     Definition { name: "SIMPLE-BIT-VECTOR-P", text: r#"(defun simple-bit-vector-p (object) (%bits-p object))"# },
     Definition { name: "%check-bits", text: r#"(defun %check-bits (array)
-  (unless (or (%bits-p array) (and (%structure-p array array) (%bits-p (%slot array array 0)))) (%wrong-type array 46 0)))"# },
+  (unless (or (bit-vector-p array) (and (%structure-p array array) (%bits-p (%elements-of array)))) (%wrong-type array 46 0)))"# },
+    Definition { name: "%check-simple-bits", text: r#"(defun %check-simple-bits (array)
+  (unless (or (%bits-p array) (and (%structure-p array array) (%bits-p (%elements-of array)))) (%wrong-type array 48 0)))"# },
     Definition { name: "%set-bit-element", text: r#"(defun %set-bit-element (array &rest args)
   (%check-bits array)
   (apply #'%set-element array args))"# },
     Definition { name: "BIT", text: r#"(defun bit (array &rest indices) (%check-bits array) (apply #'aref array indices))"# },
-    Definition { name: "SBIT", text: r#"(defun sbit (array &rest indices) (%check-bits array) (apply #'aref array indices))"# },
+    Definition { name: "SBIT", text: r#"(defun sbit (array &rest indices) (%check-simple-bits array) (apply #'aref array indices))"# },
     Definition { name: "%set-bit", text: r#"(defun %set-bit (array i new) (%check-bits array) (%set-aref array i new))"# },
-    Definition { name: "%set-sbit", text: r#"(defun %set-sbit (array i new) (%check-bits array) (%set-aref array i new))"# },
+    Definition { name: "%set-sbit", text: r#"(defun %set-sbit (array i new) (%check-simple-bits array) (%set-aref array i new))"# },
+    // If a result overlaps an input, read the input before writing those same positions.
+    Definition { name: "%bit-direction", text: r#"(defun %bit-direction (input result)
+  (let ((delta (- (%array-offset result) (%array-offset input))) (n (array-total-size input)))
+    (cond ((or (zerop delta) (>= (abs delta) n) (not (eq (%elements-of input) (%elements-of result)))) 0)
+          ((plusp delta) -1) (t 1))))"# },
+    Definition { name: "%combine-displaced-bits", text: r#"(defun %combine-displaced-bits (table a b result)
+  (let ((x (%bit-direction a result)) (y (%bit-direction b result)) (n (array-total-size a)))
+    (when (minusp (* x y)) (%refuse "Overlapping bit arrays require opposite traversal orders:" 'bit))
+    (let ((backwards (minusp (+ x y))))
+      (dotimes (k n result)
+        (let* ((i (if backwards (- n 1 k) k))
+               (pair (+ (* 2 (row-major-aref a i)) (row-major-aref b i))))
+          (%set-row-major-aref result i (if (logbitp pair table) 1 0)))))))"# },
+    // Boolean operations use the whole storage, even beyond a fill pointer.
     // The number says for each two bits what comes of them: see `bits_request`. RESULT is NIL for a new array, T for A, or the array itself.
     Definition { name: "%combine-bits", text: r#"(defun %combine-bits (table a b result)
   (%check-bits a)
   (%check-bits b)
-  (when (or (%structure-p a array) (%structure-p b array) (%structure-p result array))
+  (when (or (%filled-p a) (%filled-p b) (%filled-p result)
+            (%structure-p a array) (%structure-p b array) (%structure-p result array))
     (let ((sizes (array-dimensions a)))
       (unless (equal sizes (array-dimensions b)) (error "bit array dimensions differ"))
       (cond ((null result) (setq result (make-array sizes :element-type 'bit)))
             ((eq result t) (setq result a))
             (t (%check-bits result)
                (unless (equal sizes (array-dimensions result)) (error "wrong result dimensions"))))
+      (when (or (array-displacement a) (array-displacement b) (array-displacement result))
+        (return-from %combine-bits (%combine-displaced-bits table a b result)))
       (%bit-operation table (%elements-of a) (%elements-of b) (%elements-of result))
       (return-from %combine-bits result)))
   (unless (= (length a) (length b)) (error "the bit vectors have different lengths: ~A and ~A" (length a) (length b)))
@@ -5604,7 +5697,7 @@ const LIBRARY: [Definition; 1067] = [
         (test (lambda (x) (funcall test item x)))
         (t (lambda (x) (eql item x)))))"# },
     // LIST as a sequence like S.
-    Definition { name: "%like", text: r#"(defun %like (s list) (cond ((listp s) list) ((%textp s) (%string-of list)) ((%bits-p s) (%bits-of list (length list))) (t (%vector-of list (length list)))))"# },
+    Definition { name: "%like", text: r#"(defun %like (s list) (cond ((listp s) list) ((%textp s) (%string-of list)) ((bit-vector-p s) (%bits-of list (length list))) (t (%vector-of list (length list)))))"# },
     // S without the elements for which F is true, at most COUNT of them, or with NEW in their place if REPLACE.
     // IS-NOT means the elements for which F is false.
     Definition { name: "%edit", text: r#"(defun %edit (f is-not s key from-end start end count replace new)
@@ -5887,7 +5980,7 @@ const LIBRARY: [Definition; 1067] = [
         (go next))
       (if n nil (car at)) ; a TYPE-ERROR if the list is dotted
       end)
-    (if (%filled-p result) (setf (fill-pointer result) i))
+    (if (and (%filled-p result) (%has-fill result)) (setf (fill-pointer result) i))
     result))"# },
     // Lists: CLHS 14.2.
     Definition { name: "LIST*", text: r#"(defun list* (object &rest more) (if more (%spread object more) object))"# },

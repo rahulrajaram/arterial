@@ -98,8 +98,9 @@ Where the standard leaves a choice and arterial chooses otherwise than SBCL.
   `(rem 1d300 7d0)` is `1.0d0`. The quotient is exact too. SBCL divides, rounds and multiplies back, and so gets other digits, or an overflow where there is none.
 - **Tiny floats round to a representable float or zero.** With a local `(declare (optimize (safety 3)))`, supported real calls to `exp` and
   floating-point `expt` signal `floating-point-underflow` when a nonzero result rounds to zero. At lower safety levels and by default they return the rounded zero.
-  The immediate call site determines safety. For example, at safety 3, `(funcall #'exp -1000d0)` signals, but `(funcall #'funcall #'exp -1000d0)` returns `0.0d0`.
-  Complex bases raised to integer powers use ordinary multiplication, so `(expt #c(1d-200 0d0) 2)` returns complex zero even at safety 3.
+  The built-in `funcall` and `apply` forward the call site's safety level. A user-defined wrapper uses the safety level of its own call.
+  For a nonzero complex base and a positive integer power, `expt` also checks whether the entire result became zero.
+  This check does not cover a single component rounding to zero or the intermediate products used for negative powers.
   In a program's text such a tiny number is a `reader-error` only if it would become zero.
 - **Too large a result is a `floating-point-overflow`, and a zero divisor a `division-by-zero`, also for floats.** There is no infinity and no value that is not a number.
 - **Floats are printed with the fewest digits that read back as the same float, also the smallest ones:** `5.0d-324`, where SBCL writes `4.9406564584124654d-324`.

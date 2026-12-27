@@ -20,7 +20,7 @@ FAMILIES = {
     'cells of a symbol': (r'SYMBOL_(NAME|FUNCTION|MACRO|FLAGS|VALUE)', lambda n, all: cell(n, all) and n <= all['SYMBOL_VALUES'] * 8),
     'cells of a structure': (r'STRUCTURE_(TYPE|SLOTS)', cell),
     'cells of a table': (r'TABLE_(TEST|COUNT|USED|INDEXED|STORE)', lambda n, all: cell(n, all) and n <= all['TABLE_VALUES'] * 8),
-    'cells of an array with a fill pointer': (r'FILLED_(STORAGE|COUNT)', lambda n, all: cell(n, all) and n <= 16),
+    'cells of an adjustable vector': (r'FILLED_(STORAGE|COUNT|POINTER|REACH)', lambda n, all: cell(n, all) and n <= 32),
     'cells of a bit vector': (r'RAW_(LENGTH|DATA)', lambda n, all: cell(n, all) and n <= 16),
     'cells of a record': (r'RECORD_(KIND|FIRST|SECOND)', lambda n, all: cell(n, all) and n < all['RECORD_WORDS'] * 8),
     'kinds of records': (r'RECORD_(?!KIND$|FIRST$|SECOND$|WORDS$)\w+', lambda n, _: n % 2 == 0),

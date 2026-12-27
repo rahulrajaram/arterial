@@ -1,5 +1,6 @@
-/// Arrays with a fill pointer: an object with two cells, for the storage and for how many elements count. The storage is
-/// an ordinary string or simple vector that no program sees, so growing is a new storage for the same object.
+/// A stable wrapper for adjustable vectors and the root of an adjustable grid. It holds a simple vector,
+/// string or bit vector, the active length, whether a fill pointer exists and the furthest end of any
+/// nonempty displaced view. Without a fill pointer, the active length is the capacity.
 ///
 /// In the library, STRINGP and SIMPLE-VECTOR-P mean the ordinary ones only, because what follows them often reads the
 /// bytes. `%textp` and VECTORP mean all. In a program STRINGP means all: see `read_test`.
@@ -23,8 +24,14 @@ fn text_start(v: u64) -> u64 needs { std.Unsafe } { (if is_string(v) { v } else 
     if i * 2 + 1 == n { word & 0xffff_ffff } else { word }
 }
 
-/// Any vector that is no string, how many elements count, and one of them.
-fn is_row(v: u64) -> bool needs { std.Unsafe } { is_vector(v) || is_filled_vector(v) }
+/// Packed bits share the vector wrapper but their words are not Lisp values.
+fn is_filled_bits(v: u64) -> bool needs { std.Unsafe } { is_filled_vector(v) && is_bits(storage_of(v)) }
+fn is_bit_vector(v: u64) -> bool needs { std.Unsafe } { is_bits(v) || is_filled_bits(v) }
+fn bit_storage(v: u64) -> u64 needs { std.Unsafe } { if is_bits(v) { v } else { storage_of(v) } }
+fn active_bits(v: u64) -> u64 needs { std.Unsafe } { if is_bits(v) { bits_length(v) } else { filled_count(v) } }
+
+/// A vector of ordinary Lisp values, how many elements count, and one of them.
+fn is_row(v: u64) -> bool needs { std.Unsafe } { is_vector(v) || is_filled_vector(v) && is_vector(storage_of(v)) }
 fn row_length(v: u64) -> u64 needs { std.Unsafe } { if is_vector(v) { vector_length(v) } else { filled_count(v) } }
 fn row_element(v: u64, i: u64) -> u64 needs { std.Unsafe } { vector_element(if is_vector(v) { v } else { storage_of(v) }, i) }
 
@@ -37,17 +44,20 @@ fn lacks_filled(rt: Rt, code: u64, datum: u64) -> bool needs { std.Unsafe } {
     is_filled_string(datum) && (w.row == A_STRING || w.row == A_NAME || w.row == A_NAME_OR_COUNT || w.row == A_CONDITION_OR_ITS_PARTS || w.row == A_WARNING_OR_ITS_PARTS)
 }
 
-/// (%new-filled STORAGE N): an array with N elements that count, in this string or simple vector, which nothing else has.
+/// (%new-filled STORAGE N): an array with N elements that count, in this simple array, which nothing else has.
 /// (%copy-filled ARRAY): these elements as an ordinary array. (%grow ARRAY N): gives the array room for N more.
 ///
 /// Making room can move everything, so the arguments are read again after it.
 fn filled_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     if r is .NewFilled {
-        if !has_room(mut rt, object_size(header(KIND_FILLED_STRING, 2, 0))) { return heap_error(rt) }
+        if !has_room(mut rt, object_size(header(KIND_FILLED_STRING, 4, 0))) { return heap_error(rt) }
         let storage = argument(rt, 2, 0)
-        let at = alloc_object(mut rt, if is_string(storage) { KIND_FILLED_STRING } else { KIND_FILLED_VECTOR }, 2, 0)?
+        let at = alloc_object(mut rt, if is_string(storage) { KIND_FILLED_STRING } else { KIND_FILLED_VECTOR }, 4, 0)?
         store(at + FILLED_STORAGE, storage)
-        store(at + FILLED_COUNT, argument(rt, 2, 1))
+        let count = argument(rt, 2, 1)
+        store(at + FILLED_COUNT, if count == rt.nil { array_length(storage) * 2 } else { count })
+        store(at + FILLED_POINTER, if count == rt.nil { rt.nil } else { rt.t })
+        store(at + FILLED_REACH, 0)
         return .Value(at + TAG_OBJECT)
     }
     let grows = r is .Grow
@@ -57,7 +67,9 @@ fn filled_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } f
     let length = kept
     if grows {
         let more = count_argument(rt, 2, 1)
-        if more > MAX_FIELD { fail refuse("an array can have at most ${MAX_FIELD - 1} elements") }
+        if is_filled_bits(array) {
+            if more > MOST_BITS - kept { fail too_many_bits() }
+        } else if more > MAX_FIELD { fail refuse("an array can have at most ${MAX_FIELD - 1} elements") }
         length += more
     }
     let new = if is_filled_string(array) {
@@ -69,6 +81,14 @@ fn filled_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } f
             store(at + i * 8, if i * 2 + 1 == kept { word & 0xffff_ffff } else { word })
         }
         at - 8 + TAG_OBJECT
+    } else if is_filled_bits(array) {
+        if !has_room(mut rt, object_size(header(KIND_RAW, 1, (length + 63) / 64 * 8))) { return heap_error(rt) }
+        let v = alloc_bits(mut rt, length)?
+        let from = storage_of(argument(rt, n, 0))
+        // Initialize packed words in the new storage before publishing it in the wrapper.
+        let at = bits_word(v, 0)
+        for i in 0..(kept + 63) / 64 { store(at + i * 8, bit_word(from, i, kept)) }
+        v
     } else {
         if length >= MAX_FIELD { fail refuse("a vector can have at most ${MAX_FIELD - 1} elements") }
         if !has_room(mut rt, object_size(header(KIND_VECTOR, length, 0))) { return heap_error(rt) }
@@ -85,7 +105,8 @@ fn filled_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } f
 /// Traps unless the array with a fill pointer at `at` has a storage of its kind that is long enough.
 fn check_filled(at: u64) needs { std.Unsafe } {
     let v = at + TAG_OBJECT
-    assert header_values(load(at)) == 2 && header_bytes(load(at)) == 0
-    assert if is_filled_string(v) { is_string(storage_of(v)) } else { is_vector(storage_of(v)) }
+    assert header_values(load(at)) == 4 && header_bytes(load(at)) == 0
+    assert if is_filled_string(v) { is_string(storage_of(v)) } else { is_vector(storage_of(v)) || is_bits(storage_of(v)) }
+    assert is_fixnum(load(at + FILLED_REACH)) && load(at + FILLED_REACH) / 2 <= array_length(storage_of(v))
     assert is_fixnum(load(at + FILLED_COUNT)) && filled_count(v) <= array_length(storage_of(v))
 }

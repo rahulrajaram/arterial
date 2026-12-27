@@ -57,8 +57,10 @@ REFUSED=[
 ('`(expt -8 1/3)`','(expt -8 1/3)','EXPT of a number below zero is not supported'),
 ('`(log -8 2)`','(log -8 2)','LOG with a base is not supported if one of the two is below zero'),
 ('`(log -8 2)`','(log 8 -2)','LOG with a base is not supported if one of the two is below zero'),
-('with `:displaced-to`',"(make-array '(2 2) :displaced-to (make-array 4))",'MAKE-ARRAY does not support (:DISPLACED-TO'),
-('`:adjustable` alone','(make-array 3 :adjustable t)','MAKE-ARRAY supports :ADJUSTABLE only with :FILL-POINTER'),
+('a vector with `:displaced-to`',"(make-array 2 :displaced-to (make-array 4))",'MAKE-ARRAY does not support a displaced vector'),
+('`adjust-array` with displacement',"(adjust-array (vector 1) 1 :displaced-to (vector 2))",'ADJUST-ARRAY does not support displacement'),
+('an adjustable displaced array',"(make-array '(1 1) :adjustable t :displaced-to #(1))",'MAKE-ARRAY does not support an adjustable displaced array'),
+('shrinking storage below the end',"(let ((v (make-array 3 :adjustable t))) (make-array '(1 2) :displaced-to v) (adjust-array v 1))",'ADJUST-ARRAY would shrink below'),
 ('as the destination of `format`',"(format (make-array 3 :element-type 'character :fill-pointer 0) \"a\")",'FORMAT to a string is not supported'),
 ('first argument of a function that signals',"(error (make-array 3 :element-type 'character :fill-pointer 0))",'this operation on an array with a fill pointer is not supported'),
 ('Classes','(change-class 1 2)','CHANGE-CLASS is not supported'),
@@ -175,7 +177,7 @@ for what,source,message in EVERYDAY:
 # A name that stands alone in the second column is refused wherever it is called.
 rows=[l.split(' | ') for l in open(here+'/../LIMITS.md').read().split('### Everyday forms')[1].splitlines() if l.startswith('| ')][2:]
 # These have programs of their own above.
-above={'defun','defclass','slot-value','defgeneric','defmethod','defstruct','typep','find-class','subtypep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','compile','macroexpand'}
+above={'defun','defclass','slot-value','defgeneric','defmethod','defstruct','typep','find-class','subtypep','pathname','deftype','define-condition','let','when','typecase','check-type','setf','loop','for','being','and','format','make-array','adjust-array','compile','macroexpand'}
 for name in dict.fromkeys(n for row in rows for n in re.findall(r'`([a-z][a-z0-9*-]*|/)`',row[1])):
     if name in above: continue
     r=run(f'({name})'); check('`%s`'%name,refused(r,name.upper()+' is not supported'),r)
