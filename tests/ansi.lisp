@@ -130,6 +130,14 @@
                  to))))
     (loop for (operator place (nil translations)) in (logical-translation-setups)
           collect `(,operator ,place ',(loop for (from to . rest) in translations collect (list* from (private to) rest))))))
+(defvar *scratch-maker* nil "The id of ENSURE-DIRECTORIES-EXIST.8, which makes scratch/ in the sandbox. Later tests write there.")
+(defun scratch-made-p (id)
+  "Whether the suite, run in its order, has made scratch/ before the test ID."
+  (unless *scratch-maker*
+    (setf *scratch-maker* (or (loop for entry in (entries) for i from 1
+                                    when (string= (princ-to-string (slot-of "NAME" entry)) "ENSURE-DIRECTORIES-EXIST.8") return i)
+                              0)))
+  (< 0 *scratch-maker* id))
 (defun logical-translation-setup-needed-p (forms)
   "Whether these forms use a logical pathname or a suite-registered logical host."
   (let ((hosts (loop for host being the hash-keys of *logical-translation-setups* collect (string host))))
@@ -137,7 +145,7 @@
       (labels ((host-namestring-p (s)
                (some (lambda (host)
                        (let ((prefix (concatenate 'string host ":")))
-                         (search prefix s :test #'char-equal)))
+                         (or (search prefix s :test #'char-equal) (string-equal s host))))
                      hosts))
              (walk (x)
                (cond ((stringp x) (host-namestring-p x))
@@ -463,6 +471,7 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
     ;; a program was refused, and the reports of errors are no part of the answers.
     ;; Each program runs in a fresh copy of the suite's sandbox, so that tests of files neither race nor see what others left.
     (list "-c" "run() { for p; do p2=${p##*/}; echo \"=== ${p2%.lisp}\"; d=${p%.lisp}.suite; mkdir \"$d\" && cp -R \"$ANSI_SANDBOX\" \"$d/sandbox\" || exit 2
+                  [ ! -e \"${p%.lisp}.scratch\" ] || mkdir \"$d/sandbox/scratch\" || exit 2
                   (cd \"$d/sandbox\" && exec timeout $seconds \"$0\" --print-values \"$p\" 2>\"$p.err\"); s=$?; rm -rf -- \"$d\"; why=
                   [ $s -le 1 ] || read -r why <\"$p.err\"; why=${why#*refused: }; why=${why#*reader]: }
                   if [ $s -le 1 ] && [ -s \"$p.err\" ]; then e=$(<\"$p.err\")
@@ -516,6 +525,8 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
                                                             (when (logical-translation-setup-needed-p (cons (slot-of "FORM" entry) own))
                                                               (private-translation-setups (format nil "~a/~d.suite/" *work* id)))
                                                             own)))
+                                  (when (scratch-made-p id)
+                                    (close (open (format nil "~a/~d.scratch" *work* id) :direction :output :if-exists :supersede)))
                                   (list id (slot-of "NAME" entry) (intersection own *helper-forms*) (length definitions) (slot-of "VALS" entry)
                                         (write-program id (one-value (slot-of "FORM" entry)) definitions)))))
            (results (run-programs *work*)))
