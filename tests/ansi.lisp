@@ -78,6 +78,10 @@
   (when (and (consp form) (symbolp (car form)))
     (cond ((named form '("PROGN" "EVAL-WHEN" "WHEN" "UNLESS" "IGNORE-ERRORS" "REPORT-AND-IGNORE-ERRORS")) (mapc #'note (cdr form)))
           ((and (named form '("EVAL")) (consp (second form)) (eq (car (second form)) 'quote)) (note (second (second form))))
+          ;; DEFCLASS-WITH-TESTS keeps what DEFCLASS returns in a variable. Both names need both.
+          ((and (eq (car form) 'setq) (definition-p (third form)) (null (cdddr form)))
+           (multiple-value-bind (names functions) (names-defined-by (third form))
+             (note-names (cons (second form) names) functions `(defparameter ,@(cdr form)) nil)))
           ((named form '("LET" "LET*" "FLET" "LABELS" "MACROLET" "LOCALLY"))
            ;; What is defined inside belongs to its surroundings.
            (multiple-value-bind (names functions) (names-defined-inside (cdr form)) (note-names names functions form nil)))
@@ -180,6 +184,13 @@
   t)
 (defvar *seen* nil "The part of the suite's list of tests whose files are known.")
 (defun entries () (cdr (symbol-value (find-symbol "*ENTRIES*" :rt))))
+(defvar *limits-of-its-own* '("APPLY.4") "Tests whose value is a limit of the Lisp under test, while the suite is read by another one.")
+(defun ask-its-own-limit ()
+  "Turns each of those from FORM => #.LIMIT into (EQL FORM LIMIT) => T."
+  (dolist (entry (entries))
+    (when (member (princ-to-string (slot-of "NAME" entry)) *limits-of-its-own* :test #'string=)
+      (funcall (fdefinition (list 'setf (find-symbol "FORM" :rt))) `(eql ,(slot-of "FORM" entry) (min 10000 (1- call-arguments-limit))) entry)
+      (funcall (fdefinition (list 'setf (find-symbol "VALS" :rt))) '(t) entry))))
 (defun slot-of (slot entry) (funcall (find-symbol slot :rt) entry))
 (defun note-tests (file)
   (when (and (find-package :rt) (find-symbol "*ENTRIES*" :rt) (boundp (find-symbol "*ENTRIES*" :rt)))
@@ -550,6 +561,7 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
 (check-helper-order)
 (load-suite)
 (check-logical-translation-setups)
+(ask-its-own-limit)
 (use-helpers)
 ;; A saved image starts at once; loading the suite takes seven seconds.
 (let ((image (sb-posix:getenv "ANSI_IMAGE_TO_SAVE")))
