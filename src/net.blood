@@ -1,0 +1,870 @@
+/// POSIX TCP/UDP networking and narrow internal OpenSSL 3.5.9 TLS 1.2/1.3 wrapper,
+/// exposed as standard Gray streams in the ARTERIAL extension package.
+/// Uses the flushed 64 KiB scratch buffer at `rt.ctx + PAGE` (safe because `keeps_waiting` returns false).
+namespace arterial
+
+const NET_HOST_OFF: u64 = 0
+const NET_PATH1_OFF: u64 = 4096
+const NET_PATH2_OFF: u64 = 8192
+const NET_ALPN_OFF: u64 = 12288
+const NET_ERR_OFF: u64 = 13312
+const NET_PEER_OFF: u64 = 14336
+const NET_PORT_OFF: u64 = 14592
+const NET_INFO_OFF: u64 = 14600
+const NET_DATA_OFF: u64 = 16384
+const NET_ERR_LEN: u64 = 1024
+const NET_MAX_IO: u64 = 32768
+
+const NET_TIMEOUT_SENTINEL: i64 = -2
+
+/// Library mark for lazily-interned networking symbols in ARTERIAL.
+fn net_mark(name: str) -> u64 {
+    match name {
+        "TCP-LISTEN" | "TCP-ACCEPT" | "TCP-CONNECT"
+        | "UDP-OPEN" | "UDP-SEND" | "UDP-RECV"
+        | "SOCKET-CLOSE" | "SOCKET-LOCAL-PORT" | "SOCKET-FD"
+        | "TLS-CONNECT" | "TLS-ACCEPT" | "TLS-CLOSE" => LIBRARY_FUNCTION
+        _ => 0
+    }
+}
+
+/// Writes UTF-8 bytes of a Lisp string (or empty string if `NIL`) into `buf` with a trailing NUL byte.
+fn net_put_cstr(buf: u64, cap: u64, s: u64, nil_val: u64) -> bool needs { std.Unsafe } fails { Refused } {
+    if s == nil_val {
+        std.ffi.MutPtr.from_raw<u8>(buf).write(0u8)
+        return true
+    }
+    if !is_text(s) { return false }
+    let out = std.bytes.Bytes.new()
+    for i in 0..text_length(s) {
+        let c = text_code(s, i)
+        if c == 0 { fail refuse("network string argument cannot contain NUL") }
+        let _ = out.push_scalar(c)
+    }
+    let text = out.to_str() ?? fail refuse("network string argument must be valid UTF-8")
+    if text.len() >= cap { fail refuse("network string argument is too long") }
+    let i: u64 = 0
+    while i < text.len() {
+        std.ffi.MutPtr.from_raw<u8>(buf + i).write(text.byte(i))
+        i += 1
+    }
+    std.ffi.MutPtr.from_raw<u8>(buf + text.len()).write(0u8)
+    true
+}
+
+/// Reads a NUL-terminated UTF-8 string from `buf` up to `cap` bytes.
+fn net_read_cstr(buf: u64, cap: u64) -> str needs { std.Unsafe } {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < cap {
+        let b = std.ffi.MutPtr.from_raw<u8>(buf + i).read()
+        if b == 0 { break }
+        bytes.push_byte(b)
+        i += 1
+    }
+    bytes.to_str() ?? "network error"
+}
+
+/// Allocates a Lisp `(:NET-ERROR . msg)` marker so Lisp wrappers raise a real `SIMPLE-ERROR`
+/// that flows through `HANDLER-CASE`, `HANDLER-BIND`, `IGNORE-ERRORS`, and restarts.
+fn net_error(mut rt: Rt, msg: str) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let codes: Vec<u32> = []
+    for c in msg.chars() { codes.push(c.to_u64().to_u32()) }
+    let need = object_size(header(KIND_STRING, 0, codes.len() * 4)) + 16
+    if !has_room(mut rt, need) { return heap_error(rt) }
+    let s = new_string(mut rt, codes)?
+    let tag = intern_keyword(mut rt, "NET-ERROR")?
+    .Value(cons(rt, tag, s)?)
+}
+
+/// Signals the error message left in `rt.ctx + PAGE + NET_ERR_OFF`, falling back to `fallback`.
+fn net_buf_error(mut rt: Rt, fallback: str) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let msg = net_read_cstr(rt.ctx + PAGE + NET_ERR_OFF, NET_ERR_LEN)
+    if msg == "" { msg = fallback.clone() }
+    net_error(mut rt, msg)?
+}
+
+/// Clears the scratch error buffer before calling into C.
+fn net_clear_err(rt: Rt) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(rt.ctx + PAGE + NET_ERR_OFF).write(0u8)
+}
+
+/// Allocates a Lisp `SIMPLE-VECTOR` containing `n` unsigned byte fixnums copied from `buf`.
+fn net_make_byte_vector(mut rt: Rt, buf: u64, n: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let bytes_needed = object_size(header(KIND_VECTOR, n, 0))
+    if !has_room(mut rt, bytes_needed) { return heap_error(rt) }
+    let at = alloc_object(mut rt, KIND_VECTOR, n, 0)?
+    let i: u64 = 0
+    while i < n {
+        let b = std.ffi.MutPtr.from_raw<u8>(buf + i).read().to_u64()
+        store(at + 8 + i * 8, b * 2)
+        i += 1
+    }
+    .Value(at + TAG_OBJECT)
+}
+
+/// Allocates a Lisp string from UTF-8 bytes at `buf` (length `n`).
+fn net_make_string_from_buf(mut rt: Rt, buf: u64, n: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        bytes.push_byte(std.ffi.MutPtr.from_raw<u8>(buf + i).read())
+        i += 1
+    }
+    let text = bytes.to_str() ?? ""
+    let codes: Vec<u32> = []
+    for c in text.chars() { codes.push(c.to_u64().to_u32()) }
+    if !has_room_for_string(mut rt, codes.len())? { return rt.nil }
+    new_string(mut rt, codes)?
+}
+
+/// Extracts `data[start..end]` from a Lisp string (UTF-8) or vector/simple-vector of bytes (0..255) into `buf`.
+/// Returns byte count written, or `.None` on invalid type/range.
+fn net_put_data(buf: u64, data: u64, start: u64, end_val: u64, nil_val: u64) -> Option<u64> needs { std.Unsafe } fails { Refused } {
+    if is_text(data) {
+        let len = text_length(data)
+        let stop = if end_val == nil_val { len } else { end_val / 2 }
+        if start > stop || stop > len { return .None }
+        let out = std.bytes.Bytes.new()
+        let i = start
+        while i < stop {
+            let _ = out.push_scalar(text_code(data, i))
+            i += 1
+        }
+        let text = out.to_str() ?? fail refuse("network string output is not valid UTF-8")
+        if text.len() > NET_MAX_IO { fail refuse("network write chunk exceeds $NET_MAX_IO bytes") }
+        let k: u64 = 0
+        while k < text.len() {
+            std.ffi.MutPtr.from_raw<u8>(buf + k).write(text.byte(k))
+            k += 1
+        }
+        return .Some(text.len())
+    }
+    if is_row(data) {
+        let len = row_length(data)
+        let stop = if end_val == nil_val { len } else { end_val / 2 }
+        if start > stop || stop > len { return .None }
+        let count = stop - start
+        if count > NET_MAX_IO { fail refuse("network write chunk exceeds $NET_MAX_IO bytes") }
+        let k: u64 = 0
+        while k < count {
+            let elem = row_element(data, start + k)
+            if !is_fixnum(elem) { return .None }
+            let iv = elem.to_i64() / 2
+            if iv < 0 || iv > 255 { return .None }
+            std.ffi.MutPtr.from_raw<u8>(buf + k).write(iv.to_u8())
+            k += 1
+        }
+        return .Some(count)
+    }
+    .None
+}
+
+/// Decodes an optional timeout-ms argument (`NIL` -> `-1`, fixnum >= 0 -> value).
+fn net_timeout_arg(v: u64, nil_val: u64) -> i32 {
+    if v == nil_val || !is_fixnum(v) { -1 }
+    else {
+        let raw = v.to_i64() / 2
+        if raw < 0 { -1 } else if raw > 2147483647 { 2147483647 } else { raw.to_i32() }
+    }
+}
+
+/// Dispatches all POSIX socket and OpenSSL TLS host requests.
+fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let base = rt.ctx + PAGE
+    let errbuf = base + NET_ERR_OFF
+    let hostbuf = base + NET_HOST_OFF
+    let path1buf = base + NET_PATH1_OFF
+    let path2buf = base + NET_PATH2_OFF
+    let alpnbuf = base + NET_ALPN_OFF
+    let databuf = base + NET_DATA_OFF
+    let peerbuf = base + NET_PEER_OFF
+    let portbuf = base + NET_PORT_OFF
+    let infobuf = base + NET_INFO_OFF
+    net_clear_err(rt)
+    match r {
+        .TcpListen => {
+            if !net_put_cstr(hostbuf, 4096, argument(rt, 3, 0), rt.nil)? {
+                return net_error(mut rt, "tcp-listen: host must be a string or NIL")?
+            }
+            let port = (argument(rt, 3, 1).to_i64() / 2).to_i32()
+            let backlog = (argument(rt, 3, 2).to_i64() / 2).to_i32()
+            let fd = Sys.tcp_listen(hostbuf, port, backlog, errbuf, NET_ERR_LEN)
+            if fd < 0 { return net_buf_error(mut rt, "tcp-listen failed")? }
+            .Value((fd * 2).to_u64())
+        }
+        .TcpAccept => {
+            let lfd = (argument(rt, 2, 0).to_i64() / 2).to_i32()
+            let tmo = net_timeout_arg(argument(rt, 2, 1), rt.nil)
+            let cfd = Sys.tcp_accept(lfd, tmo, errbuf, NET_ERR_LEN)
+            if cfd == NET_TIMEOUT_SENTINEL { return .Value(rt.nil) }
+            if cfd < 0 { return net_buf_error(mut rt, "tcp-accept failed")? }
+            .Value((cfd * 2).to_u64())
+        }
+        .TcpConnect => {
+            if !net_put_cstr(hostbuf, 4096, argument(rt, 3, 0), rt.nil)? {
+                return net_error(mut rt, "tcp-connect: host must be a string")?
+            }
+            let port = (argument(rt, 3, 1).to_i64() / 2).to_i32()
+            let tmo = net_timeout_arg(argument(rt, 3, 2), rt.nil)
+            let fd = Sys.tcp_connect(hostbuf, port, tmo, errbuf, NET_ERR_LEN)
+            if fd == NET_TIMEOUT_SENTINEL { return .Value(rt.nil) }
+            if fd < 0 { return net_buf_error(mut rt, "tcp-connect failed")? }
+            .Value((fd * 2).to_u64())
+        }
+        .UdpOpen => {
+            if !net_put_cstr(hostbuf, 4096, argument(rt, 2, 0), rt.nil)? {
+                return net_error(mut rt, "udp-open: host must be a string or NIL")?
+            }
+            let port = (argument(rt, 2, 1).to_i64() / 2).to_i32()
+            let fd = Sys.udp_open(hostbuf, port, errbuf, NET_ERR_LEN)
+            if fd < 0 { return net_buf_error(mut rt, "udp-open failed")? }
+            .Value((fd * 2).to_u64())
+        }
+        .UdpSend => {
+            let fd = (argument(rt, 6, 0).to_i64() / 2).to_i32()
+            let data = argument(rt, 6, 1)
+            if !net_put_cstr(hostbuf, 4096, argument(rt, 6, 2), rt.nil)? {
+                return net_error(mut rt, "udp-send: host must be a string")?
+            }
+            let port = (argument(rt, 6, 3).to_i64() / 2).to_i32()
+            let start = argument(rt, 6, 4) / 2
+            let end_val = argument(rt, 6, 5)
+            let n = net_put_data(databuf, data, start, end_val, rt.nil)? ?? return net_error(mut rt, "udp-send: invalid data or bounds")?
+            let sent = Sys.udp_send(fd, databuf, n, hostbuf, port, errbuf, NET_ERR_LEN)
+            if sent < 0 { return net_buf_error(mut rt, "udp-send failed")? }
+            .Value((sent * 2).to_u64())
+        }
+        .UdpRecv => {
+            let fd = (argument(rt, 3, 0).to_i64() / 2).to_i32()
+            let max_bytes = std.num.min(argument(rt, 3, 1) / 2, NET_MAX_IO)
+            let tmo = net_timeout_arg(argument(rt, 3, 2), rt.nil)
+            let got = Sys.udp_recv(fd, databuf, max_bytes, tmo, peerbuf, 256, portbuf, errbuf, NET_ERR_LEN)
+            if got == NET_TIMEOUT_SENTINEL { return .Value(rt.nil) }
+            if got < 0 { return net_buf_error(mut rt, "udp-recv failed")? }
+            let n = got.to_u64()
+            let peer_port = (load(portbuf) & 0xffff_ffff).to_i64()
+            let peer_str_bytes = std.bytes.Bytes.new()
+            let pi: u64 = 0
+            while pi < 256 {
+                let pb = std.ffi.MutPtr.from_raw<u8>(peerbuf + pi).read()
+                if pb == 0 { break }
+                peer_str_bytes.push_byte(pb)
+                pi += 1
+            }
+            let peer_codes: Vec<u32> = []
+            for c in (peer_str_bytes.to_str() ?? "").chars() { peer_codes.push(c.to_u64().to_u32()) }
+            let need = object_size(header(KIND_VECTOR, n, 0)) + object_size(header(KIND_STRING, 0, peer_codes.len() * 4)) + 48
+            if !has_room(mut rt, need) { return heap_error(rt) }
+            let vec_at = alloc_object(mut rt, KIND_VECTOR, n, 0)?
+            let i: u64 = 0
+            while i < n {
+                let b = std.ffi.MutPtr.from_raw<u8>(databuf + i).read().to_u64()
+                store(vec_at + 8 + i * 8, b * 2)
+                i += 1
+            }
+            let vec = vec_at + TAG_OBJECT
+            let host = new_string(mut rt, peer_codes)?
+            let l3 = cons(rt, (peer_port * 2).to_u64(), rt.nil)?
+            let l2 = cons(rt, host, l3)?
+            let l1 = cons(rt, vec, l2)?
+            .Value(l1)
+        }
+        .SockClose => {
+            let fd = (argument(rt, 1, 0).to_i64() / 2).to_i32()
+            let rc = Sys.sock_close(fd)
+            .Value((rc.to_i64() * 2).to_u64())
+        }
+        .SockLocalPort => {
+            let fd = (argument(rt, 1, 0).to_i64() / 2).to_i32()
+            let p = Sys.sock_local_port(fd)
+            .Value((p.to_i64() * 2).to_u64())
+        }
+        .SockRead => {
+            let fd = (argument(rt, 3, 0).to_i64() / 2).to_i32()
+            let count = std.num.min(argument(rt, 3, 1) / 2, NET_MAX_IO)
+            let tmo = net_timeout_arg(argument(rt, 3, 2), rt.nil)
+            let got = Sys.sock_read(fd, databuf, count, tmo, errbuf, NET_ERR_LEN)
+            if got == NET_TIMEOUT_SENTINEL { return .Value(intern_keyword(mut rt, "TIMEOUT")?) }
+            if got == 0 { return .Value(rt.nil) }
+            if got < 0 { return net_buf_error(mut rt, "socket read failed")? }
+            net_make_byte_vector(mut rt, databuf, got.to_u64())?
+        }
+        .SockWrite => {
+            let fd = (argument(rt, 4, 0).to_i64() / 2).to_i32()
+            let data = argument(rt, 4, 1)
+            let start = argument(rt, 4, 2) / 2
+            let end_val = argument(rt, 4, 3)
+            let n = net_put_data(databuf, data, start, end_val, rt.nil)? ?? return net_error(mut rt, "socket write: invalid data or bounds")?
+            let sent = Sys.sock_write(fd, databuf, n, errbuf, NET_ERR_LEN)
+            if sent < 0 { return net_buf_error(mut rt, "socket write failed")? }
+            .Value((sent * 2).to_u64())
+        }
+        .SockListen => {
+            let fd = (argument(rt, 1, 0).to_i64() / 2).to_i32()
+            let rc = Sys.sock_listen(fd)
+            if rc < 0 { return net_error(mut rt, "socket listen failed (invalid or closed fd)")? }
+            .Value(if rc > 0 { rt.t } else { rt.nil })
+        }
+        .TlsConnect => {
+            let fd = (argument(rt, 6, 0).to_i64() / 2).to_i32()
+            if !net_put_cstr(hostbuf, 4096, argument(rt, 6, 1), rt.nil)? {
+                let _ = Sys.sock_close(fd)
+                return net_error(mut rt, "tls-connect: sni must be a string or NIL")?
+            }
+            if !net_put_cstr(path1buf, 4096, argument(rt, 6, 2), rt.nil)? {
+                let _ = Sys.sock_close(fd)
+                return net_error(mut rt, "tls-connect: ca-file must be a string or NIL")?
+            }
+            if !net_put_cstr(alpnbuf, 1024, argument(rt, 6, 3), rt.nil)? {
+                let _ = Sys.sock_close(fd)
+                return net_error(mut rt, "tls-connect: alpn must be a string or NIL")?
+            }
+            let verify: i32 = if argument(rt, 6, 4) != rt.nil { 1 } else { 0 }
+            let tmo = net_timeout_arg(argument(rt, 6, 5), rt.nil)
+            let ptr = Sys.tls_client_open(fd, hostbuf, path1buf, alpnbuf, verify, tmo, errbuf, NET_ERR_LEN)
+            if ptr == 0 {
+                let _ = Sys.sock_close(fd)
+                return net_buf_error(mut rt, "tls-connect failed")?
+            }
+            let h = rt.next_tls_handle
+            rt.next_tls_handle += 1
+            rt.tls_handles.insert(h, ptr)
+            .Value(h * 2)
+        }
+        .TlsAccept => {
+            let fd = (argument(rt, 5, 0).to_i64() / 2).to_i32()
+            if !net_put_cstr(path1buf, 4096, argument(rt, 5, 1), rt.nil)? {
+                let _ = Sys.sock_close(fd)
+                return net_error(mut rt, "tls-accept: cert-file must be a string")?
+            }
+            if !net_put_cstr(path2buf, 4096, argument(rt, 5, 2), rt.nil)? {
+                let _ = Sys.sock_close(fd)
+                return net_error(mut rt, "tls-accept: key-file must be a string")?
+            }
+            if !net_put_cstr(alpnbuf, 1024, argument(rt, 5, 3), rt.nil)? {
+                let _ = Sys.sock_close(fd)
+                return net_error(mut rt, "tls-accept: alpn must be a string or NIL")?
+            }
+            let tmo = net_timeout_arg(argument(rt, 5, 4), rt.nil)
+            let ptr = Sys.tls_server_accept(fd, path1buf, path2buf, alpnbuf, tmo, errbuf, NET_ERR_LEN)
+            if ptr == 0 {
+                let _ = Sys.sock_close(fd)
+                return net_buf_error(mut rt, "tls-accept failed")?
+            }
+            let h = rt.next_tls_handle
+            rt.next_tls_handle += 1
+            rt.tls_handles.insert(h, ptr)
+            .Value(h * 2)
+        }
+        .TlsRead => {
+            let h = argument(rt, 3, 0) / 2
+            let ptr = rt.tls_handles.get(h) ?? return net_error(mut rt, "TLS stream is closed")?
+            let count = std.num.min(argument(rt, 3, 1) / 2, NET_MAX_IO)
+            let tmo = net_timeout_arg(argument(rt, 3, 2), rt.nil)
+            let got = Sys.tls_read(ptr, databuf, count, tmo, errbuf, NET_ERR_LEN)
+            if got == NET_TIMEOUT_SENTINEL { return .Value(intern_keyword(mut rt, "TIMEOUT")?) }
+            if got == 0 { return .Value(rt.nil) }
+            if got < 0 { return net_buf_error(mut rt, "tls read failed")? }
+            net_make_byte_vector(mut rt, databuf, got.to_u64())?
+        }
+        .TlsWrite => {
+            let h = argument(rt, 4, 0) / 2
+            let ptr = rt.tls_handles.get(h) ?? return net_error(mut rt, "TLS stream is closed")?
+            let data = argument(rt, 4, 1)
+            let start = argument(rt, 4, 2) / 2
+            let end_val = argument(rt, 4, 3)
+            let n = net_put_data(databuf, data, start, end_val, rt.nil)? ?? return net_error(mut rt, "tls write: invalid data or bounds")?
+            let sent = Sys.tls_write(ptr, databuf, n, errbuf, NET_ERR_LEN)
+            if sent < 0 { return net_buf_error(mut rt, "tls write failed")? }
+            .Value((sent * 2).to_u64())
+        }
+        .TlsListen => {
+            let h = argument(rt, 1, 0) / 2
+            let ptr = rt.tls_handles.get(h) ?? return net_error(mut rt, "TLS stream is closed")?
+            let rc = Sys.tls_listen(ptr)
+            if rc < 0 { return net_error(mut rt, "tls listen failed")? }
+            .Value(if rc > 0 { rt.t } else { rt.nil })
+        }
+        .TlsInfo => {
+            let h = argument(rt, 1, 0) / 2
+            let ptr = rt.tls_handles.get(h) ?? return .Value(rt.nil)
+            let fd = Sys.tls_fd(ptr)
+            let vlen = Sys.tls_version(ptr, infobuf, 256)
+            let alen = Sys.tls_alpn(ptr, infobuf + 256, 256)
+            let ver_s = if vlen > 0 { net_make_string_from_buf(mut rt, infobuf, vlen.to_u64())? } else { rt.nil }
+            let ver_slot = rt.held.len()
+            rt.held.push(ver_s)
+            let alpn_s = if alen > 0 { net_make_string_from_buf(mut rt, infobuf + 256, alen.to_u64())? } else { rt.nil }
+            rt.held.push(alpn_s)
+            let ok = has_room(mut rt, 48)
+            let vs = rt.held[ver_slot]
+            let al = rt.held[ver_slot + 1]
+            rt.held.truncate(ver_slot)
+            if !ok { return heap_error(rt) }
+            let l3 = cons(rt, (fd.to_i64() * 2).to_u64(), rt.nil)?
+            let l2 = cons(rt, al, l3)?
+            let l1 = cons(rt, vs, l2)?
+            .Value(l1)
+        }
+        .TlsClose => {
+            let h = argument(rt, 1, 0) / 2
+            if rt.tls_handles.remove(h) is .Some(ptr) {
+                let _ = Sys.tls_free(ptr)
+                .Value(rt.t)
+            } else {
+                .Value(rt.nil)
+            }
+        }
+        _ => {
+            assert false
+            .Value(rt.nil)
+        }
+    }
+}
+
+/// Lisp initialization form for socket/listener structs, Gray-backed TCP/TLS streams, and helper methods.
+const NET_INIT_TEXT: str = r#"(progn
+  (defun %net-ok (r)
+    (if (and (consp r) (eq (car r) :net-error))
+        (error (cdr r))
+        r))
+  (defclass %tcp-listener ()
+    ((gray::%net-fd :initarg :fd)
+     (gray::%net-box :initarg :box)))
+  (defclass %udp-socket ()
+    ((gray::%net-fd :initarg :fd)
+     (gray::%net-box :initarg :box)))
+  (defclass %socket-stream
+      (gray:fundamental-binary-input-stream
+       gray:fundamental-binary-output-stream
+       gray:fundamental-character-input-stream
+       gray:fundamental-character-output-stream)
+    ((gray::%net-fd :initarg :fd)
+     (gray::%net-box :initarg :box)
+     (gray::%net-element-type :initarg :element-type :initform '(unsigned-byte 8))
+     (gray::%net-buf :initform #())
+     (gray::%net-pos :initform 0)
+     (gray::%net-end :initform 0)
+     (gray::%net-unread :initform nil)))
+  (defclass %tls-stream
+      (gray:fundamental-binary-input-stream
+       gray:fundamental-binary-output-stream
+       gray:fundamental-character-input-stream
+       gray:fundamental-character-output-stream)
+    ((gray::%net-handle :initarg :handle)
+     (gray::%net-box :initarg :box)
+     (gray::%net-fd :initarg :fd)
+     (gray::%net-element-type :initarg :element-type :initform '(unsigned-byte 8))
+     (gray::%net-buf :initform #())
+     (gray::%net-pos :initform 0)
+     (gray::%net-end :initform 0)
+     (gray::%net-unread :initform nil)
+     (gray::%net-version :initarg :version :initform nil)
+     (gray::%net-alpn :initarg :alpn :initform nil)))
+  (defun %net-utf8-bytes (code)
+    (cond ((< code #x80) (vector code))
+          ((< code #x800)
+           (vector (logior #xC0 (ash code -6))
+                   (logior #x80 (logand code #x3F))))
+          ((< code #x10000)
+           (vector (logior #xE0 (ash code -12))
+                   (logior #x80 (logand (ash code -6) #x3F))
+                   (logior #x80 (logand code #x3F))))
+          (t
+           (vector (logior #xF0 (ash code -18))
+                   (logior #x80 (logand (ash code -12) #x3F))
+                   (logior #x80 (logand (ash code -6) #x3F))
+                   (logior #x80 (logand code #x3F))))))
+  (defun %net-read-utf8-char (stream)
+    (let ((b0 (gray:stream-read-byte stream)))
+      (cond ((eq b0 :eof) :eof)
+            ((< b0 #x80) (code-char b0))
+            ((= (logand b0 #xE0) #xC0)
+             (let ((b1 (gray:stream-read-byte stream)))
+               (if (eq b1 :eof)
+                   (error 'end-of-file :stream stream)
+                   (code-char (logior (ash (logand b0 #x1F) 6)
+                                      (logand b1 #x3F))))))
+            ((= (logand b0 #xF0) #xE0)
+             (let ((b1 (gray:stream-read-byte stream))
+                   (b2 (gray:stream-read-byte stream)))
+               (if (or (eq b1 :eof) (eq b2 :eof))
+                   (error 'end-of-file :stream stream)
+                   (code-char (logior (ash (logand b0 #x0F) 12)
+                                      (ash (logand b1 #x3F) 6)
+                                      (logand b2 #x3F))))))
+            ((= (logand b0 #xF8) #xF0)
+             (let ((b1 (gray:stream-read-byte stream))
+                   (b2 (gray:stream-read-byte stream))
+                   (b3 (gray:stream-read-byte stream)))
+               (if (or (eq b1 :eof) (eq b2 :eof) (eq b3 :eof))
+                   (error 'end-of-file :stream stream)
+                   (code-char (logior (ash (logand b0 #x07) 18)
+                                      (ash (logand b1 #x3F) 12)
+                                      (ash (logand b2 #x3F) 6)
+                                      (logand b3 #x3F))))))
+            (t (error 'stream-error :stream stream)))))
+  (defun %net-write-chunked (write-fn seq start end)
+    (let ((len (length seq)))
+      (unless end (setq end len))
+      (%check-bounds start end len)
+      (let ((i start) (chunk 16384))
+        (tagbody next
+          (when (< i end)
+            (let ((stop (min end (+ i chunk))))
+              (funcall write-fn seq i stop)
+              (setq i stop)
+              (go next)))))
+      seq))
+  (defun %net-read-chunked (stream read-fn seq start end)
+    (let ((len (length seq)))
+      (unless end (setq end len))
+      (%check-bounds start end len)
+      (let* ((et (%known-type (stream-element-type stream)))
+             (binary (and (consp et) (%memq (car et) '(unsigned-byte signed-byte))))
+             (i start))
+        (cond ((not binary)
+               (tagbody next-ch
+                 (when (< i end)
+                   (let ((ch (gray:stream-read-char stream)))
+                     (when (eq ch :eof) (return-from %net-read-chunked i))
+                     (setf (elt seq i) ch)
+                     (setq i (+ i 1))
+                     (go next-ch))))
+               i)
+              (t
+               (let ((box (slot-value stream 'gray::%net-box)))
+                 (when (< (svref box 0) 0) (error 'stream-error :stream stream))
+                 (tagbody next-bin
+                   (when (< i end)
+                     (let ((buf (slot-value stream 'gray::%net-buf))
+                           (pos (slot-value stream 'gray::%net-pos))
+                           (bend (slot-value stream 'gray::%net-end)))
+                       (when (< pos bend)
+                         (let ((take (min (- bend pos) (- end i))))
+                           (dotimes (k take)
+                             (setf (elt seq (+ i k)) (svref buf (+ pos k))))
+                           (setf (slot-value stream 'gray::%net-pos) (+ pos take))
+                           (setq i (+ i take))
+                           (go next-bin)))
+                       (let* ((want (min 16384 (- end i)))
+                              (data (%net-ok (funcall read-fn (svref box 0) want nil))))
+                         (when (null data) (return-from %net-read-chunked i))
+                         (let ((got (length data)))
+                           (dotimes (k got)
+                             (setf (elt seq (+ i k)) (svref data k)))
+                           (setq i (+ i got))
+                           (go next-bin))))))
+                 i))))))
+  (defun %net-make-tcp-stream (fd element-type)
+    (let* ((box (vector fd))
+           (s (make-instance '%socket-stream :fd fd :box box :element-type element-type)))
+      (arterial:finalize s (lambda ()
+                             (let ((cur (svref box 0)))
+                               (when (>= cur 0)
+                                 (setf (svref box 0) -1)
+                                 (%sock-close cur)))))
+      s))
+  (defun %net-make-tls-stream (handle element-type)
+    (let* ((info (%tls-info handle))
+           (ver (first info))
+           (alpn (second info))
+           (fd (third info))
+           (box (vector handle))
+           (s (make-instance '%tls-stream :handle handle :box box :fd fd
+                             :element-type element-type :version ver :alpn alpn)))
+      (arterial:finalize s (lambda ()
+                             (let ((cur (svref box 0)))
+                               (when (>= cur 0)
+                                 (setf (svref box 0) -1)
+                                 (%tls-close cur)))))
+      s))
+  (defmethod stream-element-type ((s %socket-stream))
+    (slot-value s 'gray::%net-element-type))
+  (defmethod open-stream-p ((s %socket-stream))
+    (>= (svref (slot-value s 'gray::%net-box) 0) 0))
+  (defmethod close ((s %socket-stream) &key abort)
+    (declare (ignore abort))
+    (let* ((box (slot-value s 'gray::%net-box))
+           (fd (svref box 0)))
+      (cond ((>= fd 0)
+             (setf (svref box 0) -1)
+             (arterial:cancel-finalization s)
+             (%sock-close fd)
+             t)
+            (t nil))))
+  (defmethod gray:stream-read-byte ((s %socket-stream))
+    (let ((box (slot-value s 'gray::%net-box)))
+      (when (< (svref box 0) 0) (error 'stream-error :stream s))
+      (let ((pos (slot-value s 'gray::%net-pos))
+            (end (slot-value s 'gray::%net-end)))
+        (when (>= pos end)
+          (let ((data (%net-ok (%sock-read (svref box 0) 16384 nil))))
+            (when (null data) (return-from gray:stream-read-byte :eof))
+            (setf (slot-value s 'gray::%net-buf) data)
+            (setf (slot-value s 'gray::%net-pos) 0)
+            (setf (slot-value s 'gray::%net-end) (length data))
+            (setq pos 0)))
+        (let ((b (svref (slot-value s 'gray::%net-buf) pos)))
+          (setf (slot-value s 'gray::%net-pos) (+ pos 1))
+          b))))
+  (defmethod gray:stream-write-byte ((s %socket-stream) byte)
+    (let ((fd (svref (slot-value s 'gray::%net-box) 0)))
+      (when (< fd 0) (error 'stream-error :stream s))
+      (%net-ok (%sock-write fd (vector byte) 0 1))
+      byte))
+  (defmethod gray:stream-read-char ((s %socket-stream))
+    (let ((u (slot-value s 'gray::%net-unread)))
+      (cond (u (setf (slot-value s 'gray::%net-unread) nil) u)
+            (t (%net-read-utf8-char s)))))
+  (defmethod gray:stream-unread-char ((s %socket-stream) ch)
+    (setf (slot-value s 'gray::%net-unread) ch)
+    nil)
+  (defmethod gray:stream-read-char-no-hang ((s %socket-stream))
+    (if (gray:stream-listen s) (gray:stream-read-char s) nil))
+  (defmethod gray:stream-write-char ((s %socket-stream) ch)
+    (let ((fd (svref (slot-value s 'gray::%net-box) 0)))
+      (when (< fd 0) (error 'stream-error :stream s))
+      (let ((bs (%net-utf8-bytes (char-code ch))))
+        (%net-ok (%sock-write fd bs 0 (length bs))))
+      ch))
+  (defmethod gray:stream-write-string ((s %socket-stream) string &optional (start 0) end)
+    (let ((fd (svref (slot-value s 'gray::%net-box) 0)))
+      (when (< fd 0) (error 'stream-error :stream s))
+      (%net-write-chunked (lambda (seq a b) (%net-ok (%sock-write fd seq a b))) string start end)))
+  (defmethod gray:stream-read-sequence ((s %socket-stream) seq &optional (start 0) end)
+    (%net-read-chunked s (lambda (fd n tmo) (%sock-read fd n tmo)) seq start end))
+  (defmethod gray:stream-write-sequence ((s %socket-stream) seq &optional (start 0) end)
+    (let ((fd (svref (slot-value s 'gray::%net-box) 0)))
+      (when (< fd 0) (error 'stream-error :stream s))
+      (%net-write-chunked (lambda (sq a b) (%net-ok (%sock-write fd sq a b))) seq start end)))
+  (defmethod gray:stream-listen ((s %socket-stream))
+    (let ((fd (svref (slot-value s 'gray::%net-box) 0)))
+      (when (< fd 0) (error 'stream-error :stream s))
+      (cond ((slot-value s 'gray::%net-unread) t)
+            ((< (slot-value s 'gray::%net-pos) (slot-value s 'gray::%net-end)) t)
+            (t (%net-ok (%sock-listen fd))))))
+  (defmethod gray:stream-finish-output ((s %socket-stream))
+    (when (< (svref (slot-value s 'gray::%net-box) 0) 0) (error 'stream-error :stream s))
+    nil)
+  (defmethod gray:stream-force-output ((s %socket-stream))
+    (when (< (svref (slot-value s 'gray::%net-box) 0) 0) (error 'stream-error :stream s))
+    nil)
+  (defmethod stream-element-type ((s %tls-stream))
+    (slot-value s 'gray::%net-element-type))
+  (defmethod open-stream-p ((s %tls-stream))
+    (>= (svref (slot-value s 'gray::%net-box) 0) 0))
+  (defmethod close ((s %tls-stream) &key abort)
+    (declare (ignore abort))
+    (let* ((box (slot-value s 'gray::%net-box))
+           (h (svref box 0)))
+      (cond ((>= h 0)
+             (setf (svref box 0) -1)
+             (arterial:cancel-finalization s)
+             (%tls-close h)
+             t)
+            (t nil))))
+  (defmethod gray:stream-read-byte ((s %tls-stream))
+    (let ((box (slot-value s 'gray::%net-box)))
+      (when (< (svref box 0) 0) (error 'stream-error :stream s))
+      (let ((pos (slot-value s 'gray::%net-pos))
+            (end (slot-value s 'gray::%net-end)))
+        (when (>= pos end)
+          (let ((data (%net-ok (%tls-read (svref box 0) 16384 nil))))
+            (when (null data) (return-from gray:stream-read-byte :eof))
+            (setf (slot-value s 'gray::%net-buf) data)
+            (setf (slot-value s 'gray::%net-pos) 0)
+            (setf (slot-value s 'gray::%net-end) (length data))
+            (setq pos 0)))
+        (let ((b (svref (slot-value s 'gray::%net-buf) pos)))
+          (setf (slot-value s 'gray::%net-pos) (+ pos 1))
+          b))))
+  (defmethod gray:stream-write-byte ((s %tls-stream) byte)
+    (let ((h (svref (slot-value s 'gray::%net-box) 0)))
+      (when (< h 0) (error 'stream-error :stream s))
+      (%net-ok (%tls-write h (vector byte) 0 1))
+      byte))
+  (defmethod gray:stream-read-char ((s %tls-stream))
+    (let ((u (slot-value s 'gray::%net-unread)))
+      (cond (u (setf (slot-value s 'gray::%net-unread) nil) u)
+            (t (%net-read-utf8-char s)))))
+  (defmethod gray:stream-unread-char ((s %tls-stream) ch)
+    (setf (slot-value s 'gray::%net-unread) ch)
+    nil)
+  (defmethod gray:stream-read-char-no-hang ((s %tls-stream))
+    (if (gray:stream-listen s) (gray:stream-read-char s) nil))
+  (defmethod gray:stream-write-char ((s %tls-stream) ch)
+    (let ((h (svref (slot-value s 'gray::%net-box) 0)))
+      (when (< h 0) (error 'stream-error :stream s))
+      (let ((bs (%net-utf8-bytes (char-code ch))))
+        (%net-ok (%tls-write h bs 0 (length bs))))
+      ch))
+  (defmethod gray:stream-write-string ((s %tls-stream) string &optional (start 0) end)
+    (let ((h (svref (slot-value s 'gray::%net-box) 0)))
+      (when (< h 0) (error 'stream-error :stream s))
+      (%net-write-chunked (lambda (seq a b) (%net-ok (%tls-write h seq a b))) string start end)))
+  (defmethod gray:stream-read-sequence ((s %tls-stream) seq &optional (start 0) end)
+    (%net-read-chunked s (lambda (h n tmo) (%tls-read h n tmo)) seq start end))
+  (defmethod gray:stream-write-sequence ((s %tls-stream) seq &optional (start 0) end)
+    (let ((h (svref (slot-value s 'gray::%net-box) 0)))
+      (when (< h 0) (error 'stream-error :stream s))
+      (%net-write-chunked (lambda (sq a b) (%net-ok (%tls-write h sq a b))) seq start end)))
+  (defmethod gray:stream-listen ((s %tls-stream))
+    (let ((h (svref (slot-value s 'gray::%net-box) 0)))
+      (when (< h 0) (error 'stream-error :stream s))
+      (cond ((slot-value s 'gray::%net-unread) t)
+            ((< (slot-value s 'gray::%net-pos) (slot-value s 'gray::%net-end)) t)
+            (t (%net-ok (%tls-listen h))))))
+  (defmethod gray:stream-finish-output ((s %tls-stream))
+    (when (< (svref (slot-value s 'gray::%net-box) 0) 0) (error 'stream-error :stream s))
+    nil)
+  (defmethod gray:stream-force-output ((s %tls-stream))
+    (when (< (svref (slot-value s 'gray::%net-box) 0) 0) (error 'stream-error :stream s))
+    nil))"#
+
+/// The Lisp definition text of `%net-init` and exported networking symbols in `ARTERIAL`.
+fn net_symbol_text(rt: Rt, s: u64) -> Option<str> needs { std.Unsafe } {
+    if home_of(s) == INTERNAL_PACKAGE && symbol_name(s) == "%net-init" {
+        return .Some("(defun %net-init () (unless %net-ready (setq %net-ready t) (%gray-init) (eval '$NET_INIT_TEXT)))")
+    }
+    if home_of(s) != ARTERIAL_PACKAGE { return .None }
+    match symbol_name(s) {
+        "TCP-LISTEN" => .Some(r#"(defun arterial:tcp-listen (port &key (host "127.0.0.1") (backlog 128))
+  (%net-init)
+  (unless (and (integerp port) (>= port 0) (<= port 65535))
+    (error 'type-error :datum port :expected-type '(integer 0 65535)))
+  (unless (or (null host) (stringp host))
+    (error 'type-error :datum host :expected-type '(or null string)))
+  (unless (and (integerp backlog) (> backlog 0))
+    (error 'type-error :datum backlog :expected-type '(integer 1 *)))
+  (let* ((fd (%net-ok (%tcp-listen host port backlog)))
+         (box (vector fd))
+         (listener (make-instance '%tcp-listener :fd fd :box box)))
+    (arterial:finalize listener (lambda ()
+                                  (let ((cur (svref box 0)))
+                                    (when (>= cur 0)
+                                      (setf (svref box 0) -1)
+                                      (%sock-close cur)))))
+    listener))"#)
+        "TCP-ACCEPT" => .Some(r#"(defun arterial:tcp-accept (listener &key timeout-ms (element-type '(unsigned-byte 8)))
+  (%net-init)
+  (let ((lfd (arterial:socket-fd listener)))
+    (when (< lfd 0) (error "tcp-accept: listener is closed"))
+    (let ((cfd (%net-ok (%tcp-accept lfd timeout-ms))))
+      (if cfd (%net-make-tcp-stream cfd element-type) nil))))"#)
+        "TCP-CONNECT" => .Some(r#"(defun arterial:tcp-connect (host port &key timeout-ms (element-type '(unsigned-byte 8)))
+  (%net-init)
+  (unless (stringp host)
+    (error 'type-error :datum host :expected-type 'string))
+  (unless (and (integerp port) (>= port 0) (<= port 65535))
+    (error 'type-error :datum port :expected-type '(integer 0 65535)))
+  (let ((fd (%net-ok (%tcp-connect host port timeout-ms))))
+    (if fd (%net-make-tcp-stream fd element-type) nil)))"#)
+        "UDP-OPEN" => .Some(r#"(defun arterial:udp-open (&key (host "127.0.0.1") (port 0))
+  (%net-init)
+  (unless (or (null host) (stringp host))
+    (error 'type-error :datum host :expected-type '(or null string)))
+  (unless (and (integerp port) (>= port 0) (<= port 65535))
+    (error 'type-error :datum port :expected-type '(integer 0 65535)))
+  (let* ((fd (%net-ok (%udp-open host port)))
+         (box (vector fd))
+         (sock (make-instance '%udp-socket :fd fd :box box)))
+    (arterial:finalize sock (lambda ()
+                              (let ((cur (svref box 0)))
+                                (when (>= cur 0)
+                                  (setf (svref box 0) -1)
+                                  (%sock-close cur)))))
+    sock))"#)
+        "UDP-SEND" => .Some(r#"(defun arterial:udp-send (socket data host port &key (start 0) end)
+  (%net-init)
+  (let ((fd (arterial:socket-fd socket)))
+    (when (< fd 0) (error "udp-send: socket is closed"))
+    (unless (stringp host)
+      (error 'type-error :datum host :expected-type 'string))
+    (unless (and (integerp port) (>= port 0) (<= port 65535))
+      (error 'type-error :datum port :expected-type '(integer 0 65535)))
+    (%net-ok (%udp-send fd data host port start end))))"#)
+        "UDP-RECV" => .Some(r#"(defun arterial:udp-recv (socket &key (max-bytes 32768) timeout-ms)
+  (%net-init)
+  (let ((fd (arterial:socket-fd socket)))
+    (when (< fd 0) (error "udp-recv: socket is closed"))
+    (let ((res (%net-ok (%udp-recv fd max-bytes timeout-ms))))
+      (if res
+          (values (first res) (second res) (third res))
+          (values nil nil nil)))))"#)
+        "SOCKET-FD" => .Some(r#"(defun arterial:socket-fd (socket)
+  (%net-init)
+  (cond ((integerp socket) socket)
+        ((typep socket '%tcp-listener) (svref (slot-value socket 'gray::%net-box) 0))
+        ((typep socket '%udp-socket) (svref (slot-value socket 'gray::%net-box) 0))
+        ((typep socket '%socket-stream) (svref (slot-value socket 'gray::%net-box) 0))
+        ((typep socket '%tls-stream)
+         (if (>= (svref (slot-value socket 'gray::%net-box) 0) 0)
+             (slot-value socket 'gray::%net-fd)
+             -1))
+        (t (error 'type-error :datum socket :expected-type 'socket))))"#)
+        "SOCKET-LOCAL-PORT" => .Some(r#"(defun arterial:socket-local-port (socket)
+  (%net-init)
+  (let ((fd (arterial:socket-fd socket)))
+    (when (< fd 0) (error "socket-local-port: socket is closed"))
+    (let ((p (%sock-local-port fd)))
+      (when (< p 0) (error "socket-local-port failed"))
+      p)))"#)
+        "SOCKET-CLOSE" => .Some(r#"(defun arterial:socket-close (socket)
+  (%net-init)
+  (cond ((integerp socket) (= (%sock-close socket) 0))
+        ((typep socket '%tcp-listener)
+         (let* ((box (slot-value socket 'gray::%net-box))
+                (fd (svref box 0)))
+           (cond ((>= fd 0)
+                  (setf (svref box 0) -1)
+                  (arterial:cancel-finalization socket)
+                  (%sock-close fd)
+                  t)
+                 (t nil))))
+        ((typep socket '%udp-socket)
+         (let* ((box (slot-value socket 'gray::%net-box))
+                (fd (svref box 0)))
+           (cond ((>= fd 0)
+                  (setf (svref box 0) -1)
+                  (arterial:cancel-finalization socket)
+                  (%sock-close fd)
+                  t)
+                 (t nil))))
+        ((or (typep socket '%socket-stream) (typep socket '%tls-stream))
+         (close socket))
+        (t (error 'type-error :datum socket :expected-type 'socket))))"#)
+        "TLS-CONNECT" => .Some(r#"(defun arterial:tls-connect (host port &key sni ca-file alpn (verify t) timeout-ms (element-type '(unsigned-byte 8)))
+  (%net-init)
+  (unless (stringp host)
+    (error 'type-error :datum host :expected-type 'string))
+  (unless (and (integerp port) (>= port 0) (<= port 65535))
+    (error 'type-error :datum port :expected-type '(integer 0 65535)))
+  (let ((fd (%net-ok (%tcp-connect host port timeout-ms))))
+    (unless fd (error "tls-connect: TCP connect timed out"))
+    (let* ((sni-host (or sni host))
+           (handle (%net-ok (%tls-connect fd sni-host ca-file alpn verify timeout-ms))))
+      (%net-make-tls-stream handle element-type))))"#)
+        "TLS-ACCEPT" => .Some(r#"(defun arterial:tls-accept (server-or-fd cert-file key-file &key alpn timeout-ms (element-type '(unsigned-byte 8)))
+  (%net-init)
+  (unless (stringp cert-file)
+    (error 'type-error :datum cert-file :expected-type 'string))
+  (unless (stringp key-file)
+    (error 'type-error :datum key-file :expected-type 'string))
+  (let ((fd (if (typep server-or-fd '%tcp-listener)
+                (let ((lfd (arterial:socket-fd server-or-fd)))
+                  (when (< lfd 0) (error "tls-accept: listener is closed"))
+                  (%net-ok (%tcp-accept lfd timeout-ms)))
+                (arterial:socket-fd server-or-fd))))
+    (unless fd (return-from arterial:tls-accept nil))
+    (let ((handle (%net-ok (%tls-accept fd cert-file key-file alpn timeout-ms))))
+      (%net-make-tls-stream handle element-type))))"#)
+        "TLS-CLOSE" => .Some(r#"(defun arterial:tls-close (stream)
+  (%net-init)
+  (unless (typep stream '%tls-stream)
+    (error 'type-error :datum stream :expected-type 'tls-stream))
+  (close stream))"#)
+        _ => .None
+    }
+}

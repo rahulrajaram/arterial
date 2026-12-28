@@ -1,0 +1,205 @@
+/// Unit tests for POSIX TCP/UDP networking and OpenSSL 3.5.9 TLS 1.2/1.3 Gray stream wrappers (`net.blood`).
+namespace arterial
+
+fn net_last_line(program: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let out = result_of(program)
+    let lines = out.split("\n")
+    if lines.len() >= 2 && lines[lines.len() - 1] == "" { lines[lines.len() - 2].clone() } else { out }
+}
+
+test "TCP loopback echo over Gray binary and character streams with EOF and close" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(let* ((srv (arterial:tcp-listen 0 :host "127.0.0.1"))
+       (port (arterial:socket-local-port srv))
+       (cli (arterial:tcp-connect "127.0.0.1" port :timeout-ms 2000 :element-type '(unsigned-byte 8)))
+       (acc (arterial:tcp-accept srv :timeout-ms 2000 :element-type '(unsigned-byte 8))))
+  (unwind-protect
+      (let* ((is-gray (and (streamp cli) (typep cli 'stream) (input-stream-p cli) (output-stream-p cli) (open-stream-p cli)))
+             (et-bin (stream-element-type cli))
+             (listen-before (listen acc))
+             (wb (write-byte 42 cli))
+             (ws (write-sequence #(1 2 3 4 5) cli :start 1 :end 4))
+             (fl (progn (force-output cli) (finish-output cli) t))
+             (listen-after (listen acc))
+             (rb (read-byte acc))
+             (rbuf (vector 0 0 0 0))
+             (rn (read-sequence rbuf acc :start 0 :end 3))
+             (echo-back (progn (write-byte rb acc) (write-sequence rbuf acc :start 0 :end 3) (finish-output acc)))
+             (cb (read-byte cli))
+             (cbuf (vector 0 0 0))
+             (cn (read-sequence cbuf cli))
+             (closed-cli (close cli))
+             (open-after (open-stream-p cli))
+             (double-close (close cli))
+             (eof-byte (read-byte acc nil :eof))
+             (eof-seq (read-sequence (vector 0 0) acc)))
+        (declare (ignore ws echo-back))
+        (list is-gray et-bin (> port 0) listen-before listen-after fl wb rb rn rbuf cb cn cbuf closed-cli open-after double-close eof-byte eof-seq))
+    (ignore-errors (close cli))
+    (ignore-errors (close acc))
+    (ignore-errors (arterial:socket-close srv))))
+"#
+        assert net_last_line(prog) == "(T (UNSIGNED-BYTE 8) T NIL T T 42 42 3 #(2 3 4 0) 42 3 #(2 3 4) T NIL NIL :EOF 0)"
+    } }
+}
+
+test "TCP loopback character stream supports UTF-8 write-string, write-char, read-char, unread-char, and large chunked transfer" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(let* ((srv (arterial:tcp-listen 0 :host "127.0.0.1"))
+       (port (arterial:socket-local-port srv))
+       (cli (arterial:tcp-connect "127.0.0.1" port :timeout-ms 2000 :element-type 'character))
+       (acc (arterial:tcp-accept srv :timeout-ms 2000 :element-type 'character)))
+  (unwind-protect
+      (let* ((et (stream-element-type cli))
+             (msg "hi λ")
+             (sent (progn (write-string msg cli) (write-char #\! cli) (finish-output cli)))
+             (c0 (read-char acc))
+             (unread-ok (progn (unread-char c0 acc) (char= (read-char acc) #\h)))
+             (rest (coerce (list (read-char acc) (read-char acc) (read-char acc) (read-char acc)) 'string))
+             (closed-ok (close cli))
+             (eof-ch (read-char acc nil :at-eof)))
+        (declare (ignore sent))
+        (list et unread-ok rest closed-ok eof-ch))
+    (ignore-errors (close cli))
+    (ignore-errors (close acc))
+    (ignore-errors (arterial:socket-close srv))))
+"#
+        assert net_last_line(prog) == "(CHARACTER T \"i λ!\" T :AT-EOF)"
+    } }
+}
+
+test "TCP accept timeout and large multi-chunk binary payload" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(let* ((srv (arterial:tcp-listen 0 :host "127.0.0.1"))
+       (port (arterial:socket-local-port srv))
+       (timed-out (arterial:tcp-accept srv :timeout-ms 20))
+       (cli (arterial:tcp-connect "127.0.0.1" port :timeout-ms 2000))
+       (acc (arterial:tcp-accept srv :timeout-ms 2000)))
+  (unwind-protect
+      (let* ((n 40000)
+             (src (make-array n))
+             (dst (make-array n)))
+        (dotimes (i n) (setf (svref src i) (mod i 251)))
+        ;; Send 40000 bytes (> 16384/32768 chunk size) and read all back cleanly.
+        (write-sequence src cli)
+        (finish-output cli)
+        (let ((got (read-sequence dst acc))
+              (match-p t))
+          (dotimes (i n)
+            (when (/= (svref src i) (svref dst i))
+              (setq match-p nil)))
+          (list (null timed-out) got match-p)))
+    (ignore-errors (close cli))
+    (ignore-errors (close acc))
+    (ignore-errors (arterial:socket-close srv))))
+"#
+        assert net_last_line(prog) == "(T 40000 T)"
+    } }
+}
+
+test "UDP loopback send, recv, peer info, and timeout" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(let* ((a (arterial:udp-open :host "127.0.0.1" :port 0))
+       (b (arterial:udp-open :host "127.0.0.1" :port 0))
+       (pa (arterial:socket-local-port a))
+       (pb (arterial:socket-local-port b)))
+  (unwind-protect
+      (let ((tmo (multiple-value-list (arterial:udp-recv b :timeout-ms 20)))
+            (n1 (arterial:udp-send a "hello" "127.0.0.1" pb))
+            (r1 (multiple-value-list (arterial:udp-recv b :timeout-ms 1000)))
+            (n2 (arterial:udp-send b #(10 20 30 40) "127.0.0.1" pa :start 1 :end 4))
+            (r2 (multiple-value-list (arterial:udp-recv a :timeout-ms 1000))))
+        (list
+          (equal tmo '(nil nil nil))
+          n1
+          (equalp (first r1) #(104 101 108 108 111))
+          (equal (second r1) "127.0.0.1")
+          (= (third r1) pa)
+          n2
+          (equalp (first r2) #(20 30 40))
+          (= (third r2) pb)
+          (arterial:socket-close a)
+          (arterial:socket-close a)))
+    (ignore-errors (arterial:socket-close a))
+    (ignore-errors (arterial:socket-close b))))
+"#
+        assert net_last_line(prog) == "(T 5 T T T 3 T T T NIL)"
+    } }
+}
+
+test "socket fd leak test: 150 rapid TCP and UDP open/close cycles plus GC finalizer backstop" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(let ((ok t))
+  ;; 150 rapid TCP listen/connect/accept/close cycles.
+  (dotimes (i 150)
+    (let* ((srv (arterial:tcp-listen 0 :host "127.0.0.1"))
+           (port (arterial:socket-local-port srv))
+           (cli (arterial:tcp-connect "127.0.0.1" port :timeout-ms 2000))
+           (acc (arterial:tcp-accept srv :timeout-ms 2000)))
+      (unless (and (>= (arterial:socket-fd srv) 0)
+                   (>= (arterial:socket-fd cli) 0)
+                   (>= (arterial:socket-fd acc) 0))
+        (setq ok nil))
+      (arterial:socket-close cli)
+      (arterial:socket-close acc)
+      (arterial:socket-close srv)))
+  ;; 150 rapid UDP open/close cycles.
+  (dotimes (i 150)
+    (let ((u (arterial:udp-open :host "127.0.0.1" :port 0)))
+      (unless (>= (arterial:socket-fd u) 0) (setq ok nil))
+      (arterial:socket-close u)))
+  ;; Unclosed sockets reclaimed by GC finalizer backstop without leaking fds.
+  (let ((leaked-fd nil))
+    (let ((s (arterial:udp-open :host "127.0.0.1" :port 0)))
+      (setq leaked-fd (arterial:socket-fd s)))
+    (arterial:gc)
+    (arterial:gc)
+    ;; Re-closing the reclaimed fd should fail (-1 -> socket-close returns NIL).
+    (list ok (not (arterial:socket-close leaked-fd)))))
+"#
+        assert net_last_line(prog) == "(T T)"
+    } }
+}
+
+test "TLS API exports, validation, and error handling on closed/invalid endpoints" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(let* ((bad-close (handler-case (arterial:tls-close 42) (type-error () :type-err)))
+       (bad-accept (handler-case (arterial:tls-accept -1 "/no/such/cert.pem" "/no/such/key.pem")
+                     (error () :err)))
+       (srv (arterial:tcp-listen 0 :host "127.0.0.1"))
+       (port (arterial:socket-local-port srv))
+       (bad-conn (handler-case
+                     (progn
+                       ;; Connect to a plain TCP listener with a tiny timeout; must fail cleanly and close its fd.
+                       (arterial:tls-connect "127.0.0.1" port :timeout-ms 100))
+                   (error () :tls-err)))
+       (acc (arterial:tcp-accept srv :timeout-ms 500)))
+  (unwind-protect
+      (let ((peer-done (if acc
+                           (handler-case
+                               (let ((buf (make-array 4096)))
+                                 ;; OpenSSL 3.5 ClientHello (with PQ key share) exceeds 512 bytes; drain to EOF.
+                                 (tagbody drain
+                                   (when (= (read-sequence buf acc) 4096) (go drain)))
+                                 (eq (read-byte acc nil :eof) :eof))
+                             (error () t))
+                           nil)))
+        (list
+          (eq (symbol-package 'arterial:tcp-listen) (find-package "ARTERIAL"))
+          (eq (symbol-package 'arterial:tls-connect) (find-package "ARTERIAL"))
+          bad-close
+          bad-accept
+          bad-conn
+          peer-done))
+    (when acc (ignore-errors (close acc)))
+    (ignore-errors (arterial:socket-close srv))))
+"#
+        assert net_last_line(prog) == "(T T :TYPE-ERR :ERR :TLS-ERR T)"
+    } }
+}

@@ -1,0 +1,1093 @@
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <openssl/bio.h>
+#include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+
+#define ART_OK       0
+#define ART_ERR     -1
+#define ART_TIMEOUT -2
+
+#define ART_ALPN_MAX 512
+
+typedef struct {
+    SSL_CTX *ctx;
+    SSL *ssl;
+    int fd;
+    unsigned char alpn_wire[ART_ALPN_MAX];
+    size_t alpn_wire_len;
+} art_tls_conn;
+
+typedef struct {
+    int fd;
+    int eof;
+} art_bio_state;
+
+static int64_t art_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+static void art_set_err(char *errbuf, uint64_t errlen, const char *msg) {
+    if (!errbuf || errlen == 0) return;
+    snprintf(errbuf, (size_t)errlen, "%s", msg ? msg : "unknown error");
+}
+
+static void art_set_errno_err(char *errbuf, uint64_t errlen, const char *ctx, int err) {
+    if (!errbuf || errlen == 0) return;
+    char tmp[256];
+    tmp[0] = '\0';
+#if defined(_GNU_SOURCE) && !defined(__APPLE__)
+    const char *s = strerror_r(err, tmp, sizeof(tmp));
+    snprintf(errbuf, (size_t)errlen, "%s: %s (errno %d)", ctx, s ? s : "error", err);
+#else
+    if (strerror_r(err, tmp, sizeof(tmp)) != 0) {
+        snprintf(tmp, sizeof(tmp), "errno %d", err);
+    }
+    snprintf(errbuf, (size_t)errlen, "%s: %s", ctx, tmp);
+#endif
+}
+
+static void art_clear_ssl_errors(void) {
+    ERR_clear_error();
+}
+
+static void art_set_ssl_err(char *errbuf, uint64_t errlen, const char *ctx, SSL *ssl, int ret) {
+    if (!errbuf || errlen == 0) return;
+    if (ssl) {
+        long vr = SSL_get_verify_result(ssl);
+        if (vr != X509_V_OK) {
+            snprintf(errbuf, (size_t)errlen, "%s: certificate verify failed: %s",
+                     ctx, X509_verify_cert_error_string(vr));
+            art_clear_ssl_errors();
+            return;
+        }
+        int ssl_err = SSL_get_error(ssl, ret);
+        unsigned long e = ERR_get_error();
+        if (e != 0) {
+            char detail[256];
+            ERR_error_string_n(e, detail, sizeof(detail));
+            snprintf(errbuf, (size_t)errlen, "%s: %s", ctx, detail);
+            art_clear_ssl_errors();
+            return;
+        }
+        if (ssl_err == SSL_ERROR_SYSCALL && errno != 0) {
+            art_set_errno_err(errbuf, errlen, ctx, errno);
+            return;
+        }
+        snprintf(errbuf, (size_t)errlen, "%s: ssl error %d", ctx, ssl_err);
+        return;
+    }
+    unsigned long e = ERR_get_error();
+    if (e != 0) {
+        char detail[256];
+        ERR_error_string_n(e, detail, sizeof(detail));
+        snprintf(errbuf, (size_t)errlen, "%s: %s", ctx, detail);
+        art_clear_ssl_errors();
+        return;
+    }
+    snprintf(errbuf, (size_t)errlen, "%s: TLS failure", ctx);
+}
+
+static int art_poll_fd_events(int fd, short events, int timeout_ms, int64_t deadline_ms, int has_deadline) {
+    if (fd < 0) return -1;
+    for (;;) {
+        int wait_ms = timeout_ms;
+        if (has_deadline) {
+            int64_t rem = deadline_ms - art_now_ms();
+            if (rem <= 0) return 0;
+            wait_ms = rem > 2147483647LL ? 2147483647 : (int)rem;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = events;
+        pfd.revents = 0;
+        int rc = poll(&pfd, 1, wait_ms);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                if (timeout_ms == 0) return 0;
+                continue;
+            }
+            return -1;
+        }
+        if (rc == 0) return 0;
+        if (pfd.revents & POLLNVAL) return -1;
+        return 1;
+    }
+}
+
+static int art_poll_simple(int fd, short events, int timeout_ms) {
+    if (timeout_ms < 0) {
+        return art_poll_fd_events(fd, events, -1, 0, 0);
+    }
+    if (timeout_ms == 0) {
+        return art_poll_fd_events(fd, events, 0, 0, 0);
+    }
+    return art_poll_fd_events(fd, events, timeout_ms, art_now_ms() + timeout_ms, 1);
+}
+
+static int art_set_nonblock(int fd, int on) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    int next = on ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+    if (next == flags) return 0;
+    return fcntl(fd, F_SETFL, next);
+}
+
+static int art_is_ip_literal(const char *host) {
+    if (!host || host[0] == '\0') return 0;
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, host, &v4) == 1) return 1;
+    if (inet_pton(AF_INET6, host, &v6) == 1) return 1;
+    return 0;
+}
+
+static int art_fill_sockaddr_fast(const char *host, int32_t port, struct sockaddr_storage *ss, socklen_t *slen) {
+    if (!host || host[0] == '\0' || port < 0 || port > 65535) return 0;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, host, &v4) == 1) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)ss;
+        memset(sin, 0, sizeof(*sin));
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons((uint16_t)port);
+        sin->sin_addr = v4;
+        *slen = sizeof(*sin);
+        return 1;
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, host, &v6) == 1) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ss;
+        memset(sin6, 0, sizeof(*sin6));
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons((uint16_t)port);
+        sin6->sin6_addr = v6;
+        *slen = sizeof(*sin6);
+        return 1;
+    }
+    return 0;
+}
+
+static int art_resolve_addr(const char *host, int32_t port, int socktype, int passive, struct addrinfo **out, char *errbuf, uint64_t errlen) {
+    if (port < 0 || port > 65535) {
+        art_set_err(errbuf, errlen, "port out of range (0..65535)");
+        return -1;
+    }
+    char portbuf[16];
+    snprintf(portbuf, sizeof(portbuf), "%d", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = socktype;
+    if (passive && (!host || host[0] == '\0')) {
+        hints.ai_flags = AI_PASSIVE;
+        hints.ai_family = AF_INET;
+    }
+    const char *node = (host && host[0] != '\0') ? host : NULL;
+    int rc = getaddrinfo(node, portbuf, &hints, out);
+    if (rc != 0) {
+        if (errbuf && errlen > 0) {
+            snprintf(errbuf, (size_t)errlen, "resolve %s:%d: %s", node ? node : "*", port, gai_strerror(rc));
+        }
+        return -1;
+    }
+    return 0;
+}
+
+int64_t art_tcp_listen(const char *host, int32_t port, int32_t backlog, char *errbuf, uint64_t errlen) {
+    if (backlog <= 0) backlog = 128;
+    struct addrinfo *res = NULL;
+    if (art_resolve_addr(host, port, SOCK_STREAM, 1, &res, errbuf, errlen) != 0) {
+        return ART_ERR;
+    }
+    int fd = -1;
+    int last_errno = 0;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+        if (fd < 0) {
+            last_errno = errno;
+            continue;
+        }
+        int one = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, backlog) == 0) {
+            break;
+        }
+        last_errno = errno;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        art_set_errno_err(errbuf, errlen, "tcp-listen", last_errno ? last_errno : EADDRNOTAVAIL);
+        return ART_ERR;
+    }
+    return (int64_t)fd;
+}
+
+int64_t art_tcp_accept(int32_t listen_fd, int32_t timeout_ms, char *errbuf, uint64_t errlen) {
+    if (listen_fd < 0) {
+        art_set_err(errbuf, errlen, "invalid listen socket");
+        return ART_ERR;
+    }
+    int has_deadline = (timeout_ms > 0);
+    int64_t deadline = has_deadline ? art_now_ms() + timeout_ms : 0;
+    for (;;) {
+        if (timeout_ms >= 0) {
+            int pr = art_poll_fd_events(listen_fd, POLLIN, timeout_ms, deadline, has_deadline);
+            if (pr == 0) return ART_TIMEOUT;
+            if (pr < 0) {
+                art_set_errno_err(errbuf, errlen, "tcp-accept poll", errno);
+                return ART_ERR;
+            }
+        }
+        int cfd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (cfd >= 0) return (int64_t)cfd;
+        if (errno == EINTR) continue;
+        if ((errno == EAGAIN || errno == EWOULDBLOCK) && timeout_ms >= 0) {
+            if (timeout_ms == 0) return ART_TIMEOUT;
+            continue;
+        }
+        art_set_errno_err(errbuf, errlen, "tcp-accept", errno);
+        return ART_ERR;
+    }
+}
+
+int64_t art_tcp_connect(const char *host, int32_t port, int32_t timeout_ms, char *errbuf, uint64_t errlen) {
+    if (!host || host[0] == '\0') {
+        art_set_err(errbuf, errlen, "tcp-connect requires a host");
+        return ART_ERR;
+    }
+    struct addrinfo *res = NULL;
+    if (art_resolve_addr(host, port, SOCK_STREAM, 0, &res, errbuf, errlen) != 0) {
+        return ART_ERR;
+    }
+    int has_deadline = (timeout_ms > 0);
+    int64_t deadline = has_deadline ? art_now_ms() + timeout_ms : 0;
+    int last_errno = 0;
+    int timed_out = 0;
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        int s = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+        if (s < 0) {
+            last_errno = errno;
+            continue;
+        }
+        if (timeout_ms >= 0) {
+            if (art_set_nonblock(s, 1) != 0) {
+                last_errno = errno;
+                close(s);
+                continue;
+            }
+        }
+        int rc;
+        do {
+            rc = connect(s, ai->ai_addr, ai->ai_addrlen);
+        } while (rc < 0 && errno == EINTR && timeout_ms < 0);
+        if (rc == 0) {
+            if (timeout_ms >= 0) (void)art_set_nonblock(s, 0);
+            fd = s;
+            break;
+        }
+        if (timeout_ms >= 0 && (errno == EINPROGRESS || errno == EINTR)) {
+            int pr = art_poll_fd_events(s, POLLOUT, timeout_ms, deadline, has_deadline);
+            if (pr == 0) {
+                timed_out = 1;
+                close(s);
+                continue;
+            }
+            if (pr < 0) {
+                last_errno = errno;
+                close(s);
+                continue;
+            }
+            int so_err = 0;
+            socklen_t len = sizeof(so_err);
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0) {
+                last_errno = errno;
+                close(s);
+                continue;
+            }
+            if (so_err != 0) {
+                last_errno = so_err;
+                close(s);
+                continue;
+            }
+            (void)art_set_nonblock(s, 0);
+            fd = s;
+            break;
+        }
+        last_errno = errno;
+        close(s);
+    }
+    freeaddrinfo(res);
+    if (fd >= 0) return (int64_t)fd;
+    if (timed_out && last_errno == 0) return ART_TIMEOUT;
+    art_set_errno_err(errbuf, errlen, "tcp-connect", last_errno ? last_errno : ECONNREFUSED);
+    return ART_ERR;
+}
+
+int64_t art_udp_open(const char *host, int32_t port, char *errbuf, uint64_t errlen) {
+    if ((!host || host[0] == '\0') && port == 0) {
+        int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            art_set_errno_err(errbuf, errlen, "udp-open", errno);
+            return ART_ERR;
+        }
+        return (int64_t)fd;
+    }
+    struct addrinfo *res = NULL;
+    if (art_resolve_addr(host, port, SOCK_DGRAM, 1, &res, errbuf, errlen) != 0) {
+        return ART_ERR;
+    }
+    int fd = -1;
+    int last_errno = 0;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+        if (fd < 0) {
+            last_errno = errno;
+            continue;
+        }
+        int one = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+            break;
+        }
+        last_errno = errno;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        art_set_errno_err(errbuf, errlen, "udp-open", last_errno ? last_errno : EADDRNOTAVAIL);
+        return ART_ERR;
+    }
+    return (int64_t)fd;
+}
+
+int64_t art_udp_send(int32_t fd, const uint8_t *buf, uint64_t len, const char *host, int32_t port, char *errbuf, uint64_t errlen) {
+    if (fd < 0) {
+        art_set_err(errbuf, errlen, "invalid udp socket");
+        return ART_ERR;
+    }
+    struct sockaddr_storage ss;
+    socklen_t slen = 0;
+    struct addrinfo *res = NULL;
+    const struct sockaddr *dst = NULL;
+    if (art_fill_sockaddr_fast(host, port, &ss, &slen)) {
+        dst = (const struct sockaddr *)&ss;
+    } else {
+        if (art_resolve_addr(host, port, SOCK_DGRAM, 0, &res, errbuf, errlen) != 0) {
+            return ART_ERR;
+        }
+        dst = res->ai_addr;
+        slen = res->ai_addrlen;
+    }
+    ssize_t sent;
+    do {
+        sent = sendto(fd, buf, (size_t)len, MSG_NOSIGNAL, dst, slen);
+    } while (sent < 0 && errno == EINTR);
+    if (res) freeaddrinfo(res);
+    if (sent < 0) {
+        art_set_errno_err(errbuf, errlen, "udp-send", errno);
+        return ART_ERR;
+    }
+    return (int64_t)sent;
+}
+
+int64_t art_udp_recv(int32_t fd, uint8_t *buf, uint64_t cap, int32_t timeout_ms, char *peer_buf, uint64_t peer_cap, int32_t *peer_port_out, char *errbuf, uint64_t errlen) {
+    if (fd < 0) {
+        art_set_err(errbuf, errlen, "invalid udp socket");
+        return ART_ERR;
+    }
+    if (peer_buf && peer_cap > 0) peer_buf[0] = '\0';
+    if (peer_port_out) *peer_port_out = 0;
+    int has_deadline = (timeout_ms > 0);
+    int64_t deadline = has_deadline ? art_now_ms() + timeout_ms : 0;
+    for (;;) {
+        if (timeout_ms >= 0) {
+            int pr = art_poll_fd_events(fd, POLLIN, timeout_ms, deadline, has_deadline);
+            if (pr == 0) return ART_TIMEOUT;
+            if (pr < 0) {
+                art_set_errno_err(errbuf, errlen, "udp-recv poll", errno);
+                return ART_ERR;
+            }
+        }
+        struct sockaddr_storage ss;
+        socklen_t slen = sizeof(ss);
+        ssize_t got = recvfrom(fd, buf, (size_t)cap, 0, (struct sockaddr *)&ss, &slen);
+        if (got >= 0) {
+            if (ss.ss_family == AF_INET) {
+                struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
+                if (peer_buf && peer_cap > 0) inet_ntop(AF_INET, &sin->sin_addr, peer_buf, (socklen_t)peer_cap);
+                if (peer_port_out) *peer_port_out = (int32_t)ntohs(sin->sin_port);
+            } else if (ss.ss_family == AF_INET6) {
+                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
+                if (peer_buf && peer_cap > 0) inet_ntop(AF_INET6, &sin6->sin6_addr, peer_buf, (socklen_t)peer_cap);
+                if (peer_port_out) *peer_port_out = (int32_t)ntohs(sin6->sin6_port);
+            }
+            return (int64_t)got;
+        }
+        if (errno == EINTR) continue;
+        if ((errno == EAGAIN || errno == EWOULDBLOCK) && timeout_ms >= 0) {
+            if (timeout_ms == 0) return ART_TIMEOUT;
+            continue;
+        }
+        art_set_errno_err(errbuf, errlen, "udp-recv", errno);
+        return ART_ERR;
+    }
+}
+
+int32_t art_sock_close(int32_t fd) {
+    if (fd < 0) return 0;
+    return close(fd) == 0 ? 0 : -1;
+}
+
+int32_t art_sock_local_port(int32_t fd) {
+    if (fd < 0) return -1;
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    if (getsockname(fd, (struct sockaddr *)&ss, &slen) != 0) return -1;
+    if (ss.ss_family == AF_INET) {
+        return (int32_t)ntohs(((struct sockaddr_in *)&ss)->sin_port);
+    }
+    if (ss.ss_family == AF_INET6) {
+        return (int32_t)ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+    }
+    return -1;
+}
+
+int64_t art_sock_read(int32_t fd, uint8_t *buf, uint64_t cap, int32_t timeout_ms, char *errbuf, uint64_t errlen) {
+    if (fd < 0) {
+        art_set_err(errbuf, errlen, "socket is closed");
+        return ART_ERR;
+    }
+    if (cap == 0) return 0;
+    int has_deadline = (timeout_ms > 0);
+    int64_t deadline = has_deadline ? art_now_ms() + timeout_ms : 0;
+    for (;;) {
+        if (timeout_ms >= 0) {
+            int pr = art_poll_fd_events(fd, POLLIN, timeout_ms, deadline, has_deadline);
+            if (pr == 0) return ART_TIMEOUT;
+            if (pr < 0) {
+                art_set_errno_err(errbuf, errlen, "socket read poll", errno);
+                return ART_ERR;
+            }
+        }
+        ssize_t got = recv(fd, buf, (size_t)cap, 0);
+        if (got >= 0) return (int64_t)got;
+        if (errno == EINTR) continue;
+        if ((errno == EAGAIN || errno == EWOULDBLOCK) && timeout_ms >= 0) {
+            if (timeout_ms == 0) return ART_TIMEOUT;
+            continue;
+        }
+        art_set_errno_err(errbuf, errlen, "socket read", errno);
+        return ART_ERR;
+    }
+}
+
+int64_t art_sock_write(int32_t fd, const uint8_t *buf, uint64_t len, char *errbuf, uint64_t errlen) {
+    if (fd < 0) {
+        art_set_err(errbuf, errlen, "socket is closed");
+        return ART_ERR;
+    }
+    uint64_t off = 0;
+    while (off < len) {
+        ssize_t sent = send(fd, buf + off, (size_t)(len - off), MSG_NOSIGNAL);
+        if (sent > 0) {
+            off += (uint64_t)sent;
+            continue;
+        }
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int pr = art_poll_simple(fd, POLLOUT, -1);
+            if (pr > 0) continue;
+        }
+        art_set_errno_err(errbuf, errlen, "socket write", sent < 0 ? errno : EPIPE);
+        return ART_ERR;
+    }
+    return (int64_t)len;
+}
+
+int32_t art_sock_listen(int32_t fd) {
+    if (fd < 0) return -1;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int rc;
+    do {
+        rc = poll(&pfd, 1, 0);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return -1;
+    if (rc == 0) return 0;
+    if (pfd.revents & POLLNVAL) return -1;
+    return (pfd.revents & (POLLIN | POLLHUP | POLLERR)) ? 1 : 0;
+}
+
+/* ---------- OpenSSL 3.5.9 custom MSG_NOSIGNAL BIO ---------- */
+
+static CRYPTO_ONCE art_bio_once = CRYPTO_ONCE_STATIC_INIT;
+static BIO_METHOD *art_bio_meth = NULL;
+
+static int art_bio_create(BIO *b) {
+    art_bio_state *st = (art_bio_state *)calloc(1, sizeof(art_bio_state));
+    if (!st) return 0;
+    st->fd = -1;
+    st->eof = 0;
+    BIO_set_data(b, st);
+    BIO_set_init(b, 0);
+    return 1;
+}
+
+static int art_bio_destroy(BIO *b) {
+    if (!b) return 0;
+    art_bio_state *st = (art_bio_state *)BIO_get_data(b);
+    if (st) {
+        free(st);
+        BIO_set_data(b, NULL);
+    }
+    return 1;
+}
+
+static int art_bio_write(BIO *b, const char *buf, int len) {
+    art_bio_state *st = (art_bio_state *)BIO_get_data(b);
+    if (!st || st->fd < 0 || !buf || len <= 0) return 0;
+    BIO_clear_retry_flags(b);
+    ssize_t sent = send(st->fd, buf, (size_t)len, MSG_NOSIGNAL);
+    if (sent > 0) return (int)sent;
+    if (sent < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+        BIO_set_retry_write(b);
+        return -1;
+    }
+    return -1;
+}
+
+static int art_bio_read(BIO *b, char *buf, int len) {
+    art_bio_state *st = (art_bio_state *)BIO_get_data(b);
+    if (!st || st->fd < 0 || !buf || len <= 0) return 0;
+    BIO_clear_retry_flags(b);
+    ssize_t got = recv(st->fd, buf, (size_t)len, 0);
+    if (got > 0) return (int)got;
+    if (got == 0) {
+        st->eof = 1;
+        return 0;
+    }
+    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+        BIO_set_retry_read(b);
+        return -1;
+    }
+    return -1;
+}
+
+static long art_bio_ctrl(BIO *b, int cmd, long num, void *ptr) {
+    (void)num;
+    (void)ptr;
+    art_bio_state *st = (art_bio_state *)BIO_get_data(b);
+    switch (cmd) {
+        case BIO_CTRL_FLUSH:
+        case BIO_CTRL_DUP:
+            return 1;
+        case BIO_CTRL_EOF:
+            return st ? st->eof : 1;
+        case BIO_CTRL_GET_CLOSE:
+            return BIO_NOCLOSE;
+        case BIO_CTRL_SET_CLOSE:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static void art_bio_init_once(void) {
+    BIO_METHOD *m = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "arterial_sock");
+    if (!m) return;
+    BIO_meth_set_write(m, art_bio_write);
+    BIO_meth_set_read(m, art_bio_read);
+    BIO_meth_set_ctrl(m, art_bio_ctrl);
+    BIO_meth_set_create(m, art_bio_create);
+    BIO_meth_set_destroy(m, art_bio_destroy);
+    art_bio_meth = m;
+}
+
+static BIO *art_new_sock_bio(int fd) {
+    CRYPTO_THREAD_run_once(&art_bio_once, art_bio_init_once);
+    if (!art_bio_meth) return NULL;
+    BIO *b = BIO_new(art_bio_meth);
+    if (!b) return NULL;
+    art_bio_state *st = (art_bio_state *)BIO_get_data(b);
+    if (!st) {
+        BIO_free(b);
+        return NULL;
+    }
+    st->fd = fd;
+    st->eof = 0;
+    BIO_set_init(b, 1);
+    return b;
+}
+
+/* ---------- OpenSSL 3.5.9 ALPN helpers ---------- */
+
+static int art_encode_alpn(const char *csv, unsigned char *out, size_t cap, size_t *out_len, char *errbuf, uint64_t errlen) {
+    *out_len = 0;
+    if (!csv || csv[0] == '\0') return 0;
+    size_t pos = 0;
+    const char *p = csv;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p != '\0' && *p != ',') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        size_t n = (size_t)(end - start);
+        if (n == 0 || n > 255) {
+            art_set_err(errbuf, errlen, "invalid ALPN protocol length");
+            return -1;
+        }
+        if (pos + 1 + n > cap) {
+            art_set_err(errbuf, errlen, "ALPN protocol list too long");
+            return -1;
+        }
+        out[pos++] = (unsigned char)n;
+        memcpy(out + pos, start, n);
+        pos += n;
+    }
+    *out_len = pos;
+    return 0;
+}
+
+static int art_alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                              const unsigned char *in, unsigned int inlen, void *arg) {
+    (void)ssl;
+    art_tls_conn *conn = (art_tls_conn *)arg;
+    if (!conn || conn->alpn_wire_len == 0) {
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+    unsigned char *sel = NULL;
+    unsigned char sellen = 0;
+    int rc = SSL_select_next_proto(&sel, &sellen,
+                                   conn->alpn_wire, (unsigned int)conn->alpn_wire_len,
+                                   in, inlen);
+    if (rc == OPENSSL_NPN_NEGOTIATED) {
+        *out = sel;
+        *outlen = sellen;
+        return SSL_TLSEXT_ERR_OK;
+    }
+    return SSL_TLSEXT_ERR_NOACK;
+}
+
+/* ---------- TLS handshake & I/O ---------- */
+
+static int art_tls_handshake(SSL *ssl, int fd, int is_server, int timeout_ms, char *errbuf, uint64_t errlen) {
+    int has_deadline = (timeout_ms > 0);
+    int64_t deadline = has_deadline ? art_now_ms() + timeout_ms : 0;
+    if (timeout_ms >= 0) {
+        (void)art_set_nonblock(fd, 1);
+    }
+    int ok = ART_ERR;
+    for (;;) {
+        art_clear_ssl_errors();
+        int ret = is_server ? SSL_accept(ssl) : SSL_connect(ssl);
+        if (ret == 1) {
+            ok = ART_OK;
+            break;
+        }
+        int err = SSL_get_error(ssl, ret);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+            short ev = (err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
+            int pr = art_poll_fd_events(fd, ev, timeout_ms, deadline, has_deadline);
+            if (pr == 0) {
+                ok = ART_TIMEOUT;
+                art_set_err(errbuf, errlen, is_server ? "tls-accept timed out" : "tls-connect timed out");
+                break;
+            }
+            if (pr < 0) {
+                art_set_errno_err(errbuf, errlen, "tls handshake poll", errno);
+                break;
+            }
+            continue;
+        }
+        art_set_ssl_err(errbuf, errlen, is_server ? "tls-accept" : "tls-connect", ssl, ret);
+        break;
+    }
+    if (timeout_ms >= 0) {
+        (void)art_set_nonblock(fd, 0);
+    }
+    return ok;
+}
+
+uint64_t art_tls_client_open(int32_t fd, const char *sni_host, const char *ca_file,
+                             const char *alpn_list, int32_t verify, int32_t timeout_ms,
+                             char *errbuf, uint64_t errlen) {
+    if (fd < 0) {
+        art_set_err(errbuf, errlen, "invalid socket fd for tls-connect");
+        return 0;
+    }
+    art_clear_ssl_errors();
+    art_tls_conn *conn = (art_tls_conn *)calloc(1, sizeof(art_tls_conn));
+    if (!conn) {
+        art_set_err(errbuf, errlen, "out of memory allocating TLS state");
+        return 0;
+    }
+    conn->fd = fd;
+    conn->ctx = SSL_CTX_new(TLS_client_method());
+    if (!conn->ctx) {
+        art_set_ssl_err(errbuf, errlen, "SSL_CTX_new", NULL, 0);
+        free(conn);
+        return 0;
+    }
+    SSL_CTX_set_min_proto_version(conn->ctx, TLS1_2_VERSION);
+    SSL_CTX_set_max_proto_version(conn->ctx, TLS1_3_VERSION);
+    SSL_CTX_set_options(conn->ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
+
+    if (verify != 0) {
+        if (ca_file && ca_file[0] != '\0') {
+            if (SSL_CTX_load_verify_locations(conn->ctx, ca_file, NULL) != 1) {
+                art_set_ssl_err(errbuf, errlen, "load CA file", NULL, 0);
+                SSL_CTX_free(conn->ctx);
+                free(conn);
+                return 0;
+            }
+        } else {
+            if (SSL_CTX_set_default_verify_paths(conn->ctx) != 1) {
+                art_set_ssl_err(errbuf, errlen, "load default CA paths", NULL, 0);
+                SSL_CTX_free(conn->ctx);
+                free(conn);
+                return 0;
+            }
+        }
+        SSL_CTX_set_verify(conn->ctx, SSL_VERIFY_PEER, NULL);
+    } else {
+        SSL_CTX_set_verify(conn->ctx, SSL_VERIFY_NONE, NULL);
+    }
+
+    if (alpn_list && alpn_list[0] != '\0') {
+        if (art_encode_alpn(alpn_list, conn->alpn_wire, sizeof(conn->alpn_wire), &conn->alpn_wire_len, errbuf, errlen) != 0) {
+            SSL_CTX_free(conn->ctx);
+            free(conn);
+            return 0;
+        }
+        if (conn->alpn_wire_len > 0 &&
+            SSL_CTX_set_alpn_protos(conn->ctx, conn->alpn_wire, (unsigned int)conn->alpn_wire_len) != 0) {
+            art_set_ssl_err(errbuf, errlen, "set ALPN protocols", NULL, 0);
+            SSL_CTX_free(conn->ctx);
+            free(conn);
+            return 0;
+        }
+    }
+
+    conn->ssl = SSL_new(conn->ctx);
+    if (!conn->ssl) {
+        art_set_ssl_err(errbuf, errlen, "SSL_new", NULL, 0);
+        SSL_CTX_free(conn->ctx);
+        free(conn);
+        return 0;
+    }
+
+    if (sni_host && sni_host[0] != '\0') {
+        int is_ip = art_is_ip_literal(sni_host);
+        if (!is_ip) {
+            if (SSL_set_tlsext_host_name(conn->ssl, sni_host) != 1) {
+                art_set_ssl_err(errbuf, errlen, "set SNI hostname", conn->ssl, 0);
+                SSL_free(conn->ssl);
+                SSL_CTX_free(conn->ctx);
+                free(conn);
+                return 0;
+            }
+        }
+        if (verify != 0) {
+            X509_VERIFY_PARAM *param = SSL_get0_param(conn->ssl);
+            X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+            int vok = is_ip ? X509_VERIFY_PARAM_set1_ip_asc(param, sni_host)
+                            : X509_VERIFY_PARAM_set1_host(param, sni_host, 0);
+            if (vok != 1) {
+                art_set_ssl_err(errbuf, errlen, "set verify host", conn->ssl, 0);
+                SSL_free(conn->ssl);
+                SSL_CTX_free(conn->ctx);
+                free(conn);
+                return 0;
+            }
+        }
+    } else if (verify != 0) {
+        art_set_err(errbuf, errlen, "tls-connect with verification requires a host");
+        SSL_free(conn->ssl);
+        SSL_CTX_free(conn->ctx);
+        free(conn);
+        return 0;
+    }
+
+    BIO *bio = art_new_sock_bio(fd);
+    if (!bio) {
+        art_set_err(errbuf, errlen, "failed to create TLS socket BIO");
+        SSL_free(conn->ssl);
+        SSL_CTX_free(conn->ctx);
+        free(conn);
+        return 0;
+    }
+    SSL_set_bio(conn->ssl, bio, bio);
+
+    int hrc = art_tls_handshake(conn->ssl, fd, 0, timeout_ms, errbuf, errlen);
+    if (hrc != ART_OK) {
+        SSL_free(conn->ssl);
+        SSL_CTX_free(conn->ctx);
+        free(conn);
+        return 0;
+    }
+    if (verify != 0) {
+        long vr = SSL_get_verify_result(conn->ssl);
+        if (vr != X509_V_OK) {
+            if (errbuf && errlen > 0) {
+                snprintf(errbuf, (size_t)errlen, "tls-connect: certificate verify failed: %s",
+                         X509_verify_cert_error_string(vr));
+            }
+            SSL_free(conn->ssl);
+            SSL_CTX_free(conn->ctx);
+            free(conn);
+            return 0;
+        }
+    }
+    return (uint64_t)(uintptr_t)conn;
+}
+
+uint64_t art_tls_server_accept(int32_t fd, const char *cert_file, const char *key_file,
+                               const char *alpn_list, int32_t timeout_ms,
+                               char *errbuf, uint64_t errlen) {
+    if (fd < 0) {
+        art_set_err(errbuf, errlen, "invalid socket fd for tls-accept");
+        return 0;
+    }
+    if (!cert_file || cert_file[0] == '\0' || !key_file || key_file[0] == '\0') {
+        art_set_err(errbuf, errlen, "tls-accept requires certificate and key files");
+        return 0;
+    }
+    art_clear_ssl_errors();
+    art_tls_conn *conn = (art_tls_conn *)calloc(1, sizeof(art_tls_conn));
+    if (!conn) {
+        art_set_err(errbuf, errlen, "out of memory allocating TLS state");
+        return 0;
+    }
+    conn->fd = fd;
+    conn->ctx = SSL_CTX_new(TLS_server_method());
+    if (!conn->ctx) {
+        art_set_ssl_err(errbuf, errlen, "SSL_CTX_new", NULL, 0);
+        free(conn);
+        return 0;
+    }
+    SSL_CTX_set_min_proto_version(conn->ctx, TLS1_2_VERSION);
+    SSL_CTX_set_max_proto_version(conn->ctx, TLS1_3_VERSION);
+    SSL_CTX_set_options(conn->ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
+
+    if (SSL_CTX_use_certificate_chain_file(conn->ctx, cert_file) != 1) {
+        art_set_ssl_err(errbuf, errlen, "load certificate file", NULL, 0);
+        SSL_CTX_free(conn->ctx);
+        free(conn);
+        return 0;
+    }
+    if (SSL_CTX_use_PrivateKey_file(conn->ctx, key_file, SSL_FILETYPE_PEM) != 1) {
+        art_set_ssl_err(errbuf, errlen, "load private key file", NULL, 0);
+        SSL_CTX_free(conn->ctx);
+        free(conn);
+        return 0;
+    }
+    if (SSL_CTX_check_private_key(conn->ctx) != 1) {
+        art_set_ssl_err(errbuf, errlen, "certificate/key mismatch", NULL, 0);
+        SSL_CTX_free(conn->ctx);
+        free(conn);
+        return 0;
+    }
+    if (alpn_list && alpn_list[0] != '\0') {
+        if (art_encode_alpn(alpn_list, conn->alpn_wire, sizeof(conn->alpn_wire), &conn->alpn_wire_len, errbuf, errlen) != 0) {
+            SSL_CTX_free(conn->ctx);
+            free(conn);
+            return 0;
+        }
+        if (conn->alpn_wire_len > 0) {
+            SSL_CTX_set_alpn_select_cb(conn->ctx, art_alpn_select_cb, conn);
+        }
+    }
+
+    conn->ssl = SSL_new(conn->ctx);
+    if (!conn->ssl) {
+        art_set_ssl_err(errbuf, errlen, "SSL_new", NULL, 0);
+        SSL_CTX_free(conn->ctx);
+        free(conn);
+        return 0;
+    }
+    BIO *bio = art_new_sock_bio(fd);
+    if (!bio) {
+        art_set_err(errbuf, errlen, "failed to create TLS socket BIO");
+        SSL_free(conn->ssl);
+        SSL_CTX_free(conn->ctx);
+        free(conn);
+        return 0;
+    }
+    SSL_set_bio(conn->ssl, bio, bio);
+
+    int hrc = art_tls_handshake(conn->ssl, fd, 1, timeout_ms, errbuf, errlen);
+    if (hrc != ART_OK) {
+        SSL_free(conn->ssl);
+        SSL_CTX_free(conn->ctx);
+        free(conn);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)conn;
+}
+
+int64_t art_tls_read(uint64_t ptr, uint8_t *buf, uint64_t cap, int32_t timeout_ms, char *errbuf, uint64_t errlen) {
+    art_tls_conn *conn = (art_tls_conn *)(uintptr_t)ptr;
+    if (!conn || !conn->ssl) {
+        art_set_err(errbuf, errlen, "TLS stream is closed");
+        return ART_ERR;
+    }
+    if (cap == 0) return 0;
+    int chunk = cap > 0x40000000ULL ? 0x40000000 : (int)cap;
+    int has_deadline = (timeout_ms > 0);
+    int64_t deadline = has_deadline ? art_now_ms() + timeout_ms : 0;
+    if (timeout_ms >= 0 && SSL_pending(conn->ssl) == 0) {
+        int pr = art_poll_fd_events(conn->fd, POLLIN, timeout_ms, deadline, has_deadline);
+        if (pr == 0) return ART_TIMEOUT;
+        if (pr < 0) {
+            art_set_errno_err(errbuf, errlen, "tls read poll", errno);
+            return ART_ERR;
+        }
+    }
+    if (timeout_ms >= 0) (void)art_set_nonblock(conn->fd, 1);
+    int64_t out = ART_ERR;
+    for (;;) {
+        art_clear_ssl_errors();
+        int n = SSL_read(conn->ssl, buf, chunk);
+        if (n > 0) {
+            out = (int64_t)n;
+            break;
+        }
+        int err = SSL_get_error(conn->ssl, n);
+        if (err == SSL_ERROR_ZERO_RETURN) {
+            out = 0;
+            break;
+        }
+        if (err == SSL_ERROR_SYSCALL && n == 0 && ERR_peek_error() == 0) {
+            out = 0;
+            break;
+        }
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+            short ev = (err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
+            int pr = art_poll_fd_events(conn->fd, ev, timeout_ms, deadline, has_deadline);
+            if (pr == 0) {
+                out = ART_TIMEOUT;
+                break;
+            }
+            if (pr < 0) {
+                art_set_errno_err(errbuf, errlen, "tls read poll", errno);
+                break;
+            }
+            continue;
+        }
+        art_set_ssl_err(errbuf, errlen, "tls read", conn->ssl, n);
+        break;
+    }
+    if (timeout_ms >= 0) (void)art_set_nonblock(conn->fd, 0);
+    return out;
+}
+
+int64_t art_tls_write(uint64_t ptr, const uint8_t *buf, uint64_t len, char *errbuf, uint64_t errlen) {
+    art_tls_conn *conn = (art_tls_conn *)(uintptr_t)ptr;
+    if (!conn || !conn->ssl) {
+        art_set_err(errbuf, errlen, "TLS stream is closed");
+        return ART_ERR;
+    }
+    uint64_t off = 0;
+    while (off < len) {
+        uint64_t rem = len - off;
+        int chunk = rem > 0x40000000ULL ? 0x40000000 : (int)rem;
+        art_clear_ssl_errors();
+        int n = SSL_write(conn->ssl, buf + off, chunk);
+        if (n > 0) {
+            off += (uint64_t)n;
+            continue;
+        }
+        int err = SSL_get_error(conn->ssl, n);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+            short ev = (err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
+            if (art_poll_simple(conn->fd, ev, -1) > 0) continue;
+        }
+        art_set_ssl_err(errbuf, errlen, "tls write", conn->ssl, n);
+        return ART_ERR;
+    }
+    return (int64_t)len;
+}
+
+int32_t art_tls_listen(uint64_t ptr) {
+    art_tls_conn *conn = (art_tls_conn *)(uintptr_t)ptr;
+    if (!conn || !conn->ssl) return -1;
+    if (SSL_pending(conn->ssl) > 0) return 1;
+    return art_sock_listen(conn->fd);
+}
+
+int32_t art_tls_alpn(uint64_t ptr, char *out, uint64_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    art_tls_conn *conn = (art_tls_conn *)(uintptr_t)ptr;
+    if (!conn || !conn->ssl || !out || cap == 0) return 0;
+    const unsigned char *proto = NULL;
+    unsigned int plen = 0;
+    SSL_get0_alpn_selected(conn->ssl, &proto, &plen);
+    if (!proto || plen == 0) return 0;
+    size_t copy = plen < (size_t)(cap - 1) ? plen : (size_t)(cap - 1);
+    memcpy(out, proto, copy);
+    out[copy] = '\0';
+    return (int32_t)copy;
+}
+
+int32_t art_tls_version(uint64_t ptr, char *out, uint64_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    art_tls_conn *conn = (art_tls_conn *)(uintptr_t)ptr;
+    if (!conn || !conn->ssl || !out || cap == 0) return 0;
+    const char *v = SSL_get_version(conn->ssl);
+    if (!v) return 0;
+    return (int32_t)snprintf(out, (size_t)cap, "%s", v);
+}
+
+int32_t art_tls_fd(uint64_t ptr) {
+    art_tls_conn *conn = (art_tls_conn *)(uintptr_t)ptr;
+    if (!conn) return -1;
+    return conn->fd;
+}
+
+int32_t art_tls_free(uint64_t ptr) {
+    art_tls_conn *conn = (art_tls_conn *)(uintptr_t)ptr;
+    if (!conn) return 0;
+    if (conn->ssl) {
+        (void)SSL_shutdown(conn->ssl);
+        SSL_free(conn->ssl);
+        conn->ssl = NULL;
+    }
+    if (conn->ctx) {
+        SSL_CTX_free(conn->ctx);
+        conn->ctx = NULL;
+    }
+    if (conn->fd >= 0) {
+        (void)close(conn->fd);
+        conn->fd = -1;
+    }
+    free(conn);
+    return 0;
+}

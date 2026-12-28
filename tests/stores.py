@@ -62,6 +62,9 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('vectors','new_filled_string','at .*','characters of a string being made'),
  ('weak','new_weak_pointer',r'at \+ WEAK_TARGET','an object being made'),
  ('weak','update_weak_pointers',r'wp_at \+ WEAK_TARGET','the collector'),
+ ('net','net_put_cstr|net_clear_err|net_put_data','.*','bytes for the system, outside the heap'),
+ ('net','net_make_byte_vector',r'at \+ 8 \+ i \* 8','an object being made'),
+ ('net','net_request',r'vec_at \+ 8 \+ i \* 8','an object being made'),
 ]
 def target(s):
     """The first argument of the call that `s` goes on with."""
