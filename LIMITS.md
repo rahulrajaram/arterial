@@ -132,20 +132,23 @@ When a constructor or read-time evaluation would see the array before its elemen
 
 **Arrays of element type `nil`**
 
-`make-array` accepts element type `nil` when the total size is zero (such as `(make-array '(2 0) :element-type nil)`) and for
-one-dimensional arrays of any valid length without initial values (such as `(make-array 12 :element-type nil)`).
+`make-array` accepts element type `nil` for any valid dimensions without initial values (including empty arrays such as
+`(make-array '(2 0) :element-type nil)`, one-dimensional arrays such as `(make-array 12 :element-type nil)`, multi-dimensional arrays
+such as `(make-array '(2 3) :element-type nil)` and rank-zero arrays such as `(make-array nil :element-type nil)`).
 The zero-length result of `make-string`, `make-sequence`, `coerce`, `map`, `merge` and `concatenate` also keeps the requested NIL storage,
 and `make-string-output-stream` accepts `:element-type nil` (returning a stream with `stream-element-type` `nil` whose
 `get-output-stream-string` returns an empty NIL-element string).
-No object belongs to that type: reading or writing an element of a nonempty one-dimensional NIL-element array or writing a character
-to a NIL-element string output stream signals `type-error`. Arterial still refuses nonempty multi-dimensional arrays, rank-zero arrays,
-explicit initial elements, nonempty initial contents, and growth to positive capacity.
+No object belongs to that type: reading an element of a nonempty NIL-element array signals `type-error` expecting `(NOT (ARRAY NIL))`,
+writing an element signals `type-error` expecting `NIL`, and writing a character to a NIL-element string output stream signals `type-error`.
+Out-of-bounds indices signal `type-error` expecting `(MOD N)`.
+Arterial still refuses explicit initial elements, nonempty initial contents, and growth to positive capacity.
 A rank-zero array holds one element.
 
 A vector of element type `nil` is a string because `nil` is a subtype of `character` (CLHS STRING, SIMPLE-STRING and NIL).
 For `(make-array 0 :element-type nil)` and `(make-array 12 :element-type nil)`, arterial returns true for `stringp` and `simple-string-p`
 and false for `simple-base-string`. SBCL 2.2.9 returns false for `stringp` and `simple-string-p`.
-Ordinary printing shows `""` at length zero (which reads back with element type `character`) and `#<(SIMPLE-ARRAY NIL (N))>` at nonzero length.
+Ordinary printing shows `""` at length zero (which reads back with element type `character`), `#2A(() ())` for empty multi-dimensional arrays,
+and `#<(SIMPLE-ARRAY NIL DIMS)>` at nonzero total size (for example `#<(SIMPLE-ARRAY NIL (12))>`, `#<(SIMPLE-ARRAY NIL (2 3))>`, or `#<(SIMPLE-ARRAY NIL NIL)>`).
 With `*print-readably*` true, arterial signals `print-not-readable` to preserve the distinction.
 
 The initial standard I/O streams have type `stream`. Redirecting a standard channel does not turn its Lisp stream into a `file-stream`.
