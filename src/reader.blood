@@ -236,32 +236,24 @@ fn ensure_more(mut rt: Rt, mut r: Reader) -> bool needs { Sys, execmem.Sys, std.
     }
 }
 
-fn call_dispatch_override(mut rt: Rt, mut r: Reader, disp_code: u32, sub_code: u32, has_arg: bool, arg_digits: str) -> DispatchStep needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let arg_obj = if !has_arg { rt.nil } else { read_integer(mut rt, arg_digits, 10)? }
-    let text: u64 = 0
-    let base: u64 = 0
-    let limit: u64 = 0
-    let pos: u64 = 0
+fn reader_callback_input(mut rt: Rt, mut r: Reader) -> (u64, u64, u64, u64) needs { Sys, std.Unsafe } fails { Refused } {
     if r.from_lisp {
-        if r.stream_text_held is .Some(idx) {
-            text = rt.held[idx]
-            base = 0
-            limit = string_length(text)
+        let (text, base, limit) = if r.stream_text_held is .Some(idx) {
+            let t = rt.held[idx]
+            (t, 0u64, string_length(t))
         } else {
-            text = argument(rt, READ_ARGUMENTS, 0)
-            base = r.base_char
-            limit = r.end_char
+            (argument(rt, READ_ARGUMENTS, 0), r.base_char, r.end_char)
         }
-        pos = characters(r)
+        (text, base, limit, characters(r))
     } else {
         let codes = utf8_codes_from(r.text, r.at)
-        text = new_string(mut rt, codes)?
-        base = 0
-        limit = codes.len()
-        pos = 0
+        let text = new_string(mut rt, codes)?
+        (text, 0u64, codes.len(), 0u64)
     }
-    let args = list_of(rt, [character(disp_code), character(sub_code), arg_obj, pos * 2, text, base * 2, limit * 2])?
-    let kind = intern_keyword(mut rt, "DISPATCH")?
+}
+
+fn run_reader_override(mut rt: Rt, mut r: Reader, kind_name: str, args: u64) -> DispatchStep needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let kind = intern_keyword(mut rt, kind_name)?
     r.callbacks_ran = true
     let saved_q = rt.read_quasi
     let saved_qs = rt.read_quasi_stream
@@ -298,6 +290,26 @@ fn call_dispatch_override(mut rt: Rt, mut r: Reader, disp_code: u32, sub_code: u
         }
         other => fail fail_callback_outcome(mut r, other)
     }
+}
+
+fn call_dispatch_override(mut rt: Rt, mut r: Reader, disp_code: u32, sub_code: u32, has_arg: bool, arg_digits: str) -> DispatchStep needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let arg_obj = if !has_arg { rt.nil } else { read_integer(mut rt, arg_digits, 10)? }
+    let (text, base, limit, pos) = reader_callback_input(mut rt, mut r)?
+    let args = list_of(rt, [character(disp_code), character(sub_code), arg_obj, pos * 2, text, base * 2, limit * 2])?
+    run_reader_override(mut rt, mut r, "DISPATCH", args)?
+}
+
+fn call_macro_override(mut rt: Rt, mut r: Reader, macro_code: u32) -> DispatchStep needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let (text, base, limit, pos) = reader_callback_input(mut rt, mut r)?
+    let args = list_of(rt, [character(macro_code), pos * 2, text, base * 2, limit * 2])?
+    run_reader_override(mut rt, mut r, "MACRO", args)?
+}
+
+fn try_macro_override(mut rt: Rt, mut r: Reader, raw_c: u8) -> DispatchStep needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    r.at += 1
+    let step = call_macro_override(mut rt, mut r, raw_c.to_u32())?
+    if step is .Value(_) { r.token_at = NOWHERE }
+    step
 }
 
 fn try_dispatch_override(mut rt: Rt, mut r: Reader, raw_c: u8) -> DispatchStep needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
@@ -389,7 +401,13 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { Sys, execmem.Sys, std.U
         if r.at + 1 == r.text.len() && r.macro_char(r.text[r.at]) == 35 { let _ = ensure_more(mut rt, mut r)? }
         let raw_c = r.text[r.at]
         let raw_syn = r.syn(raw_c)
-        if raw_syn == 117 || raw_syn == 118 { fail refuse_at(r, "SET-MACRO-CHARACTER callback inside compound form is not supported") }
+        if raw_syn == 117 || raw_syn == 118 {
+            match try_macro_override(mut rt, mut r, raw_c)? {
+                .Skipped => continue
+                .Value(v) => return v
+                .None => {}
+            }
+        }
         let c = r.macro_char(raw_c)
         if c == 40 {
             let start = r.at + 1
@@ -632,6 +650,17 @@ fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { Sys, execmem.Sys, std.Uns
         raw = r.text[r.at]
         let c = r.macro_char(raw)
         if c == 41 { r.at += 1; break }
+        let raw_syn = r.syn(raw)
+        if raw_syn == 117 || raw_syn == 118 {
+            match try_macro_override(mut rt, mut r, raw)? {
+                .Skipped => continue
+                .Value(x) => {
+                    r.items.push(x)
+                    continue
+                }
+                .None => {}
+            }
+        }
         if c == 35 || c == 1 {
             match try_dispatch_override(mut rt, mut r, raw)? {
                 .Skipped => continue
@@ -657,11 +686,23 @@ fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { Sys, execmem.Sys, std.Uns
             tail = read_datum(mut rt, mut r)?
             if is_noting && is_symbol(tail) { rt.after_dots.push(tail) }
             skip_blank(mut rt, mut r)?
-            while r.at < r.text.len() && (r.macro_char(r.text[r.at]) == 35 || r.macro_char(r.text[r.at]) == 1) {
-                match try_dispatch_override(mut rt, mut r, r.text[r.at])? {
-                    .Skipped => { skip_blank(mut rt, mut r)? }
-                    .Value(_) => { fail wrong_at(mut r, "only one datum can stand after the dot") }
-                    .None => break
+            while r.at < r.text.len() {
+                let after_raw = r.text[r.at]
+                let after_syn = r.syn(after_raw)
+                if after_syn == 117 || after_syn == 118 {
+                    match try_macro_override(mut rt, mut r, after_raw)? {
+                        .Skipped => { skip_blank(mut rt, mut r)? }
+                        .Value(_) => { fail wrong_at(mut r, "only one datum can stand after the dot") }
+                        .None => break
+                    }
+                } else if r.macro_char(after_raw) == 35 || r.macro_char(after_raw) == 1 {
+                    match try_dispatch_override(mut rt, mut r, after_raw)? {
+                        .Skipped => { skip_blank(mut rt, mut r)? }
+                        .Value(_) => { fail wrong_at(mut r, "only one datum can stand after the dot") }
+                        .None => break
+                    }
+                } else {
+                    break
                 }
             }
             if r.at >= r.text.len() { let _ = ensure_more(mut rt, mut r)? }
@@ -936,8 +977,6 @@ fn named_character(name: str) -> Option<u32> {
 
 fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let raw_c = r.text[r.at]
-    let raw_syn = r.syn(raw_c)
-    if raw_syn == 117 || raw_syn == 118 { fail refuse_at(r, "SET-MACRO-CHARACTER callback inside compound form is not supported") }
     let c = r.macro_char(raw_c)
     r.token_at = r.at
     if c == 34 { return read_string(mut rt, mut r)? }

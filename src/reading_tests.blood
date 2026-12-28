@@ -400,6 +400,28 @@ test "SET-DISPATCH-MACRO-CHARACTER supports custom and # dispatch macros, infix 
     } }
 }
 
+test "SET-MACRO-CHARACTER callbacks work reentrantly inside compound forms" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Nested recursive READ inside a custom macro character (exact torture.lisp pattern).
+        assert result_of("(let ((rt (copy-readtable nil))) (set-macro-character #\\$ (lambda (s c) (declare (ignore c)) (list :val (read s t nil t))) nil rt) (let ((*readtable* rt)) (read-from-string \"$(1 $2 (3 $4))\")))") == "(:VAL (1 (:VAL 2) (3 (:VAL 4))))\n"
+        // Zero-value skipping, quotes, vectors, backquotes, dotted lists, and non-terminating behavior.
+        assert result_of("(let ((*readtable* (copy-readtable nil))) (set-macro-character #\\$ (lambda (s c) (declare (ignore c)) (list :m (read s t nil t))) nil) (set-macro-character #\\! (lambda (s c) (declare (ignore s c)) (values)) nil) (set-macro-character #\\@ (lambda (s c) (declare (ignore c)) (list :nt (read s t nil t))) t) (list (read-from-string \"(list $$a '$$b #($$c) `(x ,$$d) (a . $$e))\") (read-from-string \"(! a ! b !)\") (read-from-string \"(! a ! . ! b !)\") (read-from-string \"(foo@bar @baz)\")))") == "((LIST (:M A) (QUOTE (:M B)) #((:M C)) (#:|%list*| (QUOTE X) (:M D) NIL) (A :M E)) (A B) (A . B) (FOO@BAR (:NT BAZ)))\n"
+        // Stream READ with nested dynamic special binding, unwind, and GC stress.
+        assert result_with("(defvar *mc-depth* 0) (let ((rt (copy-readtable nil))) (set-macro-character #\\$ (lambda (s c) (declare (ignore c)) (let ((*mc-depth* (1+ *mc-depth*))) (list :d *mc-depth* (read s t nil t)))) nil rt) (let ((*readtable* rt)) (with-input-from-string (st \"$(1 $2 (3 $4))\") (list (read st) *mc-depth*))))", STRESS).ends_with("((:D 1 (1 (:D 2 2) (3 (:D 2 4)))) 0)\n")
+        // Non-local exit and error propagation out of a compound-form macro callback.
+        assert result_of("(let ((*readtable* (copy-readtable nil))) (set-macro-character #\\$ (lambda (s c) (declare (ignore s c)) (throw 'esc 55))) (catch 'esc (read-from-string \"(1 $ 2)\")))") == "55\n"
+        assert result_of("(let ((*readtable* (copy-readtable nil))) (set-macro-character #\\$ (lambda (s c) (declare (ignore s c)) (error \"boom\"))) (handler-case (read-from-string \"(1 $ 2)\") (simple-error () :caught)))") == ":CAUGHT\n"
+        // Labels stay rooted across GC triggered inside a compound-form macro callback.
+        assert result_with("(let ((*readtable* (copy-readtable nil))) (set-macro-character #\\$ (lambda (s c) (declare (ignore s c)) (let ((acc nil)) (dotimes (i 200) (push (cons i i) acc)) (car acc)))) (let ((x (read-from-string \"#1=(a $ #1#)\"))) (list (eq x (third x)) (second x))))", STRESS).ends_with("(T (199 . 199))\n")
+        // Changing readtable-case inside a compound-form macro callback applies to subsequent tokens.
+        assert result_of("(let ((*readtable* (copy-readtable nil))) (set-macro-character #\\$ (lambda (s c) (declare (ignore s c)) (setf (readtable-case *readtable*) :preserve) 1)) (let ((res (read-from-string \"(1 $ foo)\"))) (list (car res) (second res) (symbol-name (third res)))))") == "(1 1 \"foo\")\n"
+        // Top-level file reading (Session.next_form) invokes custom macro characters inside compound forms.
+        let program = "(defvar *rt* (copy-readtable nil)) (set-macro-character #\\$ (lambda (s c) (declare (ignore c)) (list 'quote (list :m (read s t nil t)))) nil *rt*) (setq *readtable* *rt*) (list $$a (list $$b))"
+        let lines = result_of(program).split("\n")
+        assert lines[lines.len() - 2] == "((:M A) ((:M B)))"
+    } }
+}
+
 test "ARTERIAL:READ-ONE-FROM-STRING accepts trailing whitespace and comments, blocks #. and rejects trailing input without interning" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         // Single object with trailing whitespace, line comments, and nested block comments.

@@ -930,9 +930,149 @@ fn has_hook(rt: Rt) -> bool needs { std.Unsafe } {
     hook != rt.funcall && hook != function_of(rt.funcall) && !rt.loading
 }
 
+fn call_worker_reader_callback(mut rt: Rt, mut r: Reader, kind: u64, args: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let held_base = rt.held.len()
+    rt.held.push(args)
+    rt.held.push(kind)
+    let items_base = rt.held.len()
+    for x in r.items { rt.held.push(x) }
+    let labels_base = rt.held.len()
+    for k in r.label_keys { rt.held.push(r.labels.get(k) ?? rt.nil) }
+    let rd_at = rt.held.len()
+    rt.held.push(sym_value(rt, rt.reading))
+    let mf_at = rt.held.len()
+    rt.held.push(if rt.macro_failing != 0 { sym_value(rt, rt.macro_failing) } else { rt.nil })
+    let srax_at = rt.held.len()
+    rt.held.push(ctx_get(rt, CTX_SAVED_RAX))
+    let srdx_at = rt.held.len()
+    rt.held.push(ctx_get(rt, CTX_SAVED_RDX))
+    let saved_rsi = ctx_get(rt, CTX_SAVED_RSI)
+    let saved_rdi = ctx_get(rt, CTX_SAVED_RDI)
+    let saved_rsp = ctx_get(rt, CTX_SAVED_RSP)
+    let saved_rbp = ctx_get(rt, CTX_SAVED_RBP)
+    let saved_top = ctx_get(rt, CTX_STACK_TOP)
+    let saved_chain = ctx_get(rt, CTX_CHAIN)
+    let saved_resume = ctx_get(rt, CTX_RESUME)
+    let saved_count = ctx_get(rt, CTX_COUNT)
+    let saved_req = ctx_get(rt, CTX_REQUEST)
+    let saved_err = ctx_get(rt, CTX_ERROR)
+    let saved_needed = ctx_get(rt, CTX_NEEDED)
+    let saved_nesting = rt.nesting
+    let before_case = if r.internal { ReadCase.Upcase } else { read_case(rt) }
+    let inner_top = (saved_rsp - 128) / 16 * 16
+    if inner_top < ctx_get(rt, CTX_STACK_LIMIT) {
+        rt.held.truncate(held_base)
+        fail refuse("stack exhausted while running reader callback")
+    }
+    let runner = internal(mut rt, "%run-reader-callback") catch { e => {
+        rt.held.truncate(held_base)
+        fail e
+    } }
+    if is_library_function(runner) {
+        rt.held.truncate(held_base)
+        fail refuse("%run-reader-callback was not prewarmed for secondary thread")
+    }
+    let func = function_of(runner)
+    let args_buf = rt.ctx + PAGE + FFI_CB_ARGS_OFF
+    store(args_buf, 2)
+    store(args_buf + 8, rt.held[held_base + 1])
+    store(args_buf + 16, rt.held[held_base])
+    let saved_segs = rt.extra_segments.len()
+    rt.extra_segments.push(Segment { rsp: saved_rsp, rbp: saved_rbp, top: saved_top })
+    ctx_set(rt, CTX_STACK_TOP, inner_top)
+    ctx_set(rt, CTX_ERROR, 0)
+    rt.nesting = r.nesting + EXPANDER_NESTING
+    let outcome: Outcome = .Value(rt.nil)
+    let v = execmem.call(rt.enter_callback_at, func, rt.ctx, args_buf)
+    while true {
+        let stopped = ctx_get(rt, CTX_ERROR)
+        if stopped == 0 {
+            outcome = .Value(v)
+            break
+        } else if stopped == WANTS_ROOM {
+            let needed = ctx_get(rt, CTX_NEEDED)
+            if make_room_mt(mut rt, true, needed) {
+                ctx_set(rt, CTX_ERROR, 0)
+                v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
+            } else {
+                outcome = .Error { code: ERR_HEAP, datum: rt.nil }
+                break
+            }
+        } else if stopped == WANTS_SAFEPOINT {
+            sync_thread_roots(rt)
+            Sys.gc_safepoint(rt.thread, 1)
+            read_back_thread_roots(mut rt)
+            sync_rt_from_shared(mut rt)
+            ctx_set(rt, CTX_ERROR, 0)
+            v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
+        } else if stopped == WANTS_ANSWER {
+            let step: Outcome = answer_or_blame(mut rt) catch { e => {
+                rt.extra_segments.truncate(saved_segs)
+                ctx_set(rt, CTX_STACK_TOP, saved_top)
+                ctx_set(rt, CTX_SAVED_RSP, saved_rsp)
+                ctx_set(rt, CTX_SAVED_RBP, saved_rbp)
+                ctx_set(rt, CTX_CHAIN, saved_chain)
+                ctx_set(rt, CTX_RESUME, saved_resume)
+                ctx_set(rt, CTX_SAVED_RAX, rt.held[srax_at])
+                ctx_set(rt, CTX_SAVED_RDX, rt.held[srdx_at])
+                ctx_set(rt, CTX_SAVED_RSI, saved_rsi)
+                ctx_set(rt, CTX_SAVED_RDI, saved_rdi)
+                ctx_set(rt, CTX_COUNT, saved_count)
+                ctx_set(rt, CTX_REQUEST, saved_req)
+                ctx_set(rt, CTX_ERROR, saved_err)
+                ctx_set(rt, CTX_NEEDED, saved_needed)
+                set_sym_value(rt, rt.reading, rt.held[rd_at])
+                if rt.macro_failing != 0 { set_sym_value(rt, rt.macro_failing, rt.held[mf_at]) }
+                rt.nesting = saved_nesting
+                rt.held.truncate(held_base)
+                fail e
+            } }
+            match step {
+                .Value(_) => {
+                    ctx_set(rt, CTX_ERROR, 0)
+                    v = execmem.call(rt.resume_at, 0, rt.ctx, 0)
+                }
+                other => {
+                    outcome = other
+                    break
+                }
+            }
+        } else {
+            outcome = .Error { code: stopped, datum: ctx_get(rt, CTX_DATUM) }
+            break
+        }
+    }
+    rt.extra_segments.truncate(saved_segs)
+    for i in 0..r.items.len() { r.items[i] = rt.held[items_base + i] }
+    for i in 0..r.label_keys.len() { r.labels.insert(r.label_keys[i], rt.held[labels_base + i]) }
+    ctx_set(rt, CTX_STACK_TOP, saved_top)
+    ctx_set(rt, CTX_SAVED_RSP, saved_rsp)
+    ctx_set(rt, CTX_SAVED_RBP, saved_rbp)
+    ctx_set(rt, CTX_CHAIN, saved_chain)
+    ctx_set(rt, CTX_RESUME, saved_resume)
+    ctx_set(rt, CTX_SAVED_RAX, rt.held[srax_at])
+    ctx_set(rt, CTX_SAVED_RDX, rt.held[srdx_at])
+    ctx_set(rt, CTX_SAVED_RSI, saved_rsi)
+    ctx_set(rt, CTX_SAVED_RDI, saved_rdi)
+    ctx_set(rt, CTX_COUNT, saved_count)
+    ctx_set(rt, CTX_REQUEST, saved_req)
+    ctx_set(rt, CTX_ERROR, saved_err)
+    ctx_set(rt, CTX_NEEDED, saved_needed)
+    set_sym_value(rt, rt.reading, rt.held[rd_at])
+    if rt.macro_failing != 0 { set_sym_value(rt, rt.macro_failing, rt.held[mf_at]) }
+    rt.nesting = saved_nesting
+    rt.held.truncate(held_base)
+    if !r.internal {
+        let now_case = read_case(rt)
+        if now_case != before_case { r.read_case = now_case }
+    }
+    outcome
+}
+
 /// Runs `%run-reader-callback` synchronously on `kind` and `args`, keeping `r.items` and
 /// `r.labels` rooted across GC and preserving outer host/compiler state.
 fn call_reader_callback(mut rt: Rt, mut r: Reader, kind: u64, args: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if rt.is_worker { return call_worker_reader_callback(mut rt, mut r, kind, args)? }
     let waits = rt.entries.len() > 0
     // Root callback arguments, saved CALLED_* constants, r.items, r.labels values, and saved globals.
     let held_base = rt.held.len()
