@@ -69,7 +69,6 @@ EVERYDAY=[('closing the terminal','(close *standard-output*)','closing the termi
 ('a symbol macro twice in one form','(symbol-macrolet ((a 1) (a 2)) a)','A is defined twice in one SYMBOL-MACROLET'),
 ('`#.` before anything but a variable with a value, a literal or a quoted object in a backquote inside another one','``(a #.(list 1 2))','#. before a form other than a variable'),
 ('a scale factor beyond 100,000','(format nil "~,,100001f" 1)','FORMAT supports a scale factor only from -100000 to 100000'),
-('a character class inside a name', '#P"a[b]"', 'a wild part of a name is not supported'),
 ('`upgraded-array-element-type` when the subtype test is uncertain', "(upgraded-array-element-type '(satisfies oddp))", 'array element type is uncertain'),
 ]
 # What the third column says works, one program for each row that has it.
@@ -188,7 +187,7 @@ r=run('(namestring (merge-pathnames #P"x" #P"/a/base.txt"))'); check('`merge-pat
 r=run('(progn (setf (logical-pathname-translations "LIMIT-HOST") nil) (merge-pathnames (logical-pathname "LIMIT-HOST:FILE")))'); check('logical `merge-pathnames`',r[0]==0 and 'PATHNAME' in r[1],r)
 r=run('(enough-namestring)'); check('`enough-namestring`',r[:2]==(1,'ERROR PROGRAM-ERROR'),r)
 r=run('(enough-namestring #P"/a/b/file.txt" #P"/a/")'); check('`enough-namestring`',r[:2]==(0,'"b/file.txt"'),r)
-r=run('(progn (setf (logical-pathname-translations "LIMIT-HOST") nil) (enough-namestring (logical-pathname "LIMIT-HOST:FILE")))'); check('logical inputs to `enough-namestring`',refused(r,'ENOUGH-NAMESTRING supports only physical pathnames'),r)
+r=run('(progn (setf (logical-pathname-translations "LIMIT-HOST") nil) (enough-namestring (logical-pathname "LIMIT-HOST:FILE")))'); check('physical and logical `enough-namestring`',r[:2]==(0,'"LIMIT-HOST:FILE"'),r)
 r=run('(car (format nil "~300a" 1))'); check('200 characters of each value',re.search('1 {190,199}\\.\\.\\.',r[2]) is not None,r)
 ASKS="(defpackage p (:use cl)) (defun f () (helper)) "
 r=run(ASKS+"(fboundp 'p::helper)"); q=run(ASKS+"(fboundp 'p::other)")
