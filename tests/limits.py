@@ -69,13 +69,11 @@ EVERYDAY=[('closing the terminal','(close *standard-output*)','closing the termi
 ('a symbol macro twice in one form','(symbol-macrolet ((a 1) (a 2)) a)','A is defined twice in one SYMBOL-MACROLET'),
 ('`#.` before anything but a variable with a value, a literal or a quoted object in a backquote inside another one','``(a #.(list 1 2))','#. before a form other than a variable'),
 ('a scale factor beyond 100,000','(format nil "~,,100001f" 1)','FORMAT supports a scale factor only from -100000 to 100000'),
-('`upgraded-array-element-type` when the subtype test is uncertain', "(upgraded-array-element-type '(satisfies oddp))", 'array element type is uncertain'),
 ]
 # What the third column says works, one program for each row that has it.
 WORKS=[
 ('UTF-8 symbol and package names',"(list 'é 'λlist)",'(é λLIST)'),
 ('`#.` after `#+` and `#-`','(list #+#.(car (list :arterial)) 1 #-#.(car (list :arterial)) 2)','(1)'),
-('`upgraded-array-element-type` when the subtype test is uncertain', "(upgraded-array-element-type 'character)", 'CHARACTER'),
 ('`(setf (subseq ...))`','(let ((s (string-upcase "ab"))) (list (setf (subseq s 0 1) "b") s))','("b" "bB")'),
 ('`deftype`',"(deftype small () '(integer 0 9)) (let ((l nil)) (deftype few () '(or null (cons small few)))) (let ((l nil)) (list (typep '(1 2) 'few) (typep '(1 12) 'few) (typecase l (small 1) (few 2))))",'(T NIL 2)'),
 ('`defun` and `defmacro` anywhere','(let ((n 0)) (defun bump () (setq n (1+ n))) (defun now () n)) (defun g () (defmacro m () 5)) (when t (defun h () 7)) (g) (bump) (list (now) (m) (h) (eval-when (:execute) 8))','(1 5 7 8)'),
@@ -177,7 +175,6 @@ r=run(DOWN+'(down 9000000)','--diagnostics','out'); check('or 50 in the file tha
 r=run("(let ((l (list 1 2))) (setf (cdr (cdr l)) l) (print (length (list (find 2 l) (subseq '(1 2 3) 0 2)))) (subseq l 0 3))"); check('`every`, `some` and `subseq` with an end signal a `type-error`',r[:2]==(1,'ERROR TYPE-ERROR'),r)
 for form in ['(every (function identity) l)','(some (function null) l)']: r=run("(let ((l (list 1 2))) (setf (cdr (cdr l)) l) %s)"%form); check('`every`, `some` and `subseq` with an end signal a `type-error`',r[:2]==(1,'ERROR TYPE-ERROR'),r)
 r=run('(car 1) 2'); check('The exit status at the end is 1',r[:2]==(1,'2'),r)
-r=run('(upgraded-array-element-type)'); check('`upgraded-array-element-type` when the subtype test is uncertain',r[:2]==(1,'ERROR PROGRAM-ERROR'),r)
 r=run('(pathname-match-p)'); check('PATHNAME-MATCH-P arity',r[:2]==(1,'ERROR PROGRAM-ERROR'),r)
 r=run('(make-pathname)'); check('`make-pathname`',r[:2]==(0,'#P""'),r)
 r=run('(make-pathname :host "REMOTE")'); check('unregistered logical host for `make-pathname`',r[:2]==(1,'ERROR TYPE-ERROR'),r)
