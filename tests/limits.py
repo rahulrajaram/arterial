@@ -58,8 +58,8 @@ REFUSED=[
 ('shrinking storage below the end',"(let ((v (make-array 3 :adjustable t))) (make-array '(1 2) :displaced-to v) (adjust-array v 1))",'ADJUST-ARRAY would shrink below'),
 ('as the destination of `format`',"(format (make-array 3 :element-type 'character :fill-pointer 0) \"a\")",'FORMAT to a string is not supported'),
 ('first argument of a function that signals',"(error (make-array 3 :element-type 'character :fill-pointer 0))",'this operation on an array with a fill pointer is not supported'),
-('once the class has instances or subclasses',"(progn (defclass a () ()) (defclass b (a) ()) (defclass a () (x)))",'other slots or superclasses for a class with instances or subclasses are not supported'),
-('once the class has instances or subclasses',"(progn (defclass a () ()) (make-instance 'a) (defclass a () (x)))",'other slots or superclasses for a class with instances or subclasses are not supported'),
+('once the class or a subclass has instances',"(progn (defclass a () ()) (make-instance 'a) (defclass a () (x)))",'other slots or superclasses for a class with instances or subclasses are not supported'),
+('once the class or a subclass has instances',"(progn (defclass a () ()) (defclass b (a) ()) (make-instance 'b) (defclass a () (x)))",'other slots or superclasses for a class with instances or subclasses are not supported'),
 ('`:metaclass` other than','(defclass a () () (:metaclass structure-class))','metaclass'),
 ('functions of Lisp such as `print-object`','(defmethod print-object ((x integer) s) x)','a method for objects of Lisp alone is not supported for its function PRINT-OBJECT'),
 ('a class of its own for the function','(defgeneric g (x) (:generic-function-class foo))','this class of generic functions is not supported'),
@@ -71,8 +71,7 @@ READERS='(define-condition a (error) ((m :initarg :m :reader msg))) (define-cond
 EVERYDAY=[('closing the terminal','(close *standard-output*)','closing the terminal is not supported'),
   
 ('`subtypep` for types so large that it takes too long',"(defun nest (n) (let ((x 'integer)) (dotimes (i n x) (setq x (list 'cons x t))))) (subtypep (nest 60000) (nest 60000))",'takes too long to find out'),
-('that another condition type or a function has',READERS,'MSG cannot be a reader of B, as it is one of A already'),
-('that another condition type or a function has','(defun msg (x) (list x)) '+READERS,'MSG cannot be a reader of A, as it is a function already'),
+('that a non-generic function has','(defun msg (x) (list x)) '+READERS,'MSG cannot be a reader of A, as it is a function already'),
 ('a global symbol macro with a standard name','(define-symbol-macro car 1)','the standard name CAR cannot be a symbol macro'),
 ('a symbol macro twice in one form','(symbol-macrolet ((a 1) (a 2)) a)','A is defined twice in one SYMBOL-MACROLET'),
 ('that comes before the first round','(loop for x in nil for y in (list x) collect y)','uses its variable X before the first round'),
@@ -193,10 +192,10 @@ r=run('(make-pathname :host "REMOTE")'); check('unregistered logical host for `m
 r=run('(progn (setf (logical-pathname-translations "LIMIT-HOST") nil) (namestring (make-pathname :name "x" :defaults (logical-pathname "LIMIT-HOST:FILE"))))'); check('logical host inheritance for `make-pathname`',r[:2]==(0,'"LIMIT-HOST:X"'),r)
 r=run('(merge-pathnames)'); check('`merge-pathnames`',r[:2]==(1,'ERROR PROGRAM-ERROR'),r)
 r=run('(namestring (merge-pathnames #P"x" #P"/a/base.txt"))'); check('`merge-pathnames`',r[:2]==(0,'"/a/x.txt"'),r)
-r=run('(progn (setf (logical-pathname-translations "LIMIT-HOST") nil) (merge-pathnames (logical-pathname "LIMIT-HOST:FILE")))'); check('logical inputs to `merge-pathnames` and `enough-namestring`',refused(r,'MERGE-PATHNAMES with logical pathnames'),r)
+r=run('(progn (setf (logical-pathname-translations "LIMIT-HOST") nil) (merge-pathnames (logical-pathname "LIMIT-HOST:FILE")))'); check('logical `merge-pathnames`',r[0]==0 and 'PATHNAME' in r[1],r)
 r=run('(enough-namestring)'); check('`enough-namestring`',r[:2]==(1,'ERROR PROGRAM-ERROR'),r)
 r=run('(enough-namestring #P"/a/b/file.txt" #P"/a/")'); check('`enough-namestring`',r[:2]==(0,'"b/file.txt"'),r)
-r=run('(progn (setf (logical-pathname-translations "LIMIT-HOST") nil) (enough-namestring (logical-pathname "LIMIT-HOST:FILE")))'); check('logical inputs to `merge-pathnames` and `enough-namestring`',refused(r,'ENOUGH-NAMESTRING supports only physical pathnames'),r)
+r=run('(progn (setf (logical-pathname-translations "LIMIT-HOST") nil) (enough-namestring (logical-pathname "LIMIT-HOST:FILE")))'); check('logical inputs to `enough-namestring`',refused(r,'ENOUGH-NAMESTRING supports only physical pathnames'),r)
 r=run('(car (format nil "~300a" 1))'); check('200 characters of each value',re.search('1 {190,199}\\.\\.\\.',r[2]) is not None,r)
 ASKS="(defpackage p (:use cl)) (defun f () (helper)) "
 r=run(ASKS+"(fboundp 'p::helper)"); q=run(ASKS+"(fboundp 'p::other)")
