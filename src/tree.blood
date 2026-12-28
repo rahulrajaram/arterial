@@ -156,7 +156,7 @@ const SYMBOL_MACRO_HERE: u64 = 0xffff_ffff_ffff_fffb
 const VARIABLE_HERE: u64 = 0xffff_ffff_ffff_fffa
 fn variable_key(s: u64) -> u64 { s - TAG_SYMBOL }
 /// Where the names of a scope begin.
-@derive(Copy) struct Names { variables: u64, functions: u64, safe: bool }
+@derive(Copy) struct Names { variables: u64, functions: u64, notinlines: u64, safe: bool }
 @derive(Copy) struct Range { from: u64 = 0, to: u64 = 0 }
 
 /// A definition, or a function written inside one.
@@ -219,6 +219,8 @@ struct Tree {
     block_names: Vec<Name> = []
     tag_names: Vec<Name> = []
     function_names: Vec<Name> = []
+    /// Lexical INLINE (number=0) / NOTINLINE (number=1) declarations, innermost last.
+    notinlines: Vec<Name> = []
     /// All macros of MACROLET around the form being read: see `Rt.macros`.
     macros: u64 = 0
     /// Where `rt.held` has what `environment` has made: the list of the first `listed` names of `function_names`, and the environment with it, or NIL.
@@ -238,7 +240,7 @@ struct Tree {
 /// How much there is of a tree, and the state of the compiler, before a form is read.
 @derive(Copy) struct Extent {
     functions: u64, current: u64, nodes: u64, children: u64, waiting: u64, variables: u64, types: u64, blocks: u64, tagbodies: u64, protects: u64, tags: u64
-    variable_names: u64, block_names: u64, tag_names: u64, function_names: u64, macros: u64, tree_nesting: u64, safe: bool
+    variable_names: u64, block_names: u64, tag_names: u64, function_names: u64, notinlines: u64, macros: u64, tree_nesting: u64, safe: bool
     held: u64, nesting: u64, handling: u64, is_doubtful: bool, is_rewritten: bool, is_inner: bool
 }
 
@@ -246,7 +248,7 @@ struct Tree {
     t.extents.push(Extent {
         functions: t.functions.len(), current: t.current, nodes: t.nodes.len(), children: t.children.len(), waiting: t.waiting.len(), variables: t.variables.len(), types: t.types.len()
         blocks: t.blocks.len(), tagbodies: t.tagbodies.len(), protects: t.protects, tags: t.tags, variable_names: t.variable_names.len(), block_names: t.block_names.len()
-        tag_names: t.tag_names.len(), function_names: t.function_names.len(), macros: t.macros, tree_nesting: t.nesting, safe: t.safe
+        tag_names: t.tag_names.len(), function_names: t.function_names.len(), notinlines: t.notinlines.len(), macros: t.macros, tree_nesting: t.nesting, safe: t.safe
         held: rt.held.len(), nesting: rt.nesting, handling: rt.handling, is_doubtful: rt.is_doubtful, is_rewritten: rt.is_rewritten, is_inner: rt.is_inner
     })
 }
@@ -280,6 +282,7 @@ fn Tree.go_back(mut t: Tree, mut rt: Rt, extent: u64) needs { std.Unsafe } {
     t.tag_names.truncate(e.tag_names)
     // The environment of macros made inside of the form has its names, too.
     t.leave_functions(mut rt, e.function_names)
+    t.notinlines.truncate(e.notinlines)
     t.macros = e.macros
     t.nesting = e.tree_nesting
     t.safe = e.safe
@@ -320,12 +323,13 @@ fn Tree.see_variable(mut t: Tree, rt: Rt, n: Name) needs { std.Unsafe } {
     t.variable_names.push(n)
 }
 
-fn Tree.names(t: Tree) -> Names { Names { variables: t.variable_names.len(), functions: t.function_names.len(), safe: t.safe } }
+fn Tree.names(t: Tree) -> Names { Names { variables: t.variable_names.len(), functions: t.function_names.len(), notinlines: t.notinlines.len(), safe: t.safe } }
 
 /// Forgets all names that came after `scope`.
 fn Tree.leave(mut t: Tree, mut rt: Rt, scope: Names) needs { std.Unsafe } {
     t.safe = scope.safe
     t.variable_names.truncate(scope.variables)
+    t.notinlines.truncate(scope.notinlines)
     t.leave_functions(mut rt, scope.functions)
 }
 
@@ -607,6 +611,44 @@ fn later_macro(mut rt: Rt, name: str, macro: u64) -> u64 needs { Sys, execmem.Sy
     macro_function(mut rt, later)?
 }
 
+/// Whether `sym` is declared NOTINLINE lexically or globally.
+fn is_notinline(rt: Rt, t: Tree, sym: u64) -> bool needs { std.Unsafe } {
+    let i = t.notinlines.len()
+    while i > 0 {
+        i -= 1
+        if t.notinlines[i].symbol == sym { return t.notinlines[i].number != 0 }
+    }
+    rt.notinlines.contains(sym)
+}
+
+/// If `sym` has a registered compiler macro (and is not NOTINLINE), runs it on `form`.
+/// Returns the expanded form when it is not `eq` to `form`, or 0 to proceed with normal compilation.
+@inline(never) fn maybe_expand_compiler_macro(mut rt: Rt, mut t: Tree, form: u64, sym: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if rt.loading || t.is_library || !is_symbol(sym) || flags(sym) & INTERNAL != 0 { return 0 }
+    let names_sym = internal(mut rt, "%compiler-macro-names")?
+    let names = load(value_cell_of(names_sym))
+    if !is_cons(names) { return 0 }
+    let found = false
+    let cur = names
+    while is_cons(cur) {
+        if car(cur) == sym { found = true; break }
+        cur = cdr(cur)
+    }
+    if !found || is_notinline(rt, t, sym) { return 0 }
+    let expander_sym = internal(mut rt, "%expand-compiler-macro")?
+    if is_library_function(expander_sym) { compile_library(mut rt, expander_sym)? }
+    if is_undefined(rt, expander_sym) { return 0 }
+    let saved = rt.held.len()
+    rt.held.push(form)
+    let was_inner = rt.is_inner
+    rt.is_inner = true
+    let expansion = expand(mut rt, form, function_of(expander_sym), t.environment(mut rt)?, t.nesting, !t.is_outermost())?
+    rt.is_inner = was_inner
+    let original = rt.held[saved]
+    rt.held.truncate(saved)
+    if expansion == original { 0 } else { expansion }
+}
+
 fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let head = car(x)
     let local = if is_symbol(head) { t.macro_here(rt, head) } else { 0 }
@@ -640,6 +682,22 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     }
     let name = operator_name(rt, head)
     if name == "LAMBDA" { return read_lambda(mut rt, mut t, x)? }
+    if name == "FUNCALL" && args.len >= 1 {
+        let f = part(rt, args, 0)
+        if is_cons(f) && is_symbol(car(f)) && operator_name(rt, car(f)) == "FUNCTION" && is_cons(cdr(f)) && cdr(cdr(f)) == rt.nil {
+            let target = car(cdr(f))
+            if is_symbol(target) && t.macro_here(rt, target) == 0 && find_name(t.function_names, target) is .None {
+                let expansion = maybe_expand_compiler_macro(mut rt, mut t, x, target)?
+                if expansion != 0 {
+                    let was_rewritten = rt.is_rewritten
+                    rt.is_rewritten = true
+                    let node = read_form(mut rt, mut t, expansion)?
+                    rt.is_rewritten = was_rewritten
+                    return node
+                }
+            }
+        }
+    }
     if name != "" {
         if flags(head) & ASKS_BY_NAME != 0 { note_call(mut rt, head, args) }
         let node = read_operator(mut rt, mut t, name, args)?
@@ -647,6 +705,14 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     }
     if name == "DECLARE" { fail malformed("DECLARE is not allowed here, but only where a body begins") }
     if flags(head) & STANDARD != 0 && is_undefined(rt, head) && !is_library_function(head) { fail refuse("$name is not supported here") }
+    let expansion = maybe_expand_compiler_macro(mut rt, mut t, x, head)?
+    if expansion != 0 {
+        let was_rewritten = rt.is_rewritten
+        rt.is_rewritten = true
+        let node = read_form(mut rt, mut t, expansion)?
+        rt.is_rewritten = was_rewritten
+        return node
+    }
     if rt.makers.len() > 0 && rt.makers.contains(head) { look_at_constants(mut rt, x, t.nesting)? }
     let all = read_all(mut rt, mut t, args)?
     note_call(mut rt, head, args)
