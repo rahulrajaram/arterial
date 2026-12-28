@@ -78,7 +78,7 @@ EVERYDAY=[('closing the terminal','(close *standard-output*)','closing the termi
 ('`#.` before anything but a variable with a value, a literal or a quoted object','(list #+#.(car (list :a)) 1)','#. before a form other than a variable'),
 ('names with characters outside ASCII',"(list 'é)",'only printable ASCII text is supported'),
 ('a scale factor beyond 100,000','(format nil "~,,100001f" 1)','FORMAT supports a scale factor only from -100000 to 100000'),
-('a wildcard inside a name', '#P"a*"', 'a wild part of a name is not supported'),
+('a character class inside a name', '#P"a[b]"', 'a wild part of a name is not supported'),
 ('`upgraded-array-element-type` when the subtype test is uncertain', "(upgraded-array-element-type '(satisfies oddp))", 'array element type is uncertain'),
 ]
 # What the third column says works, one program for each row that has it.
