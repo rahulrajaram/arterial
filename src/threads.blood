@@ -501,9 +501,9 @@ fn prewarm_one(mut rt: Rt, sym: u64, rsp: u64, rbp: u64, count: u64, top: u64) n
     }
 }
 
-/// Compiles the lazily-defined `ARTERIAL` concurrency functions (and networking functions when
-/// networking is already initialized or referenced) on the main thread before the first worker
-/// thread starts, so neither main nor workers hit lazy `compile_library` races under STW GC.
+/// Compiles the lazily-defined `ARTERIAL` concurrency functions (plus readtable/reader helpers,
+/// and FFI/networking functions when initialized or referenced) on the main thread before the first
+/// worker thread starts, so neither main nor workers hit lazy `compile_library` races under STW GC.
 fn prewarm_thread_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if rt.is_worker || rt.holding > 0 { return }
     if rt.shared != 0 {
@@ -528,17 +528,50 @@ fn prewarm_thread_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fai
     }
     for name in ["GETHASH", "REMHASH", "CLRHASH", "HASH-TABLE-COUNT", "HASH-TABLE-TEST", "HASH-TABLE-P",
                  "PACKAGE-NAME", "FIND-PACKAGE", "SYMBOL-PACKAGE", "FIND-SYMBOL", "INTERN",
-                 "ERROR", "MAKE-CONDITION", "TYPEP", "STRING=", "CADR", "LIST",
+                 "ERROR", "MAKE-CONDITION", "TYPEP", "STRING=", "EQUAL", "CADR", "LIST", "FORMAT", "PRINC-TO-STRING",
                  "SIMPLE-CONDITION-FORMAT-CONTROL", "SIMPLE-CONDITION-FORMAT-ARGUMENTS",
-                 "TYPE-ERROR-DATUM", "TYPE-ERROR-EXPECTED-TYPE", "STREAM-ERROR-STREAM", "CELL-ERROR-NAME"] {
+                 "TYPE-ERROR-DATUM", "TYPE-ERROR-EXPECTED-TYPE", "STREAM-ERROR-STREAM", "CELL-ERROR-NAME",
+                 "COPY-READTABLE", "SET-MACRO-CHARACTER", "GET-MACRO-CHARACTER",
+                 "MAKE-DISPATCH-MACRO-CHARACTER", "GET-DISPATCH-MACRO-CHARACTER", "SET-DISPATCH-MACRO-CHARACTER",
+                 "SET-SYNTAX-FROM-CHAR", "READTABLEP", "READTABLE-CASE",
+                 "READ-FROM-STRING", "READ", "MAKE-STRING-INPUT-STREAM",
+                 "READ-CHAR", "READ-LINE", "WRITE-STRING", "FINISH-OUTPUT", "FORCE-OUTPUT",
+                 "RANDOM", "RANDOM-STATE-P", "SLEEP", "REALP", "TRUNCATE", "MIN",
+                 "COPY-SEQ", "SUBSEQ", "MAKE-STRING", "MAKE-ARRAY", "MAKE-HASH-TABLE", "MAPHASH", "COERCE", "NREVERSE", "GET", "GETF", "MEMBER", "WRITE", "SYMBOL-PLIST", "SIMPLE-STRING-P",
+                 "CODE-CHAR", "CHAR-CODE", "CHAR", "SCHAR", "CHAR=", "CHAR-UPCASE", "CHAR-DOWNCASE", "STRINGP", "STRING", "VECTOR", "VECTORP", "ARRAYP", "LENGTH", "VALUES", "FIFTH"] {
         let sym = standard_symbol(mut rt, name)?
         prewarm_one(mut rt, sym, rsp, rbp, count, top)?
     }
     for name in ["%old-values", "%set-all", "%changeable", "%known-variable", "%lacking-variable-p", "%set-gethash",
                  "%to-condition", "%make-condition", "%signal", "%offer", "%say-error", "%error-text", "%format-to-string", "%format-run", "%format-part", "%format-write", "%string-stream", "%stream-text", "%stream-type", "%write", "%output", "%writer-of", "%add-part", "%gray-stream-p", "%name", "%textp", "%list*", "%uncaught", "%call-debugger-hook", "%report-text", "%told",
-                 "%is-class", "%type-of-class", "%reverse", "%memq", "%initarg", "%no-condition-type"] {
+                 "%is-class", "%type-of-class", "%reverse", "%memq", "%initarg", "%no-condition-type",
+                 "%std-readtable-syntax", "%std-readtable-origin", "%rt-syntax", "%rt-origin", "%rt-macros", "%rt-dispatch",
+                 "%copy-dispatch-subtable", "%sync-dispatch-slot", "%std-macro-origins", "%std-macro-fns", "%std-dispatch-fns", "%set-readtable-case",
+                 "%read-user-macro-at", "%read-text", "%read-object", "%input-stream", "%finish-reading", "%can-grow", "%at-seam", "%more-input", "%bad-setting", "%reader-of", "%source-of", "%read-joint", "%check-bounds",
+                 "%take", "%at-end", "%advance", "%write-part",
+                 "%set-char", "%set-schar", "%set-get", "%set-symbol-plist", "%put-property",
+                 "%upgraded", "%upgrade", "%shown", "%elements", "%elements-of", "%empty-string-p", "%like", "%string-of", "%array-offset", "%append2", "%check-list", "%with-fill-pointer", "%make-grid", "%make-view", "%improper", "%call-program", "%copied", "%default-report", "%no-text", "%print-depth", "%structure-printer", "%structure-printers"] {
         let sym = internal(mut rt, name)?
         prewarm_one(mut rt, sym, rsp, rbp, count, top)?
+    }
+    let ffi_names = ["FOREIGN-OPEN", "FOREIGN-CLOSE", "FOREIGN-SYMBOL", "FOREIGN-ALLOC", "FOREIGN-FREE",
+                     "FOREIGN-NULL-P", "FOREIGN-ADDRESS", "MAKE-FOREIGN-POINTER", "FOREIGN-REF", "FOREIGN-CALL",
+                     "FOREIGN-STRING-TO-LISP", "LISP-STRING-TO-FOREIGN", "FOREIGN-ERRNO", "FOREIGN-POINTER-P",
+                     "MAKE-FOREIGN-CALLBACK", "FREE-FOREIGN-CALLBACK"]
+    let need_ffi = false
+    for name in ffi_names {
+        if rt.packages[ARTERIAL_PACKAGE].names.lookup_str(name) is .Some(_) {
+            need_ffi = true
+            break
+        }
+    }
+    if need_ffi {
+        let _ = internal(mut rt, "%foreign-pointer")?
+        let _ = intern_keyword(mut rt, "FFI-ERROR")?
+        for name in ffi_names {
+            let sym = arterial_symbol(mut rt, name)?
+            prewarm_one(mut rt, sym, rsp, rbp, count, top)?
+        }
     }
     let net_names = ["TCP-LISTEN", "TCP-ACCEPT", "TCP-CONNECT", "UDP-OPEN", "UDP-SEND", "UDP-RECV", "SOCKET-CLOSE", "SOCKET-LOCAL-PORT", "SOCKET-FD", "TLS-CONNECT", "TLS-ACCEPT", "TLS-CLOSE"]
     let net_ready_sym = internal(mut rt, "%net-ready")?
@@ -911,6 +944,21 @@ fn run_worker_thread(tp: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
     // entry_fn in tp is guaranteed forwarded!).
     Sys.gc_leave_blocked(tp)
     sync_rt_from_shared(mut wrt)
+    // Populate read-only symbol pointers used by `%read-from` / `READ-FROM-STRING` on workers.
+    let sym_out = ctx + PAGE + OUTPUT_BUFFER + 1024
+    let (np_r, nl_r) = write_pkg_name_scratch(wrt, "%reading")
+    if Sys.sym_table_find(shared, INTERNAL_PACKAGE, np_r, nl_r, sym_out) != 0 { wrt.reading = load(sym_out) }
+    let (np_s, nl_s) = write_pkg_name_scratch(wrt, "%stopped-at")
+    if Sys.sym_table_find(shared, INTERNAL_PACKAGE, np_s, nl_s, sym_out) != 0 { wrt.stopped_at = load(sym_out) }
+    let (np_ri, nl_ri) = write_pkg_name_scratch(wrt, "%read-in")
+    if Sys.sym_table_find(shared, INTERNAL_PACKAGE, np_ri, nl_ri, sym_out) != 0 { wrt.read_in = load(sym_out) }
+    let (np_q, nl_q) = write_pkg_name_scratch(wrt, "QUOTE")
+    if Sys.sym_table_find(shared, COMMON_LISP, np_q, nl_q, sym_out) != 0 { wrt.quote = load(sym_out) }
+    for name in SETTINGS {
+        let (np, nl) = write_pkg_name_scratch(wrt, name)
+        let s: u64 = if Sys.sym_table_find(shared, COMMON_LISP, np, nl, sym_out) != 0 { load(sym_out) } else { 0 }
+        wrt.settings.push(s)
+    }
     let func = Sys.thread_get_field(tp, 3)
 
     ctx_set(wrt, CTX_ERROR, 0)
@@ -941,7 +989,9 @@ fn run_worker_thread(tp: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
                 return ERR_HEAP
             }
         } else if stopped == WANTS_SAFEPOINT {
+            sync_thread_roots(wrt)
             Sys.gc_safepoint(tp, 1)
+            read_back_thread_roots(mut wrt)
             sync_rt_from_shared(mut wrt)
             ctx_set(wrt, CTX_ERROR, 0)
             v = execmem.call(resume_at, 0, ctx, 0)
@@ -952,7 +1002,7 @@ fn run_worker_thread(tp: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
                 match req {
                     .Eval | .DefinePackage | .PackageList | .ChangePackage |
                     .InPackage | .Proclaim | .DraftSpecial | .DefineConstant |
-                    .DefineSymbolMacro | .ReadFrom | .ReadIn => {
+                    .DefineSymbolMacro | .ReadIn => {
                         fail refuse("host compiler/package request is not yet supported on secondary threads")
                     }
                     _ => answer_or_blame(mut wrt)?

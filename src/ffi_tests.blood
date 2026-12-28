@@ -310,3 +310,92 @@ test "ffi qsort callback fired from spawned worker thread with GC" {
         }
     }
 }
+
+test "worker thread calls un-warmed foreign-alloc without prior main-thread FFI call" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(arterial:join-thread
+  (arterial:make-thread
+    (lambda ()
+      (let ((p (arterial:foreign-alloc 8)))
+        (unwind-protect
+             (progn
+               (setf (arterial:foreign-ref p :int32 0) 123456)
+               (list (arterial:foreign-pointer-p p)
+                     (arterial:foreign-null-p p)
+                     (arterial:foreign-ref p :int32 0)))
+          (arterial:foreign-free p))))
+    :name "ffi-prewarm-test"))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(T NIL 123456)"
+            }
+        }
+    }
+}
+
+test "ffi qsort callbacks across 4 workers with concurrent STW GC" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((qsort-fn (arterial:foreign-symbol "qsort"))
+       (cb-count (vector 0))
+       (cb-lk (arterial:make-lock "cb-lk"))
+       (errors (vector nil))
+       (err-lk (arterial:make-lock "err-lk"))
+       (cmp (arterial:make-foreign-callback
+              (lambda (pa pb)
+                (let ((a (arterial:foreign-ref pa :int32 0))
+                      (b (arterial:foreign-ref pb :int32 0)))
+                  (let ((tmp (list a b)))
+                    (declare (ignore tmp))
+                    (arterial:with-lock-held (cb-lk)
+                      (let ((c (1+ (svref cb-count 0))))
+                        (setf (svref cb-count 0) c)
+                        (when (= (mod c 32) 0)
+                          (arterial:gc)))))
+                  (cond ((< a b) -1) ((> a b) 1) (t 0))))
+              :int32 :pointer :pointer))
+       (workers nil))
+  (unwind-protect
+       (progn
+         (dotimes (w 4)
+           (let ((seed (+ 17 (* w 100))))
+             (push (arterial:make-thread
+                     (lambda ()
+                       (handler-case
+                           (dotimes (round 5)
+                             (let* ((n 16)
+                                    (buf (arterial:foreign-alloc (* n 4))))
+                               (unwind-protect
+                                    (progn
+                                      (dotimes (i n)
+                                        (setf (arterial:foreign-ref buf :int32 (* i 4))
+                                              (mod (+ seed (* i 37) (* round 13)) 97)))
+                                      (arterial:foreign-call qsort-fn :void
+                                                             :pointer buf :uint64 n :uint64 4 :pointer cmp)
+                                      (dotimes (i (1- n))
+                                        (when (> (arterial:foreign-ref buf :int32 (* i 4))
+                                                 (arterial:foreign-ref buf :int32 (* (1+ i) 4)))
+                                          (error "unsorted"))))
+                                 (arterial:foreign-free buf))))
+                         (error (e)
+                           (arterial:with-lock-held (err-lk)
+                             (push (princ-to-string e) (svref errors 0))))))
+                     :name "ffi-cb-4w")
+                   workers)))
+         (dolist (th workers) (arterial:join-thread th))
+         (list (null (svref errors 0)) (> (svref cb-count 0) 100)))
+    (arterial:free-foreign-callback cmp)))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(T T)"
+            }
+        }
+    }
+}

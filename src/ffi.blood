@@ -634,6 +634,13 @@ fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 
 
     let cb_top = (outer_rsp - 64) / 16 * 16
     store(ctx + CTX_STACK_TOP, cb_top)
+    // Reset saved waiting frame to an empty segment matching `cb_top` while boxing callback args
+    // (the outer waiting segment is forwarded via `cb_rt.extra_segments`), and clear saved rax/rdx
+    // so any STW GC triggered during arg boxing cannot walk `outer_rsp` against `cb_top`.
+    store(ctx + CTX_SAVED_RSP, cb_top)
+    store(ctx + CTX_SAVED_RBP, 0)
+    store(ctx + CTX_SAVED_RAX, Sys.shared_get_field(shared, 17))
+    store(ctx + CTX_SAVED_RDX, Sys.shared_get_field(shared, 17))
 
     let cb_rt = Rt {
         ctx: ctx
@@ -715,6 +722,9 @@ fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 
     let args_buf = ctx + PAGE + FFI_CB_ARGS_OFF
     store(args_buf, n_args.to_u64())
 
+    // Keep boxed callback arguments rooted in `cb_rt.held` across subsequent arg allocations
+    // so a STW GC triggered while boxing arg i > 0 forwards args 0..i-1.
+    let arg_held_base = cb_rt.held.len()
     let failed = false
     for i in 0..n_args {
         let acode = Sys.ffi_cb_arg_code(cb_idx, i)
@@ -735,12 +745,18 @@ fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 
         }
         if failed { break }
         if boxed is .Value(bv) {
-            store(args_buf + (i.to_u64() + 1) * 8, bv)
+            cb_rt.held.push(bv)
         } else {
             failed = true
             break
         }
     }
+    if !failed {
+        for i in 0..n_args {
+            store(args_buf + (i.to_u64() + 1) * 8, cb_rt.held[arg_held_base + i.to_u64()])
+        }
+    }
+    cb_rt.held.truncate(arg_held_base)
 
     let rc: i32 = -1
     if !failed {
@@ -782,7 +798,9 @@ fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 
                     }
                 } else if stopped == WANTS_SAFEPOINT {
                     if mt {
+                        sync_thread_roots(cb_rt)
                         Sys.gc_safepoint(tp, 1)
+                        read_back_thread_roots(mut cb_rt)
                         sync_rt_from_shared(mut cb_rt)
                     }
                     ctx_set(cb_rt, CTX_ERROR, 0)
