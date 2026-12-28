@@ -7,12 +7,26 @@ fn irrational(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused }
     let name = designated_name(argument(rt, 3, 0)) ?? "?"
     let (a, b) = (argument(rt, 3, 1), argument(rt, 3, 2))
     if name == "ABS" || name == "PHASE" || name == "SIGNUM" { return pair_answer(mut rt, of_pair(name, pair_of(a))?)? }
-    if is_complex(a) || is_complex(b) { fail refuse("$name of a complex number is not supported") }
-    let x = number_of(a)
-    if b == rt.nil { return answered(mut rt, of_one(name, x, x is .Double(_))?)? }
-    let y = number_of(b)
-    let is_double = x is .Double(_) || y is .Double(_)
-    answered(mut rt, match name { "LOG" => logarithm_to(x, y, is_double)?, "ATAN" => .Of(.Some(real_pair(angle_of(x, y, is_double)?))), _ => raised(x, y, is_double)? })?
+    let p = pair_of(a)
+    let p_double = p.real is .Double(_) || p.imaginary is .Double(_)
+    if b == rt.nil {
+        if !p.is_real {
+            if name == "EXP" { return answered(mut rt, exp_pair(p, p_double)?)? }
+            if name == "LOG" { return answered(mut rt, log_pair(p, p_double)?)? }
+            fail refuse("$name of a complex number is not supported")
+        }
+        return answered(mut rt, of_one(name, p.real, p_double)?)?
+    }
+    let q = pair_of(b)
+    let is_double = p_double || q.real is .Double(_) || q.imaginary is .Double(_)
+    if !p.is_real || !q.is_real {
+        return answered(mut rt, match name {
+            "LOG" => logarithm_pair_to(p, q, is_double)?
+            "EXPT" => raised_pair(p, q, is_double)?
+            _ => fail refuse("$name of a complex number is not supported")
+        })?
+    }
+    answered(mut rt, match name { "LOG" => logarithm_to(p.real, q.real, is_double)?, "ATAN" => .Of(.Some(real_pair(angle_of(p.real, q.real, is_double)?))), _ => raised(p.real, q.real, is_double)? })?
 }
 
 /// Tiny keeps the signed zero for a nonzero exponential result rounded to zero.
@@ -189,8 +203,16 @@ fn logarithm_to(x: Number, base: Number, is_double: bool) -> Result fails { Refu
     let (n, b) = (as_fraction(x), as_fraction(base))
     if is_unit(b) { return .Pole }
     if is_unit(n) { return real(.Some(float_of(0.0, is_double))) }
-    if has_minus(x) || has_minus(base) { fail refuse("LOG with a base is not supported if one of the two is below zero") }
-    real(if is_double { told_double(realmath.log_f64(n.top, n.bottom, b.top, b.bottom))? } else { told_single(realmath.log_f32(n.top, n.bottom, b.top, b.bottom))? })
+    if !has_minus(x) && !has_minus(base) {
+        return real(if is_double { told_double(realmath.log_f64(n.top, n.bottom, b.top, b.bottom))? } else { told_single(realmath.log_f32(n.top, n.bottom, b.top, b.bottom))? })
+    }
+    if !has_minus(base) {
+        let sx = size_of(x)
+        let re: Option<Number> = if is_unit(sx) { .Some(float_of(0.0, is_double)) } else if is_double { told_double(realmath.log_f64(sx.top, sx.bottom, b.top, b.bottom))? } else { told_single(realmath.log_f32(sx.top, sx.bottom, b.top, b.bottom))? }
+        let lb = value(.Log, b.top, b.bottom, is_double)? ?? return .Of(.None)
+        return both(re, quotient_of(half_turn(is_double), lb))
+    }
+    logarithm_pair_to(real_pair(same_number(x)), real_pair(same_number(base)), is_double)?
 }
 
 /// (ATAN Y X), with the special cases of CLHS figure 12-15. The integer 0 counts as +0.0.
@@ -227,6 +249,63 @@ fn negative_power(size: Fraction, y: Fraction, is_double: bool) -> Result fails 
     let r_real = if is_double { told_double(realmath.power_trig_pi_f64(size.top, size.bottom, y.top, y.bottom, false))? } else { told_single(realmath.power_trig_pi_f32(size.top, size.bottom, y.top, y.bottom, false))? }
     let r_imag = if is_double { told_double(realmath.power_trig_pi_f64(size.top, size.bottom, y.top, y.bottom, true))? } else { told_single(realmath.power_trig_pi_f32(size.top, size.bottom, y.top, y.bottom, true))? }
     both(r_real, r_imag)
+}
+
+/// (EXP z) for complex `z = a + bi`: `exp(a) * (cos(b) + i * sin(b))`.
+fn exp_pair(p: Cartesian, is_double: bool) -> Result fails { Refused } {
+    let e = of_one("EXP", p.real, is_double)?
+    if is_zero(p.imaginary) {
+        return match e {
+            .Of(.Some(ep)) => both(.Some(same_number(ep.real)), nearest(p.imaginary, is_double))
+            .Of(.None) => .Of(.None)
+            .Pole => .Pole
+            .Tiny(z) => both(.Some(same_number(z)), nearest(p.imaginary, is_double))
+        }
+    }
+    let .Of(.Some(cp)) = of_one("CIS", p.imaginary, is_double)? else { return .Of(.None) }
+    match e {
+        .Of(.Some(ep)) => .Of(complex_product(ep, cp)?)
+        .Of(.None) => .Of(.None)
+        .Pole => .Pole
+        .Tiny(z) => { let zr = same_number(z); .Of(complex_of(same_number(zr), zr)) }
+    }
+}
+
+/// (LOG z) for real or complex `z`, rounded in the format given by `is_double`.
+fn log_pair(p: Cartesian, is_double: bool) -> Result fails { Refused } {
+    if p.is_real { return of_one("LOG", p.real, is_double)? }
+    if is_zero(p.real) && is_zero(p.imaginary) { return .Pole }
+    let (x, y) = (size_of(p.real), size_of(p.imaginary))
+    let (a, b, c) = (product(x.top, y.bottom), product(y.top, x.bottom), product(x.bottom, y.bottom))
+    let sum = exactly(product(a, a), product(b, b), .Add)
+    let r = square_root(sum, product(c, c), is_double)? ?? return .Of(.None)
+    let .Of(.Some(re)) = of_one("LOG", r, is_double)? else { return .Of(.None) }
+    let im = angle_of(p.imaginary, p.real, is_double)?
+    both(.Some(same_number(re.real)), .Some(im))
+}
+
+/// (LOG z base) when at least one argument is complex or negative.
+fn logarithm_pair_to(p: Cartesian, q: Cartesian, is_double: bool) -> Result fails { Refused } {
+    if is_zero(p.real) && is_zero(p.imaginary) { return .Pole }
+    if is_zero(q.real) && is_zero(q.imaginary) { return real(.Some(float_of(0.0, is_double))) }
+    if q.is_real && !has_minus(q.real) && is_unit(size_of(q.real)) { return .Pole }
+    let .Of(.Some(lx)) = log_pair(p, is_double)? else { return .Of(.None) }
+    let .Of(.Some(lb)) = log_pair(q, is_double)? else { return .Of(.None) }
+    if is_zero(lb.real) && is_zero(lb.imaginary) { return .Pole }
+    .Of(complex_quotient(lx, lb))
+}
+
+/// (EXPT z w) when `w` is complex or `z` is complex with a non-integer `w`: `exp(w * log(z))`.
+fn raised_pair(x: Cartesian, power: Cartesian, is_double: bool) -> Result fails { Refused } {
+    if is_zero(x.real) && is_zero(x.imaginary) {
+        return match compare_numbers(power.real, .Whole([0u64]))? {
+            .Greater => both(.Some(float_of(0.0, is_double)), .Some(float_of(0.0, is_double)))
+            _ => .Pole
+        }
+    }
+    let .Of(.Some(lx)) = log_pair(x, is_double)? else { return .Of(.None) }
+    let .Some(prod) = complex_product(power, lx)? else { return .Of(.None) }
+    exp_pair(prod, is_double)?
 }
 
 // ---- complex arguments
