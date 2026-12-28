@@ -68,13 +68,13 @@ EVERYDAY=[('closing the terminal','(close *standard-output*)','closing the termi
 ('a global symbol macro with a standard name','(define-symbol-macro car 1)','the standard name CAR cannot be a symbol macro'),
 ('a symbol macro twice in one form','(symbol-macrolet ((a 1) (a 2)) a)','A is defined twice in one SYMBOL-MACROLET'),
 ('`#.` before anything but a variable with a value, a literal or a quoted object in a backquote inside another one','``(a #.(list 1 2))','#. before a form other than a variable'),
-('names with characters outside ASCII',"(list 'é)",'only printable ASCII text is supported'),
 ('a scale factor beyond 100,000','(format nil "~,,100001f" 1)','FORMAT supports a scale factor only from -100000 to 100000'),
 ('a character class inside a name', '#P"a[b]"', 'a wild part of a name is not supported'),
 ('`upgraded-array-element-type` when the subtype test is uncertain', "(upgraded-array-element-type '(satisfies oddp))", 'array element type is uncertain'),
 ]
 # What the third column says works, one program for each row that has it.
 WORKS=[
+('UTF-8 symbol and package names',"(list 'é 'λlist)",'(é λLIST)'),
 ('`#.` after `#+` and `#-`','(list #+#.(car (list :arterial)) 1 #-#.(car (list :arterial)) 2)','(1)'),
 ('`upgraded-array-element-type` when the subtype test is uncertain', "(upgraded-array-element-type 'character)", 'CHARACTER'),
 ('`(setf (subseq ...))`','(let ((s (string-upcase "ab"))) (list (setf (subseq s 0 1) "b") s))','("b" "bB")'),
