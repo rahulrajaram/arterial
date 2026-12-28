@@ -77,6 +77,9 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('threads','stw_collect',r't_tls \+ i \* 8','the collector'),
  ('threads','name_to_scratch',r'.*','bytes for the system, outside the heap'),
  ('packages','write_pkg_name_scratch',r'.*','bytes for the system, outside the heap'),
+ ('packages','sync_pkg_to_shared',r'uses_dst \+ i \* 8','scratch array outside the heap for syncing package uses'),
+ ('packages','package_request',r'sym_out','scratch slot outside the heap for symbol lookup output'),
+ ('conditions','write_u64_scratch',r'dst \+ i \* 8','scratch array outside the heap for syncing condition metadata'),
 ]
 def target(s):
     """The first argument of the call that `s` goes on with."""

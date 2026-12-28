@@ -194,6 +194,220 @@ fn add_condition(mut rt: Rt, name: u64, supers: Vec<u64>, own: Vec<ConditionSlot
     n
 }
 
+fn write_u64_scratch(rt: Rt, vals: Vec<u64>) -> (u64, u64) needs { std.Unsafe } {
+    let dst = rt.ctx + PAGE + OUTPUT_BUFFER + 1024
+    let len = std.num.min(vals.len(), 384)
+    for i in 0..len {
+        store(dst + i * 8, vals[i])
+    }
+    (dst, len)
+}
+
+/// Copies one row of `rt.structures` into `ArterialShared`'s `meta_mutex`-guarded mirror.
+fn sync_condition_row_to_shared(rt: Rt, idx: u64) needs { Sys, std.Unsafe } {
+    if rt.shared == 0 || idx >= rt.structures.len() { return }
+    let st = rt.structures[idx]
+    let (slots_ptr, slots_len) = write_u64_scratch(rt, st.slots)
+    Sys.cond_set_arr(rt.shared, idx, 0, slots_ptr, slots_len)
+    if st.condition is .Some(c) {
+        Sys.cond_set_row(rt.shared, idx, st.name, st.parent, 1, if st.is_gone { 1 } else { 0 }, c.defaults, c.report)
+        let (anc_ptr, anc_len) = write_u64_scratch(rt, c.ancestors)
+        Sys.cond_set_arr(rt.shared, idx, 1, anc_ptr, anc_len)
+        let (plan_ptr, plan_len) = write_u64_scratch(rt, c.plan)
+        Sys.cond_set_arr(rt.shared, idx, 2, plan_ptr, plan_len)
+        let own_inits: Vec<u64> = []
+        for slot in c.own { own_inits.push(slot.init) }
+        let (oi_ptr, oi_len) = write_u64_scratch(rt, own_inits)
+        Sys.cond_set_arr(rt.shared, idx, 3, oi_ptr, oi_len)
+    } else {
+        Sys.cond_set_row(rt.shared, idx, st.name, st.parent, 0, if st.is_gone { 1 } else { 0 }, rt.nil, rt.nil)
+    }
+}
+
+/// Snapshots the entire condition/structure metadata table into `ArterialShared` before workers run.
+fn sync_conditions_to_shared(mut rt: Rt) needs { Sys, std.Unsafe } fails { Refused } {
+    if rt.shared == 0 || rt.is_worker { return }
+    if rt.conditions == 0 {
+        rt.conditions = rt.structures.len()
+        add_standard_conditions(mut rt)?
+    }
+    let unbound = unbound_marker(mut rt)?
+    let unknown = intern_in(mut rt, INTERNAL_PACKAGE, "%unknown")?
+    let prog_error_text = rt.conditions + STANDARD_CONDITIONS.len() - 1
+    Sys.cond_set_globals(rt.shared, rt.conditions, prog_error_text, unbound, unknown)
+    for i in 0..rt.structures.len() {
+        sync_condition_row_to_shared(rt, i)
+    }
+}
+
+fn worker_condition_number(rt: Rt, name: u64) -> u64 needs { Sys } {
+    Sys.cond_find_number(rt.shared, name, 1)
+}
+
+fn worker_is_condition(rt: Rt, v: u64) -> bool needs { Sys, std.Unsafe } {
+    is_structure(v) && Sys.cond_get_field(rt.shared, structure_type(v), 2) != 0
+}
+
+fn worker_has_condition_type(rt: Rt, v: u64, n: u64) -> bool needs { Sys, std.Unsafe } {
+    worker_is_condition(rt, v) && Sys.cond_arr_contains(rt.shared, structure_type(v), 1, n) != 0
+}
+
+/// Worker-safe condition & structure metadata handler reading exclusively from `ArterialShared`
+/// under `meta_mutex` and allocating only on the worker's own TLAB.
+fn worker_condition_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let sp = rt.shared
+    if sp == 0 {
+        if r is .ConditionType { return .Value(structure_type(argument(rt, 1, 0)) * 2) }
+        return .Value(rt.nil)
+    }
+    if r is .ConditionType { return .Value(structure_type(argument(rt, 1, 0)) * 2) }
+    if r is .DefineCondition {
+        fail refuse("DEFINE-CONDITION is not supported on secondary threads")
+    }
+    if r is .CountReports { return .Value(0) }
+    if r is .EndReport {
+        let text = argument(rt, 1, 0)
+        rt.detail = if is_string(text) { designated_name(text) ?? "?" } else { "this condition was signalled" }
+        return .Error { code: ERR_CONDITION, datum: rt.nil }
+    }
+    if r is .ConditionNumber {
+        let x = argument(rt, 1, 0)
+        let n = if is_symbol(x) { worker_condition_number(rt, x) } else if x == 0 { Sys.cond_get_global(sp, 1) } else { 0 }
+        return .Value(if n == 0 { rt.nil } else { n * 2 })
+    }
+    if r is .NewCondition { return new_condition(mut rt)? }
+    if r is .ConditionSlot || r is .SetConditionSlot {
+        let is_set = r is .SetConditionSlot
+        let count: u64 = if is_set { 4 } else { 3 }
+        let x = argument(rt, count, 0)
+        let type_ = argument(rt, count, 1)
+        let n = if is_symbol(type_) { worker_condition_number(rt, type_) } else { type_ / 2 }
+        if !worker_has_condition_type(rt, x, n) {
+            rt.wanted = .Some(Want { row: A_CONDITION, argument: 0, detail: n })
+            return .Error { code: ERR_TYPE, datum: x }
+        }
+        let name = argument(rt, count, 2)
+        let st = structure_type(x)
+        let nslots = Sys.cond_arr_len(sp, st, 0)
+        let unbound = Sys.cond_get_global(sp, 2)
+        let unknown = Sys.cond_get_global(sp, 3)
+        for i in 0..nslots {
+            if Sys.cond_arr_get(sp, st, 0, i) != name { continue }
+            if is_set {
+                let value = argument(rt, count, 3)
+                set_cell(x - TAG_OBJECT + STRUCTURE_SLOTS + i * 8, value)
+                return .Value(value)
+            }
+            let v = slot_of(x, i)
+            if v == unbound {
+                let tname = Sys.cond_get_field(sp, st, 0)
+                rt.detail = "the slot ${shown(rt, name)} of a ${shown(rt, tname)} has no value"
+                return .Error { code: ERR_UNBOUND_SLOT, datum: name }
+            }
+            if v == unknown { fail refuse("the slot ${shown(rt, name)} of an error that arterial has found itself is not supported") }
+            return .Value(v)
+        }
+        return type_error(mut rt, x, A_CONDITION)
+    }
+    if r is .ConditionSlots {
+        let c = argument(rt, 1, 0)
+        if !worker_is_condition(rt, c) { return type_error(mut rt, c, A_CONDITION) }
+        let st = structure_type(c)
+        let nslots = Sys.cond_arr_len(sp, st, 0)
+        let unbound = Sys.cond_get_global(sp, 2)
+        let unknown = Sys.cond_get_global(sp, 3)
+        if !has_room(mut rt, nslots * 32 + 16) { return heap_error(rt) }
+        let c = argument(rt, 1, 0)
+        let out = rt.nil
+        let i = nslots
+        while i > 0 {
+            i -= 1
+            let slot_sym = Sys.cond_arr_get(sp, st, 0, i)
+            let v = slot_of(c, i)
+            if v == unbound || v == unknown { continue }
+            out = cons(rt, cons(rt, slot_sym, v)?, out)?
+        }
+        give_back_room(mut rt)
+        return .Value(out)
+    }
+    let x = argument(rt, 2, 0)
+    let y = argument(rt, 2, 1)
+    if r is .TypeFact {
+        let total = Sys.cond_get_global(sp, 4)
+        if is_fixnum(x) && y == 0 {
+            let n = x / 2
+            let nslots = Sys.cond_arr_len(sp, n, 0)
+            if !has_room(mut rt, nslots * 16 + 16) { return heap_error(rt) }
+            let out = rt.nil
+            let i = nslots
+            while i > 0 {
+                i -= 1
+                out = cons(rt, Sys.cond_arr_get(sp, n, 0, i), out)?
+            }
+            give_back_room(mut rt)
+            return .Value(out)
+        }
+        if is_fixnum(x) && y == rt.t {
+            let n = x / 2
+            let is_c = Sys.cond_get_field(sp, n, 2) != 0
+            let above: Vec<u64> = []
+            if is_c {
+                let alen = Sys.cond_arr_len(sp, n, 1)
+                for i in 0..alen { above.push(Sys.cond_arr_get(sp, n, 1, i)) }
+            } else {
+                above.push(n)
+                let cur = n
+                let steps: u64 = 0
+                while steps < total {
+                    let par = Sys.cond_get_field(sp, cur, 1)
+                    if par == 0 { break }
+                    cur = par
+                    above.push(cur)
+                    steps += 1
+                }
+            }
+            if !has_room(mut rt, above.len() * 16 + 32) { return heap_error(rt) }
+            let tname = Sys.cond_get_field(sp, n, 0)
+            let out = rt.nil
+            let i = above.len()
+            while i > 0 { i -= 1; out = cons(rt, above[i] * 2, out)? }
+            give_back_room(mut rt)
+            return .Value(cons(rt, tname, out)?)
+        }
+        if is_fixnum(x) {
+            let n = x / 2
+            if n >= total { return .Value(rt.t) }
+            let is_gone = Sys.cond_get_field(sp, n, 3) != 0
+            let tname = Sys.cond_get_field(sp, n, 0)
+            return .Value(if is_gone || tname == 0 { rt.nil } else { tname })
+        }
+        if !is_symbol(x) { return .Value((if is_filled(x) { wrapped_capacity(x) } else { array_length(x) }) * 2) }
+        let n = worker_condition_number(rt, x)
+        let other = Sys.cond_find_number(sp, y, 0)
+        if other == 0 { return .Value(rt.nil) }
+        let match_ok = if n != 0 {
+            Sys.cond_arr_contains(sp, n, 1, other) != 0
+        } else {
+            let sn = Sys.cond_find_number(sp, x, 0)
+            sn != 0 && Sys.cond_is_under(sp, sn, other) != 0
+        }
+        return .Value(if match_ok { rt.t } else { rt.nil })
+    }
+    if r is .IsCondition {
+        let target = y / 2
+        let ok = worker_has_condition_type(rt, x, target) || (is_structure(x) && Sys.cond_is_under(sp, structure_type(x), target) != 0)
+        return .Value(if ok { rt.t } else { rt.nil })
+    }
+    // ConditionPart
+    let n = x / 2
+    let i = y.to_i64() / 2
+    if i >= 0 { return .Value(Sys.cond_arr_get(sp, n, 2, i.to_u64())) }
+    if i == -1 { return .Value(Sys.cond_get_field(sp, n, 4)) }
+    if i == -2 { return .Value(Sys.cond_get_field(sp, n, 5)) }
+    if i == -3 { return .Value(Sys.cond_inherited_report(sp, n, rt.nil)) }
+    .Value(Sys.cond_arr_get(sp, n, 3, (-4 - i).to_u64()))
+}
+
 /// Whether `s` is the name of a condition type of the standard that arterial lacks. It is asked only of names that have no type here.
 fn lacks_condition(s: u64) -> bool needs { std.Unsafe } {
     if !is_symbol(s) || flags(s) & STANDARD == 0 { return false }
@@ -271,10 +485,7 @@ fn check_reader(rt: Rt, name: u64, type_: u64, f: u64) needs { std.Unsafe } fail
 
 /// Answers what the library asks about conditions. Only making one allocates.
 fn condition_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
-    if rt.is_worker {
-        if r is .ConditionType { return .Value(structure_type(argument(rt, 1, 0)) * 2) }
-        return .Value(rt.nil)
-    }
+    if rt.is_worker { return worker_condition_request(mut rt, r)? }
     if rt.conditions == 0 { rt.conditions = rt.structures.len(); add_standard_conditions(mut rt)? }
     if r is .NewCondition { return new_condition(mut rt)? }
     if r is .ConditionSlot || r is .SetConditionSlot { return condition_slot(mut rt, r is .SetConditionSlot)? }
@@ -328,6 +539,7 @@ fn condition_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe 
         let known = rt.structures.len()
         let n = define_condition(mut rt, x, y)?
         draft_type(mut rt, n, known)
+        if rt.shared != 0 && is_mt(rt) { sync_condition_row_to_shared(rt, n) }
         return .Value(n * 2)
     }
     // Whether X is a condition or structure of the type with the number Y.
@@ -350,7 +562,7 @@ fn condition_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe 
 /// no program can name or get.
 fn new_condition(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     let n = argument(rt, 2, 0) / 2
-    let slots = rt.structures[n].slots.len()
+    let slots = if rt.is_worker { Sys.cond_arr_len(rt.shared, n, 0) } else { rt.structures[n].slots.len() }
     let h = header(KIND_STRUCTURE, slots + 1, 0)
     let size = object_size(h)
     if ctx_get(rt, CTX_ALLOC) + size > ctx_get(rt, CTX_HEAP_LIMIT) {

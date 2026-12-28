@@ -652,6 +652,23 @@ fn designated_package(rt: Rt, v: u64) -> u64 needs { std.Unsafe } fails { NoPack
     find_package(rt, name) ?? fail conflict(v, "there is no package $name")
 }
 
+/// Worker-safe variant of `designated_package` reading only `ArterialShared` under `meta_mutex`.
+fn worker_designated_package(rt: Rt, v: u64) -> u64 needs { Sys, std.Unsafe } fails { NoPackage } {
+    if is_package(v) {
+        let p = package_number(v)
+        if rt.shared == 0 || Sys.pkg_is_deleted(rt.shared, p) != 0 {
+            fail conflict(v, "the package has been deleted")
+        }
+        return p
+    }
+    let name = designated_name(v) ?? fail NoPackage { code: ERR_TYPE, datum: v, what: "" }
+    if rt.shared == 0 { fail conflict(v, "there is no package $name") }
+    let (np, nl) = write_pkg_name_scratch(rt, name)
+    let obj = Sys.pkg_find(rt.shared, np, nl)
+    if obj == 0 { fail conflict(v, "there is no package $name") }
+    package_number(obj)
+}
+
 /// Runs a package operation as the answer to a request.
 fn package_answer(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     try { .Value(package_request(mut rt, r)?) } catch {
@@ -679,7 +696,15 @@ fn write_pkg_name_scratch(rt: Rt, name: str) -> (u64, u64) needs { std.Unsafe } 
 fn sync_pkg_to_shared(rt: Rt, p: u64) needs { Sys, std.Unsafe } {
     if rt.shared == 0 || p == 0 || p >= rt.packages.len() { return }
     let obj = rt.packages[p].object
-    Sys.pkg_set(rt.shared, p, obj)
+    let (np, nl) = write_pkg_name_scratch(rt, rt.packages[p].name)
+    let is_del: u64 = if rt.packages[p].is_deleted { 1 } else { 0 }
+    Sys.pkg_set_meta(rt.shared, p, obj, np, nl, is_del)
+    let uses_dst = rt.ctx + PAGE + OUTPUT_BUFFER + 1024
+    let uses_len = std.num.min(rt.packages[p].uses.len(), 256)
+    for i in 0..uses_len {
+        store(uses_dst + i * 8, rt.packages[p].uses[i])
+    }
+    Sys.pkg_set_uses(rt.shared, p, uses_dst, uses_len)
     if is_registered(rt, p) {
         let (np, nl) = write_pkg_name_scratch(rt, rt.packages[p].name)
         Sys.pkg_alias_set(rt.shared, np, nl, obj)
@@ -687,6 +712,19 @@ fn sync_pkg_to_shared(rt: Rt, p: u64) needs { Sys, std.Unsafe } {
             let (kp, kl) = write_pkg_name_scratch(rt, nick)
             Sys.pkg_alias_set(rt.shared, kp, kl, obj)
         }
+    }
+}
+
+fn sync_pkg_symbols_to_shared(rt: Rt, p: u64) needs { Sys, std.Unsafe } {
+    if rt.shared == 0 || p == 0 || p >= rt.packages.len() { return }
+    Sys.sym_table_reset(rt.shared, p)
+    let list = entries(rt.packages[p].names)
+    for pair in list {
+        let (name, bits) = pair
+        let (np, nl) = write_pkg_name_scratch(rt, name)
+        let sym = entry_symbol(bits)
+        let exp: u64 = if bits & EXPORTED != 0 { 1 } else { 0 }
+        Sys.sym_table_put(rt.shared, p, np, nl, sym, exp)
     }
 }
 
@@ -701,10 +739,32 @@ fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fail
         let x = argument(rt, 2, 0)
         if !is_text(x) { fail NoPackage { code: ERR_TYPE, datum: x, what: "" } }
         let name = designated_name(x) ?? "?"
-        let p = designated_package(rt, argument(rt, 2, 1))?
+        let p = if rt.is_worker { worker_designated_package(rt, argument(rt, 2, 1))? } else { designated_package(rt, argument(rt, 2, 1))? }
+        if rt.is_worker {
+            if rt.shared == 0 { fail refuse("package symbol table unavailable on secondary thread") }
+            let (np, nl) = write_pkg_name_scratch(rt, name)
+            let sym_out = rt.ctx + PAGE + OUTPUT_BUFFER + 1024
+            store(sym_out, 0)
+            let status = Sys.sym_table_find(rt.shared, p, np, nl, sym_out)
+            if r is .FindStatus {
+                if status == 0 { return rt.nil }
+                let kw = Sys.pkg_get_keyword(rt.shared, status)
+                return if kw == 0 { rt.nil } else { kw }
+            }
+            if status != 0 {
+                let s = load(sym_out)
+                if s != 0 { return s }
+            }
+            fail refuse("interning a new symbol on a secondary thread is not yet supported")
+        }
         if r is .Intern {
             let s = intern_in(mut rt, p, name)?
             note_from_text(mut rt, s)
+            if rt.shared != 0 && is_mt(rt) {
+                let (np, nl) = write_pkg_name_scratch(rt, name)
+                let exp: u64 = if own_entry(rt, p, name) is .Some(e) && is_exported(e) { 1 } else { 0 }
+                Sys.sym_table_put(rt.shared, p, np, nl, s, exp)
+            }
             return s
         }
         // How the package has the name now (CLHS FIND-SYMBOL), or NIL.
@@ -736,7 +796,17 @@ fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fail
         }
         return if find_package(rt, name) is .Some(p) { rt.packages[p].object } else { rt.nil }
     }
-    if r is .PackageName && is_package(x) && rt.packages[package_number(x)].is_deleted { return rt.nil }
+    if r is .PackageName && !rt.is_worker && is_package(x) && rt.packages[package_number(x)].is_deleted { return rt.nil }
+    if r is .PackageName && rt.is_worker {
+        if is_package(x) && (rt.shared == 0 || Sys.pkg_is_deleted(rt.shared, package_number(x)) != 0) { return rt.nil }
+        let p = worker_designated_package(rt, x)?
+        let dst = rt.ctx + PAGE + OUTPUT_BUFFER + 512
+        let len = Sys.pkg_get_name(rt.shared, p, dst, 511)
+        let codes: Vec<u32> = []
+        for i in 0..len { codes.push(std.ffi.Ptr.from_raw<u8>(dst + i).read().to_u64().to_u32()) }
+        if !has_room_for_string(mut rt, codes.len())? { fail NoPackage { code: ERR_HEAP, datum: rt.nil, what: "" } }
+        return new_string(mut rt, codes)?
+    }
     let p = designated_package(rt, x)?
     if r is .InPackage {
         set_package(rt, p)

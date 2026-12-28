@@ -508,3 +508,146 @@ test "spawn-join loop reclaims mmap blocks under STRESS mode" {
         }
     }
 }
+
+test "worker threads perform real condition matching, typep, make-condition, and slot access under STW GC" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let ((threads nil))
+  (dotimes (i 4)
+    (let ((id i))
+      (push (arterial:make-thread
+              (lambda ()
+                (let* ((se (make-condition 'simple-error :format-control "boom-~D" :format-arguments (list id)))
+                       (te (make-condition 'type-error :datum id :expected-type 'string))
+                       (st (make-condition 'stream-error :stream :fake-stream))
+                       (eof (make-condition 'end-of-file :stream :eof-stream)))
+                  (arterial:gc)
+                  (list
+                    (handler-case (error se)
+                      (type-error () :wrong)
+                      (simple-error (c)
+                        (list :simple-error
+                              (typep c 'error)
+                              (typep c 'serious-condition)
+                              (typep c 'condition)
+                              (typep c 'type-error)
+                              (simple-condition-format-control c)
+                              (simple-condition-format-arguments c))))
+                    (handler-case (error te)
+                      (stream-error () :wrong)
+                      (type-error (c)
+                        (list :type-error
+                              (typep c 'error)
+                              (type-error-datum c)
+                              (type-error-expected-type c))))
+                    (handler-case (error eof)
+                      (type-error () :wrong)
+                      (stream-error (c)
+                        (list :stream-error
+                              (typep c 'end-of-file)
+                              (stream-error-stream c))))
+                    (typep st 'stream-error)
+                    (typep st 'error)
+                    (typep st 'end-of-file))))
+              :name "cond-worker")
+            threads)))
+  (let ((results nil))
+    (dolist (th threads) (push (arterial:join-thread th) results))
+    (let ((ok t))
+      (dotimes (i 4)
+        (let ((r (nth i results)))
+          (unless (equal r
+                         (list (list :simple-error t t t nil "boom-~D" (list i))
+                               (list :type-error t i 'string)
+                               (list :stream-error t :eof-stream)
+                               t t nil))
+            (setq ok (list :mismatch i r)))))
+      ok)))
+"#
+                let out = run_thread_program(code, Memory { bytes: 8388608 })?
+                assert out.len() == 1
+                assert out[0] == "T"
+            }
+        }
+    }
+}
+
+test "worker threads perform package-name, find-package, symbol-package, find-symbol, and existing-symbol intern under STW GC" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(defvar *c16-shared-sym* 42)
+(let* ((cl-pkg (find-package "COMMON-LISP"))
+       (art-pkg (find-package "ARTERIAL"))
+       (user-pkg (find-package "COMMON-LISP-USER"))
+       (threads nil))
+  (dotimes (i 4)
+    (push (arterial:make-thread
+            (lambda ()
+              (arterial:gc)
+                (let ((pn-cl (package-name cl-pkg))
+                      (pn-art (package-name art-pkg))
+                      (pn-user (package-name user-pkg))
+                      (sp (symbol-package '*c16-shared-sym*))
+                      (fs-ext (multiple-value-list (find-symbol "CAR" cl-pkg)))
+                      (fs-inh (multiple-value-list (find-symbol "CAR" user-pkg)))
+                      (fs-int (multiple-value-list (find-symbol "*C16-SHARED-SYM*" user-pkg)))
+                      (fs-miss (multiple-value-list (find-symbol "DEFINITELY-NO-SUCH-SYM-XYZ" user-pkg)))
+                      (in-exist (multiple-value-list (intern "*C16-SHARED-SYM*" user-pkg)))
+                      (in-ext (multiple-value-list (intern "CAR" cl-pkg))))
+                  (and (string= pn-cl "COMMON-LISP")
+                       (string= pn-art "ARTERIAL")
+                       (string= pn-user "COMMON-LISP-USER")
+                       (eq sp user-pkg)
+                       (eq (car fs-ext) 'car)
+                       (eq (cadr fs-ext) :external)
+                       (eq (car fs-inh) 'car)
+                       (eq (cadr fs-inh) :inherited)
+                       (eq (car fs-int) '*c16-shared-sym*)
+                       (eq (cadr fs-int) :internal)
+                       (null (car fs-miss))
+                       (null (cadr fs-miss))
+                       (eq (car in-exist) '*c16-shared-sym*)
+                       (eq (cadr in-exist) :internal)
+                       (eq (car in-ext) 'car)
+                       (eq (cadr in-ext) :external))))
+            :name "pkg-worker")
+          threads))
+  (let ((all-ok t))
+    (dolist (th threads)
+      (unless (arterial:join-thread th)
+        (setq all-ok nil)))
+    all-ok))
+"#
+                let out = run_thread_program(code, Memory { bytes: 8388608 })?
+                assert out.len() == 2
+                assert out[1] == "T"
+            }
+        }
+    }
+}
+
+test "worker thread refuses interning a brand-new absent symbol cleanly" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((user-pkg (find-package "COMMON-LISP-USER"))
+       (th (arterial:make-thread
+             (lambda ()
+               (intern "BRAND-NEW-WORKER-ONLY-SYM-C16" user-pkg))
+             :name "intern-refuse")))
+  (arterial:join-thread th))
+"#
+                let s = Session.with(code, Memory { bytes: 8388608 })?
+                let out: Vec<str> = []
+                while s.next()? is .Some(line) { out.push(line) }
+                assert out.len() == 1
+                assert out[0] == "NIL"
+            }
+        }
+    }
+}

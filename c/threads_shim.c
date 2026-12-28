@@ -67,6 +67,43 @@ typedef struct ArterialPkgAlias {
     uint64_t obj;
 } ArterialPkgAlias;
 
+typedef struct ArterialSymEntry {
+    char *name;
+    uint64_t len;
+    uint64_t hash;
+    uint64_t sym;
+    uint32_t exported;
+    uint32_t used;
+} ArterialSymEntry;
+
+typedef struct ArterialPkgMeta {
+    char *name;
+    uint64_t name_len;
+    uint64_t *uses;
+    uint64_t uses_len;
+    uint32_t is_deleted;
+    ArterialSymEntry *syms;
+    uint64_t syms_len;
+    uint64_t syms_cap;
+} ArterialPkgMeta;
+
+typedef struct ArterialCondType {
+    uint64_t name;
+    uint64_t parent;
+    uint32_t is_condition;
+    uint32_t is_gone;
+    uint64_t defaults;
+    uint64_t report;
+    uint64_t *slots;
+    uint64_t slots_len;
+    uint64_t *ancestors;
+    uint64_t ancestors_len;
+    uint64_t *plan;
+    uint64_t plan_len;
+    uint64_t *own_inits;
+    uint64_t own_inits_len;
+} ArterialCondType;
+
 typedef struct ArterialShared ArterialShared;
 
 typedef struct ArterialThread {
@@ -269,9 +306,22 @@ struct ArterialShared {
     // Non-moving package object pointers indexed by package number (guarded by meta_mutex).
     uint64_t *pkg_objects;
     uint64_t pkg_cap;
+    ArterialPkgMeta *pkg_meta;
+    uint64_t kw_internal;
+    uint64_t kw_external;
+    uint64_t kw_inherited;
     ArterialPkgAlias *pkg_aliases;
     uint64_t pkg_alias_len;
     uint64_t pkg_alias_cap;
+
+    // Shared read-only condition/structure metadata mirror (guarded by meta_mutex).
+    ArterialCondType *cond_types;
+    uint64_t cond_types_len;
+    uint64_t cond_types_cap;
+    uint64_t cond_base;
+    uint64_t cond_prog_error_text;
+    uint64_t cond_unbound_sym;
+    uint64_t cond_unknown_sym;
 
     // Cached ctx field layout.
     CtxLayout layout;
@@ -1590,6 +1640,472 @@ uint64_t arterial_pkg_find(uint64_t sp, uint64_t name_ptr, uint64_t name_len) {
         if (s->pkg_aliases[i].len == name_len && memcmp(s->pkg_aliases[i].name, src, (size_t)name_len) == 0) {
             out = s->pkg_aliases[i].obj;
             break;
+        }
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+    return out;
+}
+
+// =========================================================================
+// Shared package metadata & read-only symbol index (guarded by meta_mutex)
+// =========================================================================
+
+static uint64_t fnv1a_bytes(const char *data, uint64_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (uint64_t i = 0; i < len; i++) {
+        h ^= (uint8_t)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int ensure_pkg_cap_locked(ArterialShared *s, uint64_t idx) {
+    if (idx < s->pkg_cap && s->pkg_objects && s->pkg_meta) return 1;
+    uint64_t next_cap = s->pkg_cap ? s->pkg_cap : 32;
+    while (next_cap <= idx) next_cap *= 2;
+    uint64_t *next_obj = (uint64_t *)realloc(s->pkg_objects, (size_t)(next_cap * sizeof(uint64_t)));
+    if (!next_obj) return 0;
+    memset(next_obj + s->pkg_cap, 0, (size_t)((next_cap - s->pkg_cap) * sizeof(uint64_t)));
+    s->pkg_objects = next_obj;
+    ArterialPkgMeta *next_meta = (ArterialPkgMeta *)realloc(s->pkg_meta, (size_t)(next_cap * sizeof(ArterialPkgMeta)));
+    if (!next_meta) return 0;
+    memset(next_meta + s->pkg_cap, 0, (size_t)((next_cap - s->pkg_cap) * sizeof(ArterialPkgMeta)));
+    s->pkg_meta = next_meta;
+    s->pkg_cap = next_cap;
+    return 1;
+}
+
+static void sym_table_grow_locked(ArterialPkgMeta *m) {
+    uint64_t next_cap = m->syms_cap ? m->syms_cap * 2 : 64;
+    ArterialSymEntry *next = (ArterialSymEntry *)calloc((size_t)next_cap, sizeof(ArterialSymEntry));
+    if (!next) return;
+    uint64_t mask = next_cap - 1;
+    for (uint64_t i = 0; i < m->syms_cap; i++) {
+        if (!m->syms[i].used) continue;
+        uint64_t pos = m->syms[i].hash & mask;
+        while (next[pos].used) pos = (pos + 1) & mask;
+        next[pos] = m->syms[i];
+    }
+    free(m->syms);
+    m->syms = next;
+    m->syms_cap = next_cap;
+}
+
+static const ArterialSymEntry *sym_table_lookup_locked(const ArterialPkgMeta *m, const char *src, uint64_t len, uint64_t hash) {
+    if (!m->syms || m->syms_cap == 0) return NULL;
+    uint64_t mask = m->syms_cap - 1;
+    uint64_t pos = hash & mask;
+    for (uint64_t step = 0; step < m->syms_cap; step++) {
+        const ArterialSymEntry *e = &m->syms[pos];
+        if (!e->used) return NULL;
+        if (e->hash == hash && e->len == len && (len == 0 || memcmp(e->name, src, (size_t)len) == 0)) {
+            return e;
+        }
+        pos = (pos + 1) & mask;
+    }
+    return NULL;
+}
+
+void arterial_pkg_set_keywords(uint64_t sp, uint64_t kw_int, uint64_t kw_ext, uint64_t kw_inh) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    s->kw_internal = kw_int;
+    s->kw_external = kw_ext;
+    s->kw_inherited = kw_inh;
+    pthread_mutex_unlock(&s->meta_mutex);
+}
+
+uint64_t arterial_pkg_get_keyword(uint64_t sp, uint64_t status) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t out = 0;
+    if (status == 1) out = s->kw_internal;
+    else if (status == 2) out = s->kw_external;
+    else if (status == 3) out = s->kw_inherited;
+    pthread_mutex_unlock(&s->meta_mutex);
+    return out;
+}
+
+void arterial_pkg_set_meta(uint64_t sp, uint64_t idx, uint64_t obj, uint64_t name_ptr, uint64_t name_len, uint64_t is_deleted) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    if (!ensure_pkg_cap_locked(s, idx)) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return;
+    }
+    s->pkg_objects[idx] = obj;
+    ArterialPkgMeta *m = &s->pkg_meta[idx];
+    m->is_deleted = (uint32_t)(is_deleted != 0);
+    if (name_ptr) {
+        char *dup = (char *)malloc((size_t)name_len + 1);
+        if (dup) {
+            if (name_len > 0) memcpy(dup, (const void *)(uintptr_t)name_ptr, (size_t)name_len);
+            dup[name_len] = '\0';
+            free(m->name);
+            m->name = dup;
+            m->name_len = name_len;
+        }
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+}
+
+void arterial_pkg_set_uses(uint64_t sp, uint64_t idx, uint64_t uses_ptr, uint64_t uses_len) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    if (!ensure_pkg_cap_locked(s, idx)) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return;
+    }
+    ArterialPkgMeta *m = &s->pkg_meta[idx];
+    free(m->uses);
+    m->uses = NULL;
+    m->uses_len = 0;
+    if (uses_ptr && uses_len > 0) {
+        uint64_t *copy = (uint64_t *)malloc((size_t)(uses_len * sizeof(uint64_t)));
+        if (copy) {
+            memcpy(copy, (const void *)(uintptr_t)uses_ptr, (size_t)(uses_len * sizeof(uint64_t)));
+            m->uses = copy;
+            m->uses_len = uses_len;
+        }
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+}
+
+uint64_t arterial_pkg_get_name(uint64_t sp, uint64_t idx, uint64_t dst_ptr, uint64_t max_len) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t out = 0;
+    if (idx < s->pkg_cap && s->pkg_meta && s->pkg_meta[idx].name && !s->pkg_meta[idx].is_deleted) {
+        uint64_t n = s->pkg_meta[idx].name_len;
+        if (n > max_len) n = max_len;
+        if (dst_ptr && n > 0) memcpy((void *)(uintptr_t)dst_ptr, s->pkg_meta[idx].name, (size_t)n);
+        out = n;
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+    return out;
+}
+
+uint64_t arterial_pkg_is_deleted(uint64_t sp, uint64_t idx) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t out = 1;
+    if (idx < s->pkg_cap && s->pkg_meta) {
+        out = (uint64_t)s->pkg_meta[idx].is_deleted;
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+    return out;
+}
+
+void arterial_sym_table_reset(uint64_t sp, uint64_t idx) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    if (ensure_pkg_cap_locked(s, idx)) {
+        ArterialPkgMeta *m = &s->pkg_meta[idx];
+        for (uint64_t i = 0; i < m->syms_cap; i++) {
+            if (m->syms[i].used) {
+                free(m->syms[i].name);
+                m->syms[i].name = NULL;
+                m->syms[i].used = 0;
+            }
+        }
+        m->syms_len = 0;
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+}
+
+void arterial_sym_table_put(uint64_t sp, uint64_t idx, uint64_t name_ptr, uint64_t name_len, uint64_t sym, uint64_t exported) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    if (!name_ptr) return;
+    const char *src = (const char *)(uintptr_t)name_ptr;
+    uint64_t hash = fnv1a_bytes(src, name_len);
+    pthread_mutex_lock(&s->meta_mutex);
+    if (!ensure_pkg_cap_locked(s, idx)) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return;
+    }
+    ArterialPkgMeta *m = &s->pkg_meta[idx];
+    if (m->syms_cap == 0 || (m->syms_len + 1) * 10 >= m->syms_cap * 7) {
+        sym_table_grow_locked(m);
+    }
+    if (!m->syms || m->syms_cap == 0) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return;
+    }
+    uint64_t mask = m->syms_cap - 1;
+    uint64_t pos = hash & mask;
+    while (m->syms[pos].used) {
+        if (m->syms[pos].hash == hash && m->syms[pos].len == name_len &&
+            (name_len == 0 || memcmp(m->syms[pos].name, src, (size_t)name_len) == 0)) {
+            m->syms[pos].sym = sym;
+            m->syms[pos].exported = (uint32_t)(exported != 0);
+            pthread_mutex_unlock(&s->meta_mutex);
+            return;
+        }
+        pos = (pos + 1) & mask;
+    }
+    char *dup = (char *)malloc((size_t)name_len + 1);
+    if (!dup) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return;
+    }
+    if (name_len > 0) memcpy(dup, src, (size_t)name_len);
+    dup[name_len] = '\0';
+    m->syms[pos].name = dup;
+    m->syms[pos].len = name_len;
+    m->syms[pos].hash = hash;
+    m->syms[pos].sym = sym;
+    m->syms[pos].exported = (uint32_t)(exported != 0);
+    m->syms[pos].used = 1;
+    m->syms_len++;
+    pthread_mutex_unlock(&s->meta_mutex);
+}
+
+// Returns 0=not found, 1=INTERNAL, 2=EXTERNAL, 3=INHERITED. Writes symbol address to sym_out_ptr if non-zero.
+uint64_t arterial_sym_table_find(uint64_t sp, uint64_t idx, uint64_t name_ptr, uint64_t name_len, uint64_t sym_out_ptr) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    if (!name_ptr) return 0;
+    const char *src = (const char *)(uintptr_t)name_ptr;
+    uint64_t hash = fnv1a_bytes(src, name_len);
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t status = 0;
+    uint64_t found_sym = 0;
+    if (idx < s->pkg_cap && s->pkg_meta) {
+        const ArterialPkgMeta *m = &s->pkg_meta[idx];
+        const ArterialSymEntry *e = sym_table_lookup_locked(m, src, name_len, hash);
+        if (e) {
+            status = e->exported ? 2ULL : 1ULL;
+            found_sym = e->sym;
+        } else {
+            for (uint64_t i = 0; i < m->uses_len; i++) {
+                uint64_t u = m->uses[i];
+                if (u < s->pkg_cap) {
+                    const ArterialSymEntry *ue = sym_table_lookup_locked(&s->pkg_meta[u], src, name_len, hash);
+                    if (ue && ue->exported) {
+                        status = 3ULL;
+                        found_sym = ue->sym;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+    if (sym_out_ptr) {
+        memcpy((void *)(uintptr_t)sym_out_ptr, &found_sym, sizeof(found_sym));
+    }
+    return status;
+}
+
+// =========================================================================
+// Shared condition / structure metadata mirror (guarded by meta_mutex)
+// =========================================================================
+
+static int ensure_cond_cap_locked(ArterialShared *s, uint64_t idx) {
+    if (idx < s->cond_types_cap && s->cond_types) return 1;
+    uint64_t next_cap = s->cond_types_cap ? s->cond_types_cap : 64;
+    while (next_cap <= idx) next_cap *= 2;
+    ArterialCondType *next = (ArterialCondType *)realloc(s->cond_types, (size_t)(next_cap * sizeof(ArterialCondType)));
+    if (!next) return 0;
+    memset(next + s->cond_types_cap, 0, (size_t)((next_cap - s->cond_types_cap) * sizeof(ArterialCondType)));
+    s->cond_types = next;
+    s->cond_types_cap = next_cap;
+    return 1;
+}
+
+static void copy_u64_arr(uint64_t **dst, uint64_t *dst_len, uint64_t src_ptr, uint64_t src_len) {
+    free(*dst);
+    *dst = NULL;
+    *dst_len = 0;
+    if (src_ptr && src_len > 0) {
+        uint64_t *copy = (uint64_t *)malloc((size_t)(src_len * sizeof(uint64_t)));
+        if (copy) {
+            memcpy(copy, (const void *)(uintptr_t)src_ptr, (size_t)(src_len * sizeof(uint64_t)));
+            *dst = copy;
+            *dst_len = src_len;
+        }
+    }
+}
+
+void arterial_cond_set_globals(uint64_t sp, uint64_t base, uint64_t prog_error_text, uint64_t unbound_sym, uint64_t unknown_sym) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    s->cond_base = base;
+    s->cond_prog_error_text = prog_error_text;
+    s->cond_unbound_sym = unbound_sym;
+    s->cond_unknown_sym = unknown_sym;
+    pthread_mutex_unlock(&s->meta_mutex);
+}
+
+uint64_t arterial_cond_get_global(uint64_t sp, uint64_t which) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t out = 0;
+    switch (which) {
+        case 0: out = s->cond_base; break;
+        case 1: out = s->cond_prog_error_text; break;
+        case 2: out = s->cond_unbound_sym; break;
+        case 3: out = s->cond_unknown_sym; break;
+        case 4: out = s->cond_types_len; break;
+        default: break;
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+    return out;
+}
+
+void arterial_cond_set_row(uint64_t sp, uint64_t idx, uint64_t name, uint64_t parent,
+                           uint64_t is_condition, uint64_t is_gone, uint64_t defaults, uint64_t report) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    if (!ensure_cond_cap_locked(s, idx)) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return;
+    }
+    ArterialCondType *ct = &s->cond_types[idx];
+    ct->name = name;
+    ct->parent = parent;
+    ct->is_condition = (uint32_t)(is_condition != 0);
+    ct->is_gone = (uint32_t)(is_gone != 0);
+    ct->defaults = defaults;
+    ct->report = report;
+    if (idx + 1 > s->cond_types_len) s->cond_types_len = idx + 1;
+    pthread_mutex_unlock(&s->meta_mutex);
+}
+
+void arterial_cond_set_arr(uint64_t sp, uint64_t idx, uint64_t which, uint64_t ptr, uint64_t len) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    if (!ensure_cond_cap_locked(s, idx)) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return;
+    }
+    ArterialCondType *ct = &s->cond_types[idx];
+    switch (which) {
+        case 0: copy_u64_arr(&ct->slots, &ct->slots_len, ptr, len); break;
+        case 1: copy_u64_arr(&ct->ancestors, &ct->ancestors_len, ptr, len); break;
+        case 2: copy_u64_arr(&ct->plan, &ct->plan_len, ptr, len); break;
+        case 3: copy_u64_arr(&ct->own_inits, &ct->own_inits_len, ptr, len); break;
+        default: break;
+    }
+    if (idx + 1 > s->cond_types_len) s->cond_types_len = idx + 1;
+    pthread_mutex_unlock(&s->meta_mutex);
+}
+
+uint64_t arterial_cond_get_field(uint64_t sp, uint64_t idx, uint64_t which) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t out = 0;
+    if (idx < s->cond_types_len) {
+        const ArterialCondType *ct = &s->cond_types[idx];
+        switch (which) {
+            case 0: out = ct->name; break;
+            case 1: out = ct->parent; break;
+            case 2: out = ct->is_condition; break;
+            case 3: out = ct->is_gone; break;
+            case 4: out = ct->defaults; break;
+            case 5: out = ct->report; break;
+            default: break;
+        }
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+    return out;
+}
+
+uint64_t arterial_cond_find_number(uint64_t sp, uint64_t sym, uint64_t require_condition) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t out = 0;
+    for (uint64_t i = 0; i < s->cond_types_len; i++) {
+        if (!s->cond_types[i].is_gone && s->cond_types[i].name == sym) {
+            if (!require_condition || s->cond_types[i].is_condition) out = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+    return out;
+}
+
+static uint64_t cond_arr_len_locked(const ArterialCondType *ct, uint64_t which) {
+    switch (which) {
+        case 0: return ct->slots_len;
+        case 1: return ct->ancestors_len;
+        case 2: return ct->plan_len;
+        case 3: return ct->own_inits_len;
+        default: return 0;
+    }
+}
+
+static const uint64_t *cond_arr_ptr_locked(const ArterialCondType *ct, uint64_t which) {
+    switch (which) {
+        case 0: return ct->slots;
+        case 1: return ct->ancestors;
+        case 2: return ct->plan;
+        case 3: return ct->own_inits;
+        default: return NULL;
+    }
+}
+
+uint64_t arterial_cond_arr_len(uint64_t sp, uint64_t idx, uint64_t which) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t out = (idx < s->cond_types_len) ? cond_arr_len_locked(&s->cond_types[idx], which) : 0;
+    pthread_mutex_unlock(&s->meta_mutex);
+    return out;
+}
+
+uint64_t arterial_cond_arr_get(uint64_t sp, uint64_t idx, uint64_t which, uint64_t elem) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t out = 0;
+    if (idx < s->cond_types_len) {
+        const uint64_t *arr = cond_arr_ptr_locked(&s->cond_types[idx], which);
+        uint64_t len = cond_arr_len_locked(&s->cond_types[idx], which);
+        if (arr && elem < len) out = arr[elem];
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+    return out;
+}
+
+uint64_t arterial_cond_arr_contains(uint64_t sp, uint64_t idx, uint64_t which, uint64_t val) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t found = 0;
+    if (idx < s->cond_types_len) {
+        const uint64_t *arr = cond_arr_ptr_locked(&s->cond_types[idx], which);
+        uint64_t len = cond_arr_len_locked(&s->cond_types[idx], which);
+        for (uint64_t i = 0; i < len; i++) {
+            if (arr[i] == val) { found = 1; break; }
+        }
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+    return found;
+}
+
+uint64_t arterial_cond_is_under(uint64_t sp, uint64_t n, uint64_t other) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t at = n;
+    uint64_t steps = 0;
+    while (at != 0 && at != other && at < s->cond_types_len && steps < s->cond_types_len) {
+        at = s->cond_types[at].parent;
+        steps++;
+    }
+    uint64_t out = (at != 0 && at == other) ? 1 : 0;
+    pthread_mutex_unlock(&s->meta_mutex);
+    return out;
+}
+
+uint64_t arterial_cond_inherited_report(uint64_t sp, uint64_t idx, uint64_t nil_v) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t out = nil_v;
+    if (idx < s->cond_types_len) {
+        const ArterialCondType *ct = &s->cond_types[idx];
+        for (uint64_t i = 0; i < ct->ancestors_len; i++) {
+            uint64_t a = ct->ancestors[i];
+            if (a < s->cond_types_len && s->cond_types[a].report != nil_v && s->cond_types[a].report != 0) {
+                out = s->cond_types[a].report;
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&s->meta_mutex);

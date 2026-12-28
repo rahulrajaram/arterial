@@ -10,12 +10,18 @@
 ///   - STW GC traces EVERY thread's saved registers, stack segments, `held[]`, `tls[]`,
 ///     `entry_fn`, `result`, and `thread_obj`, plus shared symbols, constants, and finalizers.
 ///
-/// Honest scope note for this first vertical slice:
+/// Honest scope note:
 ///   - Secondary OS threads execute compiled closures and all heap/sync/TLS/runtime requests
 ///     directly over the shared heap.
-///   - Compiler/package-table host requests (`EVAL`, `INTERN`, `DEFPACKAGE`, etc.)
-///     that touch Blood-owned `Vec`/`Map`/`Set` fields on the main `Rt` are cleanly refused on
-///     secondary threads rather than racing.
+///   - Read-only condition/structure metadata (`%condition-number`, `%is-condition`, `%type-fact`,
+///     `%new-condition`, `%condition-slot`, `%set-condition-slot`, `%condition-slots`,
+///     `%condition-part`), `PACKAGE-NAME`, `FIND-PACKAGE`, `SYMBOL-PACKAGE`, `FIND-SYMBOL`
+///     (`%find-status`), and existing-symbol `INTERN` are served from `meta_mutex`-guarded mirrors
+///     in `ArterialShared` with zero races on main's Blood `Vec`/`Map` fields.
+///   - Mutating compiler/package-table host requests (`EVAL`, `DEFPACKAGE`, `DEFINE-CONDITION`,
+///     interning a brand-new absent symbol) remain cleanly refused on secondary threads.
+///   - `drain_finalizers` remains main-thread-only because finalizer callbacks invoke arbitrary
+///     Lisp code and may call `compile_library` or acquire `meta_mutex` (reentrancy/deadlock risk).
 namespace arterial
 
 const THREAD_TAG_THREAD: u64 = 1
@@ -461,8 +467,14 @@ fn prewarm_one(mut rt: Rt, sym: u64, rsp: u64, rbp: u64, count: u64, top: u64) n
 fn prewarm_thread_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if rt.is_worker || rt.holding > 0 { return }
     if rt.shared != 0 {
+        let kw_int = intern_keyword(mut rt, "INTERNAL")?
+        let kw_ext = intern_keyword(mut rt, "EXTERNAL")?
+        let kw_inh = intern_keyword(mut rt, "INHERITED")?
+        Sys.pkg_set_keywords(rt.shared, kw_int, kw_ext, kw_inh)
+        sync_conditions_to_shared(mut rt)?
         for i in 1..rt.packages.len() {
             sync_pkg_to_shared(rt, i)
+            sync_pkg_symbols_to_shared(rt, i)
         }
     }
     let rsp = ctx_get(rt, CTX_SAVED_RSP)
@@ -474,11 +486,17 @@ fn prewarm_thread_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fai
         let sym = arterial_symbol(mut rt, name)?
         prewarm_one(mut rt, sym, rsp, rbp, count, top)?
     }
-    for name in ["GETHASH", "REMHASH", "CLRHASH", "HASH-TABLE-COUNT", "HASH-TABLE-TEST", "HASH-TABLE-P"] {
+    for name in ["GETHASH", "REMHASH", "CLRHASH", "HASH-TABLE-COUNT", "HASH-TABLE-TEST", "HASH-TABLE-P",
+                 "PACKAGE-NAME", "FIND-PACKAGE", "SYMBOL-PACKAGE", "FIND-SYMBOL", "INTERN",
+                 "ERROR", "MAKE-CONDITION", "TYPEP", "STRING=", "CADR", "LIST",
+                 "SIMPLE-CONDITION-FORMAT-CONTROL", "SIMPLE-CONDITION-FORMAT-ARGUMENTS",
+                 "TYPE-ERROR-DATUM", "TYPE-ERROR-EXPECTED-TYPE", "STREAM-ERROR-STREAM", "CELL-ERROR-NAME"] {
         let sym = standard_symbol(mut rt, name)?
         prewarm_one(mut rt, sym, rsp, rbp, count, top)?
     }
-    for name in ["%old-values", "%set-all", "%changeable", "%known-variable", "%lacking-variable-p", "%set-gethash"] {
+    for name in ["%old-values", "%set-all", "%changeable", "%known-variable", "%lacking-variable-p", "%set-gethash",
+                 "%to-condition", "%make-condition", "%signal", "%offer",
+                 "%is-class", "%type-of-class", "%reverse", "%memq", "%initarg", "%no-condition-type"] {
         let sym = internal(mut rt, name)?
         prewarm_one(mut rt, sym, rsp, rbp, count, top)?
     }
@@ -522,6 +540,13 @@ fn prewarm_thread_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fai
         for name in ["READ-BYTE", "WRITE-BYTE", "FORCE-OUTPUT", "FINISH-OUTPUT", "READ-SEQUENCE", "WRITE-SEQUENCE", "READ-CHAR", "WRITE-CHAR", "UNREAD-CHAR", "LISTEN", "CLOSE", "OPEN-STREAM-P", "STREAM-ELEMENT-TYPE", "MAKE-INSTANCE", "SLOT-VALUE"] {
             let sym = standard_symbol(mut rt, name)?
             prewarm_one(mut rt, sym, rsp, rbp, count, top)?
+        }
+    }
+    if rt.shared != 0 {
+        sync_conditions_to_shared(mut rt)?
+        for i in 1..rt.packages.len() {
+            sync_pkg_to_shared(rt, i)
+            sync_pkg_symbols_to_shared(rt, i)
         }
     }
 }
@@ -793,15 +818,16 @@ fn run_worker_thread(tp: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
             let req = REQUESTS[req_id]
             let outcome: Outcome = try {
                 match req {
-                    .Eval | .Intern | .FindStatus | .DefinePackage | .PackageList | .ChangePackage |
-                    .InPackage | .PackageName | .Proclaim | .DraftSpecial | .DefineConstant |
+                    .Eval | .DefinePackage | .PackageList | .ChangePackage |
+                    .InPackage | .Proclaim | .DraftSpecial | .DefineConstant |
                     .DefineSymbolMacro | .ReadFrom | .ReadIn => {
                         fail refuse("host compiler/package request is not yet supported on secondary threads")
                     }
                     _ => answer_or_blame(mut wrt)?
                 }
             } catch {
-                Refused { .. } => {
+                Refused { what, .. } => {
+                    let _ = what
                     Sys.thread_finish(tp, nil_v, ERR_SIMPLE)
                     return ERR_SIMPLE
                 }
