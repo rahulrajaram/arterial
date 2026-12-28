@@ -17,6 +17,23 @@ const NET_MAX_IO: u64 = 32768
 
 const NET_TIMEOUT_SENTINEL: i64 = -2
 
+/// Enters STW-GC-safe BLOCKED state before a potentially blocking socket/TLS syscall.
+@inline fn net_enter_blocked(rt: Rt) needs { Sys, std.Unsafe } {
+    if is_mt(rt) {
+        sync_thread_roots(rt)
+        Sys.gc_enter_blocked(rt.thread, 1)
+    }
+}
+
+/// Leaves BLOCKED state and refreshes `rt` roots and heap bounds if a STW GC ran while blocked.
+@inline fn net_leave_blocked(mut rt: Rt) needs { Sys, std.Unsafe } {
+    if is_mt(rt) {
+        Sys.gc_leave_blocked(rt.thread)
+        read_back_thread_roots(mut rt)
+        sync_rt_from_shared(mut rt)
+    }
+}
+
 /// Library mark for lazily-interned networking symbols in ARTERIAL.
 fn net_mark(name: str) -> u64 {
     match name {
@@ -196,7 +213,9 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
         .TcpAccept => {
             let lfd = (argument(rt, 2, 0).to_i64() / 2).to_i32()
             let tmo = net_timeout_arg(argument(rt, 2, 1), rt.nil)
+            net_enter_blocked(rt)
             let cfd = Sys.tcp_accept(lfd, tmo, errbuf, NET_ERR_LEN)
+            net_leave_blocked(mut rt)
             if cfd == NET_TIMEOUT_SENTINEL { return .Value(rt.nil) }
             if cfd < 0 { return net_buf_error(mut rt, "tcp-accept failed")? }
             .Value((cfd * 2).to_u64())
@@ -207,7 +226,9 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             }
             let port = (argument(rt, 3, 1).to_i64() / 2).to_i32()
             let tmo = net_timeout_arg(argument(rt, 3, 2), rt.nil)
+            net_enter_blocked(rt)
             let fd = Sys.tcp_connect(hostbuf, port, tmo, errbuf, NET_ERR_LEN)
+            net_leave_blocked(mut rt)
             if fd == NET_TIMEOUT_SENTINEL { return .Value(rt.nil) }
             if fd < 0 { return net_buf_error(mut rt, "tcp-connect failed")? }
             .Value((fd * 2).to_u64())
@@ -239,7 +260,9 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             let fd = (argument(rt, 3, 0).to_i64() / 2).to_i32()
             let max_bytes = std.num.min(argument(rt, 3, 1) / 2, NET_MAX_IO)
             let tmo = net_timeout_arg(argument(rt, 3, 2), rt.nil)
+            net_enter_blocked(rt)
             let got = Sys.udp_recv(fd, databuf, max_bytes, tmo, peerbuf, 256, portbuf, errbuf, NET_ERR_LEN)
+            net_leave_blocked(mut rt)
             if got == NET_TIMEOUT_SENTINEL { return .Value(rt.nil) }
             if got < 0 { return net_buf_error(mut rt, "udp-recv failed")? }
             let n = got.to_u64()
@@ -284,7 +307,9 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             let fd = (argument(rt, 3, 0).to_i64() / 2).to_i32()
             let count = std.num.min(argument(rt, 3, 1) / 2, NET_MAX_IO)
             let tmo = net_timeout_arg(argument(rt, 3, 2), rt.nil)
+            net_enter_blocked(rt)
             let got = Sys.sock_read(fd, databuf, count, tmo, errbuf, NET_ERR_LEN)
+            net_leave_blocked(mut rt)
             if got == NET_TIMEOUT_SENTINEL { return .Value(intern_keyword(mut rt, "TIMEOUT")?) }
             if got == 0 { return .Value(rt.nil) }
             if got < 0 { return net_buf_error(mut rt, "socket read failed")? }
@@ -296,7 +321,9 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             let start = argument(rt, 4, 2) / 2
             let end_val = argument(rt, 4, 3)
             let n = net_put_data(databuf, data, start, end_val, rt.nil)? ?? return net_error(mut rt, "socket write: invalid data or bounds")?
+            net_enter_blocked(rt)
             let sent = Sys.sock_write(fd, databuf, n, errbuf, NET_ERR_LEN)
+            net_leave_blocked(mut rt)
             if sent < 0 { return net_buf_error(mut rt, "socket write failed")? }
             .Value((sent * 2).to_u64())
         }
@@ -322,7 +349,9 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             }
             let verify: i32 = if argument(rt, 6, 4) != rt.nil { 1 } else { 0 }
             let tmo = net_timeout_arg(argument(rt, 6, 5), rt.nil)
+            net_enter_blocked(rt)
             let ptr = Sys.tls_client_open(fd, hostbuf, path1buf, alpnbuf, verify, tmo, errbuf, NET_ERR_LEN)
+            net_leave_blocked(mut rt)
             if ptr == 0 {
                 let _ = Sys.sock_close(fd)
                 return net_buf_error(mut rt, "tls-connect failed")?
@@ -347,7 +376,9 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
                 return net_error(mut rt, "tls-accept: alpn must be a string or NIL")?
             }
             let tmo = net_timeout_arg(argument(rt, 5, 4), rt.nil)
+            net_enter_blocked(rt)
             let ptr = Sys.tls_server_accept(fd, path1buf, path2buf, alpnbuf, tmo, errbuf, NET_ERR_LEN)
+            net_leave_blocked(mut rt)
             if ptr == 0 {
                 let _ = Sys.sock_close(fd)
                 return net_buf_error(mut rt, "tls-accept failed")?
@@ -362,7 +393,9 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             let ptr = rt.tls_handles.get(h) ?? return net_error(mut rt, "TLS stream is closed")?
             let count = std.num.min(argument(rt, 3, 1) / 2, NET_MAX_IO)
             let tmo = net_timeout_arg(argument(rt, 3, 2), rt.nil)
+            net_enter_blocked(rt)
             let got = Sys.tls_read(ptr, databuf, count, tmo, errbuf, NET_ERR_LEN)
+            net_leave_blocked(mut rt)
             if got == NET_TIMEOUT_SENTINEL { return .Value(intern_keyword(mut rt, "TIMEOUT")?) }
             if got == 0 { return .Value(rt.nil) }
             if got < 0 { return net_buf_error(mut rt, "tls read failed")? }
@@ -375,7 +408,9 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             let start = argument(rt, 4, 2) / 2
             let end_val = argument(rt, 4, 3)
             let n = net_put_data(databuf, data, start, end_val, rt.nil)? ?? return net_error(mut rt, "tls write: invalid data or bounds")?
+            net_enter_blocked(rt)
             let sent = Sys.tls_write(ptr, databuf, n, errbuf, NET_ERR_LEN)
+            net_leave_blocked(mut rt)
             if sent < 0 { return net_buf_error(mut rt, "tls write failed")? }
             .Value((sent * 2).to_u64())
         }
