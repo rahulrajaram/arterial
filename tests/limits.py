@@ -61,7 +61,7 @@ REFUSED=[
 ('once the class or a subclass has instances',"(progn (defclass a () ()) (make-instance 'a) (defclass a () (x)))",'other slots or superclasses for a class with instances or subclasses are not supported'),
 ('once the class or a subclass has instances',"(progn (defclass a () ()) (defclass b (a) ()) (make-instance 'b) (defclass a () (x)))",'other slots or superclasses for a class with instances or subclasses are not supported'),
 ('`:metaclass` other than','(defclass a () () (:metaclass structure-class))','metaclass'),
-('functions of Lisp such as `print-object`','(defmethod print-object ((x integer) s) x)','a method for objects of Lisp alone is not supported for its function PRINT-OBJECT'),
+('functions of Lisp such as describe-object','(defmethod describe-object ((x integer) s) x)','a method for objects of Lisp alone is not supported for its function DESCRIBE-OBJECT'),
 ('a class of its own for the function','(defgeneric g (x) (:generic-function-class foo))','this class of generic functions is not supported'),
 ("A structure can't be redefined with other slots",'(defstruct s a) (defstruct s a b)','structure'),
 ]
