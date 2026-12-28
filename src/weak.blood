@@ -18,6 +18,133 @@ fn new_weak_pointer(mut rt: Rt, target: u64) -> u64 needs { std.Unsafe } fails {
     at + TAG_OBJECT
 }
 
+/// Whether `v` is guaranteed alive after Cheney scan (either already forwarded or non-movable / outside from-space).
+@inline(always) fn is_weak_alive(c: Copier, v: u64) -> bool needs { std.Unsafe } {
+    if v >= c.from && v < c.from_end && is_movable(v) {
+        load(v - (v & 15)) & 15 == TAG_FORWARDED
+    } else {
+        true
+    }
+}
+
+/// Returns the forwarded address of a live value `v`, or `v` unchanged if it did not live in from-space.
+@inline(always) fn forwarded_or_same(c: Copier, v: u64) -> u64 needs { std.Unsafe } {
+    if v >= c.from && v < c.from_end && is_movable(v) {
+        let first = load(v - (v & 15))
+        assert first & 15 == TAG_FORWARDED
+        first - TAG_FORWARDED + (v & 15)
+    } else {
+        v
+    }
+}
+
+/// Runs the Cheney copying scan from `scan_at` up to `c.free`, recording any weak pointers
+/// and weak hash tables copied into to-space.
+fn scan_to_space(
+    mut c: Copier,
+    scan_at: u64,
+    weak_header: u64,
+    weak_table_header: u64,
+    mut weak_ptrs: Vec<u64>,
+    mut weak_tables: Vec<u64>
+) -> u64 needs { std.Unsafe } {
+    let at = scan_at
+    while at < c.free {
+        let first = load(at)
+        if is_header(first) {
+            if first == weak_header { weak_ptrs.push(at) }
+            else if first == weak_table_header { weak_tables.push(at) }
+            for i in 1..header_values(first) + 1 { forward_cell(mut c, at + i * 8) }
+            at += object_size(first)
+        } else {
+            forward_cell(mut c, at)
+            forward_cell(mut c, at + 8)
+            at += 16
+        }
+    }
+    at
+}
+
+/// Resolves weak hash tables with ephemeron fixed-point semantics:
+/// - `:KEY`: alive keys strongly retain their values; dead keys drop entries.
+/// - `:VALUE`: alive values strongly retain their keys; dead values drop entries.
+/// - `:KEY-AND-VALUE`: neither retains the other; entry drops unless both are alive.
+/// Any newly copied objects (including nested weak pointers and weak tables) are scanned to fixpoint
+/// before entries are updated or dropped.
+fn update_weak_tables(
+    rt: Rt,
+    mut c: Copier,
+    scan_at: u64,
+    weak_header: u64,
+    weak_table_header: u64,
+    mut weak_ptrs: Vec<u64>,
+    mut weak_tables: Vec<u64>,
+    collections_before: u64
+) needs { std.Unsafe } {
+    if weak_tables.len() == 0 { return }
+    let at = scan_at
+    let progress = true
+    while progress {
+        progress = false
+        let n_tables = weak_tables.len()
+        for ti in 0..n_tables {
+            let t_at = weak_tables[ti]
+            let weakness = load(t_at + TABLE_WEAK)
+            if weakness == WEAK_KEY || weakness == WEAK_VALUE {
+                let table = t_at + TAG_OBJECT
+                let entries = store_of(table)
+                let used = table_number(table, TABLE_USED)
+                for i in 0..used {
+                    let key = load(entries.key_at(i))
+                    if key == rt.removed { continue }
+                    let val = load(entries.value_at(i))
+                    if weakness == WEAK_KEY {
+                        if is_weak_alive(c, key) && !is_weak_alive(c, val) {
+                            let _ = forward(mut c, val)
+                            progress = true
+                        }
+                    } else if is_weak_alive(c, val) && !is_weak_alive(c, key) {
+                        let _ = forward(mut c, key)
+                        progress = true
+                    }
+                }
+            }
+        }
+        if progress {
+            at = scan_to_space(mut c, at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+        }
+    }
+    for t_at in weak_tables {
+        let weakness = load(t_at + TABLE_WEAK)
+        let table = t_at + TAG_OBJECT
+        let entries = store_of(table)
+        let used = table_number(table, TABLE_USED)
+        let dropped: u64 = 0
+        for i in 0..used {
+            let key = load(entries.key_at(i))
+            if key == rt.removed { continue }
+            let val = load(entries.value_at(i))
+            let k_alive = is_weak_alive(c, key)
+            let v_alive = is_weak_alive(c, val)
+            let keep = if weakness == WEAK_KEY { k_alive } else if weakness == WEAK_VALUE { v_alive } else { k_alive && v_alive }
+            if keep {
+                store(entries.key_at(i), forwarded_or_same(c, key))
+                store(entries.value_at(i), forwarded_or_same(c, val))
+            } else {
+                store(entries.key_at(i), rt.removed)
+                store(entries.value_at(i), rt.nil)
+                dropped += 1
+            }
+        }
+        if dropped > 0 {
+            let count = table_cell(table, TABLE_COUNT)
+            store(table - TAG_OBJECT + TABLE_COUNT, count - dropped * 2)
+            // Always force re-indexing on next lookup, even for lasting keys dropped in :VALUE / :KEY-AND-VALUE tables.
+            store(table - TAG_OBJECT + TABLE_INDEXED, collections_before * 2)
+        }
+    }
+}
+
 /// Updates every live weak pointer copied into to-space during this collection.
 fn update_weak_pointers(rt: Rt, c: Copier, weak_ptrs: [u64]) needs { std.Unsafe } {
     for wp_at in weak_ptrs {

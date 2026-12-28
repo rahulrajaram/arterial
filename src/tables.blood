@@ -19,6 +19,13 @@ const TABLE_USED: u64 = 24
 const TABLE_INDEXED: u64 = 32
 const TABLE_STORE: u64 = 40
 const TABLE_VALUES: u64 = 5
+/// Raw weakness word present only when a table has `header(KIND_TABLE, TABLE_VALUES, 8)`.
+const TABLE_WEAK: u64 = 48
+
+const WEAK_KEY: u64 = 1
+const WEAK_VALUE: u64 = 2
+const WEAK_KEY_AND_VALUE: u64 = 3
+const WEAK_NAMES: [str; 4] = ["NIL", ":KEY", ":VALUE", ":KEY-AND-VALUE"]
 
 /// The entries of a store, from its start: each is a key and a value. Unused ones are NIL. The key of one that was
 /// removed is `Rt.removed`, and its value is NIL, so that nothing stays alive because of it.
@@ -40,6 +47,10 @@ const TEST_NAMES: [str; 4] = ["EQ", "EQL", "EQUAL", "EQUALP"]
 
 fn has_kind(v: u64, kind: u64) -> bool needs { std.Unsafe } { v & 15 == TAG_OBJECT && header_kind(load(v - TAG_OBJECT)) == kind }
 fn is_table(v: u64) -> bool needs { std.Unsafe } { has_kind(v, KIND_TABLE) }
+fn table_weakness(table: u64) -> u64 needs { std.Unsafe } {
+    if header_bytes(load(table - TAG_OBJECT)) == 8 { load(table - TAG_OBJECT + TABLE_WEAK) } else { 0 }
+}
+fn is_weak_table(table: u64) -> bool needs { std.Unsafe } { table_weakness(table) != 0 }
 @inline fn table_cell(table: u64, cell: u64) -> u64 needs { std.Unsafe } { load(table - TAG_OBJECT + cell) }
 fn set_table_cell(table: u64, cell: u64, v: u64) needs { std.Unsafe } { set_cell(table - TAG_OBJECT + cell, v) }
 /// The number in a cell that holds a fixnum.
@@ -47,18 +58,44 @@ fn set_table_cell(table: u64, cell: u64, v: u64) needs { std.Unsafe } { set_cell
 fn test_of(table: u64) -> Test needs { std.Unsafe } { TESTS[table_number(table, TABLE_TEST)] }
 
 /// A store, by the address of its object.
+/// Ordinary stores use `header(KIND_STORE, capacity * 2, slots * 8)` so Cheney scan traces entries strongly.
+/// Weak stores use `header(KIND_STORE, 0, capacity * 16 + slots * 8)` so Cheney scan skips entries until the
+/// post-scan ephemeron fixed-point loop in `weak.blood`. Both layouts place keys, values, and slots identically.
 @derive(Copy) struct Store { at: u64 }
+fn is_weak_store_header(h: u64) -> bool { header_values(h) == 0 }
+fn store_capacity_of_header(h: u64) -> u64 {
+    if is_weak_store_header(h) { header_bytes(h) / 32 } else { header_values(h) / 2 }
+}
 fn store_of(table: u64) -> Store needs { std.Unsafe } { Store { at: table_cell(table, TABLE_STORE) - TAG_OBJECT } }
-fn Store.capacity(s: Store) -> u64 needs { std.Unsafe } { header_values(load(s.at)) / 2 }
-fn Store.slots(s: Store) -> u64 needs { std.Unsafe } { header_bytes(load(s.at)) / 8 }
+fn Store.capacity(s: Store) -> u64 needs { std.Unsafe } { store_capacity_of_header(load(s.at)) }
+fn Store.slots(s: Store) -> u64 needs { std.Unsafe } {
+    let h = load(s.at)
+    if is_weak_store_header(h) { header_bytes(h) / 16 } else { header_bytes(h) / 8 }
+}
 fn Store.key_at(s: Store, i: u64) -> u64 { s.at + STORE_ENTRIES + i * 16 }
 fn Store.value_at(s: Store, i: u64) -> u64 { s.at + STORE_ENTRIES + i * 16 + 8 }
 
 /// Where slot `i` of the index is.
-@inline fn Store.slot_at(s: Store, i: u64) -> u64 needs { std.Unsafe } { s.at + 8 + header_values(load(s.at)) * 8 + i * 8 }
+@inline fn Store.slot_at(s: Store, i: u64) -> u64 needs { std.Unsafe } {
+    let h = load(s.at)
+    let entries_bytes = if is_weak_store_header(h) { header_bytes(h) / 2 } else { header_values(h) * 8 }
+    s.at + 8 + entries_bytes + i * 8
+}
 
 /// The header of a store with this capacity.
 fn store_header(capacity: u64) -> u64 { header(KIND_STORE, capacity * 2, slotindex.slots_for(capacity) * 8) }
+fn store_header_for(capacity: u64, is_weak: bool) -> u64 {
+    let slots_bytes = slotindex.slots_for(capacity) * 8
+    if is_weak { header(KIND_STORE, 0, capacity * 16 + slots_bytes) } else { header(KIND_STORE, capacity * 2, slots_bytes) }
+}
+fn alloc_store(mut rt: Rt, capacity: u64, is_weak: bool) -> u64 needs { std.Unsafe } fails { Refused } {
+    if !is_weak {
+        return alloc_object(mut rt, KIND_STORE, capacity * 2, slotindex.slots_for(capacity) * 8)?
+    }
+    let at = alloc_object(mut rt, KIND_STORE, 0, capacity * 16 + slotindex.slots_for(capacity) * 8)?
+    for i in 0..capacity * 2 { store(at + STORE_ENTRIES + i * 8, rt.nil) }
+    at
+}
 
 /// A hash, and whether an address went into it.
 @derive(Copy) struct Hash { bits: u64, has_address: bool }
@@ -317,22 +354,30 @@ fn table_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fa
             index_entries(rt, table)
             .Value(table)
         }
+        .TableWeakness => .Value(table_weakness(table) * 2)
         _ => put_entry(mut rt)?
     }
 }
 
-/// Makes a table: the number of its test and how many entries are expected.
+/// Makes a table: the number of its test, how many entries are expected, and optional weakness code (nil/0 or 1..3).
 fn new_table(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     let capacity = FEWEST_ENTRIES
     while capacity < std.num.min(count_argument(rt, 3, 1), LARGEST_HINT) { capacity *= 2 }
-    let table = header(KIND_TABLE, TABLE_VALUES, 0)
-    if !has_room(mut rt, object_size(table) + object_size(store_header(capacity))) { return heap_error(rt) }
-    let entries = alloc_object(mut rt, KIND_STORE, capacity * 2, slotindex.slots_for(capacity) * 8)?
-    let at = alloc_object(mut rt, KIND_TABLE, TABLE_VALUES, 0)? + TAG_OBJECT
+    let w_arg = argument(rt, 3, 2)
+    let weakness: u64 = if w_arg == rt.nil { 0 } else { w_arg / 2 }
+    assert weakness <= WEAK_KEY_AND_VALUE
+    let weak = weakness != 0
+    let raw_bytes: u64 = if weak { 8 } else { 0 }
+    let table = header(KIND_TABLE, TABLE_VALUES, raw_bytes)
+    let sh = store_header_for(capacity, weak)
+    if !has_room(mut rt, object_size(table) + object_size(sh)) { return heap_error(rt) }
+    let entries = alloc_store(mut rt, capacity, weak)?
+    let at = alloc_object(mut rt, KIND_TABLE, TABLE_VALUES, raw_bytes)? + TAG_OBJECT
     set_table_cell(at, TABLE_TEST, argument(rt, 3, 0))
     set_table_cell(at, TABLE_COUNT, 0)
     set_table_cell(at, TABLE_USED, 0)
     set_table_cell(at, TABLE_STORE, entries + TAG_OBJECT)
+    if weak { store(at - TAG_OBJECT + TABLE_WEAK, weakness) }
     .Value(at)
 }
 
@@ -360,9 +405,12 @@ fn put_entry(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } 
             index_entries(rt, table)
             continue
         }
-        if capacity == MOST_ENTRIES { fail refuse("a hash table can have at most $MOST_ENTRIES entries") }
-        if !has_room(mut rt, object_size(store_header(capacity * 2))) { return heap_error(rt) }
-        let larger = alloc_object(mut rt, KIND_STORE, capacity * 4, slotindex.slots_for(capacity * 2) * 8)?
+        let weak = is_weak_table(table)
+        let max_entries = if weak { MOST_ENTRIES / 2 } else { MOST_ENTRIES }
+        if capacity == max_entries { fail refuse("a hash table can have at most $max_entries entries") }
+        let sh = store_header_for(capacity * 2, weak)
+        if !has_room(mut rt, object_size(sh)) { return heap_error(rt) }
+        let larger = alloc_store(mut rt, capacity * 2, weak)?
         let same = argument(rt, 3, 1)
         let smaller = store_of(same)
         let keeps_numbers = table_cell(same, TABLE_COUNT) == table_cell(same, TABLE_USED)
@@ -397,13 +445,21 @@ fn move_entries(rt: Rt, table: u64, to: Store) needs { std.Unsafe } {
 /// Traps unless the table at `at` is sound. It may not have been indexed since the last collection.
 fn check_table(rt: Rt, at: u64) needs { std.Unsafe } {
     let table = at + TAG_OBJECT
-    assert load(at) == header(KIND_TABLE, TABLE_VALUES, 0)
+    let h = load(at)
+    let weak = header_bytes(h) == 8
+    if weak {
+        assert h == header(KIND_TABLE, TABLE_VALUES, 8)
+        let w = load(at + TABLE_WEAK)
+        assert w >= WEAK_KEY && w <= WEAK_KEY_AND_VALUE
+    } else {
+        assert h == header(KIND_TABLE, TABLE_VALUES, 0)
+    }
     assert table_number(table, TABLE_TEST) < 4 && has_kind(table_cell(table, TABLE_STORE), KIND_STORE)
     let entries = store_of(table)
     let capacity = entries.capacity()
     let used = table_number(table, TABLE_USED)
     // `emit_probe` relies on as many slots as values.
-    assert load(entries.at) == store_header(capacity) && used <= capacity && entries.slots() == capacity * 2
+    assert load(entries.at) == store_header_for(capacity, weak) && used <= capacity && entries.slots() == capacity * 2
     let live: u64 = 0
     for i in 0..used {
         if load(entries.key_at(i)) != rt.removed { live += 1 } else { assert load(entries.value_at(i)) == rt.nil }

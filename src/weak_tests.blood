@@ -193,3 +193,225 @@ test "finalizers registered on main and worker threads survive worker-coordinate
         assert result_of(program) == "(:DONE (0 1 :KEEP :ME) 1 1)\n"
     } }
 }
+
+test "weak hash tables report weakness, type, print cleanly, and validate arguments" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let ((plain (make-hash-table))
+       (wk (arterial:make-weak-hash-table :test 'eq :size 8 :weakness :key))
+       (wv (arterial:make-weak-hash-table :test 'eql :weakness :value))
+       (wkv (arterial:make-weak-hash-table :test 'equal :weakness :key-and-value))
+       (wn (arterial:make-weak-hash-table :test 'equalp :weakness nil)))
+  (list (arterial:hash-table-weakness plain)
+        (arterial:hash-table-weakness wk)
+        (arterial:hash-table-weakness wv)
+        (arterial:hash-table-weakness wkv)
+        (arterial:hash-table-weakness wn)
+        (hash-table-p wk)
+        (hash-table-test wk)
+        (hash-table-test wkv)
+        (>= (hash-table-size wk) 8)
+        (princ-to-string plain)
+        (princ-to-string wk)
+        (princ-to-string wv)
+        (princ-to-string wkv)
+        (princ-to-string wn)
+        (equalp plain wn)
+        (handler-case (arterial:make-weak-hash-table :weakness :key-or-value)
+          (type-error () :bad-weakness))
+        (handler-case (arterial:make-weak-hash-table :weakness 123)
+          (type-error () :bad-weakness2))
+        (handler-case (arterial:hash-table-weakness '(1 2))
+          (type-error () :bad-table))
+        (handler-case (arterial:make-weak-hash-table :test 'car)
+          (type-error () :bad-test))
+        (handler-case (arterial:make-weak-hash-table :size -1)
+          (type-error () :bad-size))))"#
+        assert result_of(program) == "(NIL :KEY :VALUE :KEY-AND-VALUE NIL T EQ EQUAL T \"#<HASH-TABLE :TEST EQL :COUNT 0>\" \"#<HASH-TABLE :TEST EQ :COUNT 0 :WEAKNESS :KEY>\" \"#<HASH-TABLE :TEST EQL :COUNT 0 :WEAKNESS :VALUE>\" \"#<HASH-TABLE :TEST EQUAL :COUNT 0 :WEAKNESS :KEY-AND-VALUE>\" \"#<HASH-TABLE :TEST EQUALP :COUNT 0>\" NIL :BAD-WEAKNESS :BAD-WEAKNESS2 :BAD-TABLE :BAD-TEST :BAD-SIZE)\n"
+    } }
+}
+
+test "weakness :key retains values of live keys, drops dead keys, handles ephemeron cycles and chains, and fires finalizers" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let ((ht (arterial:make-weak-hash-table :test 'eq :weakness :key))
+       (live-k (cons :live :key))
+       (live-v (cons :live :val))
+       (dead-k (cons :dead :key))
+       (dead-v (cons :dead :val))
+       (cyc-k (cons :cyc nil))
+       (chain-k1 (cons :c1 :k))
+       (chain-k2 (cons :c2 :k))
+       (chain-v2 (cons :c2 :v))
+       (fin-dead-k 0)
+       (fin-dead-v 0)
+       (fin-live-v 0))
+  (let ((wp-live-v (arterial:make-weak-pointer live-v))
+        (wp-dead-k (arterial:make-weak-pointer dead-k))
+        (wp-cyc-k (arterial:make-weak-pointer cyc-k))
+        (wp-chain-v2 (arterial:make-weak-pointer chain-v2)))
+    (setf (gethash live-k ht) live-v)
+    (setf (gethash dead-k ht) dead-v)
+    (setf (gethash 42 ht) (cons :imm :val))
+    ;; Ephemeron cycle: cyc-k is only referenced by its own value.
+    (setf (gethash cyc-k ht) (list cyc-k))
+    ;; Ephemeron chain: chain-k1 -> chain-k2 -> chain-v2.
+    (setf (gethash chain-k1 ht) chain-k2)
+    (setf (gethash chain-k2 ht) chain-v2)
+    (arterial:finalize dead-k (lambda () (setq fin-dead-k (1+ fin-dead-k))))
+    (arterial:finalize dead-v (lambda () (setq fin-dead-v (1+ fin-dead-v))))
+    (arterial:finalize live-v (lambda () (setq fin-live-v (1+ fin-live-v))))
+    (setq live-v nil dead-k nil dead-v nil cyc-k nil chain-k2 nil chain-v2 nil)
+    (arterial:gc)
+    (arterial:gc)
+    (let ((v-live (gethash live-k ht))
+          (v-imm (gethash 42 ht))
+          (k2 (gethash chain-k1 ht)))
+      (list (hash-table-count ht)
+            (car v-live) (cdr v-live)
+            (multiple-value-bind (v ok) (arterial:weak-pointer-value wp-live-v) (and ok (eq v v-live)))
+            (multiple-value-bind (v ok) (arterial:weak-pointer-value wp-dead-k) (list v ok))
+            (multiple-value-bind (v ok) (arterial:weak-pointer-value wp-cyc-k) (list v ok))
+            (car v-imm) (cdr v-imm)
+            (car (gethash k2 ht)) (cdr (gethash k2 ht))
+            (multiple-value-bind (v ok) (arterial:weak-pointer-value wp-chain-v2) ok)
+            fin-dead-k fin-dead-v fin-live-v))))"#
+        assert result_of(program) == "(4 :LIVE :VAL T (NIL NIL) (NIL NIL) :IMM :VAL :C2 :V T 1 1 0)\n"
+        assert result_with(program, STRESS) == "(4 :LIVE :VAL T (NIL NIL) (NIL NIL) :IMM :VAL :C2 :V T 1 1 0)\n"
+    } }
+}
+
+test "weakness :value retains keys of live values, drops dead values including lasting keys, and chains" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let ((ht (arterial:make-weak-hash-table :test 'eql :weakness :value))
+       (live-k (cons :lk :x))
+       (live-v (cons :lv :x))
+       (dead-k (cons :dk :x))
+       (dead-v (cons :dv :x))
+       (chain-k1 (cons :ck1 :x))
+       (chain-v1 (cons :cv1 :x))
+       (chain-k2 (cons :ck2 :x))
+       (fin-dead-k 0))
+  (let ((wp-live-k (arterial:make-weak-pointer live-k))
+        (wp-dead-k (arterial:make-weak-pointer dead-k))
+        (wp-chain-k2 (arterial:make-weak-pointer chain-k2)))
+    (setf (gethash live-k ht) live-v)
+    (setf (gethash dead-k ht) dead-v)
+    (setf (gethash 99 ht) (cons :drop :me))
+    (setf (gethash chain-k1 ht) chain-v1)
+    (setf (gethash chain-k2 ht) chain-k1)
+    (arterial:finalize dead-k (lambda () (setq fin-dead-k (1+ fin-dead-k))))
+    (setq live-k nil dead-k nil dead-v nil chain-k1 nil chain-k2 nil)
+    (arterial:gc)
+    (arterial:gc)
+    (multiple-value-bind (v99 found99) (gethash 99 ht)
+      (list (hash-table-count ht)
+            v99 found99
+            (multiple-value-bind (v ok) (arterial:weak-pointer-value wp-live-k) (and ok (eq (gethash v ht) live-v)))
+            (multiple-value-bind (v ok) (arterial:weak-pointer-value wp-dead-k) (list v ok))
+            (multiple-value-bind (v ok) (arterial:weak-pointer-value wp-chain-k2) (and ok (eq (car v) :ck2)))
+            fin-dead-k))))"#
+        assert result_of(program) == "(3 NIL NIL T (NIL NIL) T 1)\n"
+        assert result_with(program, STRESS) == "(3 NIL NIL T (NIL NIL) T 1)\n"
+    } }
+}
+
+test "weakness :key-and-value drops entry unless both key and value are strongly live" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let ((ht (arterial:make-weak-hash-table :test 'eq :weakness :key-and-value))
+       (k-both (cons :kb 1)) (v-both (cons :vb 1))
+       (k-only (cons :ko 2)) (v-drop1 (cons :vd1 2))
+       (k-drop2 (cons :kd2 3)) (v-only (cons :vo 3))
+       (v-imm-drop (cons :vid 4)))
+  (let ((wp-vd1 (arterial:make-weak-pointer v-drop1))
+        (wp-kd2 (arterial:make-weak-pointer k-drop2)))
+    (setf (gethash k-both ht) v-both)
+    (setf (gethash k-only ht) v-drop1)
+    (setf (gethash k-drop2 ht) v-only)
+    (setf (gethash 7 ht) v-imm-drop)
+    (setq v-drop1 nil k-drop2 nil v-imm-drop nil)
+    (arterial:gc)
+    (arterial:gc)
+    (multiple-value-bind (v7 f7) (gethash 7 ht)
+      (list (hash-table-count ht)
+            (eq (gethash k-both ht) v-both)
+            (gethash k-only ht)
+            v7 f7
+            (multiple-value-bind (v ok) (arterial:weak-pointer-value wp-vd1) (list v ok))
+            (multiple-value-bind (v ok) (arterial:weak-pointer-value wp-kd2) (list v ok))
+            (car v-only)))))"#
+        assert result_of(program) == "(1 T NIL NIL NIL (NIL NIL) (NIL NIL) :VO)\n"
+        assert result_with(program, STRESS) == "(1 T NIL NIL NIL (NIL NIL) (NIL NIL) :VO)\n"
+    } }
+}
+
+test "weak hash tables support remhash, clrhash, maphash, iterator, equal/equalp keys, and rehashing" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let ((ht (arterial:make-weak-hash-table :test 'equal :size 8 :weakness :key))
+       (keep nil)
+       (sum 0))
+  (dotimes (i 40)
+    (let ((k (list :k i)))
+      (setf (gethash k ht) (* i 10))
+      (when (evenp i)
+        (setq keep (cons k keep)))))
+  (arterial:gc)
+  ;; Insert more entries after dead ones dropped to trigger compaction and rehashing.
+  (let ((after-gc (hash-table-count ht))
+        (extra-keep nil))
+    (dotimes (i 20)
+      (let ((ek (list :extra i)))
+        (setf (gethash ek ht) i)
+        (when (< i 5) (setq extra-keep (cons ek extra-keep)))))
+    (arterial:gc)
+    (remhash (car keep) ht)
+    (let ((mapped 0) (iterated 0))
+      (maphash (lambda (k v) (declare (ignore k)) (setq mapped (1+ mapped)) (setq sum (+ sum v))) ht)
+      (with-hash-table-iterator (next ht)
+        (tagbody lp
+          (multiple-value-bind (more k v) (next)
+            (declare (ignore k v))
+            (when more
+              (setq iterated (1+ iterated))
+              (go lp)))))
+      (let ((c-before (hash-table-count ht))
+            (found-copy (gethash (list :k 2) ht))
+            (found-extra (gethash (list :extra 3) ht)))
+        (clrhash ht)
+        (list after-gc c-before mapped iterated found-copy found-extra (hash-table-count ht))))))"#
+        assert result_of(program) == "(20 24 24 24 20 3 0)\n"
+        assert result_with(program, STRESS) == "(20 24 24 24 20 3 0)\n"
+    } }
+}
+
+test "weak hash tables survive nested weak tables and worker-coordinated STW GC" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let ((outer (arterial:make-weak-hash-table :test 'eq :weakness :key))
+       (inner (arterial:make-weak-hash-table :test 'eq :weakness :key))
+       (ok-key (cons :outer :key))
+       (ik-live (cons :inner :live))
+       (iv-live (cons :inner :val)))
+  (setf (gethash ik-live inner) iv-live)
+  (setf (gethash (cons :inner :dead) inner) (cons :inner :dv))
+  (setf (gethash ok-key outer) inner)
+  (setq inner nil iv-live nil)
+  (let ((w (arterial:make-thread
+             (lambda ()
+               (let ((local (arterial:make-weak-hash-table :test 'eq :weakness :key))
+                     (lk (cons :wk :live))
+                     (lv (cons :wv :live)))
+                 (setf (gethash lk local) lv)
+                 (setf (gethash (cons :wk :dead) local) (cons :wv :dead))
+                 (setq lv nil)
+                 (let ((i 0))
+                   (tagbody lp
+                     (when (< i 5) (arterial:gc) (setq i (1+ i)) (go lp))))
+                 (list (hash-table-count local) (car (gethash lk local)) (cdr (gethash lk local)))))
+             :name "wht-worker")))
+    (let ((wr (arterial:join-thread w)))
+      (arterial:gc)
+      (let* ((in (gethash ok-key outer))
+             (lv (gethash ik-live in)))
+        (list wr (hash-table-count outer) (hash-table-count in) (car lv) (cdr lv))))))"#
+        assert result_of(program) == "((1 :WV :LIVE) 1 1 :INNER :VAL)\n"
+        assert result_with(program, STRESS) == "((1 :WV :LIVE) 1 1 :INNER :VAL)\n"
+    } }
+}

@@ -62,22 +62,53 @@ fn census(rt: Rt, waiting: bool) -> Census needs { Sys, std.Unsafe } {
         for i in 0..Sys.fin_len(rt.shared) { todo.push(Sys.fin_get_fn(rt.shared, i)) }
     }
     for cell in root_cells(rt, waiting) { todo.push(load(cell)) }
+    let weak_table_header = header(KIND_TABLE, TABLE_VALUES, 8)
+    let weak_tables: Vec<u64> = []
     let out = Census {}
-    while todo.len() > 0 {
-        let v = todo[todo.len() - 1]
-        todo.truncate(todo.len() - 1)
-        let at = v / 16 * 16
-        if !is_movable(v) || !is_in_heap(rt, at) || seen[(at - rt.heap) / 16] { continue }
-        seen[(at - rt.heap) / 16] = true
-        let first = load(at)
-        out.objects += 1
-        if is_header(first) {
-            for i in 1..header_values(first) + 1 { todo.push(load(at + i * 8)) }
-            out.bytes += object_size(first)
-        } else {
-            todo.push(first)
-            todo.push(load(at + 8))
-            out.bytes += 16
+    let progress = true
+    while progress {
+        while todo.len() > 0 {
+            let v = todo[todo.len() - 1]
+            todo.truncate(todo.len() - 1)
+            let at = v / 16 * 16
+            if !is_movable(v) || !is_in_heap(rt, at) || seen[(at - rt.heap) / 16] { continue }
+            seen[(at - rt.heap) / 16] = true
+            let first = load(at)
+            out.objects += 1
+            if is_header(first) {
+                if first == weak_table_header { weak_tables.push(at) }
+                for i in 1..header_values(first) + 1 { todo.push(load(at + i * 8)) }
+                out.bytes += object_size(first)
+            } else {
+                todo.push(first)
+                todo.push(load(at + 8))
+                out.bytes += 16
+            }
+        }
+        progress = false
+        for t_at in weak_tables {
+            let weakness = load(t_at + TABLE_WEAK)
+            if weakness == WEAK_KEY || weakness == WEAK_VALUE {
+                let table = t_at + TAG_OBJECT
+                let entries = store_of(table)
+                let used = table_number(table, TABLE_USED)
+                for i in 0..used {
+                    let key = load(entries.key_at(i))
+                    if key == rt.removed { continue }
+                    let val = load(entries.value_at(i))
+                    let k_at = key / 16 * 16
+                    let v_at = val / 16 * 16
+                    let k_live = !is_movable(key) || !is_in_heap(rt, k_at) || seen[(k_at - rt.heap) / 16]
+                    let v_live = !is_movable(val) || !is_in_heap(rt, v_at) || seen[(v_at - rt.heap) / 16]
+                    if weakness == WEAK_KEY && k_live && !v_live {
+                        todo.push(val)
+                        progress = true
+                    } else if weakness == WEAK_VALUE && v_live && !k_live {
+                        todo.push(key)
+                        progress = true
+                    }
+                }
+            }
         }
     }
     out
@@ -105,6 +136,10 @@ fn check_collection(rt: Rt, waiting: bool, before: Census, old: u64, old_end: u6
         if is_header(first) && header_kind(first) == KIND_NUMBER { match header_values(first) { 0 => check_double(at), 2 => check_ratio(at), 3 => check_complex(at), _ => assert false } }
         if is_header(first) && header_kind(first) == KIND_STRUCTURE { check_structure(rt, at) }
         if is_header(first) && header_kind(first) == KIND_TABLE { check_table(rt, at) }
+        if is_header(first) && header_kind(first) == KIND_STORE && is_weak_store_header(first) {
+            let n = store_capacity_of_header(first) * 2
+            for i in 0..n { cells.push(at + 8 + i * 8) }
+        }
         if is_header(first) && header_kind(first) == KIND_VECTOR { assert header_bytes(first) == 0 && (header_values(first) % 2 == 1 || load(at + size - 8) == 0) }
         // The word that rounds a function up to a multiple of 16.
         if is_header(first) && header_kind(first) == KIND_FUNCTION && header_values(first) % 2 == 0 { assert load(at + 8 + header_values(first) * 8) == 0 }
@@ -234,7 +269,7 @@ fn check_no_old_address(rt: Rt, waiting: bool, old: u64, old_end: u64) needs { S
         let first = load(object)
         let size: u64 = if is_header(first) { object_size(first) } else { 16 }
         // So can a slot in the index of a hash table.
-        let end = if is_header(first) && header_kind(first) == KIND_STORE { object + 8 + header_values(first) * 8 } else { object + size }
+        let end = if is_header(first) && header_kind(first) == KIND_STORE { object + 8 + store_capacity_of_header(first) * 16 } else { object + size }
         if !is_header(first) || header_kind(first) != KIND_STRING && header_kind(first) != KIND_RAW && (header_kind(first) != KIND_NUMBER || header_values(first) > 0) { check_words(object, end, old, old_end) }
         object += size
     }
