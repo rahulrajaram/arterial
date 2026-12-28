@@ -7,10 +7,10 @@ namespace arterial
 
 /// The errors that end a form. The code of each is its place in `FAULTS`, so that no two can share one.
 @derive(Copy, Eq) enum Fault {
-    None, Type, Bignum, Heap, Arguments, Undefined, Unbound, Division, Stack, Package, Simple, Values, UnboundSlot, Condition, Control, End, Reader, Overflow, Underflow
+    None, Type, Bignum, Heap, Arguments, Undefined, Unbound, Division, Stack, Package, Simple, Values, UnboundSlot, Condition, Control, CallLimit, End, Reader, Overflow, Underflow
 }
 struct FaultName { fault: Fault, name: str }
-const FAULTS: [FaultName; 19] = [
+const FAULTS: [FaultName; 20] = [
     FaultName { fault: .None, name: "" }
     FaultName { fault: .Type, name: "TYPE-ERROR" }
     FaultName { fault: .Bignum, name: "NEEDS-BIGNUM" }
@@ -26,6 +26,7 @@ const FAULTS: [FaultName; 19] = [
     FaultName { fault: .UnboundSlot, name: "UNBOUND-SLOT" }
     FaultName { fault: .Condition, name: "CONDITION" }
     FaultName { fault: .Control, name: "CONTROL-ERROR" }
+    FaultName { fault: .CallLimit, name: "CALL-LIMIT-EXCEEDED" }
     // Only the host raises these.
     FaultName { fault: .End, name: "END-OF-FILE" }
     FaultName { fault: .Reader, name: "READER-ERROR" }
@@ -64,6 +65,8 @@ const ERR_UNBOUND_SLOT: u64 = code_for(.UnboundSlot)
 const ERR_CONDITION: u64 = code_for(.Condition)
 /// An exit to something that has ended.
 const ERR_CONTROL: u64 = code_for(.Control)
+/// Operator-level hard call limit exhausted (uncatchable, exits 4).
+const ERR_CALL_LIMIT: u64 = code_for(.CallLimit)
 /// The last one that has an exit in generated code.
 const LAST_ERROR: u64 = ERR_END - 1
 /// READ-FROM-STRING came to the end of the text, or found a mistake in it.
@@ -111,6 +114,7 @@ struct Fn {
     /// Whether every value of the block is wanted.
     blocks_all: Vec<bool> = []
     tags: Vec<x64.Label> = []
+    tags_seen: Vec<bool> = []
     /// What is to be undone here, and how much of it there was where each block and tag is.
     bound: Vec<Bound> = []
     blocks_bound: Vec<u64> = []
@@ -129,6 +133,7 @@ struct Fn {
     parameters: Vec<Parameter> = []
     /// The bindings of the LET* that gives parameters their values, if there is one.
     parameter_bindings: u64 = NO_BODY
+    track_calls: bool = false
     records: Records = Records {}
 }
 
@@ -163,6 +168,14 @@ fn stub(mut f: Fn, error: u64, is_left: bool, want: u64) -> x64.Label {
 fn record(mut f: Fn) { f.records.add(Record { offset: f.a.len(), place: f.place, ready: f.ready, safe: f.safe }) }
 
 @inline(never) fn plain_stub(mut f: Fn, error: u64) -> x64.Label { stub(mut f, error, false, 0) }
+
+/// Decrements the operator-level call-limit counter and traps when exhausted.
+/// Emitted only when call-limit tracking is active (0 bytes/cycles when disabled).
+fn emit_call_limit_check(mut f: Fn) {
+    if !f.track_calls { return }
+    f.a.alu_mem_imm(.Sub, field(CTX_CALLS_LEFT), 1)
+    trap_if(mut f, .Equal, ERR_CALL_LIMIT)
+}
 
 fn trap_if(mut f: Fn, c: x64.Cond, error: u64) {
     let l = plain_stub(mut f, error)
@@ -793,6 +806,7 @@ enum NodeKind { Leaf, Call, Values, Other }
         .Closure(n) => emit_closure(mut f, t, n, Range {})
         .Go(tag) => {
             let index = tag - t.functions[f.function].tags.from
+            if f.tags_seen[index] { emit_call_limit_check(mut f) }
             emit_unbind(mut f, f.tags_bound[index])
             f.a.jump(f.tags[index])
         }
@@ -1027,6 +1041,7 @@ fn emit_designated(mut f: Fn, argument: u64) {
     trap_type(mut f, .NotEqual, packed_want(A_PROPER_LIST, 0, 0))
     f.a.alu_load(.Cmp, .Rsp, field(CTX_STACK_LIMIT))
     trap_if(mut f, .Below, ERR_STACK)
+    emit_call_limit_check(mut f)
     f.a.push_mem(x64.at(.Rax, 0 - TAG_CONS.to_i64()))
     f.a.load(.Rax, x64.at(.Rax, 8 - TAG_CONS.to_i64()))
     f.a.alu32_imm(.Add, .Rdi, 1)
@@ -1691,7 +1706,9 @@ fn emit_pop_list(mut f: Fn) {
     }
     for i in 0..all.len {
         if t.nodes[t.children[all.at + i]].node is .Tag(tag) {
-            f.a.bind(f.tags[tag - t.functions[f.function].tags.from])
+            let index = tag - t.functions[f.function].tags.from
+            f.tags_seen[index] = true
+            f.a.bind(f.tags[index])
             reset_depth(mut f, depth)
         } else { gen_child(mut f, t, all, i)? }
     }
@@ -2447,12 +2464,12 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
     if k > MAX_PARAMETERS { fail refuse("a function can have at most $MAX_PARAMETERS required parameters") }
     let a = x64.Asm.new()
     let entry = a.new_label()
-    let f = Fn { a: move a, entry: entry, function: n, place: t.functions[n].place, parameters: parameters.clone() }
+    let f = Fn { a: move a, entry: entry, function: n, place: t.functions[n].place, parameters: parameters.clone(), track_calls: rt.call_limit != 0 }
     if parameters.any(|p| p.holder is .Binding(_)) && t.nodes[body].node is .Let { bindings, .. } { f.parameter_bindings = bindings.at }
     for _ in first..t.functions[n].variables.to { f.variables.push(0) }
     for _ in t.functions[n].blocks.from..t.functions[n].blocks.to { f.blocks.push(f.a.new_label()); f.blocks_all.push(false); f.blocks_bound.push(0) }
     f.first_tag = t.functions[n].tags.from
-    for _ in t.functions[n].tags.from..t.functions[n].tags.to { f.tags.push(f.a.new_label()); f.tags_bound.push(0) }
+    for _ in t.functions[n].tags.from..t.functions[n].tags.to { f.tags.push(f.a.new_label()); f.tags_seen.push(false); f.tags_bound.push(0) }
     f.a.bind(f.entry)
     f.a.push(.Rbp)
     f.a.mov(.Rbp, .Rsp)
@@ -2468,6 +2485,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
     if !varies { f.ready = given }
     f.a.alu_load(.Cmp, .Rsp, field(CTX_STACK_LIMIT))
     trap_if(mut f, .Below, ERR_STACK)
+    emit_call_limit_check(mut f)
     if varies {
         // The count, as a fixnum, for the way out.
         f.a.lea(.Rax, x64.at_index(.Rcx, .Rcx, .One, 0))
@@ -2544,6 +2562,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         }
         // How many there were, as a fixnum. The collector sees this value.
         if s.error == ERR_ARGUMENTS { f.a.lea(.Rax, x64.at_index(.Rcx, .Rcx, .One, 0)) }
+        if s.error == ERR_CALL_LIMIT { f.a.mov(.Rax, NIL) }
         if s.want & 255 == AN_INDEX { f.a.store(field(CTX_LENGTH), .Rcx) }
         f.a.call_mem(field(exit_cell(s.error)))
         f.records.add(Record { offset: f.a.len(), place: s.place, ready: s.ready })
