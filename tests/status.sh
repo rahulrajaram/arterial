@@ -24,7 +24,7 @@ check 1 "ERROR TYPE-ERROR | ERROR END-OF-FILE" "(car 1) (list 1"
 check 1 "1 | ERROR READER-ERROR" "1 ) 2"
 check 1 "ERROR READER-ERROR" "(no-package:f) 2"
 check 0 '1 | (#P"a") | 2' '1 (list #p"a") 2'
-check 3 "1" '1 (list #p"a[b]") 2'
+check 3 "1" '1 (list (make-pathname :device "D")) 2'
 # A refusal where handlers wait says why none of them saw it.
 printf '(handler-case (dribble "x") (error () 1))' >"$tmp/p.lisp"
 timeout 10 ./arterial "$tmp/p.lisp" 2>&1 | grep -q 'note: arterial stopped on purpose' || { echo "FAIL a refusal inside HANDLER-CASE has no note"; bad=1; }
