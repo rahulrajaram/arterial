@@ -24,6 +24,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('compile','emit_closure','cell','an object being made'),
  ('conditions','new_condition','.*','an object being made'),
  ('entries','new_environment','.*','an object being made'),
+ ('entries','call_worker_reader_callback',r'args_buf( \+ (8|16))?','scratch buffer outside the heap for worker reader callback arguments'),
  ('heap','alloc_object|alloc_string|new_function|cons|new_string|new_symbol_unlocked|alloc_symbol_space_bytes','.*','an object being made'),
  ('image','copy_object',r'to \+ i \* 8','an object being made'),
  ('ready_cache','cached_image',r'.*\(name.*','a C path buffer in mapped memory'),
@@ -82,6 +83,8 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('packages','write_pkg_name_scratch',r'.*','bytes for the system, outside the heap'),
  ('packages','sync_pkg_to_shared',r'uses_dst \+ i \* 8','scratch array outside the heap for syncing package uses'),
  ('packages','package_request',r'sym_out','scratch slot outside the heap for symbol lookup output'),
+ ('packages',r'intern_in|print_symbol_from',r'sym_out','scratch slot outside the heap for worker symbol lookup output'),
+ ('reader','read_prefixed',r'sym_out','scratch slot outside the heap for worker symbol lookup output'),
  ('conditions','write_u64_scratch',r'dst \+ i \* 8','scratch array outside the heap for syncing condition metadata'),
 ]
 def target(s):
