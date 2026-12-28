@@ -52,7 +52,6 @@ REFUSED=[
 ('a package that uses KEYWORD or itself','(use-package "KEYWORD")','a package that uses KEYWORD or itself is not supported'),
 ('a DEFPACKAGE form again with less than before','(progn (defpackage "P" (:use "CL")) (defpackage "P" (:use)))','with less than before'),
 ('(expt 2 #c(1 2))','(expt 2 #c(1 2))','EXPT with a complex number for the power is not supported'),
-('`(expt -8 1/3)`','(expt -8 1/3)','EXPT of a number below zero is not supported'),
 ('`(log -8 2)`','(log -8 2)','LOG with a base is not supported if one of the two is below zero'),
 ('`(log -8 2)`','(log 8 -2)','LOG with a base is not supported if one of the two is below zero'),
 ('shrinking storage below the end',"(let ((v (make-array 3 :adjustable t))) (make-array '(1 2) :displaced-to v) (adjust-array v 1))",'ADJUST-ARRAY would shrink below'),

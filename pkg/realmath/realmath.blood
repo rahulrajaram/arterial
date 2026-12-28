@@ -236,6 +236,10 @@ enum Task {
     At(Function, Argument)
     /// The first to the power of the second.
     Power(Argument, Argument)
+    /// The first to the power of the second, multiplied by 2^shift.
+    PowerScaled(Argument, Argument, i64)
+    /// (cos or sin)(pi * rem / down) * (|x|^y, or 1 when is_unit).
+    PowerTrig(Argument, Argument, Vec<u64>, bool, bool)
     /// The logarithm of the first to the base of the second.
     Log(Argument, Argument)
 }
@@ -244,6 +248,8 @@ fn task_bounds(t: Task, bits: u64) -> Scaled {
     match t {
         .At(f, x) => bounds(f, x, bits)
         .Power(x, y) => exponential(exponent(x, y, bits), bits)
+        .PowerScaled(x, y, shift) => { let b = exponential(exponent(x, y, bits), bits); Scaled { value: move b.value, power: b.power + shift } }
+        .PowerTrig(x, y, rem, is_unit, is_sin) => power_trig_bounds(x, y, rem, is_unit, is_sin, bits)
         .Log(x, base) => log_bounds(x, base, bits)
     }
 }
@@ -251,7 +257,8 @@ fn task_bounds(t: Task, bits: u64) -> Scaled {
 fn task_first_bits(t: Task, precision: u64) -> u64 {
     match t {
         .At(f, x) => first_bits(f, x, precision)
-        .Power(x, y) => precision + 40 + exponent_bits(x, y)
+        .Power(x, y) | .PowerScaled(x, y, _) => precision + 40 + exponent_bits(x, y)
+        .PowerTrig(x, y, _, is_unit, _) => precision + 40 + if is_unit { 0u64 } else { exponent_bits(x, y) }
         .Log(_, _) => precision + 40
     }
 }
@@ -259,7 +266,8 @@ fn task_first_bits(t: Task, precision: u64) -> u64 {
 fn task_far_answer<T>(t: Task, move one: T) -> Option<Answer<T>> {
     match t {
         .At(f, x) => if is_far(f, x) { .Some(far_answer(f, x, move one)) } else { .None }
-        .Power(x, y) => match far_power(x, y) { .None => .None, .Some(is_large) => .Some(if is_large { .TooLarge } else { .TooSmall }) }
+        .Power(x, y) | .PowerScaled(x, y, _) => match far_power(x, y) { .None => .None, .Some(is_large) => .Some(if is_large { .TooLarge } else { .TooSmall }) }
+        .PowerTrig(x, y, _, is_unit, _) => if is_unit { .None } else { match far_power(x, y) { .None => .None, .Some(is_large) => .Some(if is_large { .TooLarge } else { .TooSmall }) } }
         .Log(_, _) => .None
     }
 }
@@ -267,8 +275,9 @@ fn task_far_answer<T>(t: Task, move one: T) -> Option<Answer<T>> {
 /// The value if it is one of the few that no number of bits decides, as an integer and a power of two.
 fn task_exact(t: Task, b: Scaled, bits: u64) -> Option<(Vec<u64>, i64)> {
     match t {
-        .At(_, _) => .None
+        .At(_, _) | .PowerTrig(_, _, _, _, _) => .None
         .Power(x, y) => { let (n, power) = candidate(b, bits) ?? return .None; if is_power(n, power, x, y) { .Some((move n, power)) } else { .None } }
+        .PowerScaled(x, y, shift) => { let (n, power) = candidate(b, bits) ?? return .None; if is_power(n, power - shift, x, y) { .Some((move n, power)) } else { .None } }
         .Log(x, base) => { let (n, power) = candidate(b, bits) ?? return .None; if is_log(n, power, x, base) { .Some((move n, power)) } else { .None } }
     }
 }
@@ -323,6 +332,63 @@ pub fn value_f32(f: Function, top: [u64], bottom: [u64]) -> Answer<f32> { work_f
 /// second not 0.
 pub fn power_f64(top: [u64], bottom: [u64], up: [u64], down: [u64]) -> Answer<f64> { work_f64(.Power(argument(top, bottom), argument(up, down))) }
 pub fn power_f32(top: [u64], bottom: [u64], up: [u64], down: [u64]) -> Answer<f32> { work_f32(.Power(argument(top, bottom), argument(up, down))) }
+
+/// `|x|^y * cos(pi * y)` (when `is_sin` is false) or `|x|^y * sin(pi * y)` (when `is_sin` is true).
+/// Both ratios are in lowest terms with `bottom > 0`, `down > 1`, `top > 0`.
+fn power_trig_task(top: [u64], bottom: [u64], up: [u64], down: [u64], is_sin: bool) -> (Task, bool) {
+    let is_unit = is_equal(top, bottom)
+    let x = argument(top, bottom)
+    let y = argument(up, down)
+    let rem = mod_positive(up, down_value(down, 1))
+    let is_down_2 = down.len() == 1 && down[0] == 2
+    let is_down_3 = down.len() == 1 && down[0] == 3
+    let is_down_6 = down.len() == 1 && down[0] == 6
+    if is_down_2 && is_sin {
+        let neg = rem[0] == 3
+        return (if is_unit { .PowerScaled(argument([2u64], [1u64]), argument([1u64], [1u64]), -1) } else { .Power(move x, move y) }, neg)
+    }
+    if is_down_3 && !is_sin {
+        let neg = rem[0] == 2 || rem[0] == 4
+        return (.PowerScaled(move x, move y, -1), neg)
+    }
+    if is_down_6 && is_sin {
+        let neg = rem[0] == 7 || rem[0] == 11
+        return (.PowerScaled(move x, move y, -1), neg)
+    }
+    (.PowerTrig(move x, move y, move rem, is_unit, is_sin), false)
+}
+
+fn down_value(a: [u64], shift: i64) -> Vec<u64> { down(a, shift) }
+
+fn negate_answer_f64(a: Answer<f64>, neg: bool) -> Answer<f64> {
+    if !neg { return a }
+    match a { .Float(x) => .Float(-x), other => other }
+}
+fn negate_answer_f32(a: Answer<f32>, neg: bool) -> Answer<f32> {
+    if !neg { return a }
+    match a { .Float(x) => .Float(-x), other => other }
+}
+
+pub fn power_trig_pi_f64(top: [u64], bottom: [u64], up: [u64], down: [u64], is_sin: bool) -> Answer<f64> {
+    if !is_sin && down.len() == 1 && down[0] == 2 { return .Float(0.0f64) }
+    let (task, neg) = power_trig_task(top, bottom, up, down, is_sin)
+    let is_unit = is_equal(top, bottom)
+    if is_unit && (down.len() == 1 && (down[0] == 2 && is_sin || down[0] == 3 && !is_sin || down[0] == 6 && is_sin)) {
+        let v = if down[0] == 2 { 1.0f64 } else { 0.5f64 }
+        return .Float(if neg { -v } else { v })
+    }
+    negate_answer_f64(work_f64(task), neg)
+}
+pub fn power_trig_pi_f32(top: [u64], bottom: [u64], up: [u64], down: [u64], is_sin: bool) -> Answer<f32> {
+    if !is_sin && down.len() == 1 && down[0] == 2 { return .Float(0.0f32) }
+    let (task, neg) = power_trig_task(top, bottom, up, down, is_sin)
+    let is_unit = is_equal(top, bottom)
+    if is_unit && (down.len() == 1 && (down[0] == 2 && is_sin || down[0] == 3 && !is_sin || down[0] == 6 && is_sin)) {
+        let v = if down[0] == 2 { 1.0f32 } else { 0.5f32 }
+        return .Float(if neg { -v } else { v })
+    }
+    negate_answer_f32(work_f32(task), neg)
+}
 
 /// The logarithm of `top / bottom` to the base `base_top / base_bottom`, all above 0, in lowest terms, and neither ratio 1.
 pub fn log_f64(top: [u64], bottom: [u64], base_top: [u64], base_bottom: [u64]) -> Answer<f64> { work_f64(.Log(argument(top, bottom), argument(base_top, base_bottom))) }
