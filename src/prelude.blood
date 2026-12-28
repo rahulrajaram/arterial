@@ -6677,10 +6677,8 @@ const LIBRARY: [Definition; 1372] = [
         (unless (%same-parts (%applicable state arguments) (%applicable state others))
           (error "CALL-NEXT-METHOD with arguments that have other methods: ~S" others))))
     (apply next others)))"# },
-    Definition { name: "NO-APPLICABLE-METHOD", text: r#"(defun no-applicable-method (generic-function &rest function-arguments)
-  (error "there is no applicable method of ~S for the arguments ~S" generic-function function-arguments))"# },
-    Definition { name: "NO-NEXT-METHOD", text: r#"(defun no-next-method (generic-function method &rest args)
-  (error "there is no next method after ~S of ~S for the arguments ~S" method generic-function args))"# },
+    Definition { name: "NO-APPLICABLE-METHOD", text: r#"(defun no-applicable-method (generic-function &rest function-arguments) (%dispatch (%standard-state 'no-applicable-method) (cons generic-function function-arguments)))"# },
+    Definition { name: "NO-NEXT-METHOD", text: r#"(defun no-next-method (generic-function method &rest args) (%dispatch (%standard-state 'no-next-method) (cons generic-function (cons method args))))"# },
     Definition { name: "ADD-METHOD", text: r#"(defun add-method (generic-function method)
   (let* ((state (%state-of generic-function)) (parts (%method-parts method)) (shape (svref parts 3)))
     (if (and (svref parts 0) (not (eq (svref parts 0) generic-function))) (error "~S belongs to another generic function, ~S" method (svref parts 0)))
@@ -7336,10 +7334,21 @@ const LIBRARY: [Definition; 1372] = [
     Definition { name: "%open-functions", text: r#"(defun %open-functions ()
   '(allocate-instance class-name (setf class-name) initialize-instance make-instance reinitialize-instance shared-initialize slot-missing slot-unbound
     change-class update-instance-for-different-class update-instance-for-redefined-class make-load-form print-object describe-object documentation (setf documentation) make-instances-obsolete
+    no-applicable-method no-next-method
     close input-stream-p output-stream-p open-stream-p stream-element-type))"# },
     Definition { name: "%standard-row", text: r#"(defun %standard-row (name)
   (case name
     (class-name (list '(class) (list '(class) '(1 0 nil nil nil nil) (lambda (class) (%name-of-class class)))))
+    (no-applicable-method
+     (list '(generic-function &rest function-arguments)
+           (list '(t) '(1 0 t nil nil nil)
+                 (lambda (generic-function &rest function-arguments)
+                   (error "there is no applicable method of ~S for the arguments ~S" generic-function function-arguments)))))
+    (no-next-method
+     (list '(generic-function method &rest args)
+           (list '(t t) '(2 0 t nil nil nil)
+                 (lambda (generic-function method &rest args)
+                   (error "there is no next method after ~S of ~S for the arguments ~S" method generic-function args)))))
     (make-instance
      (list '(class &rest initargs &key &allow-other-keys)
            (list '(standard-class) '(1 0 t nil nil nil) (lambda (class &rest initargs) (%make-instance class initargs)))
@@ -7510,7 +7519,7 @@ const LIBRARY: [Definition; 1372] = [
     Definition { name: "%always", text: r#"(defun %always (function) (lambda (method next place) method next place function))"# },
     // A method of a program for a function of Lisp must be for something of the program (CLHS 11.1.2.1.2, item 19).
     Definition { name: "%check-method-for-lisp", text: r#"(defun %check-method-for-lisp (name specializers)
-  (if (or (eq name 'print-object) (eq name 'describe-object)) (return-from %check-method-for-lisp t))
+  (if (%memq name '(print-object describe-object no-applicable-method no-next-method)) (return-from %check-method-for-lisp t))
   (dolist (s specializers (%refuse "a method for objects of Lisp alone is not supported for its function" name))
     (if (or (consp s) (%is-own-class s)
             (and (svref (%slot s standard-object 1) 1) (not (eq (symbol-package (%name-of-class s)) (symbol-package 'car)))))
@@ -7753,6 +7762,43 @@ const LIBRARY: [Definition; 1372] = [
     (%make-structure standard-object (%layout-of class) (make-array n :initial-element '%unbound))))"# },
     // CLHS 7.1.7. What methods take as initargs is found with an object of the class that nobody else sees.
     Definition { name: "%make-instance", text: r#"(defun %make-instance (class initargs)
+  (cond ((or (eq class (%system-class 'standard-generic-function))
+             (eq class (%system-class 'generic-function)))
+         (let* ((name (car (%find-key initargs :name)))
+                (ll-pair (%find-key initargs :lambda-list))
+                (lambda-list (car ll-pair))
+                (shape (if ll-pair (%shape lambda-list t)))
+                (order-pair (%find-key initargs :argument-precedence-order))
+                (order (if (and order-pair (car order-pair))
+                           (if shape (%positions (car order-pair) lambda-list (car shape))
+                               (error "an order of arguments needs a lambda list"))))
+                (doc (car (%find-key initargs :documentation)))
+                (mc-pair (%find-key initargs :method-combination))
+                (mc (if mc-pair (car mc-pair) (cons 'standard :most-specific-first)))
+                (mc-cls-pair (%find-key initargs :method-class))
+                (m-class (if mc-cls-pair (%resolve-method-class (car mc-cls-pair)) (%system-class 'standard-method)))
+                (state (vector name lambda-list shape order nil nil nil nil nil doc mc nil
+                               (if (eq m-class (%system-class 'standard-method)) nil m-class)
+                               nil nil))
+                (gf (%new-generic (%entry-for state 0 nil nil nil))))
+           (setf (svref state 8) gf)
+           (%methods-changed state)
+           (return-from %make-instance gf)))
+        ((or (eq class (%system-class 'standard-method))
+             (eq class (%system-class 'method)))
+         (let* ((fn-pair (%find-key initargs :function))
+                (fn (car fn-pair))
+                (qualifiers (car (%find-key initargs :qualifiers)))
+                (specializers (car (%find-key initargs :specializers)))
+                (ll-pair (%find-key initargs :lambda-list))
+                (shape (if ll-pair (%shape (car ll-pair) t)))
+                (doc (car (%find-key initargs :documentation))))
+           (when (eq class (%system-class 'standard-method))
+             (unless (%functionp fn)
+               (error "MAKE-INSTANCE of STANDARD-METHOD requires a function for :FUNCTION, got ~S" fn)))
+           (return-from %make-instance
+             (%make-structure standard-object (%layout-of class)
+                              (vector nil qualifiers specializers shape fn doc))))))
   (%finished class)
   (let ((parts (%slot class standard-object 1)) (extra nil))
     (dolist (d (svref parts 11)) (unless (%find-key initargs (car d)) (setq extra (cons (funcall (cdr d)) (cons (car d) extra)))))
@@ -10546,9 +10592,10 @@ const LIBRARY: [Definition; 1372] = [
               (list (list name form))
               (let ((hidden (%loop-hidden "value" (%loop-names parts) name))) (cons (list hidden form) (%loop-variables name hidden)))))))
     (list more (cons 'with (mapcar #'car (%loop-variables name nil))) (cons 'bind bindings))))"# },
-    // A form that is evaluated once, before the first round, when the variables in FOR parts have no value yet.
+    // A form evaluated before the first round sees the initial binding of any FOR variable (NIL or its type default).
     Definition { name: "%loop-early", text: r#"(defun %loop-early (form parts)
-  (let ((names (%loop-part 'for parts))) (if (and names (consp form)) (list '%before-loop names form) (if (%memq form names) (list '%before-loop names form) form))))"# },
+  (declare (ignore parts))
+  form)"# },
     Definition { name: "%loop-repeat", text: r#"(defun %loop-repeat (form more names)
   (let* ((left (%loop-hidden "left" names 'repeat)) (round `((if (<= ,left 0) (go %end)) (setq ,left (1- ,left)))))
     (list more (list 'with left) `(bind (,left (%loop-number ,form))) (cons 'start round) (cons 'step round))))"# },
