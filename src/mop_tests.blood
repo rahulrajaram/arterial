@@ -363,3 +363,76 @@ test "AMOP funcallable-standard-class, eql-specializer, discriminating function,
         assert mop_last_line(prog) == "(T T T 107 108 205 :UNSET (:YES 1 2) T T :SPECIAL T 42 :HIT CALL-METHOD)"
     } }
 }
+
+test "AMOP funcallable-standard-class live redefinition migrates instances and preserves callable behavior" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(defvar *mig-log* nil)
+(defclass dyn-fn ()
+  ((keep :initarg :keep :initform 0 :accessor dyn-keep)
+   (drop :initarg :drop :initform :gone))
+  (:metaclass mop:funcallable-standard-class))
+(defmethod initialize-instance :after ((f dyn-fn) &key)
+  (mop:set-funcallable-instance-function
+   f
+   (lambda (x) (+ x (slot-value f 'keep)))))
+(defmethod update-instance-for-redefined-class :after
+    ((f dyn-fn) added discarded plist &rest initargs)
+  (declare (ignore initargs))
+  (push (list added discarded plist) *mig-log*)
+  (when (member 'added added)
+    (setf (slot-value f 'added) 99)))
+(let ((f (make-instance 'dyn-fn :keep 10 :drop :old-val)))
+  (let ((before (funcall f 5)))
+    (eval '(defclass dyn-fn ()
+             ((keep :initarg :keep :initform 0 :accessor dyn-keep)
+              (added :initarg :added :initform 42 :accessor dyn-added))
+             (:metaclass mop:funcallable-standard-class)))
+    (let* ((after-call (funcall f 5))
+           (kept (dyn-keep f))
+           (added-val (dyn-added f))
+           (drop-exists (slot-exists-p f 'drop))
+           (rebound (progn (mop:set-funcallable-instance-function
+                            f
+                            (lambda (x) (* x (+ (dyn-keep f) (dyn-added f)))))
+                           (funcall f 2))))
+      (list before after-call kept added-val drop-exists rebound *mig-log*))))
+"#
+        assert mop_last_line(prog) == "(15 15 10 99 NIL 218 (((ADDED) (DROP) (DROP :OLD-VAL))))"
+    } }
+}
+
+test "AMOP auto-reinstall compute-discriminating-function and compute-effective-method" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(defvar *cdf-calls* 0)
+(defvar *plain-calls* 0)
+(defgeneric tracked-gf (x))
+(defgeneric plain-gf (x))
+(defmethod plain-gf ((x integer)) (incf *plain-calls*) (+ x 1))
+(defmethod mop:compute-discriminating-function ((gf (eql #'tracked-gf)))
+  (let ((default (call-next-method)))
+    (lambda (&rest args)
+      (incf *cdf-calls*)
+      (apply default args))))
+(defmethod tracked-gf ((x integer)) (* x 2))
+(let* ((r1 (tracked-gf 21))
+       (c1 *cdf-calls*)
+       (p1 (plain-gf 10))
+       (c2 *cdf-calls*)
+       (r2 (progn (reinitialize-instance #'tracked-gf) (tracked-gf 5)))
+       (c3 *cdf-calls*)
+       (m-cdf (find-method #'mop:compute-discriminating-function nil `((eql ,#'tracked-gf))))
+       (r3 (progn (remove-method #'mop:compute-discriminating-function m-cdf) (tracked-gf 3)))
+       (c4 *cdf-calls*))
+  (defgeneric cem-gf (x))
+  (defmethod cem-gf ((x integer)) (+ x 10))
+  (defmethod mop:compute-effective-method ((gf (eql #'cem-gf)) mc methods)
+    (declare (ignore mc))
+    (values `(list :cem (call-method ,(car methods) ,(cdr methods))) nil))
+  (let ((cem-r (cem-gf 5)))
+    (list r1 c1 p1 c2 r2 c3 r3 c4 *plain-calls* cem-r)))
+"#
+        assert mop_last_line(prog) == "(42 1 11 1 10 2 6 2 1 (:CEM 15))"
+    } }
+}

@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1358] = [
+const LIBRARY: [Definition; 1359] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -5941,7 +5941,11 @@ const LIBRARY: [Definition; 1358] = [
            (if (eq (svref layout 1) :old)
                (progn (%update-obsolete-instance object) (%slot object standard-object 0))
                layout)))
-        ((%funcallable-p object) (%funcallable-layout object))
+        ((%funcallable-p object)
+         (let ((layout (%funcallable-layout object)))
+           (if (eq (svref layout 1) :old)
+               (progn (%update-obsolete-instance object) (%funcallable-layout object))
+               layout)))
         ((integerp object) 'integer)
         ((symbolp object) 'symbol)
         ((consp object) 'cons)
@@ -6099,11 +6103,35 @@ const LIBRARY: [Definition; 1358] = [
         (go next)))
     (if (dolist (x (%open-functions) nil) (if (%equal (svref state 0) x) (return t))) (setq %epoch (1+ (or %epoch 0))))
     (setf (svref state 5) (cons (%reverse keyed) nil))
-    (%enter-last state (list 0) nil)
+    (let ((gf (svref state 8)) (name (svref state 0)))
+      (if (and %mop-ready
+               (not (eq (svref state 6) :computing))
+               (%generic-state gf nil)
+               (not (eq name 'mop:compute-discriminating-function))
+               (not (eq name 'mop:compute-effective-method))
+               (fboundp 'mop::%has-custom-cdf-p)
+               (mop::%has-custom-cdf-p gf))
+          (progn
+            (setf (svref state 6) :computing)
+            (let ((df (mop:compute-discriminating-function gf)))
+              (unless (functionp df)
+                (setf (svref state 6) nil)
+                (error 'type-error :datum df :expected-type 'function))
+              (setf (svref state 6) df)
+              (%enter-by gf (%wrap-discriminating-fn state df))))
+          (progn
+            (unless (eq (svref state 6) :computing)
+              (setf (svref state 6) nil))
+            (%enter-last state (list 0) nil))))
     state))"# },
+    Definition { name: "%wrap-discriminating-fn", text: r#"(defun %wrap-discriminating-fn (state df)
+  (let ((p nil) (q nil) (r nil) (f df))
+    (lambda (&rest arguments)
+      (prog1 state p q r)
+      (apply f arguments))))"# },
     // Puts an entry with these KEYS and this function into the generic function itself. One of Lisp calls `%dispatch` always.
     Definition { name: "%enter-last", text: r#"(defun %enter-last (state keys function)
-  (if (%generic-state (svref state 8) nil)
+  (when (and (null (svref state 6)) (%generic-state (svref state 8) nil))
       (%enter-by (svref state 8) (%entry-for state (car keys) (second keys) (third keys) function))))"# },
     // What a generic function does when it is called: a function whose captured values are STATE, first, and four more. With one to three required arguments and
     // nothing else, no list is made of them if the cache has an entry. The entry made last is in the function itself: its keys P, Q and R, and its function F.
@@ -6287,6 +6315,14 @@ const LIBRARY: [Definition; 1358] = [
                 (setq next (%combine-methods comb (if (eq order :most-specific-last) primary (%reverse primary))))
                 (dolist (m around next) (setq next (%method-function m next))))))
         (progn
+          (when (and %mop-ready
+                     (%generic-state (svref state 8) nil)
+                     (not (eq (svref state 0) 'mop:compute-discriminating-function))
+                     (not (eq (svref state 0) 'mop:compute-effective-method))
+                     (fboundp 'mop::%has-custom-cem-p)
+                     (mop::%has-custom-cem-p (svref state 8)))
+            (return-from %effective
+              (mop::%em-form-fn (mop:compute-effective-method (svref state 8) nil methods))))
           (dolist (method methods)
             (let ((q (svref (%slot method standard-object 1) 1)))
               (cond ((null q) (setq primary (cons method primary)))
@@ -6349,6 +6385,11 @@ const LIBRARY: [Definition; 1358] = [
       (unless (eq old method) (setf (svref state 4) (cons method (svref state 4)))))
     (setf (svref parts 0) generic-function)
     (%methods-changed state)
+    (when (and (or (eq (svref state 0) 'mop:compute-discriminating-function)
+                   (eq (svref state 0) 'mop:compute-effective-method))
+               (let ((sp (car (svref parts 2))))
+                 (and (consp sp) (eq (car sp) 'eql) (%generic-state (car (cdr sp)) nil))))
+      (%methods-changed (%generic-state (car (cdr (car (svref parts 2)))) nil)))
     generic-function))"# },
     Definition { name: "REMOVE-METHOD", text: r#"(defun remove-method (generic-function method)
   (let ((state (%state-of generic-function)) (parts (%method-parts method)))
@@ -6356,7 +6397,12 @@ const LIBRARY: [Definition; 1358] = [
       (setf (svref parts 0) nil)
       (setf (svref state 4) (remove method (svref state 4)))
       (setf (svref state 7) (remove method (svref state 7)))
-      (%methods-changed state))
+      (%methods-changed state)
+      (when (and (or (eq (svref state 0) 'mop:compute-discriminating-function)
+                     (eq (svref state 0) 'mop:compute-effective-method))
+                 (let ((sp (car (svref parts 2))))
+                   (and (consp sp) (eq (car sp) 'eql) (%generic-state (car (cdr sp)) nil))))
+        (%methods-changed (%generic-state (car (cdr (car (svref parts 2)))) nil))))
     generic-function))"# },
     // The method that agrees with these (CLHS 7.6.3), or NIL.
     Definition { name: "%method-like", text: r#"(defun %method-like (state qualifiers specializers)
@@ -7100,7 +7146,12 @@ const LIBRARY: [Definition; 1358] = [
     Definition { name: "MAKE-INSTANCE", text: r#"(defun make-instance (class &rest initargs) (%dispatch (%standard-state 'make-instance) (cons class initargs)))"# },
     Definition { name: "ALLOCATE-INSTANCE", text: r#"(defun allocate-instance (class &rest initargs) (%dispatch (%standard-state 'allocate-instance) (cons class initargs)))"# },
     Definition { name: "INITIALIZE-INSTANCE", text: r#"(defun initialize-instance (instance &rest initargs) (%dispatch (%standard-state 'initialize-instance) (cons instance initargs)))"# },
-    Definition { name: "REINITIALIZE-INSTANCE", text: r#"(defun reinitialize-instance (instance &rest initargs) (%dispatch (%standard-state 'reinitialize-instance) (cons instance initargs)))"# },
+    Definition { name: "REINITIALIZE-INSTANCE", text: r#"(defun reinitialize-instance (instance &rest initargs)
+  (let ((state (and (%functionp instance) (%generic-state instance nil))))
+    (when state
+      (%methods-changed state)
+      (return-from reinitialize-instance instance)))
+  (%dispatch (%standard-state 'reinitialize-instance) (cons instance initargs)))"# },
     Definition { name: "SHARED-INITIALIZE", text: r#"(defun shared-initialize (instance slot-names &rest initargs)
   (%dispatch (%standard-state 'shared-initialize) (cons instance (cons slot-names initargs))))"# },
     Definition { name: "SLOT-MISSING", text: r#"(defun slot-missing (class object slot-name operation &optional (new-value nil has-value))
@@ -7242,8 +7293,9 @@ const LIBRARY: [Definition; 1358] = [
     (%make-instances-obsolete sub))
   class)"# },
     Definition { name: "%update-obsolete-instance", text: r#"(defun %update-obsolete-instance (instance)
-  (let* ((old-layout (%slot instance standard-object 0))
-         (old-slots (%slot instance standard-object 1))
+  (let* ((funcp (%funcallable-p instance))
+         (old-layout (if funcp (%funcallable-layout instance) (%slot instance standard-object 0)))
+         (old-slots (if funcp (%funcallable-slots instance) (%slot instance standard-object 1)))
          (class (svref old-layout 0))
          (parts (%slot class standard-object 1)))
     (%finished class)
@@ -7268,7 +7320,7 @@ const LIBRARY: [Definition; 1358] = [
                 (dolist (on old-names)
                   (when (eq on name)
                     (let ((op (car ps)))
-                      (setf (svref new-slots ni) (if (consp op) (car op) (svref old-slots op)))
+                      (setf (svref new-slots ni) (cond ((consp op) (car op)) ((integerp op) (svref old-slots op)) (t '%unbound)))
                       (setq found t))
                     (return))
                   (setq ps (cdr ps)))
@@ -7283,8 +7335,11 @@ const LIBRARY: [Definition; 1358] = [
                     (setq discarded (cons on discarded))
                     (setq plist (cons val (cons on plist)))))))
             (setq ps (cdr ps))))
-        (%store-slot instance standard-object 0 new-layout)
-        (%store-slot instance standard-object 1 new-slots)
+        (if funcp
+            (progn (%set-funcallable-layout instance new-layout)
+                   (%set-funcallable-slots instance new-slots))
+            (progn (%store-slot instance standard-object 0 new-layout)
+                   (%store-slot instance standard-object 1 new-slots)))
         (update-instance-for-redefined-class instance (%reverse added) (%reverse discarded) (%reverse plist))
         instance))))"# },
     Definition { name: "%change-class", text: r#"(defun %change-class (instance new-class initargs)
@@ -7400,6 +7455,9 @@ const LIBRARY: [Definition; 1358] = [
         (if idx (%slot-of object idx) (values (slot-missing (class-of object) object slot-name 'slot-value))))))
   (when (%funcallable-p object)
     (let ((layout (%funcallable-layout object)))
+      (when (eq (svref layout 1) :old)
+        (%update-obsolete-instance object)
+        (setq layout (%funcallable-layout object)))
       (when (eq (svref layout 1) t)
         (let* ((class (svref layout 0))
                (slotd (mop::%find-effective-slotd class slot-name)))
@@ -7449,6 +7507,9 @@ const LIBRARY: [Definition; 1358] = [
       (return-from %set-slot-value value)))
   (when (%funcallable-p object)
     (let ((layout (%funcallable-layout object)))
+      (when (eq (svref layout 1) :old)
+        (%update-obsolete-instance object)
+        (setq layout (%funcallable-layout object)))
       (when (eq (svref layout 1) t)
         (let* ((class (svref layout 0))
                (slotd (mop::%find-effective-slotd class slot-name)))
@@ -7495,6 +7556,9 @@ const LIBRARY: [Definition; 1358] = [
         (if idx t (if (slot-missing (class-of instance) instance slot-name 'slot-boundp) t nil)))))
   (when (%funcallable-p instance)
     (let ((layout (%funcallable-layout instance)))
+      (when (eq (svref layout 1) :old)
+        (%update-obsolete-instance instance)
+        (setq layout (%funcallable-layout instance)))
       (when (eq (svref layout 1) t)
         (let* ((class (svref layout 0))
                (slotd (mop::%find-effective-slotd class slot-name)))
@@ -7542,6 +7606,9 @@ const LIBRARY: [Definition; 1358] = [
       (return-from slot-makunbound instance)))
   (when (%funcallable-p instance)
     (let ((layout (%funcallable-layout instance)))
+      (when (eq (svref layout 1) :old)
+        (%update-obsolete-instance instance)
+        (setq layout (%funcallable-layout instance)))
       (when (eq (svref layout 1) t)
         (let* ((class (svref layout 0))
                (slotd (mop::%find-effective-slotd class slot-name)))
@@ -7583,6 +7650,8 @@ const LIBRARY: [Definition; 1358] = [
     instance))"# },
     Definition { name: "SLOT-EXISTS-P", text: r#"(defun slot-exists-p (object slot-name)
   (cond ((%funcallable-p object)
+         (when (eq (svref (%funcallable-layout object) 1) :old)
+           (%update-obsolete-instance object))
          (if (%memq slot-name (svref (%funcallable-layout object) 2)) t nil))
         ((%structure-name object)
          (let ((names (%type-fact (%structure-type object) 0)))

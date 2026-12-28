@@ -49,6 +49,8 @@ fn mop_mark(name: str) -> u64 {
 /// The Lisp initialization form for the AMOP class hierarchy, generic functions, default methods, and helpers.
 const MOP_INIT_TEXT: str = r#"(progn
   (defvar mop::%eql-specializers nil)
+  (defvar mop::%default-cdf-method nil)
+  (defvar mop::%default-cem-method nil)
 
   ;; Metaobject class hierarchy
   (defclass mop:slot-definition () ())
@@ -426,6 +428,8 @@ const MOP_INIT_TEXT: str = r#"(progn
   (defmethod mop:compute-discriminating-function ((generic-function standard-generic-function))
     (let ((state (%state-of generic-function)))
       (lambda (&rest args) (%dispatch state args))))
+  (setq mop::%default-cdf-method
+        (car (svref (%generic-state 'mop:compute-discriminating-function t) 4)))
 
   (defmethod mop:compute-effective-method ((generic-function standard-generic-function) method-combination methods)
     (declare (ignore generic-function method-combination))
@@ -448,6 +452,67 @@ const MOP_INIT_TEXT: str = r#"(progn
         (dolist (m (%reverse around))
           (setq core `(call-method ,m ((make-method ,core)))))
         (values core nil))))
+  (setq mop::%default-cem-method
+        (car (svref (%generic-state 'mop:compute-effective-method t) 4)))
+
+  (defun mop::%has-custom-cdf-p (gf)
+    (let* ((cdf-state (%generic-state 'mop:compute-discriminating-function t))
+           (ms (and (vectorp cdf-state) (svref cdf-state 4))))
+      (and ms
+           mop::%default-cdf-method
+           (not (and (null (cdr ms)) (eq (car ms) mop::%default-cdf-method)))
+           (let ((app (%applicable cdf-state (list gf))))
+             (and app (not (and (null (cdr app)) (eq (car app) mop::%default-cdf-method))))))))
+
+  (defun mop::%has-custom-cem-p (gf)
+    (let* ((cem-state (%generic-state 'mop:compute-effective-method t))
+           (ms (and (vectorp cem-state) (svref cem-state 4))))
+      (and ms
+           mop::%default-cem-method
+           (not (and (null (cdr ms)) (eq (car ms) mop::%default-cem-method)))
+           (let ((app (%applicable cem-state (list gf nil nil))))
+             (and app (not (and (null (cdr app)) (eq (car app) mop::%default-cem-method))))))))
+
+  (defun mop::%em-next-fn (next-methods)
+    (if (null next-methods)
+        nil
+        (let ((first (car next-methods))
+              (rest (cdr next-methods)))
+          (cond ((and (consp first) (eq (car first) 'make-method))
+                 (mop::%em-form-fn (second first)))
+                (t (%method-function first (mop::%em-next-fn rest)))))))
+
+  (defun mop::%rewrite-em-form (form)
+    (cond ((not (consp form)) form)
+          ((eq (car form) 'call-method)
+           `(apply ,(mop::%em-form-fn form) %em-args))
+          ((eq (car form) 'make-method)
+           `(apply ,(mop::%em-form-fn (second form)) %em-args))
+          ((eq (car form) 'quote) form)
+          (t (cons (car form) (mapcar #'mop::%rewrite-em-form (cdr form))))))
+
+  (defun mop::%em-form-fn (form)
+    (cond ((not (consp form))
+           (lambda (&rest args) (declare (ignore args)) form))
+          ((eq (car form) 'call-method)
+           (%method-function (second form) (mop::%em-next-fn (third form))))
+          ((eq (car form) 'make-method)
+           (mop::%em-form-fn (second form)))
+          ((eq (car form) 'progn)
+           (let ((fns (mapcar #'mop::%em-form-fn (cdr form))))
+             (if (null fns)
+                 (lambda (&rest args) (declare (ignore args)) nil)
+                 (lambda (&rest args)
+                   (do ((rest fns (cdr rest))) ((null (cdr rest)) (apply (car rest) args))
+                     (apply (car rest) args))))))
+          ((eq (car form) 'multiple-value-prog1)
+           (let ((first-fn (mop::%em-form-fn (second form)))
+                 (rest-fns (mapcar #'mop::%em-form-fn (cddr form))))
+             (lambda (&rest args)
+               (multiple-value-prog1 (apply first-fn args)
+                 (dolist (f rest-fns) (apply f args))))))
+          (t
+           (eval `(lambda (&rest %em-args) ,(mop::%rewrite-em-form form))))))
 
   ;; EQL specializers
   (defmethod mop:eql-specializer-object ((eql-specializer mop:eql-specializer))
