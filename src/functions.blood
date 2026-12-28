@@ -6,7 +6,7 @@ namespace arterial
 fn setter_of(mut rt: Rt, name: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
     let f = car(cdr(name))
     if rt.setters.lookup(f) is .Some(s) { return s }
-    let s = new_symbol(mut rt, "(SETF ${symbol_name(f)})", SYMBOL_PINNED | (if is_open_standard_setter(rt, f) { LIBRARY_FUNCTION } else { 0 }))?
+    let s = new_symbol(mut rt, "(SETF ${symbol_name(f)})", SYMBOL_PINNED | (if is_open_standard_setter(rt, f) || is_mutable_accessor(rt, f) { LIBRARY_FUNCTION } else { 0 }))?
     set_cell(value_cell_of(s), list_of(rt, [car(name), f])?)
     rt.setters.insert(f, s)
     rt.set_by.insert(s, f)
@@ -28,18 +28,84 @@ fn is_accessor(rt: Rt, f: u64) -> bool { rt.readers.contains(f) || rt.typed_read
 /// Whether `f` is a reader of a :READ-ONLY structure slot (standard or typed).
 fn is_read_only_accessor(rt: Rt, f: u64) -> bool { is_read_only(rt, f) || (rt.typed_readers.get(f) ?? (false, 0, false)).2 }
 
-/// Whether `(SETF F)` is an open standard generic function supported by prelude.blood.
+/// Whether `f` is a mutable structure slot accessor (standard or typed).
+fn is_mutable_accessor(rt: Rt, f: u64) -> bool { is_accessor(rt, f) && !is_read_only_accessor(rt, f) }
+
+/// Whether `(SETF F)` is an open standard function supported by prelude.blood.
 fn is_open_standard_setter(rt: Rt, f: u64) -> bool needs { std.Unsafe } {
-    flags(f) & STANDARD != 0 && (symbol_name(f) == "CLASS-NAME" || symbol_name(f) == "DOCUMENTATION")
+    if flags(f) & STANDARD == 0 { return false }
+    let name = symbol_name(f)
+    if name == "CLASS-NAME" || name == "DOCUMENTATION" || name == "FIRST" || name == "REST" || list_path(name) != "" { return true }
+    match name {
+        "NTH" | "ELT" | "AREF" | "SVREF" | "CHAR" | "SCHAR" | "BIT" | "SBIT" |
+        "ROW-MAJOR-AREF" | "SUBSEQ" | "SYMBOL-VALUE" | "SYMBOL-FUNCTION" |
+        "SYMBOL-PLIST" | "MACRO-FUNCTION" | "FDEFINITION" | "COMPILER-MACRO-FUNCTION" |
+        "FILL-POINTER" | "GET" | "GETHASH" | "LOGICAL-PATHNAME-TRANSLATIONS" |
+        "READTABLE-CASE" | "SLOT-VALUE" | "FIND-CLASS" => true,
+        _ => false
+    }
 }
 
-/// The library definition text for a lazy open standard `(SETF ...)` symbol, or `.None`.
-fn open_setter_text(rt: Rt, s: u64) -> Option<str> needs { std.Unsafe } {
+/// Generates a `(defun (setf NAME) ...)` definition for a CAR/CDR/C*R/FIRST..TENTH/REST accessor.
+fn list_setter_text(name: str, path: str) -> str {
+    let expr = "list"
+    let k = path.len()
+    while k > 1 {
+        k -= 1
+        let step = if path.byte(k) == 65 { "car" } else { "cdr" }
+        expr = "($step $expr)"
+    }
+    let store = if path.byte(0) == 65 { "%store-car" } else { "%store-cdr" }
+    "(defun (setf ${std.text.ascii_lower_str(name)}) (new-value list) ($store $expr new-value))"
+}
+
+/// The library definition text for a lazy open standard or mutable structure accessor `(SETF ...)` symbol, or `.None`.
+/// Returns `(text, is_accessor_lambda)`: when `is_accessor_lambda` is true, evaluating `text` produces the function to install on `s`.
+fn open_setter_text(rt: Rt, s: u64) -> Option<(str, bool)> needs { std.Unsafe } {
     let f = rt.set_by.get(s) ?? return .None
+    if is_mutable_accessor(rt, f) {
+        if rt.readers.lookup(f) is .Some((type_, i)) {
+            return .Some(("(lambda (%new structure) (%store-slot structure $type_ $i %new))", true))
+        }
+        if rt.typed_readers.lookup(f) is .Some((is_list, at, is_fixed)) && !is_fixed {
+            if is_list {
+                return .Some(("(lambda (%new structure) (%store-car (%nthcdr $at structure) %new))", true))
+            }
+            return .Some(("(lambda (%new structure) (%set-aref structure $at %new))", true))
+        }
+    }
     if !is_open_standard_setter(rt, f) { return .None }
-    match symbol_name(f) {
-        "CLASS-NAME" => .Some("(defun (setf class-name) (new-value class) (%dispatch (%standard-state '(setf class-name)) (list new-value class)))")
-        "DOCUMENTATION" => .Some("(defun (setf documentation) (new-value x doc-type) (%dispatch (%standard-state '(setf documentation)) (list new-value x doc-type)))")
+    let name = symbol_name(f)
+    if name == "FIRST" { return .Some((list_setter_text(name, "A"), false)) }
+    if name == "REST" { return .Some((list_setter_text(name, "D"), false)) }
+    let path = list_path(name)
+    if path != "" { return .Some((list_setter_text(name, path), false)) }
+    match name {
+        "CLASS-NAME" => .Some(("(defun (setf class-name) (new-value class) (%dispatch (%standard-state '(setf class-name)) (list new-value class)))", false))
+        "DOCUMENTATION" => .Some(("(defun (setf documentation) (new-value x doc-type) (%dispatch (%standard-state '(setf documentation)) (list new-value x doc-type)))", false))
+        "NTH" => .Some(("(defun (setf nth) (new-value n list) (%store-car (%nthcdr n list) new-value))", false))
+        "ELT" => .Some(("(defun (setf elt) (new-value sequence index) (%set-elt sequence index new-value))", false))
+        "AREF" => .Some(("(defun (setf aref) (new-value array &rest subscripts) (apply #'%set-element array (append subscripts (list new-value))))", false))
+        "SVREF" => .Some(("(defun (setf svref) (new-value simple-vector index) (%set-svref simple-vector index new-value))", false))
+        "CHAR" => .Some(("(defun (setf char) (new-value string index) (%set-char string index new-value))", false))
+        "SCHAR" => .Some(("(defun (setf schar) (new-value string index) (%set-schar string index new-value))", false))
+        "BIT" => .Some(("(defun (setf bit) (new-value bit-array &rest subscripts) (apply #'%set-bit-element bit-array (append subscripts (list new-value))))", false))
+        "SBIT" => .Some(("(defun (setf sbit) (new-value bit-array &rest subscripts) (%check-simple-bits bit-array) (apply #'%set-element bit-array (append subscripts (list new-value))))", false))
+        "ROW-MAJOR-AREF" => .Some(("(defun (setf row-major-aref) (new-value array index) (%set-row-major-aref array index new-value))", false))
+        "SUBSEQ" => .Some(("(defun (setf subseq) (new-value sequence start &optional end) (%set-subseq sequence start end new-value))", false))
+        "SYMBOL-VALUE" => .Some(("(defun (setf symbol-value) (new-value symbol) (set symbol new-value))", false))
+        "SYMBOL-FUNCTION" => .Some(("(defun (setf symbol-function) (new-value symbol) (%set-symbol-function symbol new-value))", false))
+        "SYMBOL-PLIST" => .Some(("(defun (setf symbol-plist) (new-value symbol) (%set-symbol-plist symbol new-value))", false))
+        "MACRO-FUNCTION" => .Some(("(defun (setf macro-function) (new-value symbol &optional environment) (%set-macro-function symbol environment new-value))", false))
+        "FDEFINITION" => .Some(("(defun (setf fdefinition) (new-value function-name) (%set-fdefinition function-name new-value))", false))
+        "COMPILER-MACRO-FUNCTION" => .Some(("(defun (setf compiler-macro-function) (new-value name &optional environment) (%set-compiler-macro-function name environment new-value))", false))
+        "FILL-POINTER" => .Some(("(defun (setf fill-pointer) (new-value vector) (%set-fill-pointer vector new-value))", false))
+        "GET" => .Some(("(defun (setf get) (new-value symbol indicator &optional default) (%set-get symbol indicator default new-value))", false))
+        "GETHASH" => .Some(("(defun (setf gethash) (new-value key hash-table &optional default) (%set-gethash key hash-table default new-value))", false))
+        "LOGICAL-PATHNAME-TRANSLATIONS" => .Some(("(defun (setf logical-pathname-translations) (new-value host) (%set-logical-pathname-translations host new-value))", false))
+        "READTABLE-CASE" => .Some(("(defun (setf readtable-case) (new-value readtable) (%set-readtable-case readtable new-value))", false))
+        "SLOT-VALUE" => .Some(("(defun (setf slot-value) (new-value object slot-name) (%set-slot-value object slot-name new-value))", false))
+        "FIND-CLASS" => .Some(("(defun (setf find-class) (new-value symbol &optional errorp environment) (%set-find-class symbol errorp environment new-value))", false))
         _ => .None
     }
 }
@@ -47,7 +113,6 @@ fn open_setter_text(rt: Rt, s: u64) -> Option<str> needs { std.Unsafe } {
 /// Fails unless a program may define (SETF F).
 fn check_setter(rt: Rt, f: u64, cannot: str) needs { std.Unsafe } fails { Refused } {
     if is_lisps_name(rt, f) { fail is_lisps_own("(SETF ${shown(rt, f)}) belongs to Lisp itself and cannot $cannot", 1) }
-    if is_accessor(rt, f) { fail refuse("a function (SETF ${shown(rt, f)}) is not supported where ${shown(rt, f)} is an accessor of a structure") }
 }
 
 /// The captured values of a generic function: its state, and five that `%entry-for` in prelude.blood explains.
@@ -122,8 +187,8 @@ fn function_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe }
         if r is .FunctionOf || r is .IsFbound || r is .GenericState {
             // A :READ-ONLY structure slot has no (SETF F) function (CLHS DEFSTRUCT).
             if r is .IsFbound && is_read_only_accessor(rt, f) { return .Value(rt.nil) }
-            // Lisp's own places and those of a structure have no such function here, but may have one in another Lisp.
-            if (flags(f) & STANDARD != 0 && !is_open_standard_setter(rt, f)) || is_accessor(rt, f) { fail refuse("the function (SETF ${shown(rt, f)}) is not supported") }
+            // Lisp's own places that have no (SETF F) definition yet.
+            if flags(f) & STANDARD != 0 && !is_open_standard_setter(rt, f) { fail refuse("the function (SETF ${shown(rt, f)}) is not supported") }
         } else { check_setter(rt, f, "be redefined")? }
         if !has_room(mut rt, 64) { return heap_error(rt) }
         s = setter_of(mut rt, argument(rt, n, 0))?
@@ -168,7 +233,7 @@ fn function_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe }
             if !is_function(function) { return type_error(mut rt, function, A_FUNCTION) }
             if is_lisps_name(rt, s) { return is_not_for_programs(mut rt, s) }
             set_function(s, function)
-            if home_of(s) == GRAY_PACKAGE || home_of(s) == MOP_PACKAGE { set_flags(s, flags(s) & ~LIBRARY_FUNCTION) }
+            if home_of(s) == GRAY_PACKAGE || home_of(s) == MOP_PACKAGE || rt.set_by.contains(s) { set_flags(s, flags(s) & ~LIBRARY_FUNCTION) }
             set_macro(s, 0)
             .Value(function)
         }
@@ -176,6 +241,7 @@ fn function_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe }
             if is_lisps_name(rt, s) { return is_not_for_programs(mut rt, s) }
             // From here on it is missing because of this, and not because a definition failed before.
             if is_function_known(rt, s) { let _ = rt.failed.remove(name_key(s, true)) }
+            if rt.set_by.contains(s) { set_flags(s, flags(s) & ~LIBRARY_FUNCTION) }
             set_function(s, rt.undefined)
             set_macro(s, 0)
             .Value(function_name(rt, s))
