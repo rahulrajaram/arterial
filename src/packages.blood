@@ -4,6 +4,8 @@ namespace arterial
 struct Package {
     name: str
     nicknames: Vec<str> = []
+    /// Package-local nickname table (alias -> package number) for reader and FIND-PACKAGE lookup.
+    local_nicknames: Map<str, u64> = Map.new()
     /// The packages whose exported symbols are accessible here, by number.
     uses: Vec<u64> = []
     /// The symbols present in the package. An entry is a symbol's address with the bits below for its tag.
@@ -366,6 +368,16 @@ fn find_package(rt: Rt, name: str) -> Option<u64> {
         if is_registered(rt, i) && (rt.packages[i].name == name || rt.packages[i].nicknames.contains(name)) { return .Some(i) }
     }
     .None
+}
+
+/// The number of the package with this name or nickname, honoring `from`'s local nicknames first.
+fn find_package_in(rt: Rt, from: u64, name: str) -> Option<u64> {
+    if from > 0 && from < rt.packages.len() && !rt.packages[from].is_deleted {
+        if rt.packages[from].local_nicknames.lookup_str(name) is .Some(target) {
+            if target < rt.packages.len() && is_registered(rt, target) { return .Some(target) }
+        }
+    }
+    find_package(rt, name)
 }
 
 /// The entry of the symbol that `name` finds in package `p`. An inherited one has the bits of its own package.
@@ -840,7 +852,7 @@ fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fail
             let obj = Sys.pkg_find(rt.shared, np, nl)
             return if obj == 0 { rt.nil } else { obj }
         }
-        return if find_package(rt, name) is .Some(p) { rt.packages[p].object } else { rt.nil }
+        return if find_package_in(rt, current_package(rt), name) is .Some(p) { rt.packages[p].object } else { rt.nil }
     }
     if r is .PackageName && !rt.is_worker && is_package(x) && rt.packages[package_number(x)].is_deleted { return rt.nil }
     if r is .PackageName && rt.is_worker {
@@ -903,7 +915,7 @@ fn define_package(mut rt: Rt, name_given: u64, options_given: u64, settled: u64)
     for o in elements(rt, options_given)? {
         if !is_cons(o) || !is_symbol(car(o)) || flags(car(o)) & KEYWORD == 0 { fail malformed("malformed option in DEFPACKAGE $name") }
         let kind = symbol_name(car(o))
-        let known: Vec<str> = ["USE", "EXPORT", "INTERN", "SHADOW", "NICKNAMES", "IMPORT-FROM", "SHADOWING-IMPORT-FROM", "DOCUMENTATION", "SIZE"]
+        let known: Vec<str> = ["USE", "EXPORT", "INTERN", "SHADOW", "NICKNAMES", "LOCAL-NICKNAMES", "IMPORT-FROM", "SHADOWING-IMPORT-FROM", "DOCUMENTATION", "SIZE"]
         if !known.contains(kind) { fail malformed("DEFPACKAGE has no option :$kind") }
         let values = elements(rt, cdr(o))?
         if kind == "SIZE" && (values.len() != 1 || !is_fixnum(values[0]) || values[0].to_i64() < 0) { fail malformed("malformed :SIZE in DEFPACKAGE $name") }
@@ -937,6 +949,21 @@ fn define_package(mut rt: Rt, name_given: u64, options_given: u64, settled: u64)
         if n == name || nicknames.contains(n) { continue }
         if find_package(rt, n) is .Some(other) && old != .Some(other) { settle(mut plan, name_given, "another package is already called $n")?; continue }
         nicknames.push(n.clone())
+    }
+    let local_nicknames: Map<str, u64> = Map.new()
+    for (kind, values) in options {
+        if kind != "LOCAL-NICKNAMES" { continue }
+        for v in values {
+            if !is_cons(v) || !is_cons(cdr(v)) || cdr(cdr(v)) != rt.nil {
+                fail malformed("malformed :LOCAL-NICKNAMES entry in DEFPACKAGE $name")
+            }
+            let alias = new_name(car(v))?
+            let target = designated_package(rt, car(cdr(v)))?
+            if local_nicknames.lookup_str(alias) is .Some(prev) && prev != target {
+                fail conflict(v, "conflicting :LOCAL-NICKNAMES alias $alias in DEFPACKAGE $name")
+            }
+            local_nicknames.insert(alias.clone(), target)
+        }
     }
 
     // CLHS DEFPACKAGE: no name may be in two of these options.
@@ -996,6 +1023,7 @@ fn define_package(mut rt: Rt, name_given: u64, options_given: u64, settled: u64)
     let p = old ?? add_package(mut rt, Package { name: name.clone() })?
     rt.packages[p].uses = plan.uses.clone()
     rt.packages[p].nicknames = move nicknames
+    rt.packages[p].local_nicknames = move local_nicknames
     for (n, e) in entries(plan.entries) {
         if e & ~ENTRY_BITS != 0 { rt.packages[p].names.insert(n.clone(), e) } else { let _ = add_symbol(mut rt, p, n, 0, e)? }
     }
