@@ -152,8 +152,8 @@ for what,at,want,beyond,end in LIMITS:
 ROW='67,108,863 characters'
 r=run('(length (prin1-to-string (make-string 67108862)))'); check(ROW,refused(r,'a string can have at most 67108863 characters'),r)
 r=run('(let ((s (make-string 33554432))) (length (symbol-name (gensym (format nil "~a~a" s (subseq s 1))))))'); check(ROW,refused(r,'a string can have at most 67108863 characters'),r)
-# The longest string has 4 bytes too few, so the number that GENSYM adds needs four digits.
-r=run('(dotimes (i 1000) (gensym)) (let ((s (make-string 33554431 :initial-element (code-char 128512)))) (gensym (format nil "~a~a~a" s s (code-char 128512))))'); check(ROW,refused(r,'the names of the symbols take too much memory'),r)
+# Fill SYMBOL_BYTES (256 MiB) with two gensyms under the 67,108,863-character string cap so symbol memory fails first.
+r=run('(dotimes (i 1000) (gensym)) (let ((s (make-string 33554429 :initial-element (code-char 128512)))) (gensym (format nil "~a~a" s s)) (gensym (make-string 100 :initial-element #\\x)))'); check(ROW,refused(r,'the names of the symbols take too much memory'),r)
 for what,source,message in REFUSED:
     r=run(source); check(what,refused(r,message),r)
 for what,source,message in EVERYDAY:

@@ -59,8 +59,11 @@ q=lambda s:'"'+s.replace('\\','\\\\').replace('"','\\"')+'"'
 r=run(PRE+'\n'.join(f"(check {q(o)} {o} '{w} '({names}))" for o,w in rows)+'\n(format t "end~%")')
 if r.returncode or r.stdout!='end\n': bad.append(f'exit {r.returncode}\n{r.stdout}{r.stderr}')
 # What has no class is refused by name, so that a program never takes it for something else.
-for form in ['*print-pprint-dispatch*','(macrolet ((m (&environment e) (list (quote quote) (list e)))) (car (m)))']:
+for form in ['*print-pprint-dispatch*']:
     for f in ['class-of','type-of']:
         r=run(f'(print ({f} {form}))')
         if r.returncode!=3 or f'{f.upper()} is not supported for' not in r.stderr: bad.append(f'{f} of {form}: exit {r.returncode} {r.stdout}{r.stderr}')
+# ENVIRONMENT is an internal built-in class (#:ENVIRONMENT); TYPE-OF, CLASS-OF, TYPEP and SUBTYPEP must agree on it.
+r=run('(macrolet ((m (&environment e) (list (quote print) (list (quote quote) (list (eq (type-of e) (class-name (class-of e))) (typep e (type-of e)) (typep e (class-of e)) (subtypep (class-of e) (quote t))))))) (m))')
+if r.returncode or r.stdout.strip()!='(T T T T)': bad.append(f'environment type/class consistency: exit {r.returncode} {r.stdout}{r.stderr}')
 print('\n'.join(bad) if bad else f'kinds: {len(rows)} objects of {len(found)} kinds have one class'); sys.exit(bool(bad))
