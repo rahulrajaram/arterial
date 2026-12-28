@@ -440,3 +440,71 @@ test "a macro may put anything where a name was read" {
         assert result_of(program) == "PUT\nF\n(3 5 1)\n"
     } }
 }
+
+test "unreachable uninterned symbols are reclaimed past MAX_SYMBOLS" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(dotimes (i 600000) (gensym)) (dotimes (i 600000) (make-symbol \"TMP\")) :ok"
+        let s = Session.with(program, Memory {}) catch { _ => { assert false; return } }
+        assert next_of(mut s) == "NIL"
+        assert next_of(mut s) == "NIL"
+        assert next_of(mut s) == ":OK"
+        assert s.rt.symbol_count < MAX_SYMBOLS
+    } }
+}
+
+test "live uninterned symbols survive GC with identity, name, value, function, plist, and transitive chains intact" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"
+(let* ((a (gensym "ALPHA"))
+       (b (make-symbol "BETA"))
+       (c (gensym "GAMMA"))
+       (cl (let ((x (gensym "CLOS"))) (lambda () x)))
+       (lst (list (gensym "ITEM")))
+       (embedded (eval `(lambda () ',(gensym "EMB")))))
+  (set a (list 1 2 3))
+  (setf (symbol-function a) (lambda (n) (+ n 10)))
+  (setf (get a 'k) (list 'val 42))
+  (set b c)
+  (set c (list 'deep 99))
+  (setf (get 'holder 'ref) b)
+  (dotimes (i 5000) (gensym "JUNK"))
+  (arterial:gc)
+  (dotimes (i 5000) (make-symbol "MORE-JUNK"))
+  (arterial:gc)
+  (list (eq a a)
+        (search "ALPHA" (symbol-name a))
+        (symbol-value a)
+        (funcall (symbol-function a) 5)
+        (get a 'k)
+        (eq (get 'holder 'ref) b)
+        (symbol-name b)
+        (eq (symbol-value b) c)
+        (symbol-value c)
+        (symbol-name (funcall cl))
+        (symbol-name (car lst))
+        (symbol-name (funcall embedded))))
+"#
+        let s = Session.with(program, Memory {}) catch { _ => { assert false; return } }
+        assert next_of(mut s) == "(T 0 (1 2 3) 15 (VAL 42) T \"BETA\" T (DEEP 99) \"CLOS2\" \"ITEM3\" \"EMB4\")"
+    } }
+}
+
+test "verify.blood stress checks pass with reclaimed uninterned symbols" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"
+(let ((live (gensym "LIVE")))
+  (set live (list 1 2))
+  (setf (get live 'p) (list 3 4))
+  (let ((wp-dead (arterial:make-weak-pointer (gensym "DEAD")))
+        (wp-live (arterial:make-weak-pointer live)))
+    (dotimes (i 50) (gensym "GARBAGE") (make-symbol "WASTE"))
+    (arterial:gc)
+    (list (multiple-value-bind (v live) (arterial:weak-pointer-value wp-dead) (and (null v) (not live)))
+          (eq (arterial:weak-pointer-value wp-live) live)
+          (symbol-value live)
+          (get live 'p))))
+"#
+        let s = Session.with(program, STRESS) catch { _ => { assert false; return } }
+        assert next_of(mut s) == "(T T (1 2) (3 4))"
+    } }
+}

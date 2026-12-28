@@ -18,8 +18,16 @@ fn new_weak_pointer(mut rt: Rt, target: u64) -> u64 needs { std.Unsafe } fails {
     at + TAG_OBJECT
 }
 
-/// Whether `v` is guaranteed alive after Cheney scan (either already forwarded or non-movable / outside from-space).
+/// Whether `v` is guaranteed alive after Cheney scan (either already forwarded, marked collectible symbol, or non-movable / outside from-space).
 @inline(always) fn is_weak_alive(c: Copier, v: u64) -> bool needs { std.Unsafe } {
+    if is_symbol(v) {
+        if v < c.symbol_space || v >= c.symbol_end { return true }
+        let f = flags(v)
+        let collectible = ((f >> PACKAGE_SHIFT) & (MAX_PACKAGES - 1)) == 0
+            && (f & (STANDARD | INTERNAL | KEYWORD | SYMBOL_PINNED)) == 0
+        if collectible { return f & SYMBOL_MARK != 0 }
+        return true
+    }
     if v >= c.from && v < c.from_end && is_movable(v) {
         load(v - (v & 15)) & 15 == TAG_FORWARDED
     } else {
@@ -60,6 +68,31 @@ fn scan_to_space(
             forward_cell(mut c, at)
             forward_cell(mut c, at + 8)
             at += 16
+        }
+    }
+    at
+}
+
+/// Alternates draining the marked-uninterned-symbol worklist and scanning newly copied objects
+/// in to-space until both are empty.
+fn drain_scan_and_symbols(
+    mut c: Copier,
+    scan_at: u64,
+    weak_header: u64,
+    weak_table_header: u64,
+    mut weak_ptrs: Vec<u64>,
+    mut weak_tables: Vec<u64>
+) -> u64 needs { std.Unsafe } {
+    let at = scan_at
+    while at < c.free || c.sym_work.len() > 0 {
+        while c.sym_work.len() > 0 {
+            let s = c.sym_work[c.sym_work.len() - 1]
+            c.sym_work.truncate(c.sym_work.len() - 1)
+            let sym_at = s - TAG_SYMBOL
+            for i in 1..SYMBOL_VALUES + 1 { forward_cell(mut c, sym_at + i * 8) }
+        }
+        if at < c.free {
+            at = scan_to_space(mut c, at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
         }
     }
     at
@@ -112,7 +145,7 @@ fn update_weak_tables(
             }
         }
         if progress {
-            at = scan_to_space(mut c, at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+            at = drain_scan_and_symbols(mut c, at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
         }
     }
     for t_at in weak_tables {
@@ -158,7 +191,9 @@ fn update_weak_tables(
 fn update_weak_pointers(rt: Rt, c: Copier, weak_ptrs: [u64]) needs { std.Unsafe } {
     for wp_at in weak_ptrs {
         let target = load(wp_at + WEAK_TARGET)
-        if target >= c.from && target < c.from_end && is_movable(target) {
+        if is_symbol(target) {
+            if !is_weak_alive(c, target) { store(wp_at + WEAK_TARGET, rt.removed) }
+        } else if target >= c.from && target < c.from_end && is_movable(target) {
             let first = load(target - (target & 15))
             if first & 15 == TAG_FORWARDED {
                 store(wp_at + WEAK_TARGET, first - TAG_FORWARDED + (target & 15))
@@ -195,7 +230,14 @@ fn update_finalizers(rt: Rt, c: Copier) needs { Sys, std.Unsafe } {
     for i in 0..n {
         let obj = Sys.fin_get_obj(sp, i)
         let func = Sys.fin_get_fn(sp, i)
-        if obj >= c.from && obj < c.from_end && is_movable(obj) {
+        if is_symbol(obj) {
+            if is_weak_alive(c, obj) {
+                Sys.fin_set_entry(sp, kept, obj, func)
+                kept += 1
+            } else {
+                Sys.fin_pending_push_unlocked(sp, func)
+            }
+        } else if obj >= c.from && obj < c.from_end && is_movable(obj) {
             let first = load(obj - (obj & 15))
             if first & 15 == TAG_FORWARDED {
                 Sys.fin_set_entry(sp, kept, first - TAG_FORWARDED + (obj & 15), func)

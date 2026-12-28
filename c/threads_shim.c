@@ -210,6 +210,7 @@ struct ArterialShared {
     uint64_t symbol_space;
     uint64_t symbol_bytes_used;
     uint64_t symbol_count;
+    uint64_t symbol_free_head;
     uint64_t constants;
     _Atomic uint64_t gensyms;
 
@@ -572,6 +573,7 @@ uint64_t arterial_shared_field_addr(uint64_t sp, uint64_t which) {
         case 14: return (uint64_t)(uintptr_t)&s->symbol_bytes_used;
         case 15: return (uint64_t)(uintptr_t)&s->symbol_count;
         case 16: return (uint64_t)(uintptr_t)&s->constants;
+        case 39: return (uint64_t)(uintptr_t)&s->symbol_free_head;
         default: return 0;
     }
 }
@@ -623,6 +625,7 @@ uint64_t arterial_shared_get_field(uint64_t sp, uint64_t which) {
         case 36: return atomic_load_explicit(&s->reclaimed_threads, memory_order_acquire);
         case 37: return s->net_error_kw;
         case 38: return s->timeout_kw;
+        case 39: return s->symbol_free_head;
         default: return 0;
     }
 }
@@ -649,6 +652,7 @@ void arterial_shared_set_field(uint64_t sp, uint64_t which, uint64_t val) {
         case 35: s->enter_closure_at = val; break;
         case 37: s->net_error_kw = val; break;
         case 38: s->timeout_kw = val; break;
+        case 39: s->symbol_free_head = val; break;
         default: break;
     }
 }

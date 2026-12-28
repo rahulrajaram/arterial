@@ -540,17 +540,51 @@ fn reverse_string(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refus
 }
 
 /// CLHS GENSYM and MAKE-SYMBOL. Symbols are not in the heap, so nothing moves.
-fn new_uninterned(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refused } {
+fn new_uninterned(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     let x = argument(rt, 2, 0)
     let counts = argument(rt, 2, 1) != rt.nil
+    let name = ""
     if is_text(x) {
-        let name = designated_name(x) ?? "?"
+        name = designated_name(x) ?? "?"
         if counts { name = "$name${rt.gensyms}"; rt.gensyms += 1 }
-        return .Value(new_symbol(mut rt, name, 0)?)
+    } else if counts && is_fixnum(x) && x.to_i64() >= 0 {
+        // A number stands for the counter, which then stays as it is.
+        name = "G${x / 2}"
+    } else {
+        return type_error(mut rt, x, if counts { A_NAME_OR_COUNT } else { A_STRING })
     }
-    // A number stands for the counter, which then stays as it is.
-    if !counts || !is_fixnum(x) || x.to_i64() < 0 { return type_error(mut rt, x, if counts { A_NAME_OR_COUNT } else { A_STRING }) }
-    .Value(new_symbol(mut rt, "G${x / 2}", 0)?)
+    let sym = try_alloc_uninterned(mut rt, name)?
+    .Value(sym)
+}
+
+/// Allocates an uninterned symbol with `meta_mutex` protection in MT mode, triggering a GC once if
+/// `MAX_SYMBOLS` or `SYMBOL_BYTES` is reached before refusing.
+fn try_alloc_uninterned(mut rt: Rt, name: str) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    let mt = is_mt(rt)
+    let retried = false
+    while true {
+        if mt {
+            Sys.meta_lock(rt.shared)
+            sync_rt_from_shared(mut rt)
+        }
+        let made: u64 = 0
+        let err = ""
+        try {
+            made = new_symbol(mut rt, name, 0)?
+        } catch {
+            Refused { what, .. } => { err = what }
+        }
+        if mt { Sys.meta_unlock(rt.shared) }
+        if made != 0 { return made }
+        if !retried && rt.holding == 0 {
+            retried = true
+            if mt { let _ = stw_collect(mut rt, true, 0) }
+            else { let _ = collect(mut rt, true, 0) }
+            continue
+        }
+        fail Refused { what: err }
+    }
+    0
 }
 
 /// What PRIN1 writes for the first argument, or PRINC if the second is NIL. If the program cannot have it, what `print_obstacle` says, which is no string.

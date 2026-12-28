@@ -432,6 +432,7 @@ struct Rt {
     symbol_space: u64
     symbol_bytes_used: u64 = 0
     symbol_count: u64 = 0
+    symbol_free_head: u64 = 0
     /// The names of standard and internal symbols, by the operator number in their flags. The first is no name.
     operators: Vec<str> = [""]
     /// How many entries of the constant table are in use.
@@ -651,6 +652,7 @@ struct Rt {
     thread: u64 = 0
     shared_sym_bytes_addr: u64 = 0
     shared_sym_count_addr: u64 = 0
+    shared_sym_free_addr: u64 = 0
     shared_const_addr: u64 = 0
     is_worker: bool = false
     notes_epoch: u64 = 0
@@ -815,6 +817,7 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     Sys.shared_set_field(sp, 14, rt.symbol_bytes_used)
     Sys.shared_set_field(sp, 15, rt.symbol_count)
     Sys.shared_set_field(sp, 16, rt.constants)
+    Sys.shared_set_field(sp, 39, rt.symbol_free_head)
     Sys.shared_set_field(sp, 35, rt.enter_closure_at)
     Sys.shared_set_field(sp, 37, intern_keyword(mut rt, "NET-ERROR")?)
     Sys.shared_set_field(sp, 38, intern_keyword(mut rt, "TIMEOUT")?)
@@ -824,6 +827,7 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     rt.thread = tp
     rt.shared_sym_bytes_addr = Sys.shared_field_addr(sp, 14)
     rt.shared_sym_count_addr = Sys.shared_field_addr(sp, 15)
+    rt.shared_sym_free_addr = Sys.shared_field_addr(sp, 39)
     rt.shared_const_addr = Sys.shared_field_addr(sp, 16)
     for i in 1..rt.packages.len() {
         sync_pkg_to_shared(rt, i)
@@ -909,21 +913,59 @@ fn new_string(mut rt: Rt, codes: [u32]) -> u64 needs { std.Unsafe } fails { Refu
     at - 8 + TAG_OBJECT
 }
 
+/// Minimum reusable symbol+name block size in `symbol_space` (48-byte KIND_SYMBOL + 16-byte min KIND_BYTES).
+const MIN_SYMBOL_BLOCK: u64 = 64
+
 fn new_symbol(mut rt: Rt, name: str, flags: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     if rt.symbol_count >= MAX_SYMBOLS { fail Refused { what: "a program can use at most $MAX_SYMBOLS symbols" } }
     // Before `header`, which such a name would not fit.
     if name.len() >= SYMBOL_BYTES { fail Refused { what: "the names of the symbols take too much memory" } }
     let h = header(KIND_SYMBOL, SYMBOL_VALUES, 0)
-    let at = rt.symbol_space + rt.symbol_bytes_used
-    let name_at = at + object_size(h)
-    let used = rt.symbol_bytes_used + object_size(h) + object_size(header(KIND_BYTES, 0, name.len()))
-    if used > SYMBOL_BYTES { fail Refused { what: "the names of the symbols take too much memory" } }
-    rt.symbol_bytes_used = used
+    let sym_size = object_size(h)
+    let name_size = object_size(header(KIND_BYTES, 0, name.len()))
+    let need = sym_size + name_size
+    let at: u64 = 0
+    // First-fit allocation from the non-moving free list of reclaimed uninterned symbols.
+    let prev: u64 = 0
+    let cur = rt.symbol_free_head
+    while cur != 0 {
+        let block_size = object_size(load(cur))
+        let next = load(cur + 8)
+        if block_size >= need {
+            let rem = block_size - need
+            if rem >= MIN_SYMBOL_BLOCK {
+                let tail = cur + need
+                store(tail, header(KIND_BYTES, 0, rem - 8))
+                store(tail + 8, next)
+                if prev == 0 { rt.symbol_free_head = tail } else { store(prev + 8, tail) }
+            } else {
+                if prev == 0 { rt.symbol_free_head = next } else { store(prev + 8, next) }
+                if rem > 0 {
+                    let pad = cur + need
+                    store(pad, header(KIND_BYTES, 0, rem - 8))
+                    for i in 1..rem / 8 { store(pad + i * 8, 0) }
+                }
+            }
+            if rt.shared_sym_free_addr != 0 { store(rt.shared_sym_free_addr, rt.symbol_free_head) }
+            store(cur + 8, 0)
+            at = cur
+            break
+        }
+        prev = cur
+        cur = next
+    }
+    if at == 0 {
+        at = rt.symbol_space + rt.symbol_bytes_used
+        let used = rt.symbol_bytes_used + need
+        if used > SYMBOL_BYTES { fail Refused { what: "the names of the symbols take too much memory" } }
+        rt.symbol_bytes_used = used
+        if rt.shared_sym_bytes_addr != 0 { store(rt.shared_sym_bytes_addr, used) }
+    }
     rt.symbol_count += 1
-    if rt.shared_sym_bytes_addr != 0 {
-        store(rt.shared_sym_bytes_addr, used)
+    if rt.shared_sym_count_addr != 0 {
         store(rt.shared_sym_count_addr, rt.symbol_count)
     }
+    let name_at = at + sym_size
     write_bytes(name_at, name)
     store(at, h)
     store(at + SYMBOL_NAME, name_at + TAG_OBJECT)

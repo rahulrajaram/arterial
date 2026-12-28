@@ -192,6 +192,7 @@ fn sync_rt_from_shared(mut rt: Rt) needs { Sys } {
     rt.allocated = Sys.shared_get_field(sp, 11)
     rt.symbol_bytes_used = Sys.shared_get_field(sp, 14)
     rt.symbol_count = Sys.shared_get_field(sp, 15)
+    rt.symbol_free_head = Sys.shared_get_field(sp, 39)
     rt.constants = Sys.shared_get_field(sp, 16)
     let epoch = Sys.shared_get_field(sp, 12)
     if rt.notes_epoch != epoch {
@@ -304,7 +305,11 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
     let allocated = Sys.shared_get_field(sp, 11)
     let symbol_space = Sys.shared_get_field(sp, 13)
     let symbol_bytes_used = Sys.shared_get_field(sp, 14)
+    let symbol_count = Sys.shared_get_field(sp, 15)
     let constants = Sys.shared_get_field(sp, 16)
+
+    let sym_end = symbol_space + symbol_bytes_used
+    clear_symbol_marks(symbol_space, sym_end)
 
     let to = if !stress {
         spare
@@ -314,7 +319,7 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
         assert Sys.protect(addr, space_bytes, PROT_READ_WRITE) == 0
         addr
     }
-    let c = Copier { from: heap, from_end: used_end, free: to }
+    let c = Copier { from: heap, from_end: used_end, free: to, symbol_space: symbol_space, symbol_end: sym_end }
 
     // 1. Trace ALL registered threads (saved registers, stack frames, nested segments, held[], tls[], metadata roots).
     let tp = Sys.threads_head(sp)
@@ -360,7 +365,9 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
                 let scan_len = if next_addr != 0 { std.num.min(load(next_addr), t_tls_cap) } else { t_tls_cap }
                 for i in 1..scan_len {
                     let v = load(t_tls + i * 8)
-                    if v != TAG_FORWARDED && v >= c.from && v < c.from_end && is_movable(v) {
+                    if is_symbol(v) {
+                        mark_symbol(mut c, v)
+                    } else if v != TAG_FORWARDED && v >= c.from && v < c.from_end && is_movable(v) {
                         store(t_tls + i * 8, forward(mut c, v))
                     }
                 }
@@ -369,29 +376,29 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
         tp = Sys.thread_get_field(tp, 12)
     }
 
-    // 2. Shared global roots: symbols and constants.
-    let at = symbol_space
-    let end = at + symbol_bytes_used
-    while at < end {
-        let h = load(at)
-        for i in 1..header_values(h) + 1 { forward_cell(mut c, at + i * 8) }
-        at += object_size(h)
-    }
+    // 2. Shared global roots: non-collectible symbols and constants.
+    forward_fixed_roots(mut c, symbol_space, sym_end)
     for i in 0..constants { forward_cell(mut c, symbol_space + SYMBOL_BYTES + i * 8) }
     forward_finalizers(rt, mut c)
 
-    // 3. Cheney copying scan across to-space.
+    // 3. Cheney copying scan + marked-symbol worklist fixpoint across to-space.
     let collections_before = Sys.shared_get_field(sp, 9)
     let weak_header = header(KIND_BOX, 0, 8)
     let weak_table_header = header(KIND_TABLE, TABLE_VALUES, 8)
     let weak_ptrs: Vec<u64> = []
     let weak_tables: Vec<u64> = []
-    let scan_at = scan_to_space(mut c, to, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+    let scan_at = drain_scan_and_symbols(mut c, to, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
 
     // 4. Update weak hash tables (ephemeron fixed-point), weak pointers, and finalizers.
     update_weak_tables(rt, mut c, scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, collections_before)
     update_weak_pointers(rt, c, weak_ptrs)
     update_finalizers(rt, c)
+
+    // 4b. Sweep unmarked uninterned symbols into the coalesced free list.
+    let (new_free_head, reclaimed) = sweep_symbols(symbol_space, sym_end)
+    let new_sym_count = if symbol_count >= reclaimed { symbol_count - reclaimed } else { 0 }
+    Sys.shared_set_field(sp, 15, new_sym_count)
+    Sys.shared_set_field(sp, 39, new_free_head)
 
     // 5. Commit new space & wake all parked threads.
     let new_allocated = allocated + (if used_end >= kept_end { used_end - kept_end } else { 0 })
@@ -800,6 +807,10 @@ fn run_worker_thread(tp: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
         standard_text: std_text_sym
         shared: shared
         thread: tp
+        shared_sym_bytes_addr: Sys.shared_field_addr(shared, 14)
+        shared_sym_count_addr: Sys.shared_field_addr(shared, 15)
+        shared_sym_free_addr: Sys.shared_field_addr(shared, 39)
+        shared_const_addr: Sys.shared_field_addr(shared, 16)
         is_worker: true
         enter_at: Sys.shared_get_field(shared, 22)
         enter_closure_at: enter_closure_at

@@ -11,13 +11,156 @@ const COLLECT_AFTER: u64 = 67108864
 /// In stress mode, live data beyond this is collected at intervals of 1/64 of its size, not at every allocation.
 const STRESS_EVERY: u64 = 65536
 
-struct Copier { from: u64, from_end: u64, free: u64 }
+struct Copier {
+    from: u64
+    from_end: u64
+    free: u64
+    symbol_space: u64 = 0
+    symbol_end: u64 = 0
+    sym_work: Vec<u64> = []
+}
+
+/// Whether `s` (tagged symbol pointer) is an uninterned, unpinned symbol eligible for GC reclamation.
+@inline(always) fn is_collectible_symbol(s: u64) -> bool needs { std.Unsafe } {
+    let f = flags(s)
+    ((f >> PACKAGE_SHIFT) & (MAX_PACKAGES - 1)) == 0 && (f & (STANDARD | INTERNAL | KEYWORD | SYMBOL_PINNED)) == 0
+}
+
+/// Marks a reachable collectible uninterned symbol and pushes it onto `c.sym_work` so its cells are traced.
+@inline(always) fn mark_symbol(mut c: Copier, s: u64) needs { std.Unsafe } {
+    if s < c.symbol_space || s >= c.symbol_end { return }
+    let f = flags(s)
+    if ((f >> PACKAGE_SHIFT) & (MAX_PACKAGES - 1)) == 0
+        && (f & (STANDARD | INTERNAL | KEYWORD | SYMBOL_PINNED | SYMBOL_MARK)) == 0
+    {
+        set_flags(s, f | SYMBOL_MARK)
+        c.sym_work.push(s)
+    }
+}
+
+/// Clears `SYMBOL_MARK` on every live symbol in `symbol_space` [start, end) before tracing.
+fn clear_symbol_marks(start: u64, end: u64) needs { std.Unsafe } {
+    let at = start
+    while at < end {
+        let h = load(at)
+        let kind = header_kind(h)
+        if kind == KIND_SYMBOL {
+            let sym_size = object_size(h)
+            let name_h = load(at + sym_size)
+            let s = at + TAG_SYMBOL
+            let f = flags(s)
+            if f & SYMBOL_MARK != 0 { set_flags(s, f & ~SYMBOL_MARK) }
+            at += sym_size + object_size(name_h)
+        } else {
+            at += object_size(h)
+        }
+    }
+}
+
+/// Forward cells of all non-collectible symbols and fixed non-symbol objects in `symbol_space`.
+/// Collectible uninterned symbols are traced lazily when discovered from roots or live objects.
+fn forward_fixed_roots(mut c: Copier, start: u64, end: u64) needs { std.Unsafe } {
+    let at = start
+    while at < end {
+        let h = load(at)
+        let kind = header_kind(h)
+        if kind == KIND_SYMBOL {
+            let sym_size = object_size(h)
+            let name_h = load(at + sym_size)
+            let s = at + TAG_SYMBOL
+            if !is_collectible_symbol(s) {
+                for i in 1..SYMBOL_VALUES + 1 { forward_cell(mut c, at + i * 8) }
+            }
+            at += sym_size + object_size(name_h)
+        } else {
+            for i in 1..header_values(h) + 1 { forward_cell(mut c, at + i * 8) }
+            at += object_size(h)
+        }
+    }
+}
+
+/// Sweeps `symbol_space` [start, end), converting unmarked uninterned symbols into coalesced
+/// inert `KIND_BYTES` free blocks and clearing `SYMBOL_MARK` on survivors.
+/// Returns `(new_free_head, reclaimed_symbol_count)`.
+fn sweep_symbols(start: u64, end: u64) -> (u64, u64) needs { std.Unsafe } {
+    let free_head: u64 = 0
+    let reclaimed: u64 = 0
+    let run_start: u64 = 0
+    let run_size: u64 = 0
+    let at = start
+    while at < end {
+        let h = load(at)
+        let kind = header_kind(h)
+        if kind == KIND_SYMBOL {
+            let sym_size = object_size(h)
+            let name_h = load(at + sym_size)
+            let span = sym_size + object_size(name_h)
+            let s = at + TAG_SYMBOL
+            let f = flags(s)
+            let collectible = ((f >> PACKAGE_SHIFT) & (MAX_PACKAGES - 1)) == 0
+                && (f & (STANDARD | INTERNAL | KEYWORD | SYMBOL_PINNED)) == 0
+            if collectible && f & SYMBOL_MARK == 0 {
+                // Dead uninterned symbol: zero interior and add to coalesced free run.
+                for i in 1..span / 8 { store(at + i * 8, 0) }
+                if run_size == 0 { run_start = at }
+                run_size += span
+                reclaimed += 1
+            } else {
+                if collectible && f & SYMBOL_MARK != 0 { set_flags(s, f & ~SYMBOL_MARK) }
+                if run_size > 0 {
+                    store(run_start, header(KIND_BYTES, 0, run_size - 8))
+                    if run_size >= MIN_SYMBOL_BLOCK {
+                        store(run_start + 8, free_head)
+                        free_head = run_start
+                    } else {
+                        store(run_start + 8, 0)
+                    }
+                    run_size = 0
+                }
+            }
+            at += span
+        } else if kind == KIND_BYTES {
+            // Existing free block (or unsplit gap): coalesce into current free run.
+            let span = object_size(h)
+            store(at + 8, 0)
+            if run_size == 0 { run_start = at }
+            run_size += span
+            at += span
+        } else {
+            if run_size > 0 {
+                store(run_start, header(KIND_BYTES, 0, run_size - 8))
+                if run_size >= MIN_SYMBOL_BLOCK {
+                    store(run_start + 8, free_head)
+                    free_head = run_start
+                } else {
+                    store(run_start + 8, 0)
+                }
+                run_size = 0
+            }
+            at += object_size(h)
+        }
+    }
+    if run_size > 0 {
+        store(run_start, header(KIND_BYTES, 0, run_size - 8))
+        if run_size >= MIN_SYMBOL_BLOCK {
+            store(run_start + 8, free_head)
+            free_head = run_start
+        } else {
+            store(run_start + 8, 0)
+        }
+    }
+    (free_head, reclaimed)
+}
 
 /// Whether `v` is the address of a cons or of an object with a header. Symbols never move.
 @inline(always) fn is_movable(v: u64) -> bool { v & 15 == TAG_CONS || v & 15 == TAG_FUNCTION || v & 15 == TAG_OBJECT }
 
 /// Where `v` is after the collection, copying its object if this is the first time it is met.
 fn forward(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
+    if is_symbol(v) {
+        mark_symbol(mut c, v)
+        return v
+    }
     if !is_movable(v) { return v }
     let at = v - (v & 15)
     if at < c.from || at >= c.from_end { return v }
@@ -41,7 +184,11 @@ fn forward(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
 /// them back takes time.
 @inline(always) fn forward_cell(mut c: Copier, at: u64) needs { std.Unsafe } {
     let v = load(at)
-    if v >= c.from && v < c.from_end && is_movable(v) { store(at, forward(mut c, v)) }
+    if is_symbol(v) {
+        mark_symbol(mut c, v)
+    } else if v >= c.from && v < c.from_end && is_movable(v) {
+        store(at, forward(mut c, v))
+    }
 }
 
 /// The frames of one stretch of the stack. In each, the words from the lowest slot up to the saved rbp are values.
@@ -68,19 +215,15 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     let checked = rt.stress && (rt.collections < 1000 || rt.collections % 64 == 0)
     let before = if checked { census(rt, waiting) } else { Census {} }
     let to = next_space(rt)
-    let c = Copier { from: rt.heap, from_end: used_end, free: to }
+    let sym_end = rt.symbol_space + rt.symbol_bytes_used
+    clear_symbol_marks(rt.symbol_space, sym_end)
+    let c = Copier { from: rt.heap, from_end: used_end, free: to, symbol_space: rt.symbol_space, symbol_end: sym_end }
     if waiting {
         forward_cell(mut c, rt.ctx + CTX_SAVED_RAX)
         forward_cell(mut c, rt.ctx + CTX_SAVED_RDX)
     }
     for s in segments(rt, waiting) { forward_frames(mut c, s) }
-    let at = rt.symbol_space
-    let end = at + rt.symbol_bytes_used
-    while at < end {
-        let h = load(at)
-        for i in 1..header_values(h) + 1 { forward_cell(mut c, at + i * 8) }
-        at += object_size(h)
-    }
+    forward_fixed_roots(mut c, rt.symbol_space, sym_end)
     for i in 0..rt.constants { forward_cell(mut c, constant_at(rt, i)) }
     let t_tls = ctx_get(rt, CTX_TLS)
     let t_tls_next_addr = ctx_get(rt, CTX_TLS_NEXT)
@@ -88,7 +231,9 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
         let t_tls_len = std.num.min(load(t_tls_next_addr), 4096)
         for i in 1..t_tls_len {
             let v = load(t_tls + i * 8)
-            if v != TAG_FORWARDED && v >= c.from && v < c.from_end && is_movable(v) {
+            if is_symbol(v) {
+                mark_symbol(mut c, v)
+            } else if v != TAG_FORWARDED && v >= c.from && v < c.from_end && is_movable(v) {
                 store(t_tls + i * 8, forward(mut c, v))
             }
         }
@@ -100,10 +245,13 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     let weak_table_header = header(KIND_TABLE, TABLE_VALUES, 8)
     let weak_ptrs: Vec<u64> = []
     let weak_tables: Vec<u64> = []
-    let scan_at = scan_to_space(mut c, to, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+    let scan_at = drain_scan_and_symbols(mut c, to, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
     update_weak_tables(rt, mut c, scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, rt.collections)
     update_weak_pointers(rt, c, weak_ptrs)
     update_finalizers(rt, c)
+    let (new_free_head, reclaimed) = sweep_symbols(rt.symbol_space, sym_end)
+    rt.symbol_free_head = new_free_head
+    rt.symbol_count -= reclaimed
     forward_notes(mut rt)
     rt.allocated += used_end - rt.kept_end
     let old = rt.heap
@@ -131,6 +279,8 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
         Sys.shared_set_field(rt.shared, 10, rt.bytes_copied)
         Sys.shared_set_field(rt.shared, 11, rt.allocated)
         Sys.shared_set_field(rt.shared, 12, rt.collections)
+        Sys.shared_set_field(rt.shared, 15, rt.symbol_count)
+        Sys.shared_set_field(rt.shared, 39, rt.symbol_free_head)
     }
     fits
 }
