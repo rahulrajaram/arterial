@@ -36,6 +36,8 @@ pub struct Region {
     /// The marks still open, oldest first.
     priv marks: Vec<u64> = []
     priv marks_made: u64 = 0
+    /// Released (offset, size) blocks, sorted, disjoint, non-adjacent, 16-byte aligned, all <= `used`.
+    priv free_list: Vec<(u64, u64)> = []
 }
 
 /// A point to return to. Marks nest: each ends with one `rewind` or `keep`, which also ends every later mark.
@@ -115,6 +117,107 @@ pub fn Region.install_from(mut r: Region, code: u64, len: u64, distances: [(u64,
     r.execute + from
 }
 
+/// Copies `code` into the region at `address` (from `pick` or `next`) and returns `address`.
+pub fn Region.install_at(mut r: Region, address: u64, code: [u8]) -> u64 needs { Sys, std.Unsafe } fails { Error } {
+    if address == r.next() { return r.install(code)? }
+    let off = address - r.execute
+    let aligned = (code.len() + 15) / 16 * 16
+    let idx: u64 = 0
+    let found = false
+    while idx < r.free_list.len() {
+        let (foff, fsz) = r.free_list[idx]
+        if foff == off && fsz >= aligned {
+            found = true
+            break
+        }
+        idx += 1
+    }
+    assert found
+    let (foff, fsz) = r.free_list[idx]
+    if fsz > aligned {
+        r.free_list[idx] = (foff + aligned, fsz - aligned)
+    } else {
+        let last = r.free_list.len() - 1
+        for i in idx..last { r.free_list[i] = r.free_list[i + 1] }
+        r.free_list.truncate(last)
+    }
+    let _ = Sys.copy(r.write + off, code)
+    let end = off + code.len()
+    let padded = off + aligned
+    if padded > end { let _ = Sys.copy(r.write + end, TRAPS[0..padded - end]) }
+    // The processor may still hold old instructions from reused space, because they were replaced
+    // through a different address. Executing CPUID discards them.
+    if off < r.touched { let _ = Sys.invoke(r.serialize_at, 0, 0, 0) }
+    r.touched = std.num.max(r.touched, padded)
+    address
+}
+
+/// First-fit lookup in the free list for a block that can hold `len` bytes (rounded to 16).
+pub fn Region.pick(r: Region, len: u64) -> Option<u64> {
+    if r.free_list.len() == 0 { return .None }
+    let aligned = (len + 15) / 16 * 16
+    for (foff, fsz) in r.free_list {
+        if fsz >= aligned { return .Some(r.execute + foff) }
+    }
+    .None
+}
+
+/// Returns `[address, end)` (16-byte aligned) to the free list, coalescing adjacent blocks.
+pub fn Region.release(mut r: Region, address: u64, end: u64) {
+    assert address >= r.execute && end > address && end <= r.execute + r.used
+    let off = address - r.execute
+    let size = end - address
+    assert off % 16 == 0 && size % 16 == 0
+    // Find insertion position keeping `free_list` sorted by offset.
+    let lo: u64 = 0
+    let hi = r.free_list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r.free_list[mid].0 < off { lo = mid + 1 } else { hi = mid }
+    }
+    let merge_prev = lo > 0 && r.free_list[lo - 1].0 + r.free_list[lo - 1].1 == off
+    let merge_next = lo < r.free_list.len() && off + size == r.free_list[lo].0
+    if merge_prev && merge_next {
+        let prev = r.free_list[lo - 1]
+        let next = r.free_list[lo]
+        r.free_list[lo - 1] = (prev.0, prev.1 + size + next.1)
+        let last = r.free_list.len() - 1
+        for i in lo..last { r.free_list[i] = r.free_list[i + 1] }
+        r.free_list.truncate(last)
+    } else if merge_prev {
+        let prev = r.free_list[lo - 1]
+        r.free_list[lo - 1] = (prev.0, prev.1 + size)
+    } else if merge_next {
+        let next = r.free_list[lo]
+        r.free_list[lo] = (off, size + next.1)
+    } else {
+        let old_len = r.free_list.len()
+        r.free_list.push((off, size))
+        let i = old_len
+        while i > lo {
+            r.free_list[i] = r.free_list[i - 1]
+            i -= 1
+        }
+        r.free_list[lo] = (off, size)
+    }
+    // When no marks are open, shrink `used` directly if the trailing block is free.
+    if r.marks.len() == 0 && r.free_list.len() > 0 {
+        let last = r.free_list.len() - 1
+        let (foff, fsz) = r.free_list[last]
+        if foff + fsz == r.used {
+            r.used = foff
+            r.free_list.truncate(last)
+        }
+    }
+}
+
+/// Total bytes held in the free list (excluding bump space above `used`).
+pub fn Region.free_bytes(r: Region) -> u64 {
+    let total: u64 = 0
+    for (_, fsz) in r.free_list { total += fsz }
+    total
+}
+
 /// Everything up to `end` has been written.
 fn Region.finish(mut r: Region, end: u64) needs { Sys, std.Unsafe } {
     let from = r.used
@@ -148,6 +251,18 @@ pub fn Region.mark(mut r: Region) -> Mark {
 pub fn Region.rewind(mut r: Region, m: Mark) {
     r.keep(m)
     r.used = m.used
+    while r.free_list.len() > 0 {
+        let last = r.free_list.len() - 1
+        let (foff, fsz) = r.free_list[last]
+        if foff >= m.used {
+            r.free_list.truncate(last)
+        } else if foff + fsz > m.used {
+            r.free_list[last] = (foff, m.used - foff)
+            break
+        } else {
+            break
+        }
+    }
 }
 
 /// Ends `m` without dropping anything.

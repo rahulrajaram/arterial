@@ -2648,6 +2648,8 @@ fn gen_chain(mut f: Fn, t: Tree, args: List, c: x64.Cond) fails { Refused } {
 /// Compiles a function, with all that are written in it, and returns the address of its code. `name` is the
 /// symbol it defines, or 0.
 fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    rt.compiling += 1
+    defer { rt.compiling -= 1 }
     let constants = rt.constants
     let start_of_uses = rt.using.len()
     let t = Tree { place: rt.place, is_library: rt.loading, is_form: name == 0, macros: rt.macros }
@@ -2656,10 +2658,11 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execm
     t.see_macros(mut rt, 0)?
     let _ = read_function_body(mut rt, mut t, name, l, NO_BODY)?
     // From the inside out, as each function needs the addresses of those in it.
+    let group: u64 = if rt.loading { 0 } else { rt.next_group += 1; rt.next_group }
     let n = t.functions.len()
     while n > 0 {
         n -= 1
-        let entry = generate(mut rt, t, n, constants, start_of_uses)?
+        let entry = generate(mut rt, t, n, constants, start_of_uses, group)?
         t.functions[n].entry = entry
         if n > 0 && t.functions[n].captures.len() == 0 {
             // One object serves every time this is evaluated.
@@ -2667,14 +2670,14 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execm
             t.functions[n].constant = add_constant(mut rt, function)?
         }
     }
-    share_uses(mut rt, t.functions.len())
+    if t.functions.len() > 1 { share_uses(mut rt, group) }
     // The caller may count on what it holds itself being the last.
     rt.held.truncate(t.made)
     t.functions[0].entry
 }
 
 /// Generates and installs the code of function `n`, as a unit. Returns its address.
-fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64, group: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let parameters = t.functions[n].parameters.clone()
     let body = t.functions[n].body
     let first = t.functions[n].variables.from
@@ -2826,13 +2829,20 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         if sf & SYMBOL_PINNED == 0 { set_flags(s, sf | SYMBOL_PINNED) }
     }
     // Macro calls inside have run and dropped code of their own, so only now is it known where this will go.
-    let origin = rt.code.next()
+    let size = a.len()
+    let aligned = (size + 15) / 16 * 16
+    let bump_next = rt.code.next()
+    let origin = match rt.code.pick(size) {
+        .Some(addr) => addr
+        .None => bump_next
+    }
+    if origin != bump_next { rt.code_epoch += 1 }
     if rt.noted.is_on { for (at, address) in a.outside_places() { rt.noted.distances.push((origin + at, address)) } }
-    let entry = install(mut rt, a.finish_at(origin))?
+    let entry = install_at(mut rt, origin, a.finish_at(origin))?
     assert entry == origin
     let uses = rt.uses.len()
     if n == 0 && !rt.loading { install_uses(mut rt, start_of_uses) }
-    rt.units.push(Unit { is_inner: t.functions[n].is_definition, name: t.functions[n].name, code: entry, code_end: rt.code.next(), constants: constants, constants_end: rt.constants, table: table, table_end: rt.table.len(), uses: uses, uses_end: rt.uses.len(), place: t.functions[n].place, is_library: rt.loading })
+    insert_unit(mut rt, Unit { is_inner: t.functions[n].is_definition, group: group, name: t.functions[n].name, code: entry, code_end: entry + aligned, constants: constants, constants_end: rt.constants, table: table, table_end: rt.table.len(), uses: uses, uses_end: rt.uses.len(), place: t.functions[n].place, is_library: rt.loading })
     entry
 }
 
@@ -2882,10 +2892,10 @@ fn stop(mut rt: Rt, code: u64, datum: u64, address: u64) -> Outcome needs { std.
 }
 
 /// How much was compiled when a form began.
-struct Begun { code: execmem.Mark, units: u64, constants: u64, table: u64, uses: u64 }
+struct Begun { code: execmem.Mark, units: u64, constants: u64, table: u64, uses: u64, epoch: u64 }
 
 fn begin_form(mut rt: Rt) -> Begun {
-    Begun { code: rt.code.mark(), units: rt.units.len(), constants: rt.constants, table: rt.table.len(), uses: rt.uses.len() }
+    Begun { code: rt.code.mark(), units: rt.units.len(), constants: rt.constants, table: rt.table.len(), uses: rt.uses.len(), epoch: rt.code_epoch }
 }
 
 /// Drops the unit of a form that has ended. If anything compiled after the form began is still there,
@@ -2894,7 +2904,10 @@ fn end_form(mut rt: Rt, b: Begun) { drop_units(mut rt, b, 1) }
 
 /// Drops what was compiled since `b`, if that is not more than `most` units.
 fn drop_units(mut rt: Rt, b: Begun, most: u64) {
-    if rt.units.len() > b.units + most { rt.code.keep(b.code); return }
+    if b.epoch != rt.code_epoch || rt.units.len() > b.units + most || rt.code.free_bytes() > 0 { rt.code.keep(b.code); return }
+    for i in 0..b.units {
+        if rt.units[i].constants_end > b.constants { rt.code.keep(b.code); return }
+    }
     rt.code.rewind(b.code)
     rt.units.truncate(b.units)
     rt.constants = b.constants

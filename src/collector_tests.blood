@@ -508,3 +508,50 @@ test "verify.blood stress checks pass with reclaimed uninterned symbols" {
         assert next_of(mut s) == "(T T (1 2) (3 4))"
     } }
 }
+
+fn eval_str(mut s: Session, code: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let x = read_one(mut s.rt, code) catch { _ => 0 }
+    let out = eval(mut s.rt, x) catch { _ => Outcome.Error { code: 0, datum: 0 } }
+    describe(s.rt, out) catch { _ => "ERR" }
+}
+
+test "replaced defun and unreferenced compile units are reclaimed across GC while saved closures stay live" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.with("", Memory { bytes: 16777216, stress: false }) catch { _ => { assert false; return } }
+        // Save an old defun in a global variable before redefining it many times.
+        assert eval_str(mut s, "(defun f (x) (+ x 1000))") == "F"
+        assert eval_str(mut s, "(defvar *saved* #'f)") == "*SAVED*"
+        let before_code = s.rt.code.next()
+        let before_units = s.rt.units.len()
+        // Redefine f repeatedly and force GC.
+        assert eval_str(mut s, "(dotimes (i 200) (eval (list 'defun 'f '(x) (list '+ 'x i))))") == "NIL"
+        assert collect(mut s.rt, false, 0)
+        assert s.rt.reclaimed_units > 0 && s.rt.reclaimed_code_bytes > 0
+        let units_after_defun = s.rt.units.len()
+        assert units_after_defun < before_units + 50
+        // Old saved function and new definition both return exact right answers.
+        assert eval_str(mut s, "(funcall *saved* 7)") == "1007"
+        assert eval_str(mut s, "(f 7)") == "206"
+        // Also verify unreferenced compile calls are reclaimed and reuse code space.
+        let prev_reclaimed = s.rt.reclaimed_units
+        assert eval_str(mut s, "(dotimes (i 200) (compile nil '(lambda (x) (+ x 1))))") == "NIL"
+        assert collect(mut s.rt, false, 0)
+        assert s.rt.reclaimed_units > prev_reclaimed
+        assert s.rt.units.len() < before_units + 50
+        assert s.rt.code.next() < before_code + 65536
+        // Saved closure still works after compile reclamation.
+        assert eval_str(mut s, "(funcall *saved* 42)") == "1042"
+    } }
+}
+
+test "reclaimed code units pass stress verification" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.with("", STRESS) catch { _ => { assert false; return } }
+        assert eval_str(mut s, "(defun f (x) (+ x 1))") == "F"
+        assert eval_str(mut s, "(defvar *old* #'f)") == "*OLD*"
+        assert eval_str(mut s, "(dotimes (i 30) (eval (list 'defun 'f '(x) (list '+ 'x i))))") == "NIL"
+        assert eval_str(mut s, "(dotimes (i 30) (compile nil '(lambda (x) (* x 2))))") == "NIL"
+        assert eval_str(mut s, "(list (funcall *old* 5) (f 5))") == "(6 34)"
+        assert s.rt.reclaimed_units > 0 && s.rt.reclaimed_code_bytes > 0
+    } }
+}
