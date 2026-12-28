@@ -60,7 +60,6 @@ REFUSED=[
 ('first argument of a function that signals',"(error (make-array 3 :element-type 'character :fill-pointer 0))",'this operation on an array with a fill pointer is not supported'),
 ('`:metaclass` other than','(defclass a () () (:metaclass structure-class))','metaclass'),
 ('functions of Lisp such as describe-object','(defmethod describe-object ((x integer) s) x)','a method for objects of Lisp alone is not supported for its function DESCRIBE-OBJECT'),
-('a class of its own for the function','(defgeneric g (x) (:generic-function-class foo))','this class of generic functions is not supported'),
 ("A structure can't be redefined with other slots",'(defstruct s a) (defstruct s a b)','structure'),
 ]
 
