@@ -64,9 +64,32 @@ fn file_read_request(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Re
         break
     }
     if n <= 0 { return .Value(rt.nil) }
+    let total = n.to_u64()
     let text = std.bytes.Bytes.new()
-    for i in 0..n.to_u64() { text.push_byte(std.ffi.MutPtr.from_raw<u8>(buffer + i).read()) }
-    let s = text.to_str() ?? fail refuse("file input is not UTF-8")
+    for i in 0..total { text.push_byte(std.ffi.MutPtr.from_raw<u8>(buffer + i).read()) }
+    // If a multi-byte UTF-8 sequence is split across the end of a full read chunk, seek back to its lead byte.
+    let first: Option<str> = try { .Some(text.to_str()?) } catch { _ => .None }
+    let s = match first {
+        .Some(v) => v
+        .None => {
+            let trim: u64 = 0
+            if total == count {
+                let back: u64 = 0
+                while back < 3 && back < total && std.ffi.MutPtr.from_raw<u8>(buffer + total - 1 - back).read() & 0xC0 == 0x80 {
+                    back += 1
+                }
+                if back < total {
+                    let lead = std.ffi.MutPtr.from_raw<u8>(buffer + total - 1 - back).read()
+                    let need: u64 = if lead & 0xE0 == 0xC0 { 2 } else if lead & 0xF0 == 0xE0 { 3 } else if lead & 0xF8 == 0xF0 { 4 } else { 0 }
+                    if back + 1 < need { trim = back + 1 }
+                }
+            }
+            if trim == 0 { fail refuse("file input is not UTF-8") }
+            if Sys.seek(fd, -(trim.to_i64()), 1) < 0 { fail refuse("file input is not UTF-8") }
+            text.truncate(total - trim)
+            text.to_str() ?? fail refuse("file input is not UTF-8")
+        }
+    }
     let codes: Vec<u32> = []
     for c in s.chars() { codes.push(c.to_u64().to_u32()) }
     if !has_room_for_string(mut rt, codes.len())? { return heap_error(rt) }
