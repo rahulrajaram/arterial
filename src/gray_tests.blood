@@ -1,0 +1,154 @@
+/// Unit tests for the built-in GRAY compatibility package (package 9) and Gray Stream dispatch.
+namespace arterial
+
+fn gray_last_line(program: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let out = result_of(program)
+    let lines = out.split("\n")
+    if lines.len() >= 2 && lines[lines.len() - 1] == "" { lines[lines.len() - 2].clone() } else { out }
+}
+
+test "GRAY package exports, CL re-exports, hierarchy, and isolation" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Package exists, exports exact CL generic re-exports, keeps CL free of FUNDAMENTAL-*.
+        assert result_of("(list (package-name (find-package \"GRAY\")) (find-symbol \"FUNDAMENTAL-STREAM\" \"COMMON-LISP\") (eq 'gray:close 'cl:close) (eq 'gray:input-stream-p 'cl:input-stream-p) (eq 'gray:output-stream-p 'cl:output-stream-p) (eq 'gray:open-stream-p 'cl:open-stream-p) (eq 'gray:stream-element-type 'cl:stream-element-type))") == "(\"GRAY\" NIL T T T T T)\n"
+        // Class hierarchy and STREAM subtype/type checks (works even as the first form before find-class).
+        assert result_of("(list (subtypep 'gray:fundamental-character-output-stream 'gray:fundamental-output-stream) (subtypep 'gray:fundamental-character-output-stream 'gray:fundamental-character-stream) (subtypep 'gray:fundamental-character-output-stream 'gray:fundamental-stream) (subtypep 'gray:fundamental-character-output-stream 'stream) (subtypep 'gray:fundamental-binary-input-stream 'gray:fundamental-input-stream) (subtypep 'gray:fundamental-binary-input-stream 'gray:fundamental-binary-stream) (subtypep 'gray:fundamental-binary-input-stream 'stream))") == "(T T T T T T T)\n"
+        // Package protection against mutation/rename/delete (Arterial refuses built-in package changes).
+        assert result_of("(rename-package \"GRAY\" \"GRAY2\")") == "refused: another name for the package GRAY is not supported"
+        assert result_of("(delete-package \"GRAY\")") == "refused: DELETE-PACKAGE of GRAY is not supported"
+        // Calling #'gray:stream-write-char directly before find-class yields a generic function.
+        assert result_of("(typep #'gray:stream-write-char 'generic-function)") == "T\n"
+        // Non-streams still signal TYPE-ERROR on CL stream generics.
+        assert result_of("(list (handler-case (input-stream-p 1) (type-error () :t)) (handler-case (output-stream-p 1) (type-error () :t)) (handler-case (open-stream-p 1) (type-error () :t)) (handler-case (close 1) (type-error () :t)) (handler-case (stream-element-type 1) (type-error () :t)))") == "(:T :T :T :T :T)\n"
+    } }
+}
+
+test "custom Gray character output stream supports write-char, write-string, terpri, fresh-line, format, and close" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(defclass collecting-out (gray:fundamental-character-output-stream)
+  ((buf :initform nil :accessor collecting-buf)
+   (col :initform 0 :accessor collecting-col)
+   (flushed :initform 0 :accessor collecting-flushed)))
+(defmethod gray:stream-write-char ((s collecting-out) ch)
+  (push ch (collecting-buf s))
+  (setf (collecting-col s) (if (char= ch #\Newline) 0 (1+ (collecting-col s))))
+  ch)
+(defmethod gray:stream-line-column ((s collecting-out))
+  (collecting-col s))
+(defmethod gray:stream-finish-output ((s collecting-out))
+  (incf (collecting-flushed s)))
+(defmethod gray:stream-force-output ((s collecting-out))
+  (incf (collecting-flushed s)))
+(let ((s (make-instance 'collecting-out)))
+  (list
+    (streamp s)
+    (typep s 'stream)
+    (input-stream-p s)
+    (output-stream-p s)
+    (open-stream-p s)
+    (stream-element-type s)
+    (write-char #\H s)
+    (write-string "ello, world!" s :start 0 :end 5)
+    (fresh-line s)
+    (fresh-line s)
+    (format s "~D!" 42)
+    (terpri s)
+    (finish-output s)
+    (force-output s)
+    (collecting-flushed s)
+    (coerce (nreverse (collecting-buf s)) 'string)
+    (close s)
+    (open-stream-p s)
+    (close s)))
+"#
+        assert result_of(prog).ends_with("(T T NIL T T CHARACTER #\\H \"ello, world!\" T NIL NIL NIL NIL NIL 2 \"Hello,\n42!\n\" T NIL NIL)\n")
+    } }
+}
+
+test "custom Gray character input stream supports read-char, unread-char, peek-char, read-line, listen, read-char-no-hang" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(defclass string-in (gray:fundamental-character-input-stream)
+  ((data :initarg :data :accessor in-data)
+   (pos :initform 0 :accessor in-pos)))
+(defmethod gray:stream-read-char ((s string-in))
+  (let ((d (in-data s)) (p (in-pos s)))
+    (if (>= p (length d))
+        :eof
+        (prog1 (char d p) (setf (in-pos s) (1+ p))))))
+(defmethod gray:stream-unread-char ((s string-in) ch)
+  (declare (ignore ch))
+  (when (> (in-pos s) 0) (setf (in-pos s) (1- (in-pos s))))
+  nil)
+(let ((s (make-instance 'string-in :data (format nil "ab~%  cd~%ef"))))
+  (list
+    (streamp s)
+    (input-stream-p s)
+    (output-stream-p s)
+    (listen s)
+    (read-char s)
+    (peek-char nil s)
+    (read-char-no-hang s)
+    (progn (unread-char #\b s) (read-char s))
+    (multiple-value-list (read-line s))
+    (peek-char t s)
+    (multiple-value-list (read-line s))
+    (multiple-value-list (read-line s))
+    (read-char s nil :at-eof)
+    (multiple-value-list (read-line s nil :at-eof))
+    (listen s)))
+"#
+        assert gray_last_line(prog) == "(T T NIL T #\\a #\\b #\\b #\\b (\"\" NIL) #\\c (\"cd\" NIL) (\"ef\" T) :AT-EOF (:AT-EOF T) NIL)"
+    } }
+}
+
+test "custom Gray binary streams support read-byte, write-byte, read-sequence, write-sequence" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(defclass bin-out (gray:fundamental-binary-output-stream)
+  ((bytes :initform nil :accessor out-bytes)))
+(defmethod gray:stream-write-byte ((s bin-out) b)
+  (push b (out-bytes s))
+  b)
+(defclass bin-in (gray:fundamental-binary-input-stream)
+  ((bytes :initarg :bytes :accessor in-bytes)))
+(defmethod gray:stream-read-byte ((s bin-in))
+  (if (null (in-bytes s)) :eof (pop (in-bytes s))))
+(let* ((o (make-instance 'bin-out))
+       (written (progn (write-byte 1 o) (write-sequence #(2 3 4 5) o :start 1 :end 3) (nreverse (out-bytes o))))
+       (i (make-instance 'bin-in :bytes written))
+       (buf (vector 0 0 0 0))
+       (n (read-sequence buf i :start 1 :end 4)))
+  (list (stream-element-type o) (stream-element-type i) written n buf))
+"#
+        assert gray_last_line(prog) == "((UNSIGNED-BYTE 8) (UNSIGNED-BYTE 8) (1 3 4) 4 #(0 1 3 4))"
+    } }
+}
+
+test "custom Gray streams interoperate with with-output-to-string, *standard-output*, broadcast-stream, and custom close" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(defclass upper-out (gray:fundamental-character-output-stream)
+  ((target :initarg :target :reader upper-target)
+   (aborted :initform nil :accessor upper-aborted)))
+(defmethod gray:stream-write-char ((s upper-out) ch)
+  (write-char (char-upcase ch) (upper-target s)))
+(defmethod close ((s upper-out) &key abort)
+  (setf (upper-aborted s) abort)
+  (call-next-method))
+(defmethod stream-element-type ((s upper-out))
+  'character)
+(with-output-to-string (out)
+  (let* ((u (make-instance 'upper-out :target out))
+         (b (make-broadcast-stream u)))
+    (let ((*standard-output* u))
+      (format t "hello "))
+    (write-string "gray" b)
+    (close u :abort t)
+    (when (and (upper-aborted u) (not (open-stream-p u)))
+      (write-char #\! out))))
+"#
+        assert gray_last_line(prog) == "\"HELLO GRAY!\""
+    } }
+}
