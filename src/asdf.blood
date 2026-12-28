@@ -1,0 +1,99 @@
+/// Thin ASDF compatibility facade built directly on top of ARTERIAL:DEFSYSTEM and ARTERIAL:*CENTRAL-REGISTRY*.
+/// Keeps COMMON-LISP untouched; all symbols live in the built-in ASDF package (number 6).
+namespace arterial
+
+/// Exported symbols of the ASDF compatibility package, sorted for `is_among`.
+const ASDF_NAMES: [str; 11] = [
+    "*CENTRAL-REGISTRY*", "COMPILE-OP", "COMPILE-SYSTEM", "COMPONENT-PATHNAME", "DEFSYSTEM",
+    "FIND-SYSTEM", "LOAD-OP", "LOAD-SYSTEM", "OPERATE", "SYSTEM-DEFINITION-PATHNAME",
+    "SYSTEM-SOURCE-DIRECTORY",
+]
+
+/// Library mark for lazily-interned symbols of the ASDF compatibility package.
+fn asdf_mark(name: str) -> u64 {
+    match name {
+        "DEFSYSTEM" => LIBRARY_MACRO
+        "COMPILE-SYSTEM" | "COMPONENT-PATHNAME" | "FIND-SYSTEM" | "LOAD-SYSTEM" | "OPERATE" | "SYSTEM-DEFINITION-PATHNAME" | "SYSTEM-SOURCE-DIRECTORY" => LIBRARY_FUNCTION
+        _ => 0
+    }
+}
+
+/// The Lisp definition text of an exported symbol in the ASDF package, if `s` is one.
+fn asdf_symbol_text(rt: Rt, s: u64) -> Option<str> needs { std.Unsafe } {
+    if home_of(s) != ASDF_PACKAGE { return .None }
+    match symbol_name(s) {
+        "DEFSYSTEM" => .Some(r#"(defmacro asdf:defsystem (name &key (class nil) (pathname nil) (depends-on nil) (serial nil) (components nil) (description nil) &allow-other-keys)
+  (declare (ignore class))
+  (let ((%norm (cond ((stringp name) (string-downcase name))
+                     ((symbolp name) (string-downcase (symbol-name name)))
+                     (t (error 'type-error :datum name :expected-type '(or string symbol)))))
+        (%desc (%symbol-from 0 (list "desc")))
+        (%src (%symbol-from 0 (list "src")))
+        (%tbl (%symbol-from 0 (list "tbl"))))
+    `(let ((,%desc (arterial:defsystem ,name
+                     :pathname ,pathname
+                     :depends-on ,depends-on
+                     :serial ,serial
+                     :components ,components
+                     :description ,description))
+           (,%src (or *load-truename* *load-pathname*)))
+       (when ,%src
+         (let ((,%tbl (get 'asdf:defsystem '%source-files)))
+           (unless ,%tbl
+             (setq ,%tbl (make-hash-table :test 'equal))
+             (setf (get 'asdf:defsystem '%source-files) ,%tbl))
+           (setf (gethash ',%norm ,%tbl) (namestring ,%src))))
+       ,%desc)))"#)
+        "FIND-SYSTEM" => .Some(r#"(defun asdf:find-system (name &optional (error-p t))
+  (let ((found (arterial:find-system name nil)))
+    (when found
+      (return-from asdf:find-system found)))
+  (let ((file (arterial:find-system-file name)))
+    (when file
+      (load file)
+      (return-from asdf:find-system (arterial:find-system name error-p))))
+  (if error-p
+      (error "System ~S not found" name)
+      nil))"#)
+        "COMPILE-SYSTEM" => .Some(r#"(defun asdf:compile-system (name &key (force nil) (output-root nil) (verbose nil))
+  (asdf:find-system name t)
+  (arterial:compile-system name :force force :output-root output-root :verbose verbose))"#)
+        "LOAD-SYSTEM" => .Some(r#"(defun asdf:load-system (name &key (force nil) (output-root nil) (verbose nil))
+  (asdf:find-system name t)
+  (arterial:load-system name :force force :output-root output-root :verbose verbose))"#)
+        "SYSTEM-SOURCE-DIRECTORY" => .Some(r#"(defun asdf:system-source-directory (system)
+  (let* ((desc (if (and (consp system) (getf system :pathname))
+                   system
+                   (asdf:find-system system t)))
+         (dir (getf desc :pathname)))
+    (and dir (pathname dir))))"#)
+        "COMPONENT-PATHNAME" => .Some(r#"(defun asdf:component-pathname (component)
+  (cond ((and (consp component) (getf component :pathname))
+         (pathname (getf component :pathname)))
+        ((and (consp component) (getf component :source))
+         (pathname (getf component :source)))
+        ((or (symbolp component) (stringp component))
+         (let* ((desc (asdf:find-system component t))
+                (dir (getf desc :pathname)))
+           (and dir (pathname dir))))
+        (t (error 'type-error :datum component :expected-type '(or list symbol string)))))"#)
+        "SYSTEM-DEFINITION-PATHNAME" => .Some(r#"(defun asdf:system-definition-pathname (system)
+  (let* ((name (if (and (consp system) (getf system :name))
+                   (getf system :name)
+                   system))
+         (key (cond ((stringp name) (string-downcase name))
+                    ((symbolp name) (string-downcase (symbol-name name)))
+                    (t (error 'type-error :datum system :expected-type '(or list symbol string)))))
+         (tbl (get 'asdf:defsystem '%source-files))
+         (saved (and tbl (gethash key tbl))))
+    (cond (saved (pathname saved))
+          (t (arterial:find-system-file key)))))"#)
+        "OPERATE" => .Some(r#"(defun asdf:operate (operation system &key (force nil) (output-root nil) (verbose nil))
+  (cond ((and (symbolp operation) (string-equal (symbol-name operation) "LOAD-OP"))
+         (asdf:load-system system :force force :output-root output-root :verbose verbose))
+        ((and (symbolp operation) (string-equal (symbol-name operation) "COMPILE-OP"))
+         (asdf:compile-system system :force force :output-root output-root :verbose verbose))
+        (t (error "Unsupported ASDF operation ~S (expected LOAD-OP or COMPILE-OP)" operation))))"#)
+        _ => .None
+    }
+}

@@ -15,7 +15,7 @@ AGAIN="(dotimes (i %d) (eval (list 'defun 'f (list 'x) (list '+ 'x i)))) :end"
 COMPILES="(dotimes (i %d) (compile nil '(lambda (x) (+ x 1)))) :end"
 MACRO="(defmacro m (n) (if (= n 0) 1 (list 'progn (list 'm (- n 1))))) (m %d)"
 COUNT='(defun count-them (&rest r) (length r)) '
-PACKAGES='\n'.join(f'(defpackage "Q{i}")' for i in range(4091))
+PACKAGES='\n'.join(f'(defpackage "Q{i}")' for i in range(4090))
 
 # What the document says; a program at the limit and the last line it prints; one beyond it, and its error or the message of its refusal.
 LIMITS=[
@@ -40,7 +40,7 @@ LIMITS=[
 ('64 values','(length (multiple-value-list (values'+' 1'*64+')))','64','(length (multiple-value-list (values'+' 1'*65+')))','PROGRAM-ERROR'),
 ('1,000 slots in a structure',f'(defstruct s {names(1000)})','S',f'(defstruct s {names(1001)})','a structure can have at most 1000 slots'),
 ('structure or condition',f'(define-condition c () ({names(1000,"(a%d)")}))','C',f'(define-condition c () ({names(1001,"(a%d)")}))','a condition can have at most 1000 slots'),
-('4,095 packages, 5 of them',PACKAGES.rsplit('\n',1)[0],'#<PACKAGE "Q4089">',PACKAGES,'a program can have at most 4095 packages'),
+('4,095 packages, 6 of them',PACKAGES.rsplit('\n',1)[0],'#<PACKAGE "Q4088">',PACKAGES,'a program can have at most 4095 packages'),
 ('Numbers up to 100,000','(length (format nil "~100000a" 1))','100000','(length (format nil "~100001a" 1))','FORMAT supports numbers from 0 to 100000'),
 ]
 # What the document says, and a program that is refused, with a part of the message.
