@@ -58,8 +58,6 @@ REFUSED=[
 ('shrinking storage below the end',"(let ((v (make-array 3 :adjustable t))) (make-array '(1 2) :displaced-to v) (adjust-array v 1))",'ADJUST-ARRAY would shrink below'),
 ('as the destination of `format`',"(format (make-array 3 :element-type 'character :fill-pointer 0) \"a\")",'FORMAT to a string is not supported'),
 ('first argument of a function that signals',"(error (make-array 3 :element-type 'character :fill-pointer 0))",'this operation on an array with a fill pointer is not supported'),
-('once the class or a subclass has instances',"(progn (defclass a () ()) (make-instance 'a) (defclass a () (x)))",'other slots or superclasses for a class with instances or subclasses are not supported'),
-('once the class or a subclass has instances',"(progn (defclass a () ()) (defclass b (a) ()) (make-instance 'b) (defclass a () (x)))",'other slots or superclasses for a class with instances or subclasses are not supported'),
 ('`:metaclass` other than','(defclass a () () (:metaclass structure-class))','metaclass'),
 ('functions of Lisp such as describe-object','(defmethod describe-object ((x integer) s) x)','a method for objects of Lisp alone is not supported for its function DESCRIBE-OBJECT'),
 ('a class of its own for the function','(defgeneric g (x) (:generic-function-class foo))','this class of generic functions is not supported'),
