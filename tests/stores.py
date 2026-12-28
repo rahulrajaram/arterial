@@ -28,6 +28,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('image','copy_object',r'to \+ i \* 8','an object being made'),
  ('ready_cache','cached_image',r'.*\(name.*','a C path buffer in mapped memory'),
  ('functions','make_generic','at','the header of a function just made, no value'),
+ ('functions','make_funcallable','at','the header of a funcallable instance just made, no value'),
  ('ratios','ratio_object',r'at \+ RATIO_(TOP|BOTTOM)','an object being made'),
  ('complex','pair_object',r'at \+ (REAL_PART|IMAGINARY_PART|24)','an object being made'),
  ('floats','double_object',r'at \+ 8','an object being made'),
