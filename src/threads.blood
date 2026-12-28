@@ -21,15 +21,18 @@ namespace arterial
 const THREAD_TAG_THREAD: u64 = 1
 const THREAD_TAG_LOCK: u64 = 2
 const THREAD_TAG_CV: u64 = 3
+const THREAD_TAG_RECURSIVE_LOCK: u64 = 4
 const MAX_ALL_THREADS: u64 = 4096
 
-/// Library marks for the 12 exported concurrency symbols in `ARTERIAL`.
+/// Library marks for the 19 exported concurrency symbols in `ARTERIAL`.
 fn thread_mark(name: str) -> u64 {
     match name {
-        "WITH-LOCK-HELD" => LIBRARY_MACRO
-        "MAKE-THREAD" | "JOIN-THREAD" | "THREAD-ALIVE-P" | "CURRENT-THREAD" | "ALL-THREADS" |
+        "WITH-LOCK-HELD" | "WITH-RECURSIVE-LOCK-HELD" => LIBRARY_MACRO
+        "MAKE-THREAD" | "JOIN-THREAD" | "THREAD-ALIVE-P" | "THREAD-NAME" | "THREAD-YIELD" |
+        "CURRENT-THREAD" | "ALL-THREADS" |
         "MAKE-LOCK" | "ACQUIRE-LOCK" | "RELEASE-LOCK" |
-        "MAKE-CONDITION-VARIABLE" | "CONDITION-WAIT" | "CONDITION-NOTIFY" => LIBRARY_FUNCTION
+        "MAKE-RECURSIVE-LOCK" | "ACQUIRE-RECURSIVE-LOCK" | "RELEASE-RECURSIVE-LOCK" |
+        "MAKE-CONDITION-VARIABLE" | "CONDITION-WAIT" | "CONDITION-NOTIFY" | "CONDITION-BROADCAST" => LIBRARY_FUNCTION
         _ => 0
     }
 }
@@ -37,15 +40,51 @@ fn thread_mark(name: str) -> u64 {
 /// Lisp definitions of the exported concurrency API in `ARTERIAL`.
 fn thread_symbol_text(name: str) -> Option<str> {
     match name {
-        "MAKE-THREAD" => .Some(r#"(defun arterial:make-thread (function &key name)
+        "MAKE-THREAD" => .Some(r#"(defun arterial:make-thread (function &key name initial-bindings)
   (unless (or (functionp function) (symbolp function))
     (error 'type-error :datum function :expected-type '(or function symbol)))
   (let ((fn (if (symbolp function) (symbol-function function) function)))
+    (when initial-bindings
+      (let ((syms nil)
+            (vals nil)
+            (seen nil))
+        (dolist (pair initial-bindings)
+          (unless (and (consp pair) (symbolp (car pair)))
+            (error 'type-error :datum pair :expected-type 'cons))
+          (let ((sym (car pair))
+                (form (cdr pair)))
+            (unless (member sym seen :test #'eq)
+              (push sym seen)
+              (push sym syms)
+              (push (cond
+                      ((and (consp form) (eq (car form) 'quote)
+                            (consp (cdr form)) (null (cddr form)))
+                       (car (cdr form)))
+                      ((or (null form) (eq form t) (numberp form)
+                           (stringp form) (characterp form)
+                           (keywordp form) (vectorp form))
+                       form)
+                      (t (eval form)))
+                    vals))))
+        (let ((specials (nreverse syms))
+              (init-vals (nreverse vals))
+              (orig fn))
+          (setq fn (lambda ()
+                     (progv specials init-vals
+                       (funcall orig)))))))
     (%make-thread fn (if name (string name) ""))))"#)
         "JOIN-THREAD" => .Some(r#"(defun arterial:join-thread (thread)
   (%join-thread thread))"#)
         "THREAD-ALIVE-P" => .Some(r#"(defun arterial:thread-alive-p (thread)
   (%thread-alive-p thread))"#)
+        "THREAD-NAME" => .Some(r#"(defun arterial:thread-name (thread)
+  (unless (and (simple-vector-p thread) (eql (%vector-length thread) 3) (eql (svref thread 0) 1))
+    (error 'type-error :datum thread :expected-type 'thread))
+  (let ((n (svref thread 2)))
+    (if (stringp n) n "")))"#)
+        "THREAD-YIELD" => .Some(r#"(defun arterial:thread-yield ()
+  (%cv-notify 0)
+  (values))"#)
         "CURRENT-THREAD" => .Some(r#"(defun arterial:current-thread ()
   (%current-thread))"#)
         "ALL-THREADS" => .Some(r#"(defun arterial:all-threads ()
@@ -63,12 +102,37 @@ fn thread_symbol_text(name: str) -> Option<str> {
        (unwind-protect
            (progn ,@body)
          (arterial:release-lock ,%lock)))))"#)
+        "MAKE-RECURSIVE-LOCK" => .Some(r#"(defun arterial:make-recursive-lock (&optional name)
+  (%make-lock (cons t (if name (string name) ""))))"#)
+        "ACQUIRE-RECURSIVE-LOCK" => .Some(r#"(defun arterial:acquire-recursive-lock (lock &optional (wait-p t))
+  (unless (and (simple-vector-p lock) (eql (%vector-length lock) 3) (eql (svref lock 0) 4))
+    (error 'type-error :datum lock :expected-type 'recursive-lock))
+  (%acquire-lock lock (if wait-p t nil)))"#)
+        "RELEASE-RECURSIVE-LOCK" => .Some(r#"(defun arterial:release-recursive-lock (lock)
+  (unless (and (simple-vector-p lock) (eql (%vector-length lock) 3) (eql (svref lock 0) 4))
+    (error 'type-error :datum lock :expected-type 'recursive-lock))
+  (%release-lock lock))"#)
+        "WITH-RECURSIVE-LOCK-HELD" => .Some(r#"(defmacro arterial:with-recursive-lock-held ((lock) &body body)
+  (let ((%lock (%symbol-from 0 (list "rlock"))))
+    `(let ((,%lock ,lock))
+       (arterial:acquire-recursive-lock ,%lock t)
+       (unwind-protect
+           (progn ,@body)
+         (arterial:release-recursive-lock ,%lock)))))"#)
         "MAKE-CONDITION-VARIABLE" => .Some(r#"(defun arterial:make-condition-variable (&key name)
   (%make-cv (if name (string name) "")))"#)
         "CONDITION-WAIT" => .Some(r#"(defun arterial:condition-wait (cv lock &optional timeout)
   (%cv-wait cv lock timeout))"#)
         "CONDITION-NOTIFY" => .Some(r#"(defun arterial:condition-notify (cv)
-  (%cv-notify cv))"#)
+  (unless (and (simple-vector-p cv) (eql (%vector-length cv) 3) (eql (svref cv 0) 3))
+    (error 'type-error :datum cv :expected-type 'condition-variable))
+  (%cv-notify cv)
+  nil)"#)
+        "CONDITION-BROADCAST" => .Some(r#"(defun arterial:condition-broadcast (cv)
+  (unless (and (simple-vector-p cv) (eql (%vector-length cv) 3) (eql (svref cv 0) 3))
+    (error 'type-error :datum cv :expected-type 'condition-variable))
+  (%cv-notify (- (svref cv 1)))
+  nil)"#)
         _ => .None
     }
 }
@@ -190,6 +254,11 @@ fn handle_id(v: u64, kind_tag: u64) -> Option<u64> needs { std.Unsafe } {
     } else {
         .None
     }
+}
+
+fn any_lock_id(v: u64) -> Option<u64> needs { std.Unsafe } {
+    if handle_id(v, THREAD_TAG_LOCK) is .Some(id) { return .Some(id) }
+    handle_id(v, THREAD_TAG_RECURSIVE_LOCK)
 }
 
 /// Runs a real Stop-The-World copying GC across ALL registered live threads (main + workers).
@@ -379,7 +448,7 @@ fn prewarm_thread_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fai
     let rbp = ctx_get(rt, CTX_SAVED_RBP)
     let count = ctx_get(rt, CTX_COUNT)
     let top = ctx_get(rt, CTX_STACK_TOP)
-    let names = ["ACQUIRE-LOCK", "RELEASE-LOCK", "CONDITION-WAIT", "CONDITION-NOTIFY", "JOIN-THREAD", "THREAD-ALIVE-P", "CURRENT-THREAD", "ALL-THREADS", "GC"]
+    let names = ["ACQUIRE-LOCK", "RELEASE-LOCK", "ACQUIRE-RECURSIVE-LOCK", "RELEASE-RECURSIVE-LOCK", "CONDITION-WAIT", "CONDITION-NOTIFY", "CONDITION-BROADCAST", "JOIN-THREAD", "THREAD-ALIVE-P", "THREAD-NAME", "THREAD-YIELD", "CURRENT-THREAD", "ALL-THREADS", "GC"]
     for name in names {
         let sym = arterial_symbol(mut rt, name)?
         if is_undefined(rt, sym) && flags(sym) & LIBRARY_FUNCTION != 0 {
@@ -424,13 +493,18 @@ fn thread_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, execmem.Sys, s
         .MakeThread => {
             let was_mt = is_mt(rt)
             if !was_mt { prewarm_thread_library(mut rt)? }
-            if !has_room(mut rt, 192) { return heap_error(rt) }
+            if !has_room(mut rt, 256) { return heap_error(rt) }
             let func = argument(rt, 2, 0)
             let name_obj = argument(rt, 2, 1)
             if !is_function(func) { return type_error(mut rt, func, A_FUNCTION) }
             let (name_ptr, name_len) = name_to_scratch(rt, name_obj)
             // Allocate thread handles BEFORE handing the single-threaded bump pointer to shared->bump.
-            let _ = ensure_thread_obj(mut rt, Sys.thread_id(rt.thread), rt.nil)?
+            let main_name = if Sys.thread_get_field(rt.thread, 13) != 0 {
+                new_string(mut rt, [109, 97, 105, 110])?
+            } else {
+                rt.nil
+            }
+            let _ = ensure_thread_obj(mut rt, Sys.thread_id(rt.thread), main_name)?
             let obj = make_handle_obj(mut rt, THREAD_TAG_THREAD, 0, argument(rt, 2, 1))?
             let main_alloc = ctx_get(rt, CTX_ALLOC)
             let new_id = Sys.thread_spawn(sp, rt.thread, main_alloc, func, name_ptr, name_len)
@@ -460,37 +534,52 @@ fn thread_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, execmem.Sys, s
             .Value(if Sys.thread_alive_p(sp, tid) != 0 { rt.t } else { rt.nil })
         }
         .CurrentThread => {
-            if !has_room(mut rt, 64) { return heap_error(rt) }
+            if !has_room(mut rt, 128) { return heap_error(rt) }
             let my_id = Sys.thread_id(rt.thread)
-            let obj = ensure_thread_obj(mut rt, my_id, rt.nil)?
+            let name = if Sys.thread_get_field(rt.thread, 13) != 0 {
+                new_string(mut rt, [109, 97, 105, 110])?
+            } else {
+                rt.nil
+            }
+            let obj = ensure_thread_obj(mut rt, my_id, name)?
             .Value(obj)
         }
         .AllThreads => {
             let scratch = rt.ctx + PAGE + OUTPUT_BUFFER + 1024
             let max_ids: u64 = 256
             let n = Sys.threads_snapshot_ids(sp, scratch, max_ids)
-            if !has_room(mut rt, (n + 1) * 64) { return heap_error(rt) }
+            if !has_room(mut rt, (n + 1) * 96) { return heap_error(rt) }
             let out = rt.nil
             let i = n
             while i > 0 {
                 i -= 1
                 let tid = load(scratch + i * 8)
-                let obj = ensure_thread_obj(mut rt, tid, rt.nil)?
+                let existing = Sys.thread_get_obj(sp, tid)
+                let obj = if existing != rt.nil && is_handle_obj(existing, THREAD_TAG_THREAD) {
+                    existing
+                } else {
+                    let name = if tid == 1 { new_string(mut rt, [109, 97, 105, 110])? } else { rt.nil }
+                    ensure_thread_obj(mut rt, tid, name)?
+                }
                 out = cons(rt, obj, out)?
             }
             .Value(out)
         }
         .MakeLock => {
             if !has_room(mut rt, 64) { return heap_error(rt) }
-            let (name_ptr, name_len) = name_to_scratch(rt, argument(rt, 1, 0))
-            let id = Sys.lock_new(sp, name_ptr, name_len)
+            let arg = argument(rt, 1, 0)
+            let recursive: u64 = if is_cons(arg) && car(arg) != rt.nil { 1 } else { 0 }
+            let name_obj = if recursive != 0 { cdr(arg) } else { arg }
+            let (name_ptr, name_len) = name_to_scratch(rt, name_obj)
+            let id = Sys.lock_new(sp, name_ptr, name_len, recursive)
             if id == 0 { fail refuse("cannot allocate lock") }
-            .Value(make_handle_obj(mut rt, THREAD_TAG_LOCK, id, argument(rt, 1, 0))?)
+            let tag = if recursive != 0 { THREAD_TAG_RECURSIVE_LOCK } else { THREAD_TAG_LOCK }
+            .Value(make_handle_obj(mut rt, tag, id, name_obj)?)
         }
         .AcquireLock => {
             let lobj = argument(rt, 2, 0)
             let wait_p: u64 = if argument(rt, 2, 1) != rt.nil { 1 } else { 0 }
-            let .Some(lid) = handle_id(lobj, THREAD_TAG_LOCK) else { fail refuse("ACQUIRE-LOCK expected a lock") }
+            let .Some(lid) = any_lock_id(lobj) else { fail refuse("ACQUIRE-LOCK expected a lock") }
             sync_thread_roots(rt)
             let ok = Sys.lock_acquire(sp, rt.thread, lid, wait_p)
             read_back_thread_roots(mut rt)
@@ -499,7 +588,7 @@ fn thread_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, execmem.Sys, s
         }
         .ReleaseLock => {
             let lobj = argument(rt, 1, 0)
-            let .Some(lid) = handle_id(lobj, THREAD_TAG_LOCK) else { fail refuse("RELEASE-LOCK expected a lock") }
+            let .Some(lid) = any_lock_id(lobj) else { fail refuse("RELEASE-LOCK expected a lock") }
             let ok = Sys.lock_release(sp, rt.thread, lid)
             if ok == 0 { fail refuse("RELEASE-LOCK on a lock not held by the current thread") }
             .Value(rt.nil)
@@ -516,7 +605,7 @@ fn thread_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, execmem.Sys, s
             let lk_obj = argument(rt, 3, 1)
             let timeout = argument(rt, 3, 2)
             let .Some(cv_id) = handle_id(cv_obj, THREAD_TAG_CV) else { fail refuse("CONDITION-WAIT expected a condition variable") }
-            let .Some(lk_id) = handle_id(lk_obj, THREAD_TAG_LOCK) else { fail refuse("CONDITION-WAIT expected a lock") }
+            let .Some(lk_id) = any_lock_id(lk_obj) else { fail refuse("CONDITION-WAIT expected a lock") }
             let has_timeout: u64 = 0
             let timeout_ns: u64 = 0
             if timeout != rt.nil {
@@ -535,12 +624,20 @@ fn thread_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, execmem.Sys, s
             let woken = Sys.cv_wait(sp, rt.thread, cv_id, lk_id, has_timeout, timeout_ns)
             read_back_thread_roots(mut rt)
             sync_rt_from_shared(mut rt)
+            if woken == 2 { fail refuse("CONDITION-WAIT cannot be used with a recursively held lock (depth > 1)") }
             .Value(if woken != 0 { rt.t } else { rt.nil })
         }
         .CvNotify => {
-            let cv_obj = argument(rt, 1, 0)
-            let .Some(cv_id) = handle_id(cv_obj, THREAD_TAG_CV) else { fail refuse("CONDITION-NOTIFY expected a condition variable") }
-            let _ = Sys.cv_notify(sp, cv_id)
+            let arg = argument(rt, 1, 0)
+            if arg == 0 {
+                Sys.thread_yield()
+            } else if is_fixnum(arg) && arg.to_i64() < 0 {
+                let cv_id = (-(arg.to_i64() / 2)).to_u64()
+                let _ = Sys.cv_broadcast(sp, cv_id)
+            } else {
+                let .Some(cv_id) = handle_id(arg, THREAD_TAG_CV) else { fail refuse("CONDITION-NOTIFY expected a condition variable") }
+                let _ = Sys.cv_notify(sp, cv_id)
+            }
             .Value(rt.nil)
         }
         _ => {

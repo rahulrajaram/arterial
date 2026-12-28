@@ -284,3 +284,227 @@ test "thread-local *package* binding and weak pointers survive STW GC" {
         }
     }
 }
+
+test "thread-yield and thread-name work on main and worker threads" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((main-t (arterial:current-thread))
+       (w1 (arterial:make-thread
+             (lambda ()
+               (let ((acc 0))
+                 (dotimes (i 50)
+                   (setq acc (+ acc i))
+                   (arterial:thread-yield))
+                 (list (arterial:thread-name (arterial:current-thread)) acc)))
+             :name "yielder"))
+       (unnamed (arterial:make-thread (lambda () (arterial:thread-yield) :ok)))
+       (yield-vals (multiple-value-list (arterial:thread-yield)))
+       (r1 (arterial:join-thread w1))
+       (r2 (arterial:join-thread unnamed)))
+  (list (arterial:thread-name main-t)
+        (arterial:thread-name w1)
+        (arterial:thread-name unnamed)
+        yield-vals
+        r1
+        r2))
+"#
+                let out = run_thread_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(\"main\" \"yielder\" \"\" NIL (\"yielder\" 1225) :OK)"
+            }
+        }
+    }
+}
+
+test "condition-broadcast wakes multiple waiting threads" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((lk (arterial:make-lock "bcast-lock"))
+       (cv (arterial:make-condition-variable :name "bcast-cv"))
+       (ready-cv (arterial:make-condition-variable :name "ready-cv"))
+       (state (vector 0 nil))
+       (n 6)
+       (threads nil))
+  (dotimes (i n)
+    (let ((id i))
+      (push (arterial:make-thread
+              (lambda ()
+                (arterial:with-lock-held (lk)
+                  (setf (svref state 0) (1+ (svref state 0)))
+                  (when (= (svref state 0) n)
+                    (arterial:condition-notify ready-cv))
+                  (tagbody wait-go
+                    (unless (svref state 1)
+                      (arterial:condition-wait cv lk)
+                      (go wait-go))))
+                id)
+              :name "waiter")
+            threads)))
+  (let ((bcast-ret
+          (arterial:with-lock-held (lk)
+            (tagbody wait-ready
+              (unless (= (svref state 0) n)
+                (arterial:condition-wait ready-cv lk)
+                (go wait-ready)))
+            (setf (svref state 1) t)
+            (arterial:condition-broadcast cv)))
+        (sum 0))
+    (dolist (th threads)
+      (setq sum (+ sum (arterial:join-thread th))))
+    (list bcast-ret sum)))
+"#
+                let out = run_thread_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(NIL 15)"
+            }
+        }
+    }
+}
+
+test "recursive locks support re-entry, balanced release, uniform lock ops, and unwind-protect" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let ((rlk (arterial:make-recursive-lock "rec"))
+      (nlk (arterial:make-lock "norm")))
+  (labels ((recur (n)
+             (if (<= n 0)
+                 0
+                 (arterial:with-recursive-lock-held (rlk)
+                   (+ n (recur (1- n)))))))
+    (let* ((nested (recur 5))
+           (contended-while-nested
+             (arterial:with-recursive-lock-held (rlk)
+               (arterial:with-recursive-lock-held (rlk)
+                 (let ((th (arterial:make-thread
+                             (lambda () (arterial:acquire-recursive-lock rlk nil))
+                             :name "try-rec")))
+                   (arterial:join-thread th)))))
+           (uniform-ok
+             (arterial:with-lock-held (rlk)
+               (arterial:with-recursive-lock-held (rlk)
+                 :both)))
+           (caught
+             (catch 'esc
+               (arterial:with-recursive-lock-held (rlk)
+                 (arterial:with-recursive-lock-held (rlk)
+                   (throw 'esc :unwound)))))
+           (free-after-unwind
+             (let ((th (arterial:make-thread
+                         (lambda ()
+                           (if (arterial:acquire-recursive-lock rlk nil)
+                               (progn (arterial:release-recursive-lock rlk) t)
+                               nil))
+                         :name "after-unwind")))
+               (arterial:join-thread th)))
+           (wrong-type
+             (handler-case
+               (progn (arterial:acquire-recursive-lock nlk nil) :bad)
+               (type-error () :type-error))))
+      (list nested contended-while-nested uniform-ok caught free-after-unwind wrong-type))))
+"#
+                let out = run_thread_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(15 NIL :BOTH :UNWOUND T :TYPE-ERROR)"
+            }
+        }
+    }
+}
+
+test "make-thread :initial-bindings isolates dynamic bindings and honors head precedence" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(defvar *ib-a* :global-a)
+(defvar *ib-b* :global-b)
+(defvar *ib-c* 10)
+(let* ((parent-a (let ((*ib-a* :parent-a))
+                   (let* ((t1 (arterial:make-thread
+                                (lambda ()
+                                  (setq *ib-a* :mutated-1)
+                                  (list *ib-a* *ib-b* *ib-c*))
+                                :name "ib1"
+                                :initial-bindings '((*ib-a* . :first)
+                                                    (*ib-b* . (list 1 2))
+                                                    (*ib-c* . (+ *ib-c* 5))
+                                                    (*ib-a* . :shadowed))))
+                          (t2 (arterial:make-thread
+                                (lambda () (list *ib-a* *ib-b* *ib-c*))
+                                :name "ib2"
+                                :initial-bindings '((*ib-a* . :second)
+                                                    (*ib-b* . 'quoted-sym))))
+                          (r1 (arterial:join-thread t1))
+                          (r2 (arterial:join-thread t2)))
+                     (list *ib-a* r1 r2)))))
+  (list parent-a *ib-a* *ib-b* *ib-c*))
+"#
+                let out = run_thread_program(code, Memory {})?
+                assert out.len() == 4
+                assert out[3] == "((:PARENT-A (:MUTATED-1 (1 2) 15) (:SECOND QUOTED-SYM 10)) :GLOBAL-A :GLOBAL-B 10)"
+            }
+        }
+    }
+}
+
+test "spawn-join loop of 500 threads reclaims stack/ctx/tls/held mmap blocks cleanly" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let ((total 0))
+  (dotimes (i 500)
+    (let* ((n i)
+           (th (arterial:make-thread
+                 (lambda ()
+                   (let ((x (cons n (1+ n))))
+                     (arterial:thread-yield)
+                     (+ (car x) (cdr x))))
+                 :name "churn")))
+      (setq total (+ total (arterial:join-thread th)))))
+  total)
+"#
+                // sum_{i=0..499} (2*i + 1) = 500^2 = 250000
+                let s = Session.with(code, Memory { bytes: 8388608 })?
+                let out: Vec<str> = []
+                while s.next()? is .Some(line) { out.push(line) }
+                assert out.len() == 1
+                assert out[0] == "250000"
+                assert s.rt.shared != 0
+                assert Sys.shared_get_field(s.rt.shared, 36) == 500
+            }
+        }
+    }
+}
+
+test "spawn-join loop reclaims mmap blocks under STRESS mode" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let ((total 0))
+  (dotimes (i 40)
+    (let* ((n (1+ i))
+           (th (arterial:make-thread
+                 (lambda () (* n n))
+                 :name "stress-churn")))
+      (setq total (+ total (arterial:join-thread th)))))
+  total)
+"#
+                // sum_{n=1..40} n^2 = 40*41*81/6 = 22140
+                let s = Session.with(code, STRESS)?
+                let out: Vec<str> = []
+                while s.next()? is .Some(line) { out.push(line) }
+                assert out.len() == 1
+                assert out[0] == "22140"
+                assert s.rt.shared != 0
+                assert Sys.shared_get_field(s.rt.shared, 36) == 40
+            }
+        }
+    }
+}

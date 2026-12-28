@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -41,6 +42,8 @@ typedef struct ArterialSegment {
 typedef struct ArterialLock {
     pthread_mutex_t mutex;
     _Atomic uint64_t owner_tid;
+    uint64_t recursion_count;
+    uint32_t is_recursive;
     uint64_t id;
     uint64_t name_len;
     char name[ARTERIAL_NAME_CAP];
@@ -58,6 +61,7 @@ typedef struct ArterialShared ArterialShared;
 typedef struct ArterialThread {
     ArterialShared *shared;
     uint64_t ctx;
+    uint64_t ctx_size;
     uint64_t stack_base;
     uint64_t stack_end;
     uint64_t *tls;
@@ -69,6 +73,7 @@ typedef struct ArterialThread {
     _Atomic uint32_t alive;
     uint32_t finished;
     uint32_t joined;
+    uint32_t freed;
     uint32_t waiting;
     uint32_t is_main;
 
@@ -230,6 +235,7 @@ struct ArterialShared {
     ArterialThread *threads_by_id[ARTERIAL_MAX_THREADS];
     _Atomic uint64_t next_thread_id;
     uint64_t num_live_threads;
+    _Atomic uint64_t reclaimed_threads;
 
     // Lock & CV tables (guarded by meta_mutex).
     ArterialLock *locks[ARTERIAL_MAX_LOCKS];
@@ -367,6 +373,7 @@ uint64_t arterial_shared_new(uint64_t heap, uint64_t heap_end, uint64_t space_by
     s->threads_tail = NULL;
     atomic_init(&s->next_thread_id, 1);
     s->num_live_threads = 0;
+    atomic_init(&s->reclaimed_threads, 0);
     s->next_lock_id = 1;
     s->next_cv_id = 1;
 
@@ -520,6 +527,7 @@ uint64_t arterial_shared_get_field(uint64_t sp, uint64_t which) {
         case 33: return s->formatting;
         case 34: return s->standard_text;
         case 35: return s->enter_closure_at;
+        case 36: return atomic_load_explicit(&s->reclaimed_threads, memory_order_acquire);
         default: return 0;
     }
 }
@@ -684,14 +692,21 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
     uint64_t tid_num = atomic_fetch_add_explicit(&s->next_thread_id, 1ULL, memory_order_relaxed);
     if (tid_num >= ARTERIAL_MAX_THREADS) return 0;
 
-    ArterialThread *t = (ArterialThread *)map_anon(sizeof(ArterialThread));
+    ArterialThread *t = (ArterialThread *)calloc(1, sizeof(ArterialThread));
     if (!t) return 0;
     uint64_t ctx_size = s->layout.parents_offset + (s->layout.max_structures + 2ULL) * 8ULL;
     void *ctx_mem = map_anon(ctx_size);
     void *stack_mem = map_anon(ARTERIAL_WORKER_STACK);
     uint64_t *tls = alloc_tls_array();
     uint64_t *held = (uint64_t *)map_anon(ARTERIAL_HELD_CAP * sizeof(uint64_t));
-    if (!ctx_mem || !stack_mem || !tls || !held) return 0;
+    if (!ctx_mem || !stack_mem || !tls || !held) {
+        if (ctx_mem) munmap(ctx_mem, (size_t)ctx_size);
+        if (stack_mem) munmap(stack_mem, (size_t)ARTERIAL_WORKER_STACK);
+        if (tls) munmap(tls, (size_t)(ARTERIAL_MAX_TLS_SLOTS * sizeof(uint64_t)));
+        if (held) munmap(held, (size_t)(ARTERIAL_HELD_CAP * sizeof(uint64_t)));
+        free(t);
+        return 0;
+    }
 
     uint64_t ctx = (uint64_t)(uintptr_t)ctx_mem;
     uint64_t stack_base = (uint64_t)(uintptr_t)stack_mem;
@@ -699,6 +714,7 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
 
     t->shared = s;
     t->ctx = ctx;
+    t->ctx_size = ctx_size;
     t->stack_base = stack_base;
     t->stack_end = stack_end;
     t->tls = tls;
@@ -709,6 +725,7 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
     atomic_init(&t->alive, 1);
     t->finished = 0;
     t->joined = 0;
+    t->freed = 0;
     t->waiting = 0;
     t->is_main = 0;
     t->entry_fn = entry_fn;
@@ -776,8 +793,24 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
         atomic_store_explicit(&t->state, ARTERIAL_STATE_EXITED, memory_order_release);
         atomic_store_explicit(&t->alive, 0, memory_order_release);
         t->finished = 1;
+        t->joined = 1;
+        t->freed = 1;
+        t->entry_fn = s->nil;
+        t->stack_base = 0;
+        t->stack_end = 0;
+        t->ctx = 0;
+        t->ctx_size = 0;
+        t->tls = NULL;
+        t->held_base = NULL;
+        t->held_len = 0;
+        t->seg_len = 0;
         if (s->num_live_threads > 0) s->num_live_threads--;
+        atomic_fetch_add_explicit(&s->reclaimed_threads, 1ULL, memory_order_release);
         pthread_mutex_unlock(&s->gc_mutex);
+        munmap(stack_mem, (size_t)ARTERIAL_WORKER_STACK);
+        munmap(ctx_mem, (size_t)ctx_size);
+        munmap(tls, (size_t)(ARTERIAL_MAX_TLS_SLOTS * sizeof(uint64_t)));
+        munmap(held, (size_t)(ARTERIAL_HELD_CAP * sizeof(uint64_t)));
         return 0;
     }
 
@@ -834,6 +867,38 @@ uint64_t arterial_thread_join(uint64_t sp, uint64_t caller_tp, uint64_t target_i
     pthread_mutex_unlock(&s->gc_mutex);
     if (need_join) {
         pthread_join(target->tid, NULL);
+        // Reclaim large per-thread mmap blocks (stack, ctx, tls, held) safely after OS join.
+        // State is already ARTERIAL_STATE_EXITED so STW GC never inspects these pointers again.
+        // The small ArterialThread descriptor stays in place so result/thread_obj remain valid
+        // for repeated or concurrent join-thread calls and thread-alive-p checks.
+        uint64_t free_stack = 0, free_ctx = 0, free_ctx_size = 0;
+        uint64_t *free_tls = NULL, *free_held = NULL;
+        pthread_mutex_lock(&s->gc_mutex);
+        if (!target->freed) {
+            free_stack = target->stack_base;
+            free_ctx = target->ctx;
+            free_ctx_size = target->ctx_size;
+            free_tls = target->tls;
+            free_held = target->held_base;
+            target->stack_base = 0;
+            target->stack_end = 0;
+            target->ctx = 0;
+            target->ctx_size = 0;
+            target->tls = NULL;
+            target->held_base = NULL;
+            target->held_len = 0;
+            target->seg_len = 0;
+            target->entry_fn = s->nil;
+            target->freed = 1;
+            if (free_stack || free_ctx || free_tls || free_held) {
+                atomic_fetch_add_explicit(&s->reclaimed_threads, 1ULL, memory_order_release);
+            }
+        }
+        pthread_mutex_unlock(&s->gc_mutex);
+        if (free_stack) munmap((void *)(uintptr_t)free_stack, (size_t)ARTERIAL_WORKER_STACK);
+        if (free_ctx && free_ctx_size) munmap((void *)(uintptr_t)free_ctx, (size_t)free_ctx_size);
+        if (free_tls) munmap(free_tls, (size_t)(ARTERIAL_MAX_TLS_SLOTS * sizeof(uint64_t)));
+        if (free_held) munmap(free_held, (size_t)(ARTERIAL_HELD_CAP * sizeof(uint64_t)));
     }
 
     arterial_gc_leave_blocked(caller_tp);
@@ -856,6 +921,10 @@ uint64_t arterial_thread_alive_p(uint64_t sp, uint64_t target_id) {
     ArterialThread *t = s->threads_by_id[target_id];
     if (!t) return 0;
     return (uint64_t)atomic_load_explicit(&t->alive, memory_order_acquire);
+}
+
+void arterial_thread_yield(void) {
+    sched_yield();
 }
 
 uint64_t arterial_thread_id(uint64_t tp) {
@@ -1135,11 +1204,22 @@ uint64_t arterial_tlab_refill(uint64_t sp, uint64_t tp, uint64_t needed, uint64_
 // Locks & Condition Variables
 // =========================================================================
 
-uint64_t arterial_lock_new(uint64_t sp, uint64_t name_ptr, uint64_t name_len) {
+uint64_t arterial_lock_new(uint64_t sp, uint64_t name_ptr, uint64_t name_len, uint64_t recursive) {
     ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
     ArterialLock *lk = (ArterialLock *)calloc(1, sizeof(ArterialLock));
     if (!lk) return 0;
-    pthread_mutex_init(&lk->mutex, NULL);
+    if (recursive) {
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&lk->mutex, &attr);
+        pthread_mutexattr_destroy(&attr);
+        lk->is_recursive = 1;
+    } else {
+        pthread_mutex_init(&lk->mutex, NULL);
+        lk->is_recursive = 0;
+    }
+    lk->recursion_count = 0;
     atomic_init(&lk->owner_tid, 0);
     copy_name(lk->name, &lk->name_len, name_ptr, name_len);
 
@@ -1147,6 +1227,7 @@ uint64_t arterial_lock_new(uint64_t sp, uint64_t name_ptr, uint64_t name_len) {
     uint64_t id = s->next_lock_id;
     if (id >= ARTERIAL_MAX_LOCKS) {
         pthread_mutex_unlock(&s->meta_mutex);
+        pthread_mutex_destroy(&lk->mutex);
         free(lk);
         return 0;
     }
@@ -1165,9 +1246,10 @@ uint64_t arterial_lock_acquire(uint64_t sp, uint64_t tp, uint64_t lock_id, uint6
     ArterialLock *lk = s->locks[lock_id];
     if (!lk) return 0;
 
-    // Fast path: uncontended trylock without leaving RUNNING state.
+    // Fast path: uncontended trylock (or recursive re-entry by owner) without leaving RUNNING state.
     if (pthread_mutex_trylock(&lk->mutex) == 0) {
         atomic_store_explicit(&lk->owner_tid, t->thread_id, memory_order_relaxed);
+        if (lk->is_recursive) lk->recursion_count++;
         return 1;
     }
     if (!wait_p) return 0;
@@ -1176,6 +1258,7 @@ uint64_t arterial_lock_acquire(uint64_t sp, uint64_t tp, uint64_t lock_id, uint6
     arterial_gc_enter_blocked(tp, 1);
     pthread_mutex_lock(&lk->mutex);
     atomic_store_explicit(&lk->owner_tid, t->thread_id, memory_order_relaxed);
+    if (lk->is_recursive) lk->recursion_count++;
     arterial_gc_leave_blocked(tp);
     return 1;
 }
@@ -1190,6 +1273,14 @@ uint64_t arterial_lock_release(uint64_t sp, uint64_t tp, uint64_t lock_id) {
     uint64_t owner = atomic_load_explicit(&lk->owner_tid, memory_order_relaxed);
     if (owner != t->thread_id) {
         return 0; // Not held by this thread.
+    }
+    if (lk->is_recursive) {
+        if (lk->recursion_count > 1) {
+            lk->recursion_count--;
+            pthread_mutex_unlock(&lk->mutex);
+            return 1;
+        }
+        lk->recursion_count = 0;
     }
     atomic_store_explicit(&lk->owner_tid, 0, memory_order_relaxed);
     pthread_mutex_unlock(&lk->mutex);
@@ -1221,7 +1312,7 @@ uint64_t arterial_cv_new(uint64_t sp, uint64_t name_ptr, uint64_t name_len) {
     return id;
 }
 
-// Returns 1 if notified/woken, 0 if timed out.
+// Returns 1 if notified/woken, 0 if timed out, 2 if recursive lock depth > 1.
 uint64_t arterial_cv_wait(uint64_t sp, uint64_t tp, uint64_t cv_id, uint64_t lock_id,
                           uint64_t has_timeout, uint64_t timeout_ns) {
     ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
@@ -1231,6 +1322,13 @@ uint64_t arterial_cv_wait(uint64_t sp, uint64_t tp, uint64_t cv_id, uint64_t loc
     ArterialCv *cv = s->cvs[cv_id];
     ArterialLock *lk = s->locks[lock_id];
     if (!cv || !lk) return 0;
+
+    uint64_t saved_count = 0;
+    if (lk->is_recursive) {
+        if (lk->recursion_count > 1) return 2;
+        saved_count = lk->recursion_count;
+        lk->recursion_count = 0;
+    }
 
     arterial_gc_enter_blocked(tp, 1);
     atomic_store_explicit(&lk->owner_tid, 0, memory_order_relaxed);
@@ -1248,6 +1346,7 @@ uint64_t arterial_cv_wait(uint64_t sp, uint64_t tp, uint64_t cv_id, uint64_t loc
     }
 
     atomic_store_explicit(&lk->owner_tid, t->thread_id, memory_order_relaxed);
+    if (lk->is_recursive) lk->recursion_count = saved_count;
     arterial_gc_leave_blocked(tp);
 
     return (rc == ETIMEDOUT) ? 0 : 1;
@@ -1259,5 +1358,14 @@ uint64_t arterial_cv_notify(uint64_t sp, uint64_t cv_id) {
     ArterialCv *cv = s->cvs[cv_id];
     if (!cv) return 0;
     pthread_cond_signal(&cv->cond);
+    return 1;
+}
+
+uint64_t arterial_cv_broadcast(uint64_t sp, uint64_t cv_id) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    if (cv_id == 0 || cv_id >= ARTERIAL_MAX_CVS) return 0;
+    ArterialCv *cv = s->cvs[cv_id];
+    if (!cv) return 0;
+    pthread_cond_broadcast(&cv->cond);
     return 1;
 }
