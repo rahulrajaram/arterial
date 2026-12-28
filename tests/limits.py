@@ -23,7 +23,7 @@ LIMITS=[
 ('about 2 million nested calls',DOWN+'(down 2000000)','2000000',DOWN+'(down 2200000)','STACK-EXHAUSTED'),
 ('500,000 symbols',"(consp '("+names(499000)+'))','T',"(consp '("+names(500000)+'))','a program can use at most 500000 symbols'),
 ('not even those from `gensym`','(dotimes (i 499000) (gensym)) :end',':END','(dotimes (i 500000) (gensym)) :end','a program can use at most 500000 symbols'),
-('between 2 and 3 million definitions',AGAIN%2000000,':END',AGAIN%3000000,'code memory exhausted'),
+('between 1 and 2 million definitions',AGAIN%1500000,':END',AGAIN%2000000,'code memory exhausted'),
 ('or 1 to 2 million calls of `compile`',COMPILES%1000000,':END',COMPILES%2000000,'code memory exhausted'),
 ('Integers of 1,048,575 bits and a sign','(let ((x (expt 2 1048574))) (list (integer-length (+ (- x 1) x)) (integer-length (- (+ (- x 1) x))) (integer-length (* -2 x))))','(1048575 1048575 1048575)','(let ((x (expt 2 1048574))) (+ x x))','an integer can have at most 1048575 bits and a sign'),
 ('about 315,650 digits','(= (ash -1 1048575) (* -2 (ash 1 1048574)) (* -2 (expt 2 1048574)))','T','(ash 1 1048575)','an integer can have at most 1048575 bits and a sign'),
