@@ -5,6 +5,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1090,4 +1091,115 @@ int32_t art_tls_free(uint64_t ptr) {
     }
     free(conn);
     return 0;
+}
+
+/* ---------- Mutex-protected TLS handle table ---------- */
+
+typedef struct {
+    uint64_t handle; /* 0 = empty, UINT64_MAX = tombstone */
+    uint64_t ptr;
+} art_tls_handle_slot;
+
+static pthread_mutex_t art_tls_tab_mu = PTHREAD_MUTEX_INITIALIZER;
+static art_tls_handle_slot *art_tls_tab = NULL;
+static size_t art_tls_tab_cap = 0;
+static size_t art_tls_tab_used = 0;
+static size_t art_tls_tab_fill = 0;
+static uint64_t art_tls_next_handle = 1;
+
+static int art_tls_tab_grow_locked(size_t new_cap) {
+    art_tls_handle_slot *nt = (art_tls_handle_slot *)calloc(new_cap, sizeof(*nt));
+    if (!nt) return -1;
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < art_tls_tab_cap; i++) {
+        uint64_t h = art_tls_tab[i].handle;
+        if (h != 0 && h != UINT64_MAX) {
+            size_t idx = (size_t)((h * 11400714819323198485ULL) >> 32) & mask;
+            while (nt[idx].handle != 0) idx = (idx + 1) & mask;
+            nt[idx].handle = h;
+            nt[idx].ptr = art_tls_tab[i].ptr;
+        }
+    }
+    free(art_tls_tab);
+    art_tls_tab = nt;
+    art_tls_tab_cap = new_cap;
+    art_tls_tab_fill = art_tls_tab_used;
+    return 0;
+}
+
+uint64_t art_tls_handle_put(uint64_t ptr) {
+    if (ptr == 0) return 0;
+    pthread_mutex_lock(&art_tls_tab_mu);
+    if (art_tls_tab_cap == 0) {
+        if (art_tls_tab_grow_locked(64) != 0) {
+            pthread_mutex_unlock(&art_tls_tab_mu);
+            return 0;
+        }
+    } else if ((art_tls_tab_fill + 1) * 4 >= art_tls_tab_cap * 3) {
+        size_t next_cap = (art_tls_tab_used * 2 >= art_tls_tab_cap) ? art_tls_tab_cap * 2 : art_tls_tab_cap;
+        if (art_tls_tab_grow_locked(next_cap) != 0) {
+            pthread_mutex_unlock(&art_tls_tab_mu);
+            return 0;
+        }
+    }
+    uint64_t h = art_tls_next_handle++;
+    if (h == 0 || h == UINT64_MAX) {
+        h = 1;
+        art_tls_next_handle = 2;
+    }
+    size_t mask = art_tls_tab_cap - 1;
+    size_t idx = (size_t)((h * 11400714819323198485ULL) >> 32) & mask;
+    size_t first_tomb = SIZE_MAX;
+    while (art_tls_tab[idx].handle != 0) {
+        if (art_tls_tab[idx].handle == UINT64_MAX && first_tomb == SIZE_MAX) first_tomb = idx;
+        idx = (idx + 1) & mask;
+    }
+    size_t dst = (first_tomb != SIZE_MAX) ? first_tomb : idx;
+    if (art_tls_tab[dst].handle == 0) art_tls_tab_fill++;
+    art_tls_tab[dst].handle = h;
+    art_tls_tab[dst].ptr = ptr;
+    art_tls_tab_used++;
+    pthread_mutex_unlock(&art_tls_tab_mu);
+    return h;
+}
+
+uint64_t art_tls_handle_get(uint64_t handle) {
+    if (handle == 0 || handle == UINT64_MAX) return 0;
+    pthread_mutex_lock(&art_tls_tab_mu);
+    uint64_t out = 0;
+    if (art_tls_tab_cap > 0) {
+        size_t mask = art_tls_tab_cap - 1;
+        size_t idx = (size_t)((handle * 11400714819323198485ULL) >> 32) & mask;
+        while (art_tls_tab[idx].handle != 0) {
+            if (art_tls_tab[idx].handle == handle) {
+                out = art_tls_tab[idx].ptr;
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    pthread_mutex_unlock(&art_tls_tab_mu);
+    return out;
+}
+
+uint64_t art_tls_handle_take(uint64_t handle) {
+    if (handle == 0 || handle == UINT64_MAX) return 0;
+    pthread_mutex_lock(&art_tls_tab_mu);
+    uint64_t out = 0;
+    if (art_tls_tab_cap > 0) {
+        size_t mask = art_tls_tab_cap - 1;
+        size_t idx = (size_t)((handle * 11400714819323198485ULL) >> 32) & mask;
+        while (art_tls_tab[idx].handle != 0) {
+            if (art_tls_tab[idx].handle == handle) {
+                out = art_tls_tab[idx].ptr;
+                art_tls_tab[idx].handle = UINT64_MAX;
+                art_tls_tab[idx].ptr = 0;
+                art_tls_tab_used--;
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    pthread_mutex_unlock(&art_tls_tab_mu);
+    return out;
 }

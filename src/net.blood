@@ -82,6 +82,15 @@ fn net_read_cstr(buf: u64, cap: u64) -> str needs { std.Unsafe } {
     bytes.to_str() ?? "network error"
 }
 
+/// Returns a cached keyword symbol from `ArterialShared` so worker threads never touch `rt.packages`.
+fn net_kw(mut rt: Rt, which: u64, name: str) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    if rt.shared != 0 {
+        let cached = Sys.shared_get_field(rt.shared, which)
+        if cached != 0 { return cached }
+    }
+    intern_keyword(mut rt, name)?
+}
+
 /// Allocates a Lisp `(:NET-ERROR . msg)` marker so Lisp wrappers raise a real `SIMPLE-ERROR`
 /// that flows through `HANDLER-CASE`, `HANDLER-BIND`, `IGNORE-ERRORS`, and restarts.
 fn net_error(mut rt: Rt, msg: str) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
@@ -90,7 +99,7 @@ fn net_error(mut rt: Rt, msg: str) -> Outcome needs { Sys, std.Unsafe } fails { 
     let need = object_size(header(KIND_STRING, 0, codes.len() * 4)) + 16
     if !has_room(mut rt, need) { return heap_error(rt) }
     let s = new_string(mut rt, codes)?
-    let tag = intern_keyword(mut rt, "NET-ERROR")?
+    let tag = net_kw(mut rt, 37, "NET-ERROR")?
     .Value(cons(rt, tag, s)?)
 }
 
@@ -310,7 +319,7 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             net_enter_blocked(rt)
             let got = Sys.sock_read(fd, databuf, count, tmo, errbuf, NET_ERR_LEN)
             net_leave_blocked(mut rt)
-            if got == NET_TIMEOUT_SENTINEL { return .Value(intern_keyword(mut rt, "TIMEOUT")?) }
+            if got == NET_TIMEOUT_SENTINEL { return .Value(net_kw(mut rt, 38, "TIMEOUT")?) }
             if got == 0 { return .Value(rt.nil) }
             if got < 0 { return net_buf_error(mut rt, "socket read failed")? }
             net_make_byte_vector(mut rt, databuf, got.to_u64())?
@@ -356,9 +365,13 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
                 let _ = Sys.sock_close(fd)
                 return net_buf_error(mut rt, "tls-connect failed")?
             }
-            let h = rt.next_tls_handle
-            rt.next_tls_handle += 1
-            rt.tls_handles.insert(h, ptr)
+            let h = Sys.tls_handle_put(ptr)
+            if h == 0 {
+                net_enter_blocked(rt)
+                let _ = Sys.tls_free(ptr)
+                net_leave_blocked(mut rt)
+                return net_error(mut rt, "tls-connect: out of memory storing TLS handle")?
+            }
             .Value(h * 2)
         }
         .TlsAccept => {
@@ -383,27 +396,33 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
                 let _ = Sys.sock_close(fd)
                 return net_buf_error(mut rt, "tls-accept failed")?
             }
-            let h = rt.next_tls_handle
-            rt.next_tls_handle += 1
-            rt.tls_handles.insert(h, ptr)
+            let h = Sys.tls_handle_put(ptr)
+            if h == 0 {
+                net_enter_blocked(rt)
+                let _ = Sys.tls_free(ptr)
+                net_leave_blocked(mut rt)
+                return net_error(mut rt, "tls-accept: out of memory storing TLS handle")?
+            }
             .Value(h * 2)
         }
         .TlsRead => {
             let h = argument(rt, 3, 0) / 2
-            let ptr = rt.tls_handles.get(h) ?? return net_error(mut rt, "TLS stream is closed")?
+            let ptr = Sys.tls_handle_get(h)
+            if ptr == 0 { return net_error(mut rt, "TLS stream is closed")? }
             let count = std.num.min(argument(rt, 3, 1) / 2, NET_MAX_IO)
             let tmo = net_timeout_arg(argument(rt, 3, 2), rt.nil)
             net_enter_blocked(rt)
             let got = Sys.tls_read(ptr, databuf, count, tmo, errbuf, NET_ERR_LEN)
             net_leave_blocked(mut rt)
-            if got == NET_TIMEOUT_SENTINEL { return .Value(intern_keyword(mut rt, "TIMEOUT")?) }
+            if got == NET_TIMEOUT_SENTINEL { return .Value(net_kw(mut rt, 38, "TIMEOUT")?) }
             if got == 0 { return .Value(rt.nil) }
             if got < 0 { return net_buf_error(mut rt, "tls read failed")? }
             net_make_byte_vector(mut rt, databuf, got.to_u64())?
         }
         .TlsWrite => {
             let h = argument(rt, 4, 0) / 2
-            let ptr = rt.tls_handles.get(h) ?? return net_error(mut rt, "TLS stream is closed")?
+            let ptr = Sys.tls_handle_get(h)
+            if ptr == 0 { return net_error(mut rt, "TLS stream is closed")? }
             let data = argument(rt, 4, 1)
             let start = argument(rt, 4, 2) / 2
             let end_val = argument(rt, 4, 3)
@@ -416,14 +435,16 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
         }
         .TlsListen => {
             let h = argument(rt, 1, 0) / 2
-            let ptr = rt.tls_handles.get(h) ?? return net_error(mut rt, "TLS stream is closed")?
+            let ptr = Sys.tls_handle_get(h)
+            if ptr == 0 { return net_error(mut rt, "TLS stream is closed")? }
             let rc = Sys.tls_listen(ptr)
             if rc < 0 { return net_error(mut rt, "tls listen failed")? }
             .Value(if rc > 0 { rt.t } else { rt.nil })
         }
         .TlsInfo => {
             let h = argument(rt, 1, 0) / 2
-            let ptr = rt.tls_handles.get(h) ?? return .Value(rt.nil)
+            let ptr = Sys.tls_handle_get(h)
+            if ptr == 0 { return .Value(rt.nil) }
             let fd = Sys.tls_fd(ptr)
             let vlen = Sys.tls_version(ptr, infobuf, 256)
             let alen = Sys.tls_alpn(ptr, infobuf + 256, 256)
@@ -444,8 +465,11 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
         }
         .TlsClose => {
             let h = argument(rt, 1, 0) / 2
-            if rt.tls_handles.remove(h) is .Some(ptr) {
+            let ptr = Sys.tls_handle_take(h)
+            if ptr != 0 {
+                net_enter_blocked(rt)
                 let _ = Sys.tls_free(ptr)
+                net_leave_blocked(mut rt)
                 .Value(rt.t)
             } else {
                 .Value(rt.nil)

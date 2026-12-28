@@ -203,3 +203,102 @@ test "TLS API exports, validation, and error handling on closed/invalid endpoint
         assert net_last_line(prog) == "(T T :TYPE-ERR :ERR :TLS-ERR T)"
     } }
 }
+
+test "concurrent Gray TCP echo across worker threads with mid-flight STW GC" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(let* ((srv (arterial:tcp-listen 0 :host "127.0.0.1"))
+       (port (arterial:socket-local-port srv))
+       ;; Warm Gray TCP stream generic-function dispatch and arithmetic before spawning workers.
+       (warm-ok (let* ((wc (arterial:tcp-connect "127.0.0.1" port :timeout-ms 2000))
+                       (wa (arterial:tcp-accept srv :timeout-ms 2000)))
+                  (write-byte (logxor 1 #x5A) wc)
+                  (force-output wc)
+                  (close wc)
+                  (let ((wb (read-byte wa nil :eof))
+                        (we (read-byte wa nil :eof)))
+                    (close wa)
+                    (and (eql wb (logxor 1 #x5A)) (eq we :eof)))))
+       (ready-lk (arterial:make-lock "tcp-ready"))
+       (ready-cv (arterial:make-condition-variable :name "tcp-ready-cv"))
+       (ready (vector nil))
+       (server-fn
+         (lambda ()
+           (arterial:with-lock-held (ready-lk)
+             (setf (svref ready 0) t)
+             (arterial:condition-notify ready-cv))
+           (let ((acc (arterial:tcp-accept srv :timeout-ms 5000)))
+             (unless acc (error "server accept timed out"))
+             (unwind-protect
+                 (let ((count 0))
+                   (tagbody loop
+                     (let ((b (read-byte acc nil :eof)))
+                       (when (eq b :eof) (go done))
+                       (write-byte (logxor b #x5A) acc)
+                       (setq count (1+ count))
+                       (when (= (mod count 16) 0) (arterial:gc))
+                       (go loop))
+                     done)
+                   count)
+               (ignore-errors (close acc))))))
+       (server-thread (arterial:make-thread server-fn :name "tcp-srv"))
+       (client-fn
+         (lambda ()
+           (arterial:with-lock-held (ready-lk)
+             (tagbody wait-srv
+               (unless (svref ready 0)
+                 (arterial:condition-wait ready-cv ready-lk)
+                 (go wait-srv))))
+           (let ((cli (arterial:tcp-connect "127.0.0.1" port :timeout-ms 5000)))
+             (unless cli (error "client connect failed"))
+             (unwind-protect
+                 (let ((ok t)
+                       (i 0))
+                   (tagbody send-loop
+                     (when (< i 128)
+                       (write-byte i cli)
+                       (force-output cli)
+                       (when (= (mod i 17) 0) (arterial:gc))
+                       (let ((r (read-byte cli nil :eof)))
+                         (unless (eql r (logxor i #x5A))
+                           (setq ok nil)))
+                       (setq i (1+ i))
+                       (go send-loop)))
+                   ok)
+               (ignore-errors (close cli))))))
+       (client-thread (arterial:make-thread client-fn :name "tcp-cli")))
+  (unwind-protect
+      (let ((c-ok (arterial:join-thread client-thread))
+            (s-cnt (arterial:join-thread server-thread)))
+        (arterial:gc)
+        (list warm-ok c-ok s-cnt))
+    (ignore-errors (arterial:socket-close srv))))
+"#
+        assert net_last_line(prog) == "(T T 128)"
+    } }
+}
+
+test "tcp-accept on main thread survives concurrent worker STW GC without pre-compiling accept" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(arterial:gc)
+(let* ((l (arterial:tcp-listen 0))
+       (w (arterial:make-thread
+            (lambda ()
+              (let ((i 0))
+                (tagbody lp
+                  (when (< i 5) (arterial:gc) (setq i (1+ i)) (go lp)))
+                i))
+            :name "gc-only")))
+  (let ((acc (arterial:tcp-accept l :timeout-ms 150)))
+    (let ((x (let ((n 0) (j 0))
+               (tagbody lp2
+                 (when (< j 1000) (setq n (1+ n)) (setq j (1+ j)) (go lp2)))
+               n)))
+      (let ((wr (arterial:join-thread w)))
+        (arterial:socket-close l)
+        (list acc x wr)))))
+"#
+        assert net_last_line(prog) == "(NIL 1000 5)"
+    } }
+}

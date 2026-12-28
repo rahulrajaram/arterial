@@ -53,12 +53,14 @@ fn symbols_of(rt: Rt) -> Vec<u64> needs { std.Unsafe } {
 fn is_in_heap(rt: Rt, at: u64) -> bool needs { std.Unsafe } { at >= rt.heap && at < ctx_get(rt, CTX_ALLOC) }
 
 /// Counts what can be reached, following addresses depth first.
-fn census(rt: Rt, waiting: bool) -> Census needs { std.Unsafe } {
+fn census(rt: Rt, waiting: bool) -> Census needs { Sys, std.Unsafe } {
     let seen: Vec<bool> = []
     for _ in 0..(ctx_get(rt, CTX_ALLOC) - rt.heap) / 16 { seen.push(false) }
     let todo: Vec<u64> = rt.held.clone()
-    for f in rt.pending_finalizers { todo.push(f) }
-    for fin in rt.finalizers { todo.push(fin.function) }
+    if rt.shared != 0 {
+        for i in 0..Sys.fin_pending_len(rt.shared) { todo.push(Sys.fin_pending_get(rt.shared, i)) }
+        for i in 0..Sys.fin_len(rt.shared) { todo.push(Sys.fin_get_fn(rt.shared, i)) }
+    }
     for cell in root_cells(rt, waiting) { todo.push(load(cell)) }
     let out = Census {}
     while todo.len() > 0 {
@@ -82,7 +84,7 @@ fn census(rt: Rt, waiting: bool) -> Census needs { std.Unsafe } {
 }
 
 /// Traps unless the heap after a collection is sound and holds exactly what was reachable before it.
-fn check_collection(rt: Rt, waiting: bool, before: Census, old: u64, old_end: u64) needs { std.Unsafe } {
+fn check_collection(rt: Rt, waiting: bool, before: Census, old: u64, old_end: u64) needs { Sys, std.Unsafe } {
     // What starts at each 16 bytes: 0 nothing, 1 a cons, 2 a function, 3 any other object.
     let starts: Vec<u8> = []
     let cells = root_cells(rt, waiting)
@@ -127,10 +129,12 @@ fn check_collection(rt: Rt, waiting: bool, before: Census, old: u64, old_end: u6
     for s in symbols_of(rt) { is_symbol_start[(s - rt.symbol_space) / 16] = true }
     for cell in cells { check_value(rt, load(cell), starts, is_symbol_start) }
     for v in rt.held { check_value(rt, v, starts, is_symbol_start) }
-    for v in rt.pending_finalizers { check_value(rt, v, starts, is_symbol_start) }
-    for fin in rt.finalizers {
-        check_value(rt, fin.function, starts, is_symbol_start)
-        check_value(rt, fin.object, starts, is_symbol_start)
+    if rt.shared != 0 {
+        for i in 0..Sys.fin_pending_len(rt.shared) { check_value(rt, Sys.fin_pending_get(rt.shared, i), starts, is_symbol_start) }
+        for i in 0..Sys.fin_len(rt.shared) {
+            check_value(rt, Sys.fin_get_fn(rt.shared, i), starts, is_symbol_start)
+            check_value(rt, Sys.fin_get_obj(rt.shared, i), starts, is_symbol_start)
+        }
     }
     for i in 0..rt.notes.len() {
         assert i == 0 || rt.notes[i - 1].at < rt.notes[i].at
@@ -208,7 +212,7 @@ fn check_value(rt: Rt, v: u64, starts: Vec<u8>, is_symbol_start: Vec<bool>) need
 }
 
 /// Traps if any word anywhere could still be an address in the space just left, whatever that word is for.
-fn check_no_old_address(rt: Rt, waiting: bool, old: u64, old_end: u64) needs { std.Unsafe } {
+fn check_no_old_address(rt: Rt, waiting: bool, old: u64, old_end: u64) needs { Sys, std.Unsafe } {
     if waiting {
         for at in [CTX_SAVED_RAX, CTX_SAVED_RDX, CTX_SAVED_RSI, CTX_SAVED_RDI] { check_words(rt.ctx + at, rt.ctx + at + 8, old, old_end) }
     }
@@ -235,10 +239,17 @@ fn check_no_old_address(rt: Rt, waiting: bool, old: u64, old_end: u64) needs { s
         object += size
     }
     for v in rt.held { assert !is_movable(v) || v < old || v >= old_end }
-    for v in rt.pending_finalizers { assert !is_movable(v) || v < old || v >= old_end }
-    for fin in rt.finalizers {
-        assert !is_movable(fin.function) || fin.function < old || fin.function >= old_end
-        assert !is_movable(fin.object) || fin.object < old || fin.object >= old_end
+    if rt.shared != 0 {
+        for i in 0..Sys.fin_pending_len(rt.shared) {
+            let v = Sys.fin_pending_get(rt.shared, i)
+            assert !is_movable(v) || v < old || v >= old_end
+        }
+        for i in 0..Sys.fin_len(rt.shared) {
+            let f = Sys.fin_get_fn(rt.shared, i)
+            let o = Sys.fin_get_obj(rt.shared, i)
+            assert !is_movable(f) || f < old || f >= old_end
+            assert !is_movable(o) || o < old || o >= old_end
+        }
     }
     let code = ctx_get(rt, CTX_RAISE)
     assert !holds_old_address(code, code + CODE_BYTES - rt.code.available(), old, old_end)

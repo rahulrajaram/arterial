@@ -644,9 +644,34 @@ fn package_answer(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } f
     }
 }
 
+fn write_pkg_name_scratch(rt: Rt, name: str) -> (u64, u64) needs { std.Unsafe } {
+    let bytes = std.bytes.of_str(name)
+    let len = std.num.min(bytes.len(), 511)
+    let dst = rt.ctx + PAGE + OUTPUT_BUFFER + 512
+    for i in 0..len {
+        std.ffi.MutPtr.from_raw<u8>(dst + i).write(bytes[i])
+    }
+    (dst, len)
+}
+
+fn sync_pkg_to_shared(rt: Rt, p: u64) needs { Sys, std.Unsafe } {
+    if rt.shared == 0 || p == 0 || p >= rt.packages.len() { return }
+    let obj = rt.packages[p].object
+    Sys.pkg_set(rt.shared, p, obj)
+    if is_registered(rt, p) {
+        let (np, nl) = write_pkg_name_scratch(rt, rt.packages[p].name)
+        Sys.pkg_alias_set(rt.shared, np, nl, obj)
+        for nick in rt.packages[p].nicknames {
+            let (kp, kl) = write_pkg_name_scratch(rt, nick)
+            Sys.pkg_alias_set(rt.shared, kp, kl, obj)
+        }
+    }
+}
+
 fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fails { Refused, NoPackage } {
     if r is .DefinePackage {
         let p = define_package(mut rt, argument(rt, 3, 0), argument(rt, 3, 1), argument(rt, 3, 2) / 4)?
+        sync_pkg_to_shared(rt, p)
         return rt.packages[p].object
     }
     if r is .CurrentPackage { return rt.packages[known_package(rt)?].object }
@@ -671,11 +696,22 @@ fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fail
     if r is .SymbolPackage {
         if !is_symbol(x) { fail NoPackage { code: ERR_TYPE, datum: x, what: "" } }
         let home = home_of(x)
-        return if home == 0 || home == INTERNAL_PACKAGE { rt.nil } else { rt.packages[home].object }
+        if home == 0 || home == INTERNAL_PACKAGE { return rt.nil }
+        if rt.is_worker {
+            let obj = if rt.shared != 0 { Sys.pkg_get(rt.shared, home) } else { 0 }
+            return if obj == 0 { rt.nil } else { obj }
+        }
+        return rt.packages[home].object
     }
     if r is .FindPackage {
         if is_package(x) { return x }
         let name = designated_name(x) ?? fail NoPackage { code: ERR_TYPE, datum: x, what: "" }
+        if rt.is_worker {
+            if rt.shared == 0 { return rt.nil }
+            let (np, nl) = write_pkg_name_scratch(rt, name)
+            let obj = Sys.pkg_find(rt.shared, np, nl)
+            return if obj == 0 { rt.nil } else { obj }
+        }
         return if find_package(rt, name) is .Some(p) { rt.packages[p].object } else { rt.nil }
     }
     if r is .PackageName && is_package(x) && rt.packages[package_number(x)].is_deleted { return rt.nil }

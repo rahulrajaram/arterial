@@ -120,6 +120,7 @@ fn segments(rt: Rt, is_stopped: bool) -> Vec<Segment> needs { std.Unsafe } {
     let out: Vec<Segment> = []
     if is_stopped { out.push(Segment { rsp: ctx_get(rt, CTX_SAVED_RSP), rbp: ctx_get(rt, CTX_SAVED_RBP), top: ctx_get(rt, CTX_STACK_TOP) }) }
     for e in rt.entries { if e.waits { out.push(Segment { rsp: e.rsp, rbp: e.rbp, top: e.top }) } }
+    for s in rt.extra_segments { out.push(s) }
     out
 }
 
@@ -1144,7 +1145,7 @@ fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64, 
 /// Runs any queued finalizer callbacks at a safe point outside the GC copy loop.
 /// Guarded against reentrancy: any GC triggered by a finalizer queues callbacks for this outer loop.
 fn drain_finalizers(mut rt: Rt, waits: bool) needs { Sys, execmem.Sys, std.Unsafe } {
-    if rt.running_finalizers || rt.pending_finalizers.len() == 0 || rt.holding > 0 { return }
+    if rt.running_finalizers || rt.shared == 0 || Sys.fin_pending_len(rt.shared) == 0 || rt.holding > 0 { return }
     rt.running_finalizers = true
     let held_base = rt.held.len()
     let rax_at = held_base
@@ -1189,8 +1190,9 @@ fn drain_finalizers(mut rt: Rt, waits: bool) needs { Sys, execmem.Sys, std.Unsaf
     ctx_set(rt, CTX_CALLS_LEFT, 0)
     set_sym_value(rt, rt.handlers, rt.nil)
     set_sym_value(rt, rt.macro_failing, rt.nil)
-    while rt.pending_finalizers.len() > 0 {
-        let cb = rt.pending_finalizers.pop() ?? break
+    while Sys.fin_pending_len(rt.shared) > 0 {
+        let cb = Sys.fin_pending_pop(rt.shared)
+        if cb == 0 { break }
         if is_symbol(cb) && is_library_function(cb) {
             let cb_slot = rt.held.len()
             rt.held.push(cb)
@@ -1201,7 +1203,7 @@ fn drain_finalizers(mut rt: Rt, waits: bool) needs { Sys, execmem.Sys, std.Unsaf
         let callee = if is_symbol(cb) { function_of(cb) } else { cb }
         if !is_function(callee) || callee == rt.undefined { continue }
         if !open(mut rt, waits, false) {
-            rt.pending_finalizers.push(cb)
+            Sys.fin_pending_push(rt.shared, cb)
             break
         }
         rt.entries[rt.entries.len() - 1].keeps_errors = true

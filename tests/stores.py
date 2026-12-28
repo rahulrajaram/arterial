@@ -73,6 +73,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('threads','thread_request',r'obj - TAG_OBJECT \+ 16','fixnum thread id on newly created handle'),
  ('threads','stw_collect',r't_tls \+ i \* 8','the collector'),
  ('threads','name_to_scratch',r'.*','bytes for the system, outside the heap'),
+ ('packages','write_pkg_name_scratch',r'.*','bytes for the system, outside the heap'),
 ]
 def target(s):
     """The first argument of the call that `s` goes on with."""

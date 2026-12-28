@@ -13,7 +13,7 @@
 /// Honest scope note for this first vertical slice:
 ///   - Secondary OS threads execute compiled closures and all heap/sync/TLS/runtime requests
 ///     directly over the shared heap.
-///   - Compiler/package-table host requests (`EVAL`, `INTERN`, `DEFPACKAGE`, `FINALIZE`, etc.)
+///   - Compiler/package-table host requests (`EVAL`, `INTERN`, `DEFPACKAGE`, etc.)
 ///     that touch Blood-owned `Vec`/`Map`/`Set` fields on the main `Rt` are cleanly refused on
 ///     secondary threads rather than racing.
 namespace arterial
@@ -219,6 +219,15 @@ fn sync_thread_roots(rt: Rt) needs { Sys, std.Unsafe } {
                 seg_n += 1
             }
         }
+        for s in rt.extra_segments {
+            if seg_n < 64 {
+                let at = seg_base + seg_n * 24
+                store(at, s.rsp)
+                store(at + 8, s.rbp)
+                store(at + 16, s.top)
+                seg_n += 1
+            }
+        }
         Sys.thread_set_field(rt.thread, 14, seg_n)
     }
 }
@@ -363,10 +372,7 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
         at += object_size(h)
     }
     for i in 0..constants { forward_cell(mut c, symbol_space + SYMBOL_BYTES + i * 8) }
-    if !rt.is_worker {
-        for i in 0..rt.pending_finalizers.len() { rt.pending_finalizers[i] = forward(mut c, rt.pending_finalizers[i]) }
-        for i in 0..rt.finalizers.len() { rt.finalizers[i].function = forward(mut c, rt.finalizers[i].function) }
-    }
+    forward_finalizers(rt, mut c)
 
     // 3. Cheney copying scan across to-space.
     let weak_header = header(KIND_BOX, 0, 8)
@@ -387,7 +393,7 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
 
     // 4. Update weak pointers & finalizers.
     update_weak_pointers(rt, c, weak_ptrs)
-    if !rt.is_worker { update_finalizers(mut rt, c) }
+    update_finalizers(rt, c)
 
     // 5. Commit new space & wake all parked threads.
     let new_allocated = allocated + (if used_end >= kept_end { used_end - kept_end } else { 0 })
@@ -440,47 +446,86 @@ fn name_to_scratch(rt: Rt, name_obj: u64) -> (u64, u64) needs { std.Unsafe } {
     (dst, len)
 }
 
-/// Compiles the lazily-defined `ARTERIAL` concurrency functions on the main thread before the first
-/// worker thread starts, so workers never hit `ERR_UNDEFINED` trying to compile them on a secondary thread.
+fn prewarm_one(mut rt: Rt, sym: u64, rsp: u64, rbp: u64, count: u64, top: u64) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if is_undefined(rt, sym) && flags(sym) & LIBRARY_FUNCTION != 0 {
+        let cur_alloc = ctx_get(rt, CTX_ALLOC)
+        if rt.stress || cur_alloc == 0 || cur_alloc + LIBRARY_HEAP > rt.heap_end {
+            ctx_set(rt, CTX_NEEDED, LIBRARY_HEAP)
+            if !make_room(mut rt) { fail Refused { what: NO_ROOM.clone() } }
+        }
+        ctx_set(rt, CTX_STACK_TOP, rsp / 16 * 16 - 16)
+        compile_library(mut rt, sym)?
+        ctx_set(rt, CTX_STACK_TOP, top)
+        ctx_set(rt, CTX_SAVED_RSP, rsp)
+        ctx_set(rt, CTX_SAVED_RBP, rbp)
+        ctx_set(rt, CTX_COUNT, count)
+        give_back_room(mut rt)
+    }
+}
+
+/// Compiles the lazily-defined `ARTERIAL` concurrency functions (and networking functions when
+/// networking is already initialized or referenced) on the main thread before the first worker
+/// thread starts, so neither main nor workers hit lazy `compile_library` races under STW GC.
 fn prewarm_thread_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if rt.is_worker || rt.holding > 0 { return }
+    if rt.shared != 0 {
+        for i in 1..rt.packages.len() {
+            sync_pkg_to_shared(rt, i)
+        }
+    }
     let rsp = ctx_get(rt, CTX_SAVED_RSP)
     let rbp = ctx_get(rt, CTX_SAVED_RBP)
     let count = ctx_get(rt, CTX_COUNT)
     let top = ctx_get(rt, CTX_STACK_TOP)
-    let names = ["ACQUIRE-LOCK", "RELEASE-LOCK", "ACQUIRE-RECURSIVE-LOCK", "RELEASE-RECURSIVE-LOCK", "CONDITION-WAIT", "CONDITION-NOTIFY", "CONDITION-BROADCAST", "JOIN-THREAD", "THREAD-ALIVE-P", "THREAD-NAME", "THREAD-YIELD", "CURRENT-THREAD", "ALL-THREADS", "GC"]
+    let names = ["ACQUIRE-LOCK", "RELEASE-LOCK", "ACQUIRE-RECURSIVE-LOCK", "RELEASE-RECURSIVE-LOCK", "CONDITION-WAIT", "CONDITION-NOTIFY", "CONDITION-BROADCAST", "JOIN-THREAD", "THREAD-ALIVE-P", "THREAD-NAME", "THREAD-YIELD", "CURRENT-THREAD", "ALL-THREADS", "GC", "FINALIZE", "CANCEL-FINALIZATION"]
     for name in names {
         let sym = arterial_symbol(mut rt, name)?
-        if is_undefined(rt, sym) && flags(sym) & LIBRARY_FUNCTION != 0 {
+        prewarm_one(mut rt, sym, rsp, rbp, count, top)?
+    }
+    for name in ["%old-values", "%set-all", "%changeable", "%known-variable", "%lacking-variable-p"] {
+        let sym = internal(mut rt, name)?
+        prewarm_one(mut rt, sym, rsp, rbp, count, top)?
+    }
+    let net_names = ["TCP-LISTEN", "TCP-ACCEPT", "TCP-CONNECT", "UDP-OPEN", "UDP-SEND", "UDP-RECV", "SOCKET-CLOSE", "SOCKET-LOCAL-PORT", "SOCKET-FD", "TLS-CONNECT", "TLS-ACCEPT", "TLS-CLOSE"]
+    let net_ready_sym = internal(mut rt, "%net-ready")?
+    let need_net = sym_value(rt, net_ready_sym) != rt.nil
+    if !need_net {
+        for name in net_names {
+            if rt.packages[ARTERIAL_PACKAGE].names.lookup_str(name) is .Some(_) {
+                need_net = true
+                break
+            }
+        }
+    }
+    if need_net {
+        let gray_init = internal(mut rt, "%gray-init")?
+        prewarm_one(mut rt, gray_init, rsp, rbp, count, top)?
+        let net_init = internal(mut rt, "%net-init")?
+        prewarm_one(mut rt, net_init, rsp, rbp, count, top)?
+        if sym_value(rt, net_ready_sym) == rt.nil {
             let cur_alloc = ctx_get(rt, CTX_ALLOC)
             if rt.stress || cur_alloc == 0 || cur_alloc + LIBRARY_HEAP > rt.heap_end {
                 ctx_set(rt, CTX_NEEDED, LIBRARY_HEAP)
                 if !make_room(mut rt) { fail Refused { what: NO_ROOM.clone() } }
             }
             ctx_set(rt, CTX_STACK_TOP, rsp / 16 * 16 - 16)
-            compile_library(mut rt, sym)?
+            let r = Reader.new("(%net-init)")
+            r.internal = true
+            let form = read(mut rt, mut r)? ?? rt.nil
+            let _ = eval(mut rt, form)?
             ctx_set(rt, CTX_STACK_TOP, top)
             ctx_set(rt, CTX_SAVED_RSP, rsp)
             ctx_set(rt, CTX_SAVED_RBP, rbp)
             ctx_set(rt, CTX_COUNT, count)
             give_back_room(mut rt)
         }
-    }
-    for name in ["%old-values", "%set-all", "%changeable", "%known-variable", "%lacking-variable-p"] {
-        let sym = internal(mut rt, name)?
-        if is_undefined(rt, sym) && flags(sym) & LIBRARY_FUNCTION != 0 {
-            let cur_alloc = ctx_get(rt, CTX_ALLOC)
-            if rt.stress || cur_alloc == 0 || cur_alloc + LIBRARY_HEAP > rt.heap_end {
-                ctx_set(rt, CTX_NEEDED, LIBRARY_HEAP)
-                if !make_room(mut rt) { fail Refused { what: NO_ROOM.clone() } }
-            }
-            ctx_set(rt, CTX_STACK_TOP, rsp / 16 * 16 - 16)
-            compile_library(mut rt, sym)?
-            ctx_set(rt, CTX_STACK_TOP, top)
-            ctx_set(rt, CTX_SAVED_RSP, rsp)
-            ctx_set(rt, CTX_SAVED_RBP, rbp)
-            ctx_set(rt, CTX_COUNT, count)
-            give_back_room(mut rt)
+        for name in net_names {
+            let sym = arterial_symbol(mut rt, name)?
+            prewarm_one(mut rt, sym, rsp, rbp, count, top)?
+        }
+        for name in ["READ-BYTE", "WRITE-BYTE", "FORCE-OUTPUT", "FINISH-OUTPUT", "READ-SEQUENCE", "WRITE-SEQUENCE", "READ-CHAR", "WRITE-CHAR", "UNREAD-CHAR", "LISTEN", "CLOSE", "OPEN-STREAM-P", "STREAM-ELEMENT-TYPE", "MAKE-INSTANCE", "SLOT-VALUE"] {
+            let sym = standard_symbol(mut rt, name)?
+            prewarm_one(mut rt, sym, rsp, rbp, count, top)?
         }
     }
 }
@@ -753,8 +798,8 @@ fn run_worker_thread(tp: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
             let outcome: Outcome = try {
                 match req {
                     .Eval | .Intern | .FindStatus | .DefinePackage | .PackageList | .ChangePackage |
-                    .InPackage | .FindPackage | .PackageName | .Proclaim | .DraftSpecial | .DefineConstant |
-                    .DefineSymbolMacro | .Finalize | .CancelFinalization | .ReadFrom | .ReadIn => {
+                    .InPackage | .PackageName | .Proclaim | .DraftSpecial | .DefineConstant |
+                    .DefineSymbolMacro | .ReadFrom | .ReadIn => {
                         fail refuse("host compiler/package request is not yet supported on secondary threads")
                     }
                     _ => answer_or_blame(mut wrt)?

@@ -5,12 +5,11 @@
 /// `update_weak_pointers` updates surviving targets to their forwarded address and clears dead ones to
 /// `rt.removed` (an unforgeable internal symbol in symbol space, so a live weak pointer to NIL remains distinct).
 ///
-/// Finalizers store `(object, function)` pairs on `Rt.finalizers`. During strong tracing, `function` is
+/// Finalizers store `(object, function)` pairs in `ArterialShared` (protected by `meta_mutex`).
+/// During strong tracing (in either single-threaded `collect` or STW `stw_collect`), `function` is
 /// strongly retained while `object` is weak. After fixpoint, dead entries move their `function` to
-/// `Rt.pending_finalizers`, which is drained at structured safe points outside the collector.
+/// `ArterialShared`'s pending finalizer list, which is drained at structured safe points outside the collector.
 namespace arterial
-
-@derive(Copy) struct Finalizer { object: u64, function: u64 }
 
 /// Allocates a new weak pointer holding `target`. Caller must ensure room for 16 bytes.
 fn new_weak_pointer(mut rt: Rt, target: u64) -> u64 needs { std.Unsafe } fails { Refused } {
@@ -34,26 +33,47 @@ fn update_weak_pointers(rt: Rt, c: Copier, weak_ptrs: [u64]) needs { std.Unsafe 
     }
 }
 
-/// Updates surviving finalizer registrations and moves dead objects' callbacks to `rt.pending_finalizers`.
+/// Strongly forwards all pending finalizer callbacks and registered finalizer functions.
+/// Caller must hold exclusive collector ownership (single-threaded or STW coordinator).
+fn forward_finalizers(rt: Rt, mut c: Copier) needs { Sys, std.Unsafe } {
+    let sp = rt.shared
+    if sp == 0 { return }
+    let pn = Sys.fin_pending_len(sp)
+    for i in 0..pn {
+        Sys.fin_pending_set(sp, i, forward(mut c, Sys.fin_pending_get(sp, i)))
+    }
+    let fn_n = Sys.fin_len(sp)
+    for i in 0..fn_n {
+        Sys.fin_set_fn(sp, i, forward(mut c, Sys.fin_get_fn(sp, i)))
+    }
+}
+
+/// Updates surviving finalizer registrations and moves dead objects' callbacks to shared pending finalizers.
 /// `fin.function` has already been forwarded as a strong root during Phase 1.
-fn update_finalizers(mut rt: Rt, c: Copier) needs { std.Unsafe } {
-    if rt.finalizers.len() == 0 { return }
-    let kept: Vec<Finalizer> = []
-    for fin in rt.finalizers {
-        let obj = fin.object
+fn update_finalizers(rt: Rt, c: Copier) needs { Sys, std.Unsafe } {
+    let sp = rt.shared
+    if sp == 0 { return }
+    let n = Sys.fin_len(sp)
+    if n == 0 { return }
+    let kept: u64 = 0
+    for i in 0..n {
+        let obj = Sys.fin_get_obj(sp, i)
+        let func = Sys.fin_get_fn(sp, i)
         if obj >= c.from && obj < c.from_end && is_movable(obj) {
             let first = load(obj - (obj & 15))
             if first & 15 == TAG_FORWARDED {
-                kept.push(Finalizer { object: first - TAG_FORWARDED + (obj & 15), function: fin.function })
+                Sys.fin_set_entry(sp, kept, first - TAG_FORWARDED + (obj & 15), func)
+                kept += 1
             } else {
-                rt.pending_finalizers.push(fin.function)
+                Sys.fin_pending_push_unlocked(sp, func)
             }
         } else {
             // Immediates, symbols, and non-moving objects never die.
-            kept.push(fin)
+            Sys.fin_set_entry(sp, kept, obj, func)
+            kept += 1
         }
     }
-    rt.finalizers = kept
+    Sys.fin_set_len(sp, kept)
 }
 
 /// Handles `%gc`, `%make-weak-pointer`, `%weak-pointer-value`, `%weak-dead-p`, `%weak-pointer-p`,
@@ -80,18 +100,12 @@ fn weak_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fai
         .Finalize => {
             let obj = argument(rt, 2, 0)
             let func = argument(rt, 2, 1)
-            rt.finalizers.push(Finalizer { object: obj, function: func })
+            if rt.shared != 0 { Sys.fin_add(rt.shared, obj, func) }
             .Value(obj)
         }
         .CancelFinalization => {
             let obj = argument(rt, 1, 0)
-            if rt.finalizers.len() > 0 {
-                let kept: Vec<Finalizer> = []
-                for fin in rt.finalizers {
-                    if fin.object != obj { kept.push(fin) }
-                }
-                rt.finalizers = kept
-            }
+            if rt.shared != 0 { Sys.fin_cancel(rt.shared, obj) }
             .Value(rt.nil)
         }
         _ => {

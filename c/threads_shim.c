@@ -56,6 +56,17 @@ typedef struct ArterialCv {
     char name[ARTERIAL_NAME_CAP];
 } ArterialCv;
 
+typedef struct ArterialFinalizer {
+    uint64_t object;
+    uint64_t function;
+} ArterialFinalizer;
+
+typedef struct ArterialPkgAlias {
+    char *name;
+    uint64_t len;
+    uint64_t obj;
+} ArterialPkgAlias;
+
 typedef struct ArterialShared ArterialShared;
 
 typedef struct ArterialThread {
@@ -242,6 +253,25 @@ struct ArterialShared {
     uint64_t next_lock_id;
     ArterialCv *cvs[ARTERIAL_MAX_CVS];
     uint64_t next_cv_id;
+
+    // Cached net keywords (non-moving symbols, safe to read on worker threads without rt.packages).
+    uint64_t net_error_kw;
+    uint64_t timeout_kw;
+
+    // Shared finalizer & pending-finalizer tables (guarded by meta_mutex; exclusive under STW GC).
+    ArterialFinalizer *finalizers;
+    uint64_t fin_len;
+    uint64_t fin_cap;
+    uint64_t *pending_finalizers;
+    uint64_t pending_fin_len;
+    uint64_t pending_fin_cap;
+
+    // Non-moving package object pointers indexed by package number (guarded by meta_mutex).
+    uint64_t *pkg_objects;
+    uint64_t pkg_cap;
+    ArterialPkgAlias *pkg_aliases;
+    uint64_t pkg_alias_len;
+    uint64_t pkg_alias_cap;
 
     // Cached ctx field layout.
     CtxLayout layout;
@@ -528,6 +558,8 @@ uint64_t arterial_shared_get_field(uint64_t sp, uint64_t which) {
         case 34: return s->standard_text;
         case 35: return s->enter_closure_at;
         case 36: return atomic_load_explicit(&s->reclaimed_threads, memory_order_acquire);
+        case 37: return s->net_error_kw;
+        case 38: return s->timeout_kw;
         default: return 0;
     }
 }
@@ -552,6 +584,8 @@ void arterial_shared_set_field(uint64_t sp, uint64_t which, uint64_t val) {
         case 15: s->symbol_count = val; break;
         case 16: s->constants = val; break;
         case 35: s->enter_closure_at = val; break;
+        case 37: s->net_error_kw = val; break;
+        case 38: s->timeout_kw = val; break;
         default: break;
     }
 }
@@ -1368,4 +1402,196 @@ uint64_t arterial_cv_broadcast(uint64_t sp, uint64_t cv_id) {
     if (!cv) return 0;
     pthread_cond_broadcast(&cv->cond);
     return 1;
+}
+
+// =========================================================================
+// Shared finalizer & pending-finalizer tables
+// =========================================================================
+
+void arterial_fin_add(uint64_t sp, uint64_t obj, uint64_t fn) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    if (s->fin_len == s->fin_cap) {
+        uint64_t next_cap = s->fin_cap ? s->fin_cap * 2 : 32;
+        ArterialFinalizer *next = (ArterialFinalizer *)realloc(s->finalizers, (size_t)(next_cap * sizeof(ArterialFinalizer)));
+        if (!next) {
+            pthread_mutex_unlock(&s->meta_mutex);
+            return;
+        }
+        s->finalizers = next;
+        s->fin_cap = next_cap;
+    }
+    s->finalizers[s->fin_len].object = obj;
+    s->finalizers[s->fin_len].function = fn;
+    s->fin_len++;
+    pthread_mutex_unlock(&s->meta_mutex);
+}
+
+void arterial_fin_cancel(uint64_t sp, uint64_t obj) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t kept = 0;
+    for (uint64_t i = 0; i < s->fin_len; i++) {
+        if (s->finalizers[i].object != obj) {
+            if (kept != i) s->finalizers[kept] = s->finalizers[i];
+            kept++;
+        }
+    }
+    s->fin_len = kept;
+    pthread_mutex_unlock(&s->meta_mutex);
+}
+
+uint64_t arterial_fin_len(uint64_t sp) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    return s->fin_len;
+}
+
+void arterial_fin_set_len(uint64_t sp, uint64_t len) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    s->fin_len = len;
+}
+
+uint64_t arterial_fin_get_obj(uint64_t sp, uint64_t idx) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    return s->finalizers[idx].object;
+}
+
+uint64_t arterial_fin_get_fn(uint64_t sp, uint64_t idx) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    return s->finalizers[idx].function;
+}
+
+void arterial_fin_set_entry(uint64_t sp, uint64_t idx, uint64_t obj, uint64_t fn) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    s->finalizers[idx].object = obj;
+    s->finalizers[idx].function = fn;
+}
+
+void arterial_fin_set_fn(uint64_t sp, uint64_t idx, uint64_t fn) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    s->finalizers[idx].function = fn;
+}
+
+void arterial_fin_pending_push_unlocked(uint64_t sp, uint64_t fn) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    if (s->pending_fin_len == s->pending_fin_cap) {
+        uint64_t next_cap = s->pending_fin_cap ? s->pending_fin_cap * 2 : 32;
+        uint64_t *next = (uint64_t *)realloc(s->pending_finalizers, (size_t)(next_cap * sizeof(uint64_t)));
+        if (!next) return;
+        s->pending_finalizers = next;
+        s->pending_fin_cap = next_cap;
+    }
+    s->pending_finalizers[s->pending_fin_len++] = fn;
+}
+
+void arterial_fin_pending_push(uint64_t sp, uint64_t fn) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    arterial_fin_pending_push_unlocked(sp, fn);
+    pthread_mutex_unlock(&s->meta_mutex);
+}
+
+uint64_t arterial_fin_pending_pop(uint64_t sp) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t out = 0;
+    if (s->pending_fin_len > 0) {
+        out = s->pending_finalizers[--s->pending_fin_len];
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+    return out;
+}
+
+uint64_t arterial_fin_pending_len(uint64_t sp) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    return s->pending_fin_len;
+}
+
+uint64_t arterial_fin_pending_get(uint64_t sp, uint64_t idx) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    return s->pending_finalizers[idx];
+}
+
+void arterial_fin_pending_set(uint64_t sp, uint64_t idx, uint64_t fn) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    s->pending_finalizers[idx] = fn;
+}
+
+void arterial_pkg_set(uint64_t sp, uint64_t idx, uint64_t obj) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    if (idx >= s->pkg_cap) {
+        uint64_t next_cap = s->pkg_cap ? s->pkg_cap : 32;
+        while (next_cap <= idx) next_cap *= 2;
+        uint64_t *next = (uint64_t *)realloc(s->pkg_objects, (size_t)(next_cap * sizeof(uint64_t)));
+        if (!next) {
+            pthread_mutex_unlock(&s->meta_mutex);
+            return;
+        }
+        memset(next + s->pkg_cap, 0, (size_t)((next_cap - s->pkg_cap) * sizeof(uint64_t)));
+        s->pkg_objects = next;
+        s->pkg_cap = next_cap;
+    }
+    s->pkg_objects[idx] = obj;
+    pthread_mutex_unlock(&s->meta_mutex);
+}
+
+uint64_t arterial_pkg_get(uint64_t sp, uint64_t idx) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t out = (idx < s->pkg_cap) ? s->pkg_objects[idx] : 0;
+    pthread_mutex_unlock(&s->meta_mutex);
+    return out;
+}
+
+void arterial_pkg_alias_set(uint64_t sp, uint64_t name_ptr, uint64_t name_len, uint64_t obj) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    if (!name_ptr || name_len == 0) return;
+    const char *src = (const char *)(uintptr_t)name_ptr;
+    pthread_mutex_lock(&s->meta_mutex);
+    for (uint64_t i = 0; i < s->pkg_alias_len; i++) {
+        if (s->pkg_aliases[i].len == name_len && memcmp(s->pkg_aliases[i].name, src, (size_t)name_len) == 0) {
+            s->pkg_aliases[i].obj = obj;
+            pthread_mutex_unlock(&s->meta_mutex);
+            return;
+        }
+    }
+    if (s->pkg_alias_len == s->pkg_alias_cap) {
+        uint64_t next_cap = s->pkg_alias_cap ? s->pkg_alias_cap * 2 : 32;
+        ArterialPkgAlias *next = (ArterialPkgAlias *)realloc(s->pkg_aliases, (size_t)(next_cap * sizeof(ArterialPkgAlias)));
+        if (!next) {
+            pthread_mutex_unlock(&s->meta_mutex);
+            return;
+        }
+        s->pkg_aliases = next;
+        s->pkg_alias_cap = next_cap;
+    }
+    char *dup = (char *)malloc((size_t)name_len + 1);
+    if (!dup) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return;
+    }
+    memcpy(dup, src, (size_t)name_len);
+    dup[name_len] = '\0';
+    s->pkg_aliases[s->pkg_alias_len].name = dup;
+    s->pkg_aliases[s->pkg_alias_len].len = name_len;
+    s->pkg_aliases[s->pkg_alias_len].obj = obj;
+    s->pkg_alias_len++;
+    pthread_mutex_unlock(&s->meta_mutex);
+}
+
+uint64_t arterial_pkg_find(uint64_t sp, uint64_t name_ptr, uint64_t name_len) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    if (!name_ptr || name_len == 0) return 0;
+    const char *src = (const char *)(uintptr_t)name_ptr;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t out = 0;
+    for (uint64_t i = 0; i < s->pkg_alias_len; i++) {
+        if (s->pkg_aliases[i].len == name_len && memcmp(s->pkg_aliases[i].name, src, (size_t)name_len) == 0) {
+            out = s->pkg_aliases[i].obj;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&s->meta_mutex);
+    return out;
 }

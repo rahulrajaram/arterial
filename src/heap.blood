@@ -52,6 +52,9 @@ pub extern service Sys {
     fn tls_version(ptr: u64, out: u64, cap: u64) -> i32 = "art_tls_version";
     fn tls_fd(ptr: u64) -> i32 = "art_tls_fd";
     fn tls_free(ptr: u64) -> i32 = "art_tls_free";
+    fn tls_handle_put(ptr: u64) -> u64 = "art_tls_handle_put";
+    fn tls_handle_get(handle: u64) -> u64 = "art_tls_handle_get";
+    fn tls_handle_take(handle: u64) -> u64 = "art_tls_handle_take";
     fn shared_new(heap: u64, heap_end: u64, space_bytes: u64, spare: u64, reserved_end: u64, collect_at: u64, kept_end: u64, stress: u64, symbol_space: u64) -> u64 = "arterial_shared_new";
     fn shared_set_layout_a(sp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64, k: u64) = "arterial_shared_set_layout_a";
     fn shared_set_layout_b(sp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64) = "arterial_shared_set_layout_b";
@@ -95,6 +98,24 @@ pub extern service Sys {
     fn cv_wait(sp: u64, tp: u64, cv_id: u64, lock_id: u64, has_timeout: u64, timeout_ns: u64) -> u64 = "arterial_cv_wait";
     fn cv_notify(sp: u64, cv_id: u64) -> u64 = "arterial_cv_notify";
     fn cv_broadcast(sp: u64, cv_id: u64) -> u64 = "arterial_cv_broadcast";
+    fn fin_add(sp: u64, obj: u64, func: u64) = "arterial_fin_add";
+    fn fin_cancel(sp: u64, obj: u64) = "arterial_fin_cancel";
+    fn fin_len(sp: u64) -> u64 = "arterial_fin_len";
+    fn fin_set_len(sp: u64, len: u64) = "arterial_fin_set_len";
+    fn fin_get_obj(sp: u64, idx: u64) -> u64 = "arterial_fin_get_obj";
+    fn fin_get_fn(sp: u64, idx: u64) -> u64 = "arterial_fin_get_fn";
+    fn fin_set_entry(sp: u64, idx: u64, obj: u64, func: u64) = "arterial_fin_set_entry";
+    fn fin_set_fn(sp: u64, idx: u64, func: u64) = "arterial_fin_set_fn";
+    fn fin_pending_push(sp: u64, func: u64) = "arterial_fin_pending_push";
+    fn fin_pending_push_unlocked(sp: u64, func: u64) = "arterial_fin_pending_push_unlocked";
+    fn fin_pending_pop(sp: u64) -> u64 = "arterial_fin_pending_pop";
+    fn fin_pending_len(sp: u64) -> u64 = "arterial_fin_pending_len";
+    fn fin_pending_get(sp: u64, idx: u64) -> u64 = "arterial_fin_pending_get";
+    fn fin_pending_set(sp: u64, idx: u64, func: u64) = "arterial_fin_pending_set";
+    fn pkg_set(sp: u64, idx: u64, obj: u64) = "arterial_pkg_set";
+    fn pkg_get(sp: u64, idx: u64) -> u64 = "arterial_pkg_get";
+    fn pkg_alias_set(sp: u64, name_ptr: u64, name_len: u64, obj: u64) = "arterial_pkg_alias_set";
+    fn pkg_find(sp: u64, name_ptr: u64, name_len: u64) -> u64 = "arterial_pkg_find";
 }
 
 /// Something arterial does not implement, or a malformed program. Never a wrong answer.
@@ -600,14 +621,11 @@ struct Rt {
     /// Stack of active scoped `arterial:with-call-limit` frames and next frame token ID.
     call_limits: Vec<CallLimitFrame> = []
     next_call_limit_id: u64 = 1
-    /// Registered finalizers (weak `object`, strong `function`), pending callbacks to invoke at a safe point,
-    /// and a guard preventing reentrant finalizer execution.
-    finalizers: Vec<Finalizer> = []
-    pending_finalizers: Vec<u64> = []
+    /// Guard preventing reentrant finalizer execution (finalizer tables live in `ArterialShared`).
     running_finalizers: bool = false
-    /// Live OpenSSL TLS connection handles (monotonic integer handle -> `art_tls_conn*`).
-    tls_handles: Map<u64, u64> = Map.new()
-    next_tls_handle: u64 = 1
+    /// Saved caller stack segments pushed during `first_call` lazy compilation so concurrent STW GC
+    /// always forwards outer frames and pending stack arguments.
+    extra_segments: Vec<Segment> = []
     /// Shared-memory OS thread coordinator and this thread's descriptor (`mmap`'d C11 structs).
     shared: u64 = 0
     thread: u64 = 0
@@ -778,6 +796,8 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     Sys.shared_set_field(sp, 15, rt.symbol_count)
     Sys.shared_set_field(sp, 16, rt.constants)
     Sys.shared_set_field(sp, 35, rt.enter_closure_at)
+    Sys.shared_set_field(sp, 37, intern_keyword(mut rt, "NET-ERROR")?)
+    Sys.shared_set_field(sp, 38, intern_keyword(mut rt, "TIMEOUT")?)
     let tp = Sys.thread_register_main(sp, rt.ctx, rt.stack_end)
     if tp == 0 { fail Refused { what: "cannot register main thread" } }
     rt.shared = sp
@@ -785,6 +805,9 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     rt.shared_sym_bytes_addr = Sys.shared_field_addr(sp, 14)
     rt.shared_sym_count_addr = Sys.shared_field_addr(sp, 15)
     rt.shared_const_addr = Sys.shared_field_addr(sp, 16)
+    for i in 1..rt.packages.len() {
+        sync_pkg_to_shared(rt, i)
+    }
     rt
 }
 

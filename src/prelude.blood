@@ -10740,9 +10740,10 @@ fn compile_library(mut rt: Rt, s: u64) needs { Sys, execmem.Sys, std.Unsafe } fa
     let place = rt.place
     // Expanding a place in the library must not consume the caller's temporary names.
     let place_variables = rt.place_variables
-    let package = sym_value(rt, rt.package)
+    let held_base = rt.held.len()
+    rt.held.push(sym_value(rt, rt.package))
     // Nothing moves meanwhile. The handlers of the program are not for this.
-    let handlers = sym_value(rt, rt.handlers)
+    rt.held.push(sym_value(rt, rt.handlers))
     set_sym_value(rt, rt.handlers, rt.nil)
     // Pausing call-limit tracking prevents lazy library compilation from charging the caller's budget.
     let saved_calls_left = ctx_get(rt, CTX_CALLS_LEFT)
@@ -10756,12 +10757,13 @@ fn compile_library(mut rt: Rt, s: u64) needs { Sys, execmem.Sys, std.Unsafe } fa
     rt.loading = true
     defer {
         ctx_set(rt, CTX_CALLS_LEFT, saved_calls_left)
-        set_sym_value(rt, rt.handlers, handlers)
+        set_sym_value(rt, rt.handlers, rt.held[held_base + 1])
         rt.holding -= 1
         rt.loading = loading
         rt.place = place
         rt.place_variables = place_variables
-        set_sym_value(rt, rt.package, package)
+        set_sym_value(rt, rt.package, rt.held[held_base])
+        rt.held.truncate(held_base)
         rt.nesting = nesting
     }
     let r = Reader.new(setter_text ?? LIBRARY[d].text)
@@ -10805,12 +10807,21 @@ fn first_call(mut rt: Rt, s: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } 
             if is_full { return ERR_HEAP }
         }
     }
+    // Keep the waiting caller's stack segment (excluding the raw return address at [rsp]) rooted
+    // in `rt.extra_segments` so any concurrent STW GC triggered during `compile_library` forwards
+    // all caller locals and pending stack arguments without altering `rt.entries` or `CTX_CHAIN`.
+    for at in [CTX_SAVED_RAX, CTX_SAVED_RDX, CTX_SAVED_RSI, CTX_SAVED_RDI] { ctx_set(rt, at, rt.nil) }
     let top = ctx_get(rt, CTX_STACK_TOP)
     ctx_set(rt, CTX_STACK_TOP, rsp / 16 * 16 - 16)
-    defer { ctx_set(rt, CTX_STACK_TOP, top) }
+    let seg_base = rt.extra_segments.len()
+    rt.extra_segments.push(Segment { rsp: rsp + 8, rbp: rbp, top: top })
+    defer {
+        rt.extra_segments.truncate(seg_base)
+        ctx_set(rt, CTX_STACK_TOP, top)
+    }
     let before = ctx_get(rt, CTX_ALLOC)
     compile_library(mut rt, s)?
-    assert rt.loading || ctx_get(rt, CTX_ALLOC) - before <= LIBRARY_HEAP
+    assert rt.loading || is_mt(rt) || ctx_get(rt, CTX_ALLOC) - before <= LIBRARY_HEAP
     // Compiling is unlikely to have used it all.
     give_back_room(mut rt)
     ctx_set(rt, CTX_SAVED_RSP, rsp)
