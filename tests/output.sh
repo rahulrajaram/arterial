@@ -226,7 +226,10 @@ for name,want in (('t.lisp',b'one\r\n'),('f.lisp',b'one')):
     if (got,rest)!=(want,b'two'): fail('a terminal, '+name,(got,rest))
 # A terminal whose reader takes nothing does not keep the program from ending, however long the line is.
 open('w.lisp','w').write('(let ((x 1)) (dotimes (i 60000) (princ "x")) (tagbody again (setq x (- x)) (go again)))')
-m,s=pty.openpty(); p=sp.Popen([sys.argv[1],'w.lisp'],stdout=s); os.close(s); runs(p); p.terminate()
+m,s=pty.openpty(); p=sp.Popen([sys.argv[1],'w.lisp'],stdout=s); os.close(s)
+t0=time.time()
+while time.time()-t0<2 and int(open(f'/proc/{p.pid}/stat').read().rsplit(')',1)[1].split()[11])<5: time.sleep(.02)
+p.terminate()
 try:
     if p.wait(20)!=-signal.SIGKILL: fail('a terminal that takes nothing',p.returncode)
 except sp.TimeoutExpired: fail('a terminal that takes nothing','no end'); p.kill()
