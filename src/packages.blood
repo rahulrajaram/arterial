@@ -50,16 +50,18 @@ const MOP_PACKAGE: u64 = 10
 const MAX_PACKAGES: u64 = 4096
 
 /// Exported symbols of the ARTERIAL extension package, sorted for `is_among`.
-const ARTERIAL_NAMES: [str; 43] = [
-    "*CENTRAL-REGISTRY*", "ACTUAL-COUNT", "ASSERT-VALUE-COUNT", "AVAILABLE-RESTARTS", "CALL-LIMIT-EXCEEDED",
-    "CALLS-REMAINING", "CANCEL-FINALIZATION", "COMPILE-SYSTEM", "CONDITION-DESCRIPTION", "DEFSYSTEM",
+const ARTERIAL_NAMES: [str; 55] = [
+    "*CENTRAL-REGISTRY*", "ACQUIRE-LOCK", "ACTUAL-COUNT", "ALL-THREADS", "ASSERT-VALUE-COUNT",
+    "AVAILABLE-RESTARTS", "CALL-LIMIT-EXCEEDED", "CALLS-REMAINING", "CANCEL-FINALIZATION", "COMPILE-SYSTEM",
+    "CONDITION-DESCRIPTION", "CONDITION-NOTIFY", "CONDITION-WAIT", "CURRENT-THREAD", "DEFSYSTEM",
     "EXPECTED-COUNT", "FINALIZE", "FIND-SYSTEM", "FIND-SYSTEM-FILE", "GC",
-    "GETENV", "LOAD-SYSTEM", "MAKE-WEAK-POINTER", "PLAN-SYSTEM", "READ-LINE-WITH-TIMEOUT",
-    "READ-ONE-FROM-STRING", "RESTART-DESCRIPTION", "SOCKET-CLOSE", "SOCKET-FD", "SOCKET-LOCAL-PORT",
-    "SYSTEM-CYCLE-ERROR", "TCP-ACCEPT", "TCP-CONNECT", "TCP-LISTEN", "TLS-ACCEPT",
-    "TLS-CLOSE", "TLS-CONNECT", "TRAILING-INPUT", "UDP-OPEN", "UDP-RECV",
-    "UDP-SEND", "VALUE-COUNT-ERROR", "WAIT-READABLE", "WALK-DIRECTORY", "WEAK-POINTER-P",
-    "WEAK-POINTER-VALUE", "WITH-CALL-LIMIT", "WITH-DIAGNOSTIC-TAG",
+    "GETENV", "JOIN-THREAD", "LOAD-SYSTEM", "MAKE-CONDITION-VARIABLE", "MAKE-LOCK",
+    "MAKE-THREAD", "MAKE-WEAK-POINTER", "PLAN-SYSTEM", "READ-LINE-WITH-TIMEOUT", "READ-ONE-FROM-STRING",
+    "RELEASE-LOCK", "RESTART-DESCRIPTION", "SOCKET-CLOSE", "SOCKET-FD", "SOCKET-LOCAL-PORT",
+    "SYSTEM-CYCLE-ERROR", "TCP-ACCEPT", "TCP-CONNECT", "TCP-LISTEN", "THREAD-ALIVE-P",
+    "TLS-ACCEPT", "TLS-CLOSE", "TLS-CONNECT", "TRAILING-INPUT", "UDP-OPEN",
+    "UDP-RECV", "UDP-SEND", "VALUE-COUNT-ERROR", "WAIT-READABLE", "WALK-DIRECTORY",
+    "WEAK-POINTER-P", "WEAK-POINTER-VALUE", "WITH-CALL-LIMIT", "WITH-DIAGNOSTIC-TAG", "WITH-LOCK-HELD",
 ]
 
 fn first_packages() -> [Package; 10] {
@@ -83,6 +85,8 @@ fn arterial_mark(name: str) -> u64 {
     if m != 0 { return m }
     let nm = net_mark(name)
     if nm != 0 { return nm }
+    let tm = thread_mark(name)
+    if tm != 0 { return tm }
     match name {
         "WITH-DIAGNOSTIC-TAG" | "WITH-CALL-LIMIT" => LIBRARY_MACRO
         "CONDITION-DESCRIPTION" | "RESTART-DESCRIPTION" | "AVAILABLE-RESTARTS" | "CALLS-REMAINING" | "CANCEL-FINALIZATION" | "FINALIZE" | "GC" | "MAKE-WEAK-POINTER" | "WAIT-READABLE" | "READ-LINE-WITH-TIMEOUT" | "GETENV" | "WALK-DIRECTORY" | "WEAK-POINTER-P" | "WEAK-POINTER-VALUE" | "FIND-SYSTEM-FILE" => LIBRARY_FUNCTION
@@ -99,6 +103,7 @@ fn arterial_symbol_text(rt: Rt, s: u64) -> Option<str> needs { std.Unsafe } {
     if net_symbol_text(rt, s) is .Some(text) { return .Some(text) }
     if defsystem_symbol_text(rt, s) is .Some(text) { return .Some(text) }
     if home_of(s) != ARTERIAL_PACKAGE { return .None }
+    if thread_symbol_text(symbol_name(s)) is .Some(text) { return .Some(text) }
     match symbol_name(s) {
         "WITH-DIAGNOSTIC-TAG" => .Some(r#"(defmacro arterial:with-diagnostic-tag ((tag) &body body)
   (let ((%tag (%symbol-from 0 (list "tag"))))
@@ -320,7 +325,7 @@ fn arterial_symbol_text(rt: Rt, s: u64) -> Option<str> needs { std.Unsafe } {
 }
 
 /// The number of the symbol's home package, or 0.
-fn home_of(s: u64) -> u64 needs { std.Unsafe } { flags(s) >> PACKAGE_SHIFT }
+fn home_of(s: u64) -> u64 needs { std.Unsafe } { (flags(s) >> PACKAGE_SHIFT) & (MAX_PACKAGES - 1) }
 
 /// Whether programs can find package `p`.
 fn is_registered(rt: Rt, p: u64) -> bool { p != INTERNAL_PACKAGE && !rt.packages[p].is_deleted }
@@ -398,7 +403,7 @@ fn intern(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
 
 /// The number of the package that *PACKAGE* has for its value, or 0 if the program gave it one that is no package.
 fn current_package(rt: Rt) -> u64 needs { std.Unsafe } {
-    let v = load(value_cell_of(rt.package))
+    let v = sym_value(rt, rt.package)
     if is_package(v) { package_number(v) } else { 0 }
 }
 
@@ -410,7 +415,7 @@ fn known_package(rt: Rt) -> u64 needs { std.Unsafe } fails { Refused } {
     p
 }
 
-fn set_package(rt: Rt, p: u64) needs { std.Unsafe } { set_cell(value_cell_of(rt.package), rt.packages[p].object) }
+fn set_package(rt: Rt, p: u64) needs { std.Unsafe } { set_sym_value(rt, rt.package, rt.packages[p].object) }
 
 fn intern_keyword(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } { intern_in(mut rt, KEYWORD_PACKAGE, name)? }
 
@@ -1139,7 +1144,10 @@ fn check_can_change(rt: Rt, p: u64) fails { Refused } {
     if p == COMMON_LISP || p == KEYWORD_PACKAGE || p == ARTERIAL_PACKAGE || p == ASDF_PACKAGE || p == ASDF_USER_PACKAGE || p == UIOP_PACKAGE || p == GRAY_PACKAGE || p == MOP_PACKAGE { fail refuse("a change of the package ${rt.packages[p].name} is not supported") }
 }
 
-fn set_home(s: u64, p: u64) needs { std.Unsafe } { set_flags(s, flags(s) & ((1 << PACKAGE_SHIFT) - 1) | p << PACKAGE_SHIFT) }
+fn set_home(s: u64, p: u64) needs { std.Unsafe } {
+    let keep_mask = ((1 << PACKAGE_SHIFT) - 1) | (((1 << 63) - 1) & ~((1 << TLS_SHIFT) - 1))
+    set_flags(s, flags(s) & keep_mask | p << PACKAGE_SHIFT)
+}
 
 /// Makes `s` present in package `p`, which has no other symbol of its name.
 fn place_symbol(mut rt: Rt, p: u64, s: u64, bits: u64) needs { std.Unsafe } {

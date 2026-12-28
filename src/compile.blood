@@ -82,6 +82,8 @@ const WANTS_ROOM: u64 = 255
 const WANTS_ANSWER: u64 = 254
 /// The unwinder has come to an entry, which the host has to close.
 const WANTS_CROSSING: u64 = 253
+/// Lisp code stopped at a GC safepoint poll while another thread collects.
+const WANTS_SAFEPOINT: u64 = 252
 
 /// Keeps every frame inside STACK_MARGIN.
 const MAX_DEPTH: u64 = 4000
@@ -102,6 +104,9 @@ const MAX_PARAMETERS: u64 = 8191
 
 /// An out-of-line call to the shared scoped call-limit check stub when `--max-calls` is not active.
 @derive(Copy) struct CallCheck { check: x64.Label, back: x64.Label, place: u64, ready: u64 }
+
+/// An out-of-line STW GC safepoint poll target.
+@derive(Copy) struct SafepointCheck { check: x64.Label, back: x64.Label, place: u64, ready: u64 }
 
 struct Fn {
     a: x64.Asm = x64.Asm.new()
@@ -138,6 +143,7 @@ struct Fn {
     parameter_bindings: u64 = NO_BODY
     track_calls: bool = false
     call_checks: Vec<CallCheck> = []
+    safepoints: Vec<SafepointCheck> = []
     records: Records = Records {}
 }
 
@@ -197,6 +203,24 @@ fn emit_call_checks(mut f: Fn) {
         f.records.add(Record { offset: f.a.len(), place: c.place, ready: c.ready })
         f.a.jump(c.back)
     }
+    for i in 0..f.safepoints.len() {
+        let sp = f.safepoints[i]
+        f.a.bind(sp.check)
+        f.a.call_mem(field(CTX_SAFEPOINT_STUB))
+        f.records.add(Record { offset: f.a.len(), place: sp.place, ready: sp.ready })
+        f.a.jump(sp.back)
+    }
+}
+
+/// Emits a read-only L1-cached STW GC safepoint poll: `cmp [r13 + CTX_SAFEPOINT], 0; jne slow`.
+/// Only called where all live Lisp values are on the stack (or in rax/rdx).
+fn emit_safepoint(mut f: Fn) {
+    let check = f.a.new_label()
+    let back = f.a.new_label()
+    f.a.alu_mem_imm(.Cmp, field(CTX_SAFEPOINT), 0)
+    f.a.jump_if(.NotEqual, check)
+    f.a.bind(back)
+    f.safepoints.push(SafepointCheck { check: check, back: back, place: f.place, ready: f.ready })
 }
 
 fn trap_if(mut f: Fn, c: x64.Cond, error: u64) {
@@ -656,9 +680,48 @@ fn emit_symbol(mut f: Fn, to: x64.Reg, s: u64) { f.a.lea_absolute(to, s) }
 /// The value cell of the symbol in `r`.
 fn symbol_value(r: x64.Reg) -> x64.Mem { x64.at(r, SYMBOL_VALUE.to_i64() - TAG_SYMBOL.to_i64()) }
 
-/// Loads the value of the symbol in rax, which must have one. Clobbers rdx.
+/// Loads the raw value cell of `sym_reg` into `dst_reg`, checking the per-thread TLS binding table first.
+/// Clobbers `tmp_reg` (which must differ from `sym_reg` and `dst_reg`).
+fn emit_load_sym_cell(mut f: Fn, sym_reg: x64.Reg, dst_reg: x64.Reg, tmp_reg: x64.Reg) {
+    let use_global = f.a.new_label()
+    let done = f.a.new_label()
+    f.a.load(tmp_reg, x64.at(sym_reg, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+    f.a.shift(.Right, tmp_reg, TLS_SHIFT.to_u8())
+    f.a.alu_imm(.And, tmp_reg, 0xffff)
+    f.a.test(tmp_reg, tmp_reg)
+    f.a.jump_if(.Equal, use_global)
+    f.a.load(dst_reg, field(CTX_TLS))
+    f.a.load(dst_reg, x64.at_index(dst_reg, tmp_reg, .Eight, 0))
+    f.a.alu_imm(.Cmp, dst_reg, TAG_FORWARDED.to_i64())
+    f.a.jump_if(.NotEqual, done)
+    f.a.bind(use_global)
+    f.a.load(dst_reg, symbol_value(sym_reg))
+    f.a.bind(done)
+}
+
+/// Stores `val_reg` into the per-thread TLS slot of `sym_reg` if bound in this thread, otherwise global `symbol_value`.
+/// Clobbers `tmp1` and `tmp2`.
+fn emit_store_sym_cell(mut f: Fn, sym_reg: x64.Reg, val_reg: x64.Reg, tmp1: x64.Reg, tmp2: x64.Reg) {
+    let use_global = f.a.new_label()
+    let done = f.a.new_label()
+    f.a.load(tmp1, x64.at(sym_reg, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+    f.a.shift(.Right, tmp1, TLS_SHIFT.to_u8())
+    f.a.alu_imm(.And, tmp1, 0xffff)
+    f.a.test(tmp1, tmp1)
+    f.a.jump_if(.Equal, use_global)
+    f.a.load(tmp2, field(CTX_TLS))
+    f.a.alu_mem_imm(.Cmp, x64.at_index(tmp2, tmp1, .Eight, 0), TAG_FORWARDED.to_i64())
+    f.a.jump_if(.Equal, use_global)
+    f.a.store(x64.at_index(tmp2, tmp1, .Eight, 0), val_reg)
+    f.a.jump(done)
+    f.a.bind(use_global)
+    emit_set(mut f, symbol_value(sym_reg), val_reg)
+    f.a.bind(done)
+}
+
+/// Loads the value of the symbol in rax, which must have one. Clobbers rcx and rdx.
 fn emit_symbol_value(mut f: Fn) {
-    f.a.load(.Rdx, symbol_value(.Rax))
+    emit_load_sym_cell(mut f, .Rax, .Rdx, .Rcx)
     f.a.alu_load(.Cmp, .Rdx, field(CTX_UNDEFINED))
     trap_if(mut f, .Equal, ERR_UNBOUND)
     f.a.mov(.Rax, .Rdx)
@@ -693,15 +756,31 @@ fn emit_record(mut f: Fn, kind: u64) {
     f.depth += RECORD_WORDS
 }
 
-/// Gives the special variable `s` the value in rax until `emit_unbind`. Clobbers rcx and rdx.
+/// Gives the special variable `s` the value in rax until `emit_unbind` in the current thread's TLS table.
+/// Clobbers rcx, rdx, and rsi.
 fn emit_bind(mut f: Fn, s: u64) fails { Refused } {
     if f.depth + RECORD_WORDS > MAX_DEPTH { fail refuse("a function needs too large a frame") }
     emit_symbol(mut f, .Rcx, s)
-    f.a.push_mem(symbol_value(.Rcx))
+    let has_tls = f.a.new_label()
+    f.a.load(.Rdx, x64.at(.Rcx, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+    f.a.shift(.Right, .Rdx, TLS_SHIFT.to_u8())
+    f.a.alu_imm(.And, .Rdx, 0xffff)
+    f.a.test(.Rdx, .Rdx)
+    f.a.jump_if(.NotEqual, has_tls)
+    f.a.call_mem(field(CTX_BIND_SLOW))
+    f.a.test(.Rdx, .Rdx)
+    trap_if(mut f, .Equal, ERR_HEAP)
+    f.a.bind(has_tls)
+    f.a.load(.Rsi, field(CTX_TLS))
+    f.a.push_mem(x64.at_index(.Rsi, .Rdx, .Eight, 0))
     f.a.push(.Rcx)
     emit_record(mut f, RECORD_BIND)
     f.bound.push(Bound { kind: RECORD_BIND, symbol: s, depth: f.depth })
-    emit_set(mut f, symbol_value(.Rcx), .Rax)
+    f.a.load(.Rdx, x64.at(.Rcx, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+    f.a.shift(.Right, .Rdx, TLS_SHIFT.to_u8())
+    f.a.alu_imm(.And, .Rdx, 0xffff)
+    f.a.load(.Rsi, field(CTX_TLS))
+    f.a.store(x64.at_index(.Rsi, .Rdx, .Eight, 0), .Rax)
 }
 
 /// The word of the record pushed when the depth became `depth`.
@@ -712,6 +791,8 @@ fn record_word(depth: u64, word: u64) -> x64.Mem { x64.at(.Rbp, word.to_i64() - 
 fn emit_unbind(mut f: Fn, keep: u64) {
     let i = f.bound.len()
     if i == keep { return }
+    // Preserve CF across TLS shift/and instructions (CF signals multiple values).
+    f.a.raw([0x9cu8]) // pushfq
     while i > keep {
         i -= 1
         let b = f.bound[i]
@@ -726,31 +807,44 @@ fn emit_unbind(mut f: Fn, keep: u64) {
         if b.kind == RECORD_CATCH { continue }
         f.a.load(.Rdx, record_word(b.depth, RECORD_SECOND))
         emit_symbol(mut f, .Rsi, b.symbol)
-        emit_set(mut f, symbol_value(.Rsi), .Rdx)
+        f.a.load(.R10, x64.at(.Rsi, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+        f.a.shift(.Right, .R10, TLS_SHIFT.to_u8())
+        f.a.alu_imm(.And, .R10, 0xffff)
+        f.a.load(.R11, field(CTX_TLS))
+        f.a.store(x64.at_index(.R11, .R10, .Eight, 0), .Rdx)
     }
     f.a.load(.Rdx, record_word(f.bound[keep].depth, 0))
     f.a.store(field(CTX_CHAIN), .Rdx)
+    f.a.raw([0x9du8]) // popfq
 }
 
 /// The same for what one PROGV has bound.
 fn emit_unbind_list(mut f: Fn, depth: u64) {
-    // The flag waits in rsi, and the last shift puts it back.
-    f.a.mov_imm(.Rsi, 0)
-    f.a.set_if(.Below, .Rsi)
     f.a.load(.Rdx, record_word(depth, RECORD_FIRST))
     let again = f.a.new_label()
     let done = f.a.new_label()
+    let fallback = f.a.new_label()
+    let next = f.a.new_label()
     f.a.bind(again)
     f.a.alu(.Cmp, .Rdx, NIL)
     f.a.jump_if(.Equal, done)
     f.a.load(.R10, x64.at(.Rdx, 0 - TAG_CONS.to_i64()))
     f.a.load(.R11, x64.at(.R10, 8 - TAG_CONS.to_i64()))
     f.a.load(.R10, x64.at(.R10, 0 - TAG_CONS.to_i64()))
+    f.a.load(.Rsi, x64.at(.R10, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+    f.a.shift(.Right, .Rsi, TLS_SHIFT.to_u8())
+    f.a.alu_imm(.And, .Rsi, 0xffff)
+    f.a.test(.Rsi, .Rsi)
+    f.a.jump_if(.Equal, fallback)
+    f.a.load(.R10, field(CTX_TLS))
+    f.a.store(x64.at_index(.R10, .Rsi, .Eight, 0), .R11)
+    f.a.jump(next)
+    f.a.bind(fallback)
     emit_set(mut f, symbol_value(.R10), .R11)
+    f.a.bind(next)
     f.a.load(.Rdx, x64.at(.Rdx, 8 - TAG_CONS.to_i64()))
     f.a.jump(again)
     f.a.bind(done)
-    f.a.shift(.Right, .Rsi, 1)
 }
 
 /// Compiles node `n` so that its value ends in rax. Nothing here runs or reads Lisp.
@@ -828,7 +922,10 @@ enum NodeKind { Leaf, Call, Values, Other }
         .Closure(n) => emit_closure(mut f, t, n, Range {})
         .Go(tag) => {
             let index = tag - t.functions[f.function].tags.from
-            if f.tags_seen[index] { emit_call_limit_check(mut f) }
+            if f.tags_seen[index] {
+                emit_call_limit_check(mut f)
+                emit_safepoint(mut f)
+            }
             emit_unbind(mut f, f.tags_bound[index])
             f.a.jump(f.tags[index])
         }
@@ -912,7 +1009,7 @@ fn parameter_number(t: Tree, f: Fn, v: u64) -> u64 {
 @inline(never) fn gen_set_symbol(mut f: Fn, t: Tree, symbol: u64, value: u64) fails { Refused } {
     gen(mut f, t, value)?
     emit_symbol(mut f, .Rdx, symbol)
-    emit_set(mut f, symbol_value(.Rdx), .Rax)
+    emit_store_sym_cell(mut f, .Rdx, .Rax, .Rcx, .Rsi)
 }
 
 @inline(never) fn gen_rebind(mut f: Fn, t: Tree, old: u64, set: u64, body: u64, wants_all: bool) fails { Refused } {
@@ -1113,7 +1210,7 @@ fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } 
 @inline(never) fn compare_symbol(mut f: Fn, t: Tree, args: List, marks: u64) {
     check_symbol(mut f, t, args)
     if marks == 0 {
-        f.a.load(.Rdx, symbol_value(.Rax))
+        emit_load_sym_cell(mut f, .Rax, .Rdx, .Rcx)
         f.a.alu_load(.Cmp, .Rdx, field(CTX_UNDEFINED))
         return
     }
@@ -1750,18 +1847,66 @@ fn emit_pop_list(mut f: Fn) {
         }
         .OldValue => {
             gen_child(mut f, t, args, 0)?
-            f.a.load(.Rax, symbol_value(.Rax))
+            // Ensure symbol has a TLS slot and save the current thread's raw TLS cell (or TAG_FORWARDED if unset).
+            f.a.mov(.Rcx, .Rax)
+            let has_tls = f.a.new_label()
+            f.a.load(.Rdx, x64.at(.Rcx, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+            f.a.shift(.Right, .Rdx, TLS_SHIFT.to_u8())
+            f.a.alu_imm(.And, .Rdx, 0xffff)
+            f.a.test(.Rdx, .Rdx)
+            f.a.jump_if(.NotEqual, has_tls)
+            f.a.call_mem(field(CTX_BIND_SLOW))
+            f.a.test(.Rdx, .Rdx)
+            trap_if(mut f, .Equal, ERR_HEAP)
+            f.a.bind(has_tls)
+            f.a.load(.Rsi, field(CTX_TLS))
+            f.a.load(.Rax, x64.at_index(.Rsi, .Rdx, .Eight, 0))
         }
         // The library has checked the symbol.
         .SetValue => {
             gen_pair(mut f, t, args)?
             pop_left(mut f)
-            emit_set(mut f, symbol_value(.Rdx), .Rax)
+            emit_store_sym_cell(mut f, .Rdx, .Rax, .Rcx, .Rsi)
+        }
+        .BindTls => {
+            gen_pair(mut f, t, args)?
+            pop_left(mut f)
+            f.a.mov(.Rcx, .Rdx)
+            let has_tls = f.a.new_label()
+            f.a.load(.Rdx, x64.at(.Rcx, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+            f.a.shift(.Right, .Rdx, TLS_SHIFT.to_u8())
+            f.a.alu_imm(.And, .Rdx, 0xffff)
+            f.a.test(.Rdx, .Rdx)
+            f.a.jump_if(.NotEqual, has_tls)
+            f.a.call_mem(field(CTX_BIND_SLOW))
+            f.a.test(.Rdx, .Rdx)
+            trap_if(mut f, .Equal, ERR_HEAP)
+            f.a.bind(has_tls)
+            f.a.load(.Rsi, field(CTX_TLS))
+            f.a.store(x64.at_index(.Rsi, .Rdx, .Eight, 0), .Rax)
         }
         .Unbind => {
             gen_child(mut f, t, args, 0)?
             f.a.load(.Rdx, field(CTX_UNDEFINED))
-            emit_set(mut f, symbol_value(.Rax), .Rdx)
+            emit_store_sym_cell(mut f, .Rax, .Rdx, .Rcx, .Rsi)
+        }
+        .UnbindTls => {
+            gen_child(mut f, t, args, 0)?
+            f.a.mov(.Rcx, .Rax)
+            let has_tls = f.a.new_label()
+            f.a.load(.Rdx, x64.at(.Rcx, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+            f.a.shift(.Right, .Rdx, TLS_SHIFT.to_u8())
+            f.a.alu_imm(.And, .Rdx, 0xffff)
+            f.a.test(.Rdx, .Rdx)
+            f.a.jump_if(.NotEqual, has_tls)
+            f.a.call_mem(field(CTX_BIND_SLOW))
+            f.a.test(.Rdx, .Rdx)
+            trap_if(mut f, .Equal, ERR_HEAP)
+            f.a.bind(has_tls)
+            f.a.load(.Rsi, field(CTX_TLS))
+            f.a.load(.Rax, field(CTX_UNDEFINED))
+            f.a.store(x64.at_index(.Rsi, .Rdx, .Eight, 0), .Rax)
+            emit_nil(mut f)
         }
         // A name has only one of the two.
         .SetFunction | .SetMacro => {
@@ -1848,7 +1993,7 @@ fn emit_pop_list(mut f: Fn) {
         .CharCode => { gen_child(mut f, t, args, 0)?; emit_character_code(mut f, t, args) }
         .CodeChar => { gen_child(mut f, t, args, 0)?; emit_code_character(mut f, t, args) }
         .SetCar | .SetCdr => { gen_pair(mut f, t, args)?; emit_store(mut f, if operation is .SetCar { 0 } else { 8 }) }
-        .ValueOf | .OldValue | .SetValue | .Unbind | .SetFunction | .SetMacro => gen_symbol_operation(mut f, t, operation, args)?
+        .ValueOf | .OldValue | .SetValue | .Unbind | .BindTls | .UnbindTls | .SetFunction | .SetMacro => gen_symbol_operation(mut f, t, operation, args)?
         .MakeStructure(_) | .Slot(_) | .SetSlot(_) | .Argument(_) | .KeyPlace(_) | .ArgumentAt | .ArgumentsFrom(_) | .TableCell(_) | .Entry(_) | .StringLength | .BitsLength | .FilledCell(_) | .SetFilled(_) | .Last | .Conses | .Steps | .Char =>
             gen_object_operation(mut f, t, operation, args)?
         .Svref | .Aref | .SetSvref | .SetAref | .VectorLength => gen_array_operation(mut f, t, operation, args)?
@@ -2519,6 +2664,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
         f.depth += 1
         f.itself = 0 - f.depth.to_i64() * 8
     }
+    emit_safepoint(mut f)
     for j in 0..k {
         if varies {
             // Offsets depend on the actual count, so copy the required arguments down.
@@ -2636,8 +2782,8 @@ fn stop(mut rt: Rt, code: u64, datum: u64, address: u64) -> Outcome needs { std.
         else { "" }
     know_positions(mut rt)
     // A report that fails must not hide the condition that it was for.
-    let reporting = load(value_cell_of(rt.reporting))
-    let around = load(value_cell_of(rt.around))
+    let reporting = sym_value(rt, rt.reporting)
+    let around = sym_value(rt, rt.around)
     if reporting != rt.nil { rt.unhandled = value_line(rt, reporting, false) }
     if reporting != rt.nil && (code != ERR_CONDITION || around != rt.nil) && limit == "" {
         let d = report(mut rt, code, datum, address, limit)

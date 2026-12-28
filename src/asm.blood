@@ -57,6 +57,24 @@ fn enter_stub() -> Vec<u8> {
     a.finish()
 }
 
+/// Calls a 0-argument Lisp function object (closure or plain function) passed in rdi, in the context block at rsi.
+fn enter_closure_stub() -> Vec<u8> {
+    let a = x64.Asm.new()
+    emit_enter(mut a)
+    a.load(.Rsp, field(CTX_STACK_TOP))
+    a.mov_imm(.Rbp, 0)
+    a.mov(.Rbx, .Rdi)
+    a.mov_imm(.Rcx, 0)
+    a.call_mem(x64.at(.Rbx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64()))
+    let counted = a.new_label()
+    a.jump_if(.Below, counted)
+    a.mov_imm(.Rcx, 1)
+    a.bind(counted)
+    a.store(field(CTX_COUNT), .Rcx)
+    emit_leave(mut a)
+    a.finish()
+}
+
 fn emit_needed(mut a: x64.Asm, bytes: u64) { a.store_imm(field(CTX_NEEDED), bytes.to_i64()) }
 fn room_sized_offset() -> u64 {
     let a = x64.Asm.new()
@@ -205,5 +223,72 @@ fn call_check_stub() -> Vec<u8> {
     a.bind(trap)
     a.mov(.Rax, NIL)
     a.jump_mem(field(exit_cell(ERR_CALL_LIMIT)))
+    a.finish()
+}
+
+/// Stops Lisp code at a GC safepoint poll so the STW coordinator can trace its stack and registers.
+/// Called from function prologues and backward GO edges where rax/rdx hold no live Lisp values.
+fn safepoint_stub() -> Vec<u8> {
+    let a = x64.Asm.new()
+    a.pop(.Rcx)
+    a.store(field(CTX_RESUME), .Rcx)
+    for at in [CTX_SAVED_RAX, CTX_SAVED_RDX, CTX_SAVED_RSI, CTX_SAVED_RDI] { a.store(field(at), NIL) }
+    a.store(field(CTX_SAVED_RSP), .Rsp)
+    a.store(field(CTX_SAVED_RBP), .Rbp)
+    a.store_imm(field(CTX_ERROR), WANTS_SAFEPOINT.to_i64())
+    emit_leave(mut a)
+    a.finish()
+}
+
+/// Wait-free/lock-free assignment of a per-thread TLS binding index (1..4095) into SYMBOL_FLAGS bits 37..52.
+/// Input: rcx = tagged symbol, r13 = context block.
+/// Output: rdx = non-zero TLS index (or 0 on overflow). Preserves rax, rcx, rsi, rdi.
+fn bind_slow_stub() -> Vec<u8> {
+    let a = x64.Asm.new()
+    let done = a.new_label()
+    let retry = a.new_label()
+    let use_existing = a.new_label()
+    let overflow = a.new_label()
+    a.push(.Rax)
+    a.push(.Rcx)
+    a.push(.Rsi)
+    a.push(.Rdi)
+    a.lea(.Rdi, x64.at(.Rcx, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+    a.load(.Rax, x64.at(.Rdi, 0))
+    a.mov(.Rdx, .Rax)
+    a.shift(.Right, .Rdx, TLS_SHIFT.to_u8())
+    a.alu_imm(.And, .Rdx, 0xffff)
+    a.test(.Rdx, .Rdx)
+    a.jump_if(.NotEqual, done)
+    // Atomically claim the next TLS index: rdx = lock xadd [tls_next_index], 1.
+    a.load(.Rsi, field(CTX_TLS_NEXT))
+    a.mov_imm(.Rdx, 1)
+    a.raw([0xf0u8, 0x48, 0x0f, 0xc1, 0x16]) // lock xadd [rsi], rdx
+    a.alu_imm(.Cmp, .Rdx, 4096)
+    a.jump_if(.AboveEqual, overflow)
+    a.mov(.Rcx, .Rdx)
+    a.shift(.Left, .Rcx, TLS_SHIFT.to_u8())
+    a.bind(retry)
+    a.mov(.Rsi, .Rax)
+    a.shift(.Right, .Rsi, TLS_SHIFT.to_u8())
+    a.alu_imm(.And, .Rsi, 0xffff)
+    a.test(.Rsi, .Rsi)
+    a.jump_if(.NotEqual, use_existing)
+    a.mov(.Rsi, .Rax)
+    a.alu(.Or, .Rsi, .Rcx)
+    a.raw([0xf0u8, 0x48, 0x0f, 0xb1, 0x37]) // lock cmpxchg [rdi], rsi (updates rax on mismatch)
+    a.jump_if(.NotEqual, retry)
+    a.jump(done)
+    a.bind(use_existing)
+    a.mov(.Rdx, .Rsi)
+    a.jump(done)
+    a.bind(overflow)
+    a.mov_imm(.Rdx, 0)
+    a.bind(done)
+    a.pop(.Rdi)
+    a.pop(.Rsi)
+    a.pop(.Rcx)
+    a.pop(.Rax)
+    a.ret()
     a.finish()
 }

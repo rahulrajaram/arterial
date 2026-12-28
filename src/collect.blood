@@ -82,6 +82,17 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
         at += object_size(h)
     }
     for i in 0..rt.constants { forward_cell(mut c, constant_at(rt, i)) }
+    let t_tls = ctx_get(rt, CTX_TLS)
+    let t_tls_next_addr = ctx_get(rt, CTX_TLS_NEXT)
+    if t_tls != 0 && t_tls_next_addr != 0 {
+        let t_tls_len = std.num.min(load(t_tls_next_addr), 4096)
+        for i in 1..t_tls_len {
+            let v = load(t_tls + i * 8)
+            if v != TAG_FORWARDED && v >= c.from && v < c.from_end && is_movable(v) {
+                store(t_tls + i * 8, forward(mut c, v))
+            }
+        }
+    }
     for i in 0..rt.held.len() { rt.held[i] = forward(mut c, rt.held[i]) }
     for i in 0..rt.pending_finalizers.len() { rt.pending_finalizers[i] = forward(mut c, rt.pending_finalizers[i]) }
     for i in 0..rt.finalizers.len() { rt.finalizers[i].function = forward(mut c, rt.finalizers[i].function) }
@@ -110,6 +121,7 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     ctx_set(rt, CTX_ALLOC, c.free)
     let live = c.free - to
     rt.collections += 1
+    rt.notes_epoch = rt.collections
     ctx_set(rt, CTX_COLLECTIONS, rt.collections * 2)
     rt.bytes_copied += live
     if checked { check_collection(rt, waiting, before, old, used_end) }
@@ -118,6 +130,18 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     // When it does not fit, the form is abandoned and the next one starts with a collection.
     rt.kept_end = c.free
     rt.collect_at = if fits { c.free + std.num.min(free, std.num.max(needed, interval(rt, live))) } else { c.free }
+    if rt.shared != 0 {
+        Sys.shared_set_field(rt.shared, 0, rt.heap)
+        Sys.shared_set_field(rt.shared, 1, rt.heap_end)
+        Sys.shared_set_field(rt.shared, 3, rt.spare)
+        Sys.shared_set_field(rt.shared, 5, c.free)
+        Sys.shared_set_field(rt.shared, 6, rt.collect_at)
+        Sys.shared_set_field(rt.shared, 7, rt.kept_end)
+        Sys.shared_set_field(rt.shared, 9, rt.collections)
+        Sys.shared_set_field(rt.shared, 10, rt.bytes_copied)
+        Sys.shared_set_field(rt.shared, 11, rt.allocated)
+        Sys.shared_set_field(rt.shared, 12, rt.collections)
+    }
     fits
 }
 
@@ -148,13 +172,21 @@ fn enter_space(mut rt: Rt, to: u64, used_end: u64) needs { Sys, std.Unsafe } {
 /// Called when Lisp code has stopped for want of room. False means the form has to be abandoned.
 fn make_room(mut rt: Rt) -> bool needs { Sys, std.Unsafe } {
     send_waiting(mut rt)
+    if is_mt(rt) {
+        return rt.holding == 0 && make_room_mt(mut rt, true, ctx_get(rt, CTX_NEEDED))
+    }
     rt.holding == 0 && collect(mut rt, true, ctx_get(rt, CTX_NEEDED))
 }
 
 /// Says that nothing more goes into the room that was made, unless Lisp code asks again. Otherwise stress mode would not
 /// collect until the program has used it up. What the host allocates does not depend on this.
-fn give_back_room(mut rt: Rt) needs { std.Unsafe } {
-    if rt.stress { rt.collect_at = std.num.min(rt.collect_at, ctx_get(rt, CTX_ALLOC)) }
+fn give_back_room(mut rt: Rt) needs { Sys, std.Unsafe } {
+    if rt.stress {
+        rt.collect_at = std.num.min(rt.collect_at, ctx_get(rt, CTX_ALLOC))
+        if rt.shared != 0 && !is_mt(rt) {
+            Sys.shared_set_field(rt.shared, 6, rt.collect_at)
+        }
+    }
 }
 
 /// Between top-level forms, when no Lisp code is waiting and the last result has been printed.
@@ -162,6 +194,14 @@ fn give_back_room(mut rt: Rt) needs { std.Unsafe } {
 /// Nothing can be collected while a form is read, so this also collects once half of what the last collection
 /// left free is used. `collect_at` alone may be the very end of the heap, which is too late for the reader.
 fn collect_between_forms(mut rt: Rt) needs { Sys, std.Unsafe } {
+    if is_mt(rt) {
+        sync_rt_from_shared(mut rt)
+        let half = rt.kept_end + (rt.heap_end - rt.kept_end) / 2
+        if Sys.shared_get_field(rt.shared, 5) >= std.num.min(rt.collect_at, half) {
+            let _ = stw_collect(mut rt, false, 0)
+        }
+        return
+    }
     let half = rt.kept_end + (rt.heap_end - rt.kept_end) / 2
     if ctx_get(rt, CTX_ALLOC) >= std.num.min(rt.collect_at, half) { let _ = collect(mut rt, false, 0) }
 }

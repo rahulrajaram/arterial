@@ -1,0 +1,692 @@
+/// Shared-memory OS threads, TLAB allocation, stop-the-world GC safepoint coordinator,
+/// locks, condition variables, and per-thread dynamic binding TLS helpers.
+///
+/// The first `make-thread` call flips `ArterialShared.multi_threaded` from 0 to 1 and hands the
+/// single-threaded bump pointer over to atomic TLAB refills. From that point on:
+///   - Every thread owns its own `ctx` (`r13`), Lisp stack, `tls[]` dynamic binding array, and TLAB.
+///   - Function prologues and backward `GO` edges poll `[r13 + CTX_SAFEPOINT]`.
+///   - Blocking waits (`acquire-lock` slow path, `condition-wait`, `join-thread`, `sleep`) enter
+///     `STATE_BLOCKED` so STW GC traces their roots without waiting for the OS call to wake up.
+///   - STW GC traces EVERY thread's saved registers, stack segments, `held[]`, `tls[]`,
+///     `entry_fn`, `result`, and `thread_obj`, plus shared symbols, constants, and finalizers.
+///
+/// Honest scope note for this first vertical slice:
+///   - Secondary OS threads execute compiled closures and all heap/sync/TLS/runtime requests
+///     directly over the shared heap.
+///   - Compiler/package-table host requests (`EVAL`, `INTERN`, `DEFPACKAGE`, `FINALIZE`, etc.)
+///     that touch Blood-owned `Vec`/`Map`/`Set` fields on the main `Rt` are cleanly refused on
+///     secondary threads rather than racing.
+namespace arterial
+
+const THREAD_TAG_THREAD: u64 = 1
+const THREAD_TAG_LOCK: u64 = 2
+const THREAD_TAG_CV: u64 = 3
+const MAX_ALL_THREADS: u64 = 4096
+
+/// Library marks for the 12 exported concurrency symbols in `ARTERIAL`.
+fn thread_mark(name: str) -> u64 {
+    match name {
+        "WITH-LOCK-HELD" => LIBRARY_MACRO
+        "MAKE-THREAD" | "JOIN-THREAD" | "THREAD-ALIVE-P" | "CURRENT-THREAD" | "ALL-THREADS" |
+        "MAKE-LOCK" | "ACQUIRE-LOCK" | "RELEASE-LOCK" |
+        "MAKE-CONDITION-VARIABLE" | "CONDITION-WAIT" | "CONDITION-NOTIFY" => LIBRARY_FUNCTION
+        _ => 0
+    }
+}
+
+/// Lisp definitions of the exported concurrency API in `ARTERIAL`.
+fn thread_symbol_text(name: str) -> Option<str> {
+    match name {
+        "MAKE-THREAD" => .Some(r#"(defun arterial:make-thread (function &key name)
+  (unless (or (functionp function) (symbolp function))
+    (error 'type-error :datum function :expected-type '(or function symbol)))
+  (let ((fn (if (symbolp function) (symbol-function function) function)))
+    (%make-thread fn (if name (string name) ""))))"#)
+        "JOIN-THREAD" => .Some(r#"(defun arterial:join-thread (thread)
+  (%join-thread thread))"#)
+        "THREAD-ALIVE-P" => .Some(r#"(defun arterial:thread-alive-p (thread)
+  (%thread-alive-p thread))"#)
+        "CURRENT-THREAD" => .Some(r#"(defun arterial:current-thread ()
+  (%current-thread))"#)
+        "ALL-THREADS" => .Some(r#"(defun arterial:all-threads ()
+  (%all-threads))"#)
+        "MAKE-LOCK" => .Some(r#"(defun arterial:make-lock (&optional name)
+  (%make-lock (if name (string name) "")))"#)
+        "ACQUIRE-LOCK" => .Some(r#"(defun arterial:acquire-lock (lock &optional (wait-p t))
+  (%acquire-lock lock (if wait-p t nil)))"#)
+        "RELEASE-LOCK" => .Some(r#"(defun arterial:release-lock (lock)
+  (%release-lock lock))"#)
+        "WITH-LOCK-HELD" => .Some(r#"(defmacro arterial:with-lock-held ((lock) &body body)
+  (let ((%lock (%symbol-from 0 (list "lock"))))
+    `(let ((,%lock ,lock))
+       (arterial:acquire-lock ,%lock t)
+       (unwind-protect
+           (progn ,@body)
+         (arterial:release-lock ,%lock)))))"#)
+        "MAKE-CONDITION-VARIABLE" => .Some(r#"(defun arterial:make-condition-variable (&key name)
+  (%make-cv (if name (string name) "")))"#)
+        "CONDITION-WAIT" => .Some(r#"(defun arterial:condition-wait (cv lock &optional timeout)
+  (%cv-wait cv lock timeout))"#)
+        "CONDITION-NOTIFY" => .Some(r#"(defun arterial:condition-notify (cv)
+  (%cv-notify cv))"#)
+        _ => .None
+    }
+}
+
+/// Host-side read of a special symbol's value, respecting the current thread's dynamic TLS table.
+/// Reads the per-thread TLS array directly via `CTX_TLS` with zero `Sys` capability overhead.
+@inline fn sym_value(rt: Rt, s: u64) -> u64 needs { std.Unsafe } {
+    let idx = (flags(s) >> TLS_SHIFT) & 0xffff
+    if idx != 0 {
+        let tls = ctx_get(rt, CTX_TLS)
+        if tls != 0 {
+            let v = load(tls + idx * 8)
+            if v != TAG_FORWARDED { return v }
+        }
+    }
+    load(value_cell_of(s))
+}
+
+/// Host-side write of a special symbol's value, respecting the current thread's dynamic TLS table.
+@inline fn set_sym_value(rt: Rt, s: u64, v: u64) needs { std.Unsafe } {
+    let idx = (flags(s) >> TLS_SHIFT) & 0xffff
+    if idx != 0 {
+        let tls = ctx_get(rt, CTX_TLS)
+        if tls != 0 {
+            let cur = load(tls + idx * 8)
+            if cur != TAG_FORWARDED {
+                store(tls + idx * 8, v)
+                return
+            }
+        }
+    }
+    set_cell(value_cell_of(s), v)
+}
+
+/// Whether the runtime has transitioned to multi-threaded TLAB + STW mode.
+@inline fn is_mt(rt: Rt) -> bool needs { Sys } { rt.shared != 0 && Sys.shared_is_mt(rt.shared) != 0 }
+
+/// Refreshes `rt`'s cached heap geometry and collection counters from `ArterialShared`.
+fn sync_rt_from_shared(mut rt: Rt) needs { Sys } {
+    if rt.shared == 0 { return }
+    let sp = rt.shared
+    rt.heap = Sys.shared_get_field(sp, 0)
+    rt.heap_end = Sys.shared_get_field(sp, 1)
+    rt.space_bytes = Sys.shared_get_field(sp, 2)
+    rt.spare = Sys.shared_get_field(sp, 3)
+    rt.reserved_end = Sys.shared_get_field(sp, 4)
+    rt.collect_at = Sys.shared_get_field(sp, 6)
+    rt.kept_end = Sys.shared_get_field(sp, 7)
+    rt.collections = Sys.shared_get_field(sp, 9)
+    rt.bytes_copied = Sys.shared_get_field(sp, 10)
+    rt.allocated = Sys.shared_get_field(sp, 11)
+    rt.symbol_bytes_used = Sys.shared_get_field(sp, 14)
+    rt.symbol_count = Sys.shared_get_field(sp, 15)
+    rt.constants = Sys.shared_get_field(sp, 16)
+    let epoch = Sys.shared_get_field(sp, 12)
+    if rt.notes_epoch != epoch {
+        rt.notes.clear()
+        rt.symbol_notes.clear()
+        rt.notes_epoch = epoch
+    }
+}
+
+/// Copies this thread's `rt.held` roots and `rt.entries` waiting stack segments into its
+/// `ArterialThread` descriptor so any STW GC coordinator (including a worker thread) can trace them.
+fn sync_thread_roots(rt: Rt) needs { Sys, std.Unsafe } {
+    if rt.thread == 0 { return }
+    let held_base = Sys.thread_get_field(rt.thread, 8)
+    let held_len = rt.held.len()
+    if held_base != 0 {
+        for i in 0..held_len {
+            store(held_base + i * 8, rt.held[i])
+        }
+        Sys.thread_set_field(rt.thread, 9, held_len)
+    }
+    let seg_base = Sys.thread_get_field(rt.thread, 15)
+    let seg_n: u64 = 0
+    if seg_base != 0 {
+        for e in rt.entries {
+            if e.waits && seg_n < 64 {
+                let at = seg_base + seg_n * 24
+                store(at, e.rsp)
+                store(at + 8, e.rbp)
+                store(at + 16, e.top)
+                seg_n += 1
+            }
+        }
+        Sys.thread_set_field(rt.thread, 14, seg_n)
+    }
+}
+
+/// Reads forwarded `rt.held` roots back from `ArterialThread` after a STW GC completes.
+fn read_back_thread_roots(mut rt: Rt) needs { Sys, std.Unsafe } {
+    if rt.thread == 0 { return }
+    let held_base = Sys.thread_get_field(rt.thread, 8)
+    let held_len = rt.held.len()
+    if held_base != 0 {
+        for i in 0..held_len {
+            rt.held[i] = load(held_base + i * 8)
+        }
+    }
+}
+
+/// Allocates a small 3-slot Lisp vector handle: `#(marker-tag-fixnum id-fixnum name)`.
+fn make_handle_obj(mut rt: Rt, kind_tag: u64, id: u64, name: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    let at = alloc_object(mut rt, KIND_VECTOR, 3, 0)?
+    store(at + 8, kind_tag * 2)
+    store(at + 16, id * 2)
+    store(at + 24, name)
+    at + TAG_OBJECT
+}
+
+fn is_handle_obj(v: u64, kind_tag: u64) -> bool needs { std.Unsafe } {
+    is_vector(v) && vector_length(v) == 3 && vector_element(v, 0) == kind_tag * 2
+}
+
+fn handle_id(v: u64, kind_tag: u64) -> Option<u64> needs { std.Unsafe } {
+    if is_handle_obj(v, kind_tag) && is_fixnum(vector_element(v, 1)) {
+        .Some(vector_element(v, 1) / 2)
+    } else {
+        .None
+    }
+}
+
+/// Runs a real Stop-The-World copying GC across ALL registered live threads (main + workers).
+/// Safe to invoke from either the main thread or any spawned worker thread.
+fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsafe } {
+    let sp = rt.shared
+    let self_tp = rt.thread
+    sync_thread_roots(rt)
+    let is_coord = Sys.gc_begin(sp, self_tp, if waiting { 1 } else { 0 })
+    if is_coord == 0 {
+        // Another thread ran GC while we waited at a safepoint.
+        read_back_thread_roots(mut rt)
+        sync_rt_from_shared(mut rt)
+        let free = rt.heap_end - Sys.shared_get_field(sp, 5)
+        return needed <= free
+    }
+
+    // We are the exclusive STW coordinator; all other threads are in SAFEPOINT or BLOCKED.
+    let heap = Sys.shared_get_field(sp, 0)
+    let heap_end = Sys.shared_get_field(sp, 1)
+    let space_bytes = Sys.shared_get_field(sp, 2)
+    let spare = Sys.shared_get_field(sp, 3)
+    let reserved_end = Sys.shared_get_field(sp, 4)
+    let used_end = Sys.shared_get_field(sp, 5)
+    let kept_end = Sys.shared_get_field(sp, 7)
+    let stress = Sys.shared_get_field(sp, 8) != 0
+    let bytes_copied = Sys.shared_get_field(sp, 10)
+    let allocated = Sys.shared_get_field(sp, 11)
+    let symbol_space = Sys.shared_get_field(sp, 13)
+    let symbol_bytes_used = Sys.shared_get_field(sp, 14)
+    let constants = Sys.shared_get_field(sp, 16)
+
+    let to = if !stress {
+        spare
+    } else {
+        let addr = (used_end + PAGE) / PAGE * PAGE
+        assert addr + space_bytes <= reserved_end
+        assert Sys.protect(addr, space_bytes, PROT_READ_WRITE) == 0
+        addr
+    }
+    let c = Copier { from: heap, from_end: used_end, free: to }
+
+    // 1. Trace ALL registered threads (saved registers, stack frames, nested segments, held[], tls[], metadata roots).
+    let tp = Sys.threads_head(sp)
+    while tp != 0 {
+        let t_ctx = Sys.thread_get_field(tp, 0)
+        let t_tls = Sys.thread_get_field(tp, 1)
+        let t_tls_cap = Sys.thread_get_field(tp, 2)
+        let t_entry = Sys.thread_get_field(tp, 3)
+        let t_result = Sys.thread_get_field(tp, 4)
+        let t_obj = Sys.thread_get_field(tp, 5)
+        let t_waiting = Sys.thread_get_field(tp, 6) != 0
+        let t_state = Sys.thread_get_field(tp, 7)
+        let t_held = Sys.thread_get_field(tp, 8)
+        let t_held_len = Sys.thread_get_field(tp, 9)
+        let t_seg_len = Sys.thread_get_field(tp, 14)
+        let t_seg_base = Sys.thread_get_field(tp, 15)
+
+        // Forward entry_fn, result, and thread_obj even if thread just exited (unjoined result must stay valid!).
+        Sys.thread_set_field(tp, 3, forward(mut c, t_entry))
+        Sys.thread_set_field(tp, 4, forward(mut c, t_result))
+        Sys.thread_set_field(tp, 5, forward(mut c, t_obj))
+
+        if t_state != 3 {
+            if t_waiting {
+                forward_cell(mut c, t_ctx + CTX_SAVED_RAX)
+                forward_cell(mut c, t_ctx + CTX_SAVED_RDX)
+                let seg = Segment { rsp: load(t_ctx + CTX_SAVED_RSP), rbp: load(t_ctx + CTX_SAVED_RBP), top: load(t_ctx + CTX_STACK_TOP) }
+                forward_frames(mut c, seg)
+            }
+            if t_seg_base != 0 {
+                for i in 0..t_seg_len {
+                    let at = t_seg_base + i * 24
+                    forward_frames(mut c, Segment { rsp: load(at), rbp: load(at + 8), top: load(at + 16) })
+                }
+            }
+            if t_held != 0 {
+                for i in 0..t_held_len {
+                    forward_cell(mut c, t_held + i * 8)
+                }
+            }
+            if t_tls != 0 {
+                let next_addr = load(t_ctx + CTX_TLS_NEXT)
+                let scan_len = if next_addr != 0 { std.num.min(load(next_addr), t_tls_cap) } else { t_tls_cap }
+                for i in 1..scan_len {
+                    let v = load(t_tls + i * 8)
+                    if v != TAG_FORWARDED && v >= c.from && v < c.from_end && is_movable(v) {
+                        store(t_tls + i * 8, forward(mut c, v))
+                    }
+                }
+            }
+        }
+        tp = Sys.thread_get_field(tp, 12)
+    }
+
+    // 2. Shared global roots: symbols and constants.
+    let at = symbol_space
+    let end = at + symbol_bytes_used
+    while at < end {
+        let h = load(at)
+        for i in 1..header_values(h) + 1 { forward_cell(mut c, at + i * 8) }
+        at += object_size(h)
+    }
+    for i in 0..constants { forward_cell(mut c, symbol_space + SYMBOL_BYTES + i * 8) }
+    if !rt.is_worker {
+        for i in 0..rt.pending_finalizers.len() { rt.pending_finalizers[i] = forward(mut c, rt.pending_finalizers[i]) }
+        for i in 0..rt.finalizers.len() { rt.finalizers[i].function = forward(mut c, rt.finalizers[i].function) }
+    }
+
+    // 3. Cheney copying scan across to-space.
+    let weak_header = header(KIND_BOX, 0, 8)
+    let weak_ptrs: Vec<u64> = []
+    at = to
+    while at < c.free {
+        let first = load(at)
+        if is_header(first) {
+            if first == weak_header { weak_ptrs.push(at) }
+            for i in 1..header_values(first) + 1 { forward_cell(mut c, at + i * 8) }
+            at += object_size(first)
+        } else {
+            forward_cell(mut c, at)
+            forward_cell(mut c, at + 8)
+            at += 16
+        }
+    }
+
+    // 4. Update weak pointers & finalizers.
+    update_weak_pointers(rt, c, weak_ptrs)
+    if !rt.is_worker { update_finalizers(mut rt, c) }
+
+    // 5. Commit new space & wake all parked threads.
+    let new_allocated = allocated + (if used_end >= kept_end { used_end - kept_end } else { 0 })
+    let new_spare = if stress {
+        let _ = Sys.advise(heap, to - heap, MADV_DONTNEED)
+        assert Sys.protect(heap, to - heap, PROT_NONE) == 0
+        spare
+    } else {
+        heap
+    }
+    let new_heap = to
+    let new_heap_end = to + space_bytes
+    let live = c.free - to
+    let new_bytes_copied = bytes_copied + live
+    let free = new_heap_end - c.free
+    let fits = needed <= free && free >= space_bytes / 20
+    let new_collect_at = if fits { c.free + std.num.min(free, std.num.max(needed, interval(rt, live))) } else { c.free }
+
+    Sys.gc_end(sp, self_tp, new_heap, new_heap_end, new_spare, c.free, new_collect_at, c.free, new_allocated, new_bytes_copied)
+    read_back_thread_roots(mut rt)
+    sync_rt_from_shared(mut rt)
+    fits
+}
+
+/// Refills the current thread's TLAB in MT mode, triggering STW GC if needed.
+fn make_room_mt(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsafe } {
+    if Sys.tlab_refill(rt.shared, rt.thread, needed, 0) != 0 {
+        sync_rt_from_shared(mut rt)
+        return true
+    }
+    let fits = stw_collect(mut rt, waiting, needed)
+    if fits && needed > 0 {
+        if Sys.tlab_refill(rt.shared, rt.thread, needed, 1) == 0 {
+            return false
+        }
+        sync_rt_from_shared(mut rt)
+    }
+    fits
+}
+
+fn name_to_scratch(rt: Rt, name_obj: u64) -> (u64, u64) needs { std.Unsafe } {
+    let name_str = designated_name(name_obj) ?? ""
+    let bytes = std.bytes.of_str(name_str)
+    let len = std.num.min(bytes.len(), 127)
+    // Per-thread scratch space lies in each thread's private ctx block at OUTPUT_BUFFER + 512.
+    let dst = rt.ctx + PAGE + OUTPUT_BUFFER + 512
+    for i in 0..len {
+        std.ffi.MutPtr.from_raw<u8>(dst + i).write(bytes[i])
+    }
+    (dst, len)
+}
+
+/// Compiles the lazily-defined `ARTERIAL` concurrency functions on the main thread before the first
+/// worker thread starts, so workers never hit `ERR_UNDEFINED` trying to compile them on a secondary thread.
+fn prewarm_thread_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if rt.is_worker || rt.holding > 0 { return }
+    let rsp = ctx_get(rt, CTX_SAVED_RSP)
+    let rbp = ctx_get(rt, CTX_SAVED_RBP)
+    let count = ctx_get(rt, CTX_COUNT)
+    let top = ctx_get(rt, CTX_STACK_TOP)
+    let names = ["ACQUIRE-LOCK", "RELEASE-LOCK", "CONDITION-WAIT", "CONDITION-NOTIFY", "JOIN-THREAD", "THREAD-ALIVE-P", "CURRENT-THREAD", "ALL-THREADS", "GC"]
+    for name in names {
+        let sym = arterial_symbol(mut rt, name)?
+        if is_undefined(rt, sym) && flags(sym) & LIBRARY_FUNCTION != 0 {
+            let cur_alloc = ctx_get(rt, CTX_ALLOC)
+            if rt.stress || cur_alloc == 0 || cur_alloc + LIBRARY_HEAP > rt.heap_end {
+                ctx_set(rt, CTX_NEEDED, LIBRARY_HEAP)
+                if !make_room(mut rt) { fail Refused { what: NO_ROOM.clone() } }
+            }
+            ctx_set(rt, CTX_STACK_TOP, rsp / 16 * 16 - 16)
+            compile_library(mut rt, sym)?
+            ctx_set(rt, CTX_STACK_TOP, top)
+            ctx_set(rt, CTX_SAVED_RSP, rsp)
+            ctx_set(rt, CTX_SAVED_RBP, rbp)
+            ctx_set(rt, CTX_COUNT, count)
+            give_back_room(mut rt)
+        }
+    }
+    for name in ["%old-values", "%set-all", "%changeable", "%known-variable", "%lacking-variable-p"] {
+        let sym = internal(mut rt, name)?
+        if is_undefined(rt, sym) && flags(sym) & LIBRARY_FUNCTION != 0 {
+            let cur_alloc = ctx_get(rt, CTX_ALLOC)
+            if rt.stress || cur_alloc == 0 || cur_alloc + LIBRARY_HEAP > rt.heap_end {
+                ctx_set(rt, CTX_NEEDED, LIBRARY_HEAP)
+                if !make_room(mut rt) { fail Refused { what: NO_ROOM.clone() } }
+            }
+            ctx_set(rt, CTX_STACK_TOP, rsp / 16 * 16 - 16)
+            compile_library(mut rt, sym)?
+            ctx_set(rt, CTX_STACK_TOP, top)
+            ctx_set(rt, CTX_SAVED_RSP, rsp)
+            ctx_set(rt, CTX_SAVED_RBP, rbp)
+            ctx_set(rt, CTX_COUNT, count)
+            give_back_room(mut rt)
+        }
+    }
+}
+
+/// Dispatches `%make-thread`, `%join-thread`, `%thread-alive-p`, `%current-thread`, `%all-threads`,
+/// `%make-lock`, `%acquire-lock`, `%release-lock`, `%make-cv`, `%cv-wait`, `%cv-notify`.
+fn thread_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let sp = rt.shared
+    match r {
+        .MakeThread => {
+            let was_mt = is_mt(rt)
+            if !was_mt { prewarm_thread_library(mut rt)? }
+            if !has_room(mut rt, 192) { return heap_error(rt) }
+            let func = argument(rt, 2, 0)
+            let name_obj = argument(rt, 2, 1)
+            if !is_function(func) { return type_error(mut rt, func, A_FUNCTION) }
+            let (name_ptr, name_len) = name_to_scratch(rt, name_obj)
+            // Allocate thread handles BEFORE handing the single-threaded bump pointer to shared->bump.
+            let _ = ensure_thread_obj(mut rt, Sys.thread_id(rt.thread), rt.nil)?
+            let obj = make_handle_obj(mut rt, THREAD_TAG_THREAD, 0, argument(rt, 2, 1))?
+            let main_alloc = ctx_get(rt, CTX_ALLOC)
+            let new_id = Sys.thread_spawn(sp, rt.thread, main_alloc, func, name_ptr, name_len)
+            if new_id == 0 { fail refuse("cannot spawn OS thread") }
+            store(obj - TAG_OBJECT + 16, new_id * 2)
+            Sys.thread_set_obj(sp, new_id, obj)
+            if !was_mt {
+                // First transition ST -> MT: carve a fresh TLAB (or zero to force refill on next alloc).
+                ctx_set(rt, CTX_ALLOC, 0)
+                ctx_set(rt, CTX_HEAP_LIMIT, 0)
+                let _ = Sys.tlab_refill(sp, rt.thread, 65536, 0)
+            }
+            .Value(obj)
+        }
+        .JoinThread => {
+            let tobj = argument(rt, 1, 0)
+            let .Some(tid) = handle_id(tobj, THREAD_TAG_THREAD) else { fail refuse("JOIN-THREAD expected a thread") }
+            sync_thread_roots(rt)
+            let res = Sys.thread_join_val(sp, rt.thread, tid)
+            read_back_thread_roots(mut rt)
+            sync_rt_from_shared(mut rt)
+            .Value(res)
+        }
+        .ThreadAliveP => {
+            let tobj = argument(rt, 1, 0)
+            let .Some(tid) = handle_id(tobj, THREAD_TAG_THREAD) else { fail refuse("THREAD-ALIVE-P expected a thread") }
+            .Value(if Sys.thread_alive_p(sp, tid) != 0 { rt.t } else { rt.nil })
+        }
+        .CurrentThread => {
+            if !has_room(mut rt, 64) { return heap_error(rt) }
+            let my_id = Sys.thread_id(rt.thread)
+            let obj = ensure_thread_obj(mut rt, my_id, rt.nil)?
+            .Value(obj)
+        }
+        .AllThreads => {
+            let scratch = rt.ctx + PAGE + OUTPUT_BUFFER + 1024
+            let max_ids: u64 = 256
+            let n = Sys.threads_snapshot_ids(sp, scratch, max_ids)
+            if !has_room(mut rt, (n + 1) * 64) { return heap_error(rt) }
+            let out = rt.nil
+            let i = n
+            while i > 0 {
+                i -= 1
+                let tid = load(scratch + i * 8)
+                let obj = ensure_thread_obj(mut rt, tid, rt.nil)?
+                out = cons(rt, obj, out)?
+            }
+            .Value(out)
+        }
+        .MakeLock => {
+            if !has_room(mut rt, 64) { return heap_error(rt) }
+            let (name_ptr, name_len) = name_to_scratch(rt, argument(rt, 1, 0))
+            let id = Sys.lock_new(sp, name_ptr, name_len)
+            if id == 0 { fail refuse("cannot allocate lock") }
+            .Value(make_handle_obj(mut rt, THREAD_TAG_LOCK, id, argument(rt, 1, 0))?)
+        }
+        .AcquireLock => {
+            let lobj = argument(rt, 2, 0)
+            let wait_p: u64 = if argument(rt, 2, 1) != rt.nil { 1 } else { 0 }
+            let .Some(lid) = handle_id(lobj, THREAD_TAG_LOCK) else { fail refuse("ACQUIRE-LOCK expected a lock") }
+            sync_thread_roots(rt)
+            let ok = Sys.lock_acquire(sp, rt.thread, lid, wait_p)
+            read_back_thread_roots(mut rt)
+            sync_rt_from_shared(mut rt)
+            .Value(if ok != 0 { rt.t } else { rt.nil })
+        }
+        .ReleaseLock => {
+            let lobj = argument(rt, 1, 0)
+            let .Some(lid) = handle_id(lobj, THREAD_TAG_LOCK) else { fail refuse("RELEASE-LOCK expected a lock") }
+            let ok = Sys.lock_release(sp, rt.thread, lid)
+            if ok == 0 { fail refuse("RELEASE-LOCK on a lock not held by the current thread") }
+            .Value(rt.nil)
+        }
+        .MakeCv => {
+            if !has_room(mut rt, 64) { return heap_error(rt) }
+            let (name_ptr, name_len) = name_to_scratch(rt, argument(rt, 1, 0))
+            let id = Sys.cv_new(sp, name_ptr, name_len)
+            if id == 0 { fail refuse("cannot allocate condition variable") }
+            .Value(make_handle_obj(mut rt, THREAD_TAG_CV, id, argument(rt, 1, 0))?)
+        }
+        .CvWait => {
+            let cv_obj = argument(rt, 3, 0)
+            let lk_obj = argument(rt, 3, 1)
+            let timeout = argument(rt, 3, 2)
+            let .Some(cv_id) = handle_id(cv_obj, THREAD_TAG_CV) else { fail refuse("CONDITION-WAIT expected a condition variable") }
+            let .Some(lk_id) = handle_id(lk_obj, THREAD_TAG_LOCK) else { fail refuse("CONDITION-WAIT expected a lock") }
+            let has_timeout: u64 = 0
+            let timeout_ns: u64 = 0
+            if timeout != rt.nil {
+                has_timeout = 1
+                if is_fixnum(timeout) {
+                    let secs = timeout.to_i64() / 2
+                    if secs > 0 { timeout_ns = secs.to_u64() * 1000000000 }
+                } else if is_single(timeout) || is_double(timeout) {
+                    let f = if is_single(timeout) { f32.from_bits((timeout >> 32).to_u32()).to_f64() } else { f64.from_bits(load(timeout - TAG_OBJECT + 8)) }
+                    if f > 0.0 { timeout_ns = (f * 1000000000.0).to_u64() }
+                } else {
+                    fail refuse("CONDITION-WAIT timeout must be a real number or NIL")
+                }
+            }
+            sync_thread_roots(rt)
+            let woken = Sys.cv_wait(sp, rt.thread, cv_id, lk_id, has_timeout, timeout_ns)
+            read_back_thread_roots(mut rt)
+            sync_rt_from_shared(mut rt)
+            .Value(if woken != 0 { rt.t } else { rt.nil })
+        }
+        .CvNotify => {
+            let cv_obj = argument(rt, 1, 0)
+            let .Some(cv_id) = handle_id(cv_obj, THREAD_TAG_CV) else { fail refuse("CONDITION-NOTIFY expected a condition variable") }
+            let _ = Sys.cv_notify(sp, cv_id)
+            .Value(rt.nil)
+        }
+        _ => {
+            assert false
+            .Value(rt.nil)
+        }
+    }
+}
+
+fn ensure_thread_obj(mut rt: Rt, tid: u64, name: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    let existing = Sys.thread_get_obj(rt.shared, tid)
+    if existing != rt.nil && is_handle_obj(existing, THREAD_TAG_THREAD) { return existing }
+    let obj = make_handle_obj(mut rt, THREAD_TAG_THREAD, tid, name)?
+    Sys.thread_set_obj(rt.shared, tid, obj)
+    obj
+}
+
+/// Entry point invoked on every spawned pthread by `c/threads_shim.c`.
+@c_fn("arterial_thread_entry") pub fn thread_entry(tp: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                run_worker_thread(tp)
+            }
+        }
+    }
+}
+
+fn run_worker_thread(tp: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
+    let sp = Sys.thread_get_field(tp, 0)
+    let _ = sp
+    // Recover shared pointer from ctx block.
+    let ctx = Sys.thread_get_field(tp, 0)
+    let shared = load(ctx + CTX_SHARED)
+    let enter_closure_at = Sys.shared_get_field(shared, 35)
+    let resume_at = Sys.shared_get_field(shared, 23)
+    let nil_v = Sys.shared_get_field(shared, 17)
+    let t_v = Sys.shared_get_field(shared, 18)
+    let undef_v = Sys.shared_get_field(shared, 19)
+    let removed_v = Sys.shared_get_field(shared, 20)
+    let pkg_sym = Sys.shared_get_field(shared, 21)
+    let handlers_sym = Sys.shared_get_field(shared, 31)
+    let restarts_sym = Sys.shared_get_field(shared, 32)
+    let formatting_sym = Sys.shared_get_field(shared, 33)
+    let std_text_sym = Sys.shared_get_field(shared, 34)
+    let sym_space = Sys.shared_get_field(shared, 13)
+
+    let wrt = Rt {
+        ctx: ctx
+        code: execmem.Region.empty()
+        symbol_space: sym_space
+        stress: Sys.shared_get_field(shared, 8) != 0
+        heap: Sys.shared_get_field(shared, 0)
+        heap_end: Sys.shared_get_field(shared, 1)
+        space_bytes: Sys.shared_get_field(shared, 2)
+        spare: Sys.shared_get_field(shared, 3)
+        reserved_end: Sys.shared_get_field(shared, 4)
+        collect_at: Sys.shared_get_field(shared, 6)
+        kept_end: Sys.shared_get_field(shared, 7)
+        stack_end: 0
+        nil: nil_v
+        t: t_v
+        undefined: undef_v
+        removed: removed_v
+        package: pkg_sym
+        handlers: handlers_sym
+        restarts: restarts_sym
+        formatting: formatting_sym
+        standard_text: std_text_sym
+        shared: shared
+        thread: tp
+        is_worker: true
+        enter_at: Sys.shared_get_field(shared, 22)
+        enter_closure_at: enter_closure_at
+        resume_at: resume_at
+        unwind_at: Sys.shared_get_field(shared, 24)
+        go_on_at: Sys.shared_get_field(shared, 25)
+        stop_at: Sys.shared_get_field(shared, 26)
+        begin_at: Sys.shared_get_field(shared, 27)
+    }
+    for _ in 0..16 { wrt.made.push(Made {}) }
+
+    // Transition from startup BLOCKED to RUNNING (waits if a STW GC ran before we started;
+    // entry_fn in tp is guaranteed forwarded!).
+    Sys.gc_leave_blocked(tp)
+    sync_rt_from_shared(mut wrt)
+    let func = Sys.thread_get_field(tp, 3)
+
+    ctx_set(wrt, CTX_ERROR, 0)
+    let v = execmem.call(enter_closure_at, func, ctx, 0)
+    while true {
+        let stopped = ctx_get(wrt, CTX_ERROR)
+        if stopped == 0 {
+            Sys.thread_finish(tp, v, 0)
+            return 0
+        } else if stopped == WANTS_ROOM {
+            let needed = ctx_get(wrt, CTX_NEEDED)
+            if make_room_mt(mut wrt, true, needed) {
+                ctx_set(wrt, CTX_ERROR, 0)
+                v = execmem.call(resume_at, 0, ctx, 0)
+            } else {
+                Sys.thread_finish(tp, nil_v, ERR_HEAP)
+                return ERR_HEAP
+            }
+        } else if stopped == WANTS_SAFEPOINT {
+            Sys.gc_safepoint(tp, 1)
+            sync_rt_from_shared(mut wrt)
+            ctx_set(wrt, CTX_ERROR, 0)
+            v = execmem.call(resume_at, 0, ctx, 0)
+        } else if stopped == WANTS_ANSWER {
+            let req_id = ctx_get(wrt, CTX_REQUEST)
+            let req = REQUESTS[req_id]
+            let outcome: Outcome = try {
+                match req {
+                    .Eval | .Intern | .FindStatus | .DefinePackage | .PackageList | .ChangePackage |
+                    .InPackage | .FindPackage | .PackageName | .Proclaim | .DraftSpecial | .DefineConstant |
+                    .DefineSymbolMacro | .Finalize | .CancelFinalization | .ReadFrom | .ReadIn => {
+                        fail refuse("host compiler/package request is not yet supported on secondary threads")
+                    }
+                    _ => answer_or_blame(mut wrt)?
+                }
+            } catch {
+                Refused { .. } => {
+                    Sys.thread_finish(tp, nil_v, ERR_SIMPLE)
+                    return ERR_SIMPLE
+                }
+            }
+            match outcome {
+                .Value(_) => {
+                    ctx_set(wrt, CTX_ERROR, 0)
+                    v = execmem.call(resume_at, 0, ctx, 0)
+                }
+                .Error { code, datum } => {
+                    let _ = datum
+                    Sys.thread_finish(tp, nil_v, code)
+                    return code
+                }
+                .Exit => {
+                    Sys.thread_finish(tp, nil_v, ERR_CONTROL)
+                    return ERR_CONTROL
+                }
+            }
+        } else {
+            Sys.thread_finish(tp, nil_v, stopped)
+            return stopped
+        }
+    }
+    0
+}

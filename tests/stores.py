@@ -65,6 +65,14 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('net','net_put_cstr|net_clear_err|net_put_data','.*','bytes for the system, outside the heap'),
  ('net','net_make_byte_vector',r'at \+ 8 \+ i \* 8','an object being made'),
  ('net','net_request',r'vec_at \+ 8 \+ i \* 8','an object being made'),
+ ('compile|exits','.*',r'x64\.at_index\((tmp2|\.Rsi|\.R11|\.R10), (tmp1|\.Rdx|\.R10|\.Rsi), \.Eight, 0\)','per-thread TLS dynamic binding array'),
+ ('heap','add_constant',r'rt\.shared_const_addr','shared constant count outside the heap'),
+ ('threads','set_sym_value',r'tls \+ idx \* 8','per-thread TLS dynamic binding array'),
+ ('threads','sync_thread_roots',r'held_base \+ i \* 8|at( \+ (8|16))?','per-thread root snapshot outside the heap'),
+ ('threads','make_handle_obj',r'at \+ (8|16|24)','an object being made'),
+ ('threads','thread_request',r'obj - TAG_OBJECT \+ 16','fixnum thread id on newly created handle'),
+ ('threads','stw_collect',r't_tls \+ i \* 8','the collector'),
+ ('threads','name_to_scratch',r'.*','bytes for the system, outside the heap'),
 ]
 def target(s):
     """The first argument of the call that `s` goes on with."""

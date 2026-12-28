@@ -226,6 +226,14 @@ fn go(mut rt: Rt, first: u64, below: u64) -> Outcome needs { Sys, execmem.Sys, s
             } else {
                 v = raise(mut rt, ERR_HEAP, rt.nil, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))?
             }
+        } else if stopped == WANTS_SAFEPOINT {
+            if is_mt(rt) {
+                sync_thread_roots(rt)
+                Sys.gc_safepoint(rt.thread, 1)
+                read_back_thread_roots(mut rt)
+                sync_rt_from_shared(mut rt)
+            }
+            v = enter(rt, rt.resume_at, 0)
         } else if stopped == WANTS_ANSWER {
             if ctx_get(rt, CTX_REQUEST) == EVAL_REQUEST {
                 let x = argument(rt, 1, 0)
@@ -372,7 +380,7 @@ fn answer_or_blame(mut rt: Rt) -> Outcome needs { Sys, execmem.Sys, std.Unsafe }
         Refused { what, is_error, fault, part } => {
             // What PRINC sets, for the case that it did not come to its end.
             rt.plain = false
-            if !is_error && load(value_cell_of(rt.formatting)) != rt.nil {
+            if !is_error && sym_value(rt, rt.formatting) != rt.nil {
                 rt.detail = move what
                 return .Error { code: ERR_SIMPLE, datum: rt.nil }
             }
@@ -386,9 +394,11 @@ fn answer_or_blame(mut rt: Rt) -> Outcome needs { Sys, execmem.Sys, std.Unsafe }
 
 /// Enters or resumes Lisp code by the stub at `stub`. The only place that sets the limit which that code checks.
 fn enter(rt: Rt, stub: u64, code: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
-    if rt.stress { check_limit(rt) }
+    if rt.stress && !is_mt(rt) { check_limit(rt) }
     ctx_set(rt, CTX_ERROR, 0)
-    ctx_set(rt, CTX_HEAP_LIMIT, if rt.holding == 0 { rt.collect_at } else { rt.heap_end })
+    if !is_mt(rt) {
+        ctx_set(rt, CTX_HEAP_LIMIT, if rt.holding == 0 { rt.collect_at } else { rt.heap_end })
+    }
     execmem.call(stub, code, rt.ctx, 0)
 }
 
@@ -760,8 +770,8 @@ fn forget_failure(mut rt: Rt, move before: Option<Failing>, reports: u64) needs 
 
 /// Puts back what `expand` has changed. The handlers are in `rt.held[last]`, and the error that a macro function around this one is ending with is behind them.
 fn end_expansion(mut rt: Rt, is_standard: bool, last: u64, nesting: u64) needs { std.Unsafe } {
-    if is_standard { set_cell(value_cell_of(rt.handlers), rt.held[last]) }
-    set_cell(value_cell_of(rt.macro_failing), rt.held[last + 1])
+    if is_standard { set_sym_value(rt, rt.handlers, rt.held[last]) }
+    set_sym_value(rt, rt.macro_failing, rt.held[last + 1])
     rt.held.truncate(last)
     rt.nesting -= nesting + EXPANDER_NESTING
     store(constant_at(rt, CALLED_MACRO), rt.nil)
@@ -903,11 +913,10 @@ fn define_symbol_macro(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refus
     check_binding_name(rt, s)?
     if flags(s) & SPECIAL != 0 { fail malformed("${shown(rt, s)} is a special variable and cannot be a symbol macro") }
     if flags(s) & STANDARD != 0 { fail refuse("the standard name ${shown(rt, s)} cannot be a symbol macro") }
-    let all = value_cell_of(rt.symbol_macros)
-    let old = if flags(s) & NAMES_A_FORM != 0 { symbol_macro(load(all), s) } else { 0 }
+    let old = if flags(s) & NAMES_A_FORM != 0 { symbol_macro(sym_value(rt, rt.symbol_macros), s) } else { 0 }
     if old != 0 { set_cell(cdr(old) - TAG_CONS, form) } else {
         let entry = cons(rt, list_of(rt, [s])?, list_of(rt, [form])?)?
-        set_cell(all, cons(rt, entry, load(all))?)
+        set_sym_value(rt, rt.symbol_macros, cons(rt, entry, sym_value(rt, rt.symbol_macros))?)
         set_flags(s, flags(s) | NAMES_A_FORM)
     }
     .Value(s)
@@ -915,7 +924,7 @@ fn define_symbol_macro(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refus
 
 /// Whether the program has given *MACROEXPAND-HOOK* another value. What the library is made of is not the program's.
 fn has_hook(rt: Rt) -> bool needs { std.Unsafe } {
-    let hook = load(value_cell_of(rt.hook))
+    let hook = sym_value(rt, rt.hook)
     hook != rt.funcall && hook != function_of(rt.funcall) && !rt.loading
 }
 
@@ -934,11 +943,11 @@ fn call_reader_callback(mut rt: Rt, mut r: Reader, kind: u64, args: u64) -> Outc
     let labels_base = rt.held.len()
     for k in r.label_keys { rt.held.push(r.labels.get(k) ?? rt.nil) }
     let mf_at = rt.held.len()
-    rt.held.push(load(value_cell_of(rt.macro_failing)))
+    rt.held.push(sym_value(rt, rt.macro_failing))
     let fd_at = rt.held.len()
     rt.held.push(load(constant_at(rt, FAILING_DATUM)))
     let rd_at = rt.held.len()
-    rt.held.push(load(value_cell_of(rt.reading)))
+    rt.held.push(sym_value(rt, rt.reading))
     let saved_nesting = rt.nesting
     let saved_vars = rt.unknown_variables
     let saved_fns = rt.unknown_functions
@@ -980,7 +989,7 @@ fn call_reader_callback(mut rt: Rt, mut r: Reader, kind: u64, args: u64) -> Outc
             store(constant_at(rt, CALLED_MACRO), rt.held[held_base + 1])
             store(constant_at(rt, CALLED_FORM), rt.held[held_base + 2])
             store(constant_at(rt, CALLED_IN), rt.held[held_base + 3])
-            set_cell(value_cell_of(rt.reading), rt.held[rd_at])
+            set_sym_value(rt, rt.reading, rt.held[rd_at])
             rt.nesting = saved_nesting
             rt.unknown_variables = saved_vars
             rt.unknown_functions = saved_fns
@@ -994,7 +1003,7 @@ fn call_reader_callback(mut rt: Rt, mut r: Reader, kind: u64, args: u64) -> Outc
     store(constant_at(rt, CALLED_MACRO), rt.held[held_base + 1])
     store(constant_at(rt, CALLED_FORM), rt.held[held_base + 2])
     store(constant_at(rt, CALLED_IN), rt.held[held_base + 3])
-    set_cell(value_cell_of(rt.reading), rt.held[rd_at])
+    set_sym_value(rt, rt.reading, rt.held[rd_at])
     rt.nesting = saved_nesting
     rt.unknown_variables = saved_vars
     rt.unknown_functions = saved_fns
@@ -1004,7 +1013,7 @@ fn call_reader_callback(mut rt: Rt, mut r: Reader, kind: u64, args: u64) -> Outc
         rt.detail = move saved_detail
         rt.failing = move saved_failing
         rt.reports.truncate(saved_reports)
-        set_cell(value_cell_of(rt.macro_failing), rt.held[mf_at])
+        set_sym_value(rt, rt.macro_failing, rt.held[mf_at])
         store(constant_at(rt, FAILING_DATUM), rt.held[fd_at])
         rt.result = rt.nil
         rt.result_count = saved_result_count
@@ -1053,7 +1062,7 @@ fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64, 
     if flags(macro) & (STANDARD | INTERNAL) == 0 && has_hook(rt) {
         let by_hook = internal(mut rt, "%expand-by-hook")?
         if is_library_function(by_hook) { compile_library(mut rt, by_hook)? }
-        set_cell(value_cell_of(rt.hooked), function)
+        set_sym_value(rt, rt.hooked, function)
         called = function_of(by_hook)
     }
     store(constant_at(rt, CALLED_MACRO), called)
@@ -1061,18 +1070,16 @@ fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64, 
     store(constant_at(rt, CALLED_IN), environment)
     rt.nesting += nesting + EXPANDER_NESTING
     // An error in a standard macro says that arterial cannot read the call, which is a refusal and not for handlers.
-    let handlers = value_cell_of(rt.handlers)
     // The constructors that `#S` calls are functions of the program, though.
     let is_standard = flags(macro) & STANDARD != 0 && macro != rt.read_in
     let last = rt.held.len()
-    rt.held.push(load(handlers))
+    rt.held.push(sym_value(rt, rt.handlers))
     let is_guarded = is_part && !is_standard
-    if is_standard { set_cell(handlers, rt.nil) }
-    if is_guarded { let guard = internal(mut rt, "%guard")?; set_cell(handlers, cons(rt, guard, load(handlers))?) }
+    if is_standard { set_sym_value(rt, rt.handlers, rt.nil) }
+    if is_guarded { let guard = internal(mut rt, "%guard")?; set_sym_value(rt, rt.handlers, cons(rt, guard, sym_value(rt, rt.handlers))?) }
     // One that is called while another is ending with an error leaves that as it is.
-    let failing = value_cell_of(rt.macro_failing)
-    rt.held.push(load(failing))
-    set_cell(failing, rt.nil)
+    rt.held.push(sym_value(rt, rt.macro_failing))
+    set_sym_value(rt, rt.macro_failing, rt.nil)
     let reports = rt.reports.len()
     let before = rt.failing.clone()
     // What a macro function compiles by itself is no part of the program around it.
@@ -1092,7 +1099,7 @@ fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64, 
             fail Refused { what: what, is_error: is_error, fault: fault, part: part }
         }
     }
-    let error = load(failing)
+    let error = sym_value(rt, rt.macro_failing)
     end_expansion(mut rt, is_standard || is_guarded, last, nesting)
     rt.unknown_variables = variables
     rt.unknown_functions = functions
@@ -1115,7 +1122,7 @@ fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64, 
         }
         if is_guarded && target == record && error != rt.nil {
             let report = rt.reports[rt.reports.len() - 1].clone()
-            set_cell(value_cell_of(rt.macro_error), error)
+            set_sym_value(rt, rt.macro_error, error)
             forget_failure(mut rt, move before, reports)
             let what = report.message.clone()
             rt.macro_report = .Some(move report)
@@ -1156,9 +1163,9 @@ fn drain_finalizers(mut rt: Rt, waits: bool) needs { Sys, execmem.Sys, std.Unsaf
     rt.held.push(load(constant_at(rt, CALLED_FORM)))
     rt.held.push(load(constant_at(rt, CALLED_IN)))
     rt.held.push(load(constant_at(rt, FAILING_DATUM)))
-    rt.held.push(load(value_cell_of(rt.handlers)))
-    rt.held.push(load(value_cell_of(rt.macro_failing)))
-    rt.held.push(load(value_cell_of(rt.reading)))
+    rt.held.push(sym_value(rt, rt.handlers))
+    rt.held.push(sym_value(rt, rt.macro_failing))
+    rt.held.push(sym_value(rt, rt.reading))
     rt.held.push(rt.result)
     let saved_rsi = if waits { ctx_get(rt, CTX_SAVED_RSI) } else { 0 }
     let saved_rdi = if waits { ctx_get(rt, CTX_SAVED_RDI) } else { 0 }
@@ -1180,8 +1187,8 @@ fn drain_finalizers(mut rt: Rt, waits: bool) needs { Sys, execmem.Sys, std.Unsaf
     let saved_calls_left = ctx_get(rt, CTX_CALLS_LEFT)
     // Pause call-limit tracking while finalizers run so they neither exhaust nor leak the caller's budget.
     ctx_set(rt, CTX_CALLS_LEFT, 0)
-    set_cell(value_cell_of(rt.handlers), rt.nil)
-    set_cell(value_cell_of(rt.macro_failing), rt.nil)
+    set_sym_value(rt, rt.handlers, rt.nil)
+    set_sym_value(rt, rt.macro_failing, rt.nil)
     while rt.pending_finalizers.len() > 0 {
         let cb = rt.pending_finalizers.pop() ?? break
         if is_symbol(cb) && is_library_function(cb) {
@@ -1208,16 +1215,16 @@ fn drain_finalizers(mut rt: Rt, waits: bool) needs { Sys, execmem.Sys, std.Unsaf
         rt.unhandled = saved_unhandled.clone()
         rt.wrong = saved_wrong.clone()
         rt.detail = saved_detail.clone()
-        set_cell(value_cell_of(rt.handlers), rt.nil)
-        set_cell(value_cell_of(rt.macro_failing), rt.nil)
+        set_sym_value(rt, rt.handlers, rt.nil)
+        set_sym_value(rt, rt.macro_failing, rt.nil)
     }
     store(constant_at(rt, CALLED_MACRO), rt.held[cm_at])
     store(constant_at(rt, CALLED_FORM), rt.held[cf_at])
     store(constant_at(rt, CALLED_IN), rt.held[ci_at])
     store(constant_at(rt, FAILING_DATUM), rt.held[fd_at])
-    set_cell(value_cell_of(rt.handlers), rt.held[h_at])
-    set_cell(value_cell_of(rt.macro_failing), rt.held[mf_at])
-    set_cell(value_cell_of(rt.reading), rt.held[rd_at])
+    set_sym_value(rt, rt.handlers, rt.held[h_at])
+    set_sym_value(rt, rt.macro_failing, rt.held[mf_at])
+    set_sym_value(rt, rt.reading, rt.held[rd_at])
     rt.result = rt.held[res_at]
     if waits {
         ctx_set(rt, CTX_SAVED_RAX, rt.held[rax_at])

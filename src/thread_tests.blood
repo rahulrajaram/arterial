@@ -1,0 +1,286 @@
+/// Focused tests for shared-memory OS threads, TLAB allocation, STW GC safepoints,
+/// locks, condition variables, and thread-local dynamic special bindings.
+namespace arterial
+
+fn run_thread_program(code: str, memory: Memory) -> Vec<str> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let s = Session.with(code, memory)?
+    let out: Vec<str> = []
+    while s.next()? is .Some(line) { out.push(line) }
+    out
+}
+
+test "make-thread, join-thread, return value, current-thread, all-threads, thread-alive-p" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((main-t (arterial:current-thread))
+       (t1 (arterial:make-thread (lambda () (+ 20 22)) :name "adder"))
+       (t2 (let ((x 100)) (arterial:make-thread (lambda () (list x (+ x 1) (+ x 2))) :name "closure")))
+       (all (arterial:all-threads))
+       (r1 (arterial:join-thread t1))
+       (r2 (arterial:join-thread t2)))
+  (list r1 r2
+        (arterial:thread-alive-p main-t)
+        (arterial:thread-alive-p t1)
+        (arterial:thread-alive-p t2)
+        (if (member main-t all) t nil)
+        (>= (length all) 1)))
+"#
+                let out = run_thread_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(42 (100 101 102) T NIL NIL T T)"
+            }
+        }
+    }
+}
+
+test "multi-thread shared counter protected by with-lock-held has zero lost updates" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let ((lk (arterial:make-lock "counter"))
+      (box (vector 0))
+      (threads nil))
+  (dotimes (i 4)
+    (push (arterial:make-thread
+            (lambda ()
+              (dotimes (j 25000)
+                (arterial:with-lock-held (lk)
+                  (setf (svref box 0) (1+ (svref box 0)))))
+              t)
+            :name "inc")
+          threads))
+  (dolist (th threads)
+    (arterial:join-thread th))
+  (svref box 0))
+"#
+                let out = run_thread_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "100000"
+            }
+        }
+    }
+}
+
+test "acquire-lock non-blocking wait-p and with-lock-held unwind-protect release" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let ((lk (arterial:make-lock "try-lock")))
+  (let ((try-while-held
+          (arterial:with-lock-held (lk)
+            (let ((th (arterial:make-thread
+                        (lambda () (arterial:acquire-lock lk nil))
+                        :name "trylock")))
+              (arterial:join-thread th))))
+        (caught
+          (catch 'boom
+            (arterial:with-lock-held (lk)
+              (throw 'boom :unwound))))
+        (reacquired
+          (arterial:acquire-lock lk nil)))
+    (if reacquired (arterial:release-lock lk))
+    (list try-while-held caught reacquired)))
+"#
+                let out = run_thread_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(NIL :UNWOUND T)"
+            }
+        }
+    }
+}
+
+test "condition-wait and condition-notify producer-consumer plus timeout" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((lk (arterial:make-lock "cv-lock"))
+       (cv (arterial:make-condition-variable :name "cv"))
+       (state (vector nil))
+       (consumer
+         (arterial:make-thread
+           (lambda ()
+             (arterial:with-lock-held (lk)
+               (tagbody wait-loop
+                 (unless (svref state 0)
+                   (arterial:condition-wait cv lk)
+                   (go wait-loop)))
+               (svref state 0)))
+           :name "consumer"))
+       (producer
+         (arterial:make-thread
+           (lambda ()
+             (arterial:with-lock-held (lk)
+               (setf (svref state 0) :ready)
+               (arterial:condition-notify cv))
+             t)
+           :name "producer"))
+       (r-prod (arterial:join-thread producer))
+       (r-cons (arterial:join-thread consumer))
+       (timed-out
+         (arterial:with-lock-held (lk)
+           (arterial:condition-wait cv lk 0.02))))
+  (list r-prod r-cons timed-out))
+"#
+                let out = run_thread_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(T :READY NIL)"
+            }
+        }
+    }
+}
+
+test "per-thread dynamic special bindings are isolated while globals are shared" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(defvar *dyn* :global)
+(let* ((lk (arterial:make-lock "dyn-lock"))
+       (cv (arterial:make-condition-variable))
+       (gate (vector 0))
+       (t1 (arterial:make-thread
+             (lambda ()
+               (let ((*dyn* :thread-1))
+                 (arterial:with-lock-held (lk)
+                   (setf (svref gate 0) (1+ (svref gate 0)))
+                   (arterial:condition-notify cv))
+                 (dotimes (i 1000) (setq *dyn* *dyn*))
+                 (let ((inner (let ((*dyn* :inner-1)) *dyn*)))
+                   (list inner *dyn*))))
+             :name "dyn1"))
+       (t2 (arterial:make-thread
+             (lambda ()
+               (let ((*dyn* :thread-2))
+                 (arterial:with-lock-held (lk)
+                   (setf (svref gate 0) (1+ (svref gate 0)))
+                   (arterial:condition-notify cv))
+                 (dotimes (i 1000) (setq *dyn* *dyn*))
+                 *dyn*))
+             :name "dyn2"))
+       (t3 (arterial:make-thread
+             (lambda ()
+               (progv '(*dyn*) '(:progv-3)
+                 (dotimes (i 500) (setq *dyn* *dyn*))
+                 *dyn*))
+             :name "dyn3"))
+       (main-seen *dyn*)
+       (r1 (arterial:join-thread t1))
+       (r2 (arterial:join-thread t2))
+       (r3 (arterial:join-thread t3)))
+  (list main-seen r1 r2 r3 *dyn*))
+"#
+                let out = run_thread_program(code, Memory {})?
+                assert out.len() == 2
+                assert out[1] == "(:GLOBAL (:INNER-1 :THREAD-1) :THREAD-2 :PROGV-3 :GLOBAL)"
+            }
+        }
+    }
+}
+
+test "concurrent allocation triggers STW GC and preserves all thread roots" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let ((threads nil))
+  (dotimes (i 4)
+    (let ((id i))
+      (push (arterial:make-thread
+              (lambda ()
+                (let ((acc nil)
+                      (sum 0))
+                  (dotimes (j 1500)
+                    (setq acc (cons (+ (* id 10000) j) acc))
+                    (if (= (mod j 300) 0) (arterial:gc)))
+                  (dolist (x acc) (setq sum (+ sum x)))
+                  sum))
+              :name "alloc")
+            threads)))
+  (let ((results nil))
+    (dolist (th threads) (push (arterial:join-thread th) results))
+    (apply #'+ results)))
+"#
+                // 4 threads * sum_{j=0..1499} j + 1500 * (0 + 10000 + 20000 + 30000)
+                // = 4 * 1124250 + 1500 * 60000 = 4497000 + 90000000 = 94497000
+                let out = run_thread_program(code, Memory { bytes: 8388608 })?
+                assert out.len() == 1
+                assert out[0] == "94497000"
+            }
+        }
+    }
+}
+
+test "concurrent allocation under STRESS mode with STW GC and mprotect" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let ((threads nil))
+  (dotimes (i 4)
+    (let ((id (1+ i)))
+      (push (arterial:make-thread
+              (lambda ()
+                (let ((acc nil)
+                      (sum 0))
+                  (dotimes (j 80)
+                    (setq acc (cons (* id j) acc)))
+                  (dolist (x acc) (setq sum (+ sum x)))
+                  sum))
+              :name "stress")
+            threads)))
+  (let ((total 0))
+    (dolist (th threads) (setq total (+ total (arterial:join-thread th))))
+    total))
+"#
+                // sum(1..4) * sum(0..79) = 10 * 3160 = 31600
+                let out = run_thread_program(code, STRESS)?
+                assert out.len() == 1
+                assert out[0] == "31600"
+            }
+        }
+    }
+}
+
+test "thread-local *package* binding and weak pointers survive STW GC" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((pkg-a (find-package "ARTERIAL"))
+       (pkg-b (find-package "COMMON-LISP"))
+       (main-pkg *package*)
+       (live (cons 1 2))
+       (wp-live (arterial:make-weak-pointer live))
+       (wp-dead (arterial:make-weak-pointer (list 9 9 9)))
+       (t1 (arterial:make-thread
+             (lambda ()
+               (let ((*package* pkg-a))
+                 (arterial:gc)
+                 (eq *package* pkg-a)))
+             :name "pkg-a"))
+       (t2 (arterial:make-thread
+             (lambda ()
+               (let ((*package* pkg-b))
+                 (arterial:gc)
+                 (eq *package* pkg-b)))
+             :name "pkg-b"))
+       (r1 (arterial:join-thread t1))
+       (r2 (arterial:join-thread t2)))
+  (arterial:gc)
+  (list r1 r2 (eq *package* main-pkg)
+        (equal (arterial:weak-pointer-value wp-live) '(1 . 2))
+        (multiple-value-list (arterial:weak-pointer-value wp-dead))
+        live))
+"#
+                let out = run_thread_program(code, Memory { bytes: 8388608 })?
+                assert out.len() == 1
+                assert out[0] == "(T T T T (NIL NIL) (1 . 2))"
+            }
+        }
+    }
+}
