@@ -570,3 +570,89 @@ test "READ-DELIMITED-LIST recognizes a semicolon delimiter before comment skippi
         assert result_of(prog) == "((ERAPMOC) #\\])\n"
     } }
 }
+
+test "ARTERIAL:WAIT-READABLE handles TCP listeners, UDP sockets, and socket streams" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r##"(let* ((srv (arterial:tcp-listen 0 :host "127.0.0.1"))
+       (port (arterial:socket-local-port srv))
+       (udp (arterial:udp-open :host "127.0.0.1" :port 0))
+       (cli nil)
+       (acc nil))
+  (unwind-protect
+      (let ((l-timeout (arterial:wait-readable srv 20))
+            (u-timeout (arterial:wait-readable udp 20)))
+        (setq cli (arterial:tcp-connect "127.0.0.1" port :timeout-ms 1000))
+        (let ((l-ready (arterial:wait-readable srv 1000)))
+          (setq acc (arterial:tcp-accept srv :timeout-ms 1000))
+          (let ((c-timeout (arterial:wait-readable cli 20)))
+            (write-byte 65 acc)
+            (finish-output acc)
+            (let ((c-ready (arterial:wait-readable cli 1000))
+                  (c-unread (progn (unread-char (read-char cli) cli) (arterial:wait-readable cli 0)))
+                  (c-byte (char-code (read-char cli))))
+              (arterial:socket-close srv)
+              (arterial:socket-close udp)
+              (arterial:socket-close cli)
+              (list l-timeout u-timeout l-ready c-timeout c-ready c-unread c-byte
+                    (handler-case (arterial:wait-readable srv 0) (stream-error () :closed-l))
+                    (handler-case (arterial:wait-readable udp 0) (stream-error () :closed-u))
+                    (handler-case (arterial:wait-readable cli 0) (stream-error () :closed-c)))))))
+    (ignore-errors (when acc (arterial:socket-close acc)))
+    (ignore-errors (when cli (arterial:socket-close cli)))
+    (ignore-errors (arterial:socket-close udp))
+    (ignore-errors (arterial:socket-close srv))))"##
+        assert result_of(prog) == "(NIL NIL T NIL T T 65 :CLOSED-L :CLOSED-U :CLOSED-C)\n"
+    } }
+}
+
+test "READ, READ-PRESERVING-WHITESPACE, and READ-DELIMITED-LIST work on Gray streams" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r##"(progn
+  (defclass g-in (gray:fundamental-character-input-stream)
+    ((data :initarg :data :accessor g-data)
+     (pos :initform 0 :accessor g-pos)
+     (unread :initform nil :accessor g-unread)))
+  (defmethod gray:stream-read-char ((s g-in))
+    (cond ((g-unread s)
+           (let ((c (g-unread s))) (setf (g-unread s) nil) c))
+          ((< (g-pos s) (length (g-data s)))
+           (let ((c (char (g-data s) (g-pos s))))
+             (incf (g-pos s))
+             c))
+          (t :eof)))
+  (defmethod gray:stream-unread-char ((s g-in) ch)
+    (setf (g-unread s) ch)
+    nil)
+  (let* ((s (make-instance 'g-in :data "  ; line comment
+#| outer #| inner |# outer |#
+(1 \"a\\\"b\" #\\Space #+(or) ... 2)
+foo bar
+#.(+ 10 20)
+(a b ]"))
+         (f1 (read s nil :eof))
+         (f2 (read s nil :eof))
+         (ch2 (read-char s nil :eof))
+         (f3 (read-preserving-whitespace s nil :eof))
+         (ch3 (read-char s nil :eof))
+         (f4 (read s nil :eof))
+         (ch4 (read-char s nil :eof))
+         (f5 (progn (read-char s) (read-delimited-list #\] s)))
+         (eof-val (read s nil :done))
+         (eof-err (handler-case (read s t) (end-of-file () :eof-err))))
+    (list f1 f2 ch2 f3 ch3 f4 ch4 f5 eof-val eof-err)))"##
+        assert result_of(prog) == "((1 \"a\\\"b\" #\\  2) FOO #\\b AR #\\Newline 30 #\\Newline (A B) :DONE :EOF-ERR)\n"
+    } }
+}
+
+test "bare dot tokens are skipped under *READ-SUPPRESS* and rejected otherwise" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r##"(list
+  (read-from-string "(list #+(or) ... 1)")
+  (read-from-string "(list #-(and) ... 1)")
+  (let ((*read-suppress* t)) (read-from-string "..."))
+  (let ((*read-suppress* t)) (read-from-string "."))
+  (let ((*read-suppress* t)) (read-from-string "(list ... 1)"))
+  (handler-case (read-from-string "(list #+(and) ... 1)") (reader-error () :err)))"##
+        assert result_of(prog) == "((LIST 1) (LIST 1) NIL NIL NIL :ERR)\n"
+    } }
+}
