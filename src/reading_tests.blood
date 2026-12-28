@@ -352,6 +352,34 @@ test "escaped Unicode and control chars, digits above *READ-BASE*, #:., and fres
     } }
 }
 
+test "SET-DISPATCH-MACRO-CHARACTER supports custom and # dispatch macros, infix args, case folding, clearing, copying, and errors" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Basic # dispatch macro with and without infix arg, preserving sub-char case in callback and folding in table.
+        assert result_of("(let ((*readtable* (copy-readtable nil))) (list (set-dispatch-macro-character #\\# #\\$$ (lambda (s c n) (list c n (read s)))) (read-from-string \"#$$foo\") (read-from-string \"#0$$bar\") (read-from-string \"#42$$baz\")))") == "(T (#\\$$ NIL FOO) (#\\$$ 0 BAR) (#\\$$ 42 BAZ))\n"
+        assert result_of("(let ((*readtable* (copy-readtable nil))) (set-dispatch-macro-character #\\# #\\z (lambda (s c n) (declare (ignore s)) (list c n))) (list (functionp (get-dispatch-macro-character #\\# #\\Z)) (read-from-string \"#3z\") (read-from-string \"#7Z\")))") == "(T (#\\z 3) (#\\Z 7))\n"
+        // Function designator (symbol).
+        assert result_of("(defun my-sdmc-fn (s c n) (declare (ignore s)) (list :sym c n)) (let ((*readtable* (copy-readtable nil))) (set-dispatch-macro-character #\\# #\\k 'my-sdmc-fn) (list (eq (get-dispatch-macro-character #\\# #\\K) 'my-sdmc-fn) (read-from-string \"#9k\")))") == "MY-SDMC-FN\n(T (:SYM #\\k 9))\n"
+        // Zero values skips cleanly; leading whitespace, line comments, and block comments are skipped.
+        assert result_of("(let ((*readtable* (copy-readtable nil))) (set-dispatch-macro-character #\\# #\\v (lambda (s c n) (declare (ignore s c n)) (values))) (read-from-string (format nil \"  ; line~% #| outer #| inner |# |# #v 42\")))") == "42\n"
+        // Fresh dispatch macro character (make-dispatch-macro-character) and remaking without wiping entries.
+        assert result_of("(let ((*readtable* (copy-readtable nil))) (make-dispatch-macro-character #\\!) (set-dispatch-macro-character #\\! #\\q (lambda (s c n) (list :bang c n (read s)))) (make-dispatch-macro-character #\\! t) (list (read-from-string \"!12q ok\") (read-from-string \"123!\")))") == "((:BANG #\\q 12 OK) 123!)\n"
+        // Clearing with NIL removes lookup and signals reader-error (including built-in # sub-chars).
+        assert result_of("(let ((*readtable* (copy-readtable nil))) (set-dispatch-macro-character #\\# #\\z (lambda (s c n) (declare (ignore s c n)) 1)) (set-dispatch-macro-character #\\# #\\z nil) (list (get-dispatch-macro-character #\\# #\\Z) (handler-case (read-from-string \"#z\") (reader-error () :reader))))") == "(NIL :READER)\n"
+        assert result_of("(let ((*readtable* (copy-readtable nil))) (set-dispatch-macro-character #\\# #\\' nil) (list (get-dispatch-macro-character #\\# #\\') (handler-case (read-from-string \"#'foo\") (reader-error () :reader)) (handler-case (read-from-string \"(#'foo)\") (reader-error () :reader))))") == "(NIL :READER :READER)\n"
+        // Copy independence, copy-to-existing, and standard readtable untouched.
+        assert result_of("(let* ((rt1 (copy-readtable nil)) (dummy (set-dispatch-macro-character #\\# #\\z (lambda (s c n) (declare (ignore s c n)) 1) rt1)) (rt2 (copy-readtable rt1)) (rt3 (copy-readtable nil))) (declare (ignore dummy)) (set-dispatch-macro-character #\\# #\\z nil rt2) (copy-readtable nil rt3) (list (not (null (get-dispatch-macro-character #\\# #\\z rt1))) (get-dispatch-macro-character #\\# #\\z rt2) (get-dispatch-macro-character #\\# #\\z nil) (get-dispatch-macro-character #\\# #\\z rt3)))") == "(T NIL NIL NIL)\n"
+        // Copy-readtable into an existing table with custom dispatch entries clears stale entries.
+        assert result_of("(let ((rt (copy-readtable nil))) (set-dispatch-macro-character #\\# #\\z (lambda (s c n) (declare (ignore s c n)) 1) rt) (copy-readtable nil rt) (get-dispatch-macro-character #\\# #\\z rt))") == "NIL\n"
+        // Compound forms: un-overridden #' still works; overridden # sub-char refuses instead of misreading.
+        assert result_of("(let ((*readtable* (copy-readtable nil))) (set-dispatch-macro-character #\\# #\\$$ (lambda (s c n) (declare (ignore s c n)) 99)) (read-from-string \"(#'car)\"))") == "((FUNCTION CAR))\n"
+        assert result_of("(let ((*readtable* (copy-readtable nil))) (set-dispatch-macro-character #\\# #\\' (lambda (s c n) (declare (ignore s c n)) 99)) (read-from-string \"(#'car)\"))").starts_with("refused: READ-FROM-STRING: ")
+        // Error cases: non-dispatch char, decimal digits, non-function designator, NIL readtable.
+        assert result_of("(let ((rt (copy-readtable nil))) (list (handler-case (set-dispatch-macro-character #\\! #\\a (lambda (s c n) (declare (ignore s c n)) 1) rt) (simple-error () :err)) (handler-case (set-dispatch-macro-character #\\# #\\0 (lambda (s c n) (declare (ignore s c n)) 1) rt) (simple-error () :err)) (handler-case (set-dispatch-macro-character #\\# #\\9 (lambda (s c n) (declare (ignore s c n)) 1) rt) (simple-error () :err)) (handler-case (set-dispatch-macro-character #\\# #\\z 42 rt) (type-error () :type)) (handler-case (set-dispatch-macro-character #\\# #\\z (lambda (s c n) (declare (ignore s c n)) 1) nil) (type-error () :type))))") == "(:ERR :ERR :ERR :TYPE :TYPE)\n"
+        // SET-SYNTAX-FROM-CHAR copies dispatch sub-table.
+        assert result_of("(let ((rt1 (copy-readtable nil)) (rt2 (copy-readtable nil))) (make-dispatch-macro-character #\\! nil rt1) (set-dispatch-macro-character #\\! #\\q (lambda (s c n) (declare (ignore s c n)) :copied) rt1) (set-syntax-from-char #\\@ #\\! rt2 rt1) (let ((*readtable* rt2)) (read-from-string \"@q\")))") == ":COPIED\n"
+    } }
+}
+
 test "ARTERIAL:READ-ONE-FROM-STRING accepts trailing whitespace and comments, blocks #. and rejects trailing input without interning" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         // Single object with trailing whitespace, line comments, and nested block comments.

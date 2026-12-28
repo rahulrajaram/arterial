@@ -12,6 +12,8 @@ struct Reader {
     /// Optional 128-byte ASCII syntax ('c','w','e','m','t','n','i') and origin tables copied from *READTABLE*.
     syntax: Vec<u8> = []
     origin: Vec<u8> = []
+    /// Optional flattened (disp_code, upper_sub_code, kind) triples where kind is 'm' (custom) or 'c' (cleared).
+    dispatch_overrides: Vec<u32> = []
     form_at: u64 = 0
     /// Where the innermost list begins that is being read, or that form if there is none.
     list_at: u64 = 0
@@ -95,6 +97,40 @@ fn ended(mut r: Reader, inside: str, from: u64) -> Refused {
         if c == 34 || c == 35 || c == 39 || c == 40 || c == 41 || c == 44 || c == 59 || c == 96 { c } else { 0 }
     } else if s == 116 || s == 110 { r.eff(c) } else { 0 }
 }
+fn peek_code_at(r: Reader, at: u64) -> (u32, u64) {
+    let first = r.text[at].to_u32()
+    if first < 128 { return (first, at + 1) }
+    let more: u64 = if first >= 240 { 3 } else if first >= 224 { 2 } else { 1 }
+    if at + more >= r.text.len() { return (first, at + 1) }
+    let code = first & (63u32 >> more.to_u32())
+    for i in 1..more + 1 { code = code << 6 | (r.text[at + i] & 63).to_u32() }
+    (code, at + more + 1)
+}
+/// Returns 'm' (109) if overridden by a user dispatch function, 'c' (99) if explicitly cleared to NIL, else 0.
+fn Reader.dispatch_override(r: Reader, disp_raw: u8, sub_code: u32) -> u32 {
+    if r.dispatch_overrides.len() == 0 { return 0 }
+    let upper = if sub_code >= 97 && sub_code <= 122 { sub_code - 32 } else { sub_code }
+    let i: u64 = 0
+    while i + 2 < r.dispatch_overrides.len() {
+        if r.dispatch_overrides[i] == disp_raw.to_u32() && r.dispatch_overrides[i + 1] == upper {
+            return r.dispatch_overrides[i + 2]
+        }
+        i += 3
+    }
+    0
+}
+fn check_dispatch_override(mut r: Reader, raw_c: u8) fails { Refused } {
+    if r.dispatch_overrides.len() == 0 { return }
+    let at = skip_digits(r.text, r.at + 1)
+    if at >= r.text.len() { return }
+    let (sub_code, next_at) = peek_code_at(r, at)
+    let ov = r.dispatch_override(raw_c, sub_code)
+    if ov == 109 { fail refuse_at(r, "SET-DISPATCH-MACRO-CHARACTER callback inside compound form is not supported") }
+    if ov == 99 {
+        r.at = next_at
+        fail wrong_token(mut r, "no reader macro starts with this dispatch character and sub-character", "", "")
+    }
+}
 
 /// Skips white space and comments after `;`.
 @inline(always) fn skip_space(mut r: Reader) {
@@ -120,12 +156,14 @@ fn unfinished(mut r: Reader) -> Refused {
 fn read(mut rt: Rt, mut r: Reader) -> Option<u64> needs { std.Unsafe } fails { Refused } {
     r.read_case = if r.internal { .Upcase } else { read_case(rt) }
     if !r.internal {
-        let (syn, org) = load_readtable_syntax(rt)
+        let (syn, org, ov) = load_readtable_syntax(rt)
         r.syntax = syn
         r.origin = org
+        r.dispatch_overrides = ov
     } else {
         r.syntax = []
         r.origin = []
+        r.dispatch_overrides = []
     }
     r.is_over = !r.internal && reads_over(rt)
     r.is_between = true
@@ -178,6 +216,7 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
         note_symbol(mut rt, cdr(form), start_of_symbol(r, x))
         return form
     }
+    if c == 35 || c == 1 { check_dispatch_override(mut r, raw_c)? }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 40 {
         let at = r.at + 1
         return read_vector(mut rt, mut r, at)?
@@ -616,6 +655,7 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     let c = r.macro_char(raw_c)
     r.token_at = r.at
     if c == 34 { return read_string(mut rt, mut r)? }
+    if c == 35 || c == 1 { check_dispatch_override(mut r, raw_c)? }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 92 { return read_character(mut r)? }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 58 { return read_uninterned(mut rt, mut r)? }
     // CLHS 2.4.8.20 to 2.4.8.22.
