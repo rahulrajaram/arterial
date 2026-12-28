@@ -651,3 +651,100 @@ test "worker thread refuses interning a brand-new absent symbol cleanly" {
         }
     }
 }
+
+test "5000 sequential spawn-join cycles recycle thread IDs and keep stale handles dead" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((first-th (arterial:make-thread (lambda () 100) :name "first"))
+       (first-id (svref first-th 1))
+       (first-res (arterial:join-thread first-th))
+       (second-th (arterial:make-thread (lambda () 200) :name "second"))
+       (second-id (svref second-th 1))
+       (stale-alive-while-second (arterial:thread-alive-p first-th))
+       (second-res (arterial:join-thread second-th))
+       (stale-alive-after-second (arterial:thread-alive-p first-th))
+       (stale-join-after-second (arterial:join-thread first-th))
+       (same-slot (= (mod first-id 4096) (mod second-id 4096)))
+       (diff-id (not (= first-id second-id)))
+       (total 0))
+  (dotimes (i 4998)
+    (let* ((n i)
+           (th (arterial:make-thread (lambda () n) :name "recycle")))
+      (setq total (+ total (arterial:join-thread th)))))
+  (list first-res second-res
+        same-slot diff-id
+        stale-alive-while-second stale-alive-after-second
+        stale-join-after-second
+        (arterial:thread-alive-p first-th)
+        total))
+"#
+                // sum_{i=0..4997} i = 4997 * 4998 / 2 = 12487503
+                let s = Session.with(code, Memory { bytes: 8388608 })?
+                let out: Vec<str> = []
+                while s.next()? is .Some(line) { out.push(line) }
+                assert out.len() == 1
+                assert out[0] == "(100 200 T T NIL NIL NIL NIL 12487503)"
+                assert s.rt.shared != 0
+                assert Sys.shared_get_field(s.rt.shared, 36) == 5000
+            }
+        }
+    }
+}
+
+test "acquire-lock and acquire-recursive-lock support optional timeout seconds" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((lk (arterial:make-lock "timed-lk"))
+       (rlk (arterial:make-recursive-lock "timed-rlk"))
+       (lk-timeout
+         (arterial:with-lock-held (lk)
+           (let ((th (arterial:make-thread
+                       (lambda () (arterial:acquire-lock lk t 0.03))
+                       :name "lk-to")))
+             (arterial:join-thread th))))
+       (lk-zero-timeout
+         (arterial:with-lock-held (lk)
+           (let ((th (arterial:make-thread
+                       (lambda () (arterial:acquire-lock lk t 0))
+                       :name "lk-zero")))
+             (arterial:join-thread th))))
+       (rlk-timeout
+         (arterial:with-recursive-lock-held (rlk)
+           (let ((th (arterial:make-thread
+                       (lambda () (arterial:acquire-recursive-lock rlk t 0.03))
+                       :name "rlk-to")))
+             (arterial:join-thread th))))
+       (lk-wait-then-ok
+         (let ((waiter nil))
+           (arterial:with-lock-held (lk)
+             (setq waiter
+                   (arterial:make-thread
+                     (lambda ()
+                       (if (arterial:acquire-lock lk t 2.0)
+                           (progn (arterial:release-lock lk) t)
+                           nil))
+                     :name "lk-ok")))
+           (arterial:join-thread waiter)))
+       (rlk-ok
+         (if (arterial:acquire-recursive-lock rlk t 0.1)
+             (progn (arterial:release-recursive-lock rlk) t)
+             nil))
+       (lk-wait-p-nil-ignores-timeout
+         (arterial:with-lock-held (lk)
+           (let ((th (arterial:make-thread
+                       (lambda () (arterial:acquire-lock lk nil 5.0))
+                       :name "lk-nowait")))
+             (arterial:join-thread th)))))
+  (list lk-timeout lk-zero-timeout rlk-timeout lk-wait-then-ok rlk-ok lk-wait-p-nil-ignores-timeout))
+"#
+                let out = run_thread_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(NIL NIL NIL T T NIL)"
+            }
+        }
+    }
+}

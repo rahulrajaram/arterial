@@ -97,8 +97,8 @@ fn thread_symbol_text(name: str) -> Option<str> {
   (%all-threads))"#)
         "MAKE-LOCK" => .Some(r#"(defun arterial:make-lock (&optional name)
   (%make-lock (if name (string name) "")))"#)
-        "ACQUIRE-LOCK" => .Some(r#"(defun arterial:acquire-lock (lock &optional (wait-p t))
-  (%acquire-lock lock (if wait-p t nil)))"#)
+        "ACQUIRE-LOCK" => .Some(r#"(defun arterial:acquire-lock (lock &optional (wait-p t) timeout)
+  (%acquire-lock lock (if wait-p (or timeout t) nil)))"#)
         "RELEASE-LOCK" => .Some(r#"(defun arterial:release-lock (lock)
   (%release-lock lock))"#)
         "WITH-LOCK-HELD" => .Some(r#"(defmacro arterial:with-lock-held ((lock) &body body)
@@ -110,10 +110,10 @@ fn thread_symbol_text(name: str) -> Option<str> {
          (arterial:release-lock ,%lock)))))"#)
         "MAKE-RECURSIVE-LOCK" => .Some(r#"(defun arterial:make-recursive-lock (&optional name)
   (%make-lock (cons t (if name (string name) ""))))"#)
-        "ACQUIRE-RECURSIVE-LOCK" => .Some(r#"(defun arterial:acquire-recursive-lock (lock &optional (wait-p t))
+        "ACQUIRE-RECURSIVE-LOCK" => .Some(r#"(defun arterial:acquire-recursive-lock (lock &optional (wait-p t) timeout)
   (unless (and (simple-vector-p lock) (eql (%vector-length lock) 3) (eql (svref lock 0) 4))
     (error 'type-error :datum lock :expected-type 'recursive-lock))
-  (%acquire-lock lock (if wait-p t nil)))"#)
+  (%acquire-lock lock (if wait-p (or timeout t) nil)))"#)
         "RELEASE-RECURSIVE-LOCK" => .Some(r#"(defun arterial:release-recursive-lock (lock)
   (unless (and (simple-vector-p lock) (eql (%vector-length lock) 3) (eql (svref lock 0) 4))
     (error 'type-error :datum lock :expected-type 'recursive-lock))
@@ -644,8 +644,33 @@ fn thread_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, execmem.Sys, s
         }
         .AcquireLock => {
             let lobj = argument(rt, 2, 0)
-            let wait_p: u64 = if argument(rt, 2, 1) != rt.nil { 1 } else { 0 }
+            let wait_arg = argument(rt, 2, 1)
             let .Some(lid) = any_lock_id(lobj) else { fail refuse("ACQUIRE-LOCK expected a lock") }
+            let wait_p: u64 = if wait_arg == rt.nil {
+                0
+            } else if wait_arg == rt.t {
+                1
+            } else if is_fixnum(wait_arg) {
+                let secs = wait_arg.to_i64() / 2
+                if secs <= 0 {
+                    0
+                } else {
+                    let max_secs: i64 = 1000000000
+                    let clamped = if secs > max_secs { max_secs } else { secs }
+                    clamped.to_u64() * 1000000000 + 2
+                }
+            } else if is_single(wait_arg) || is_double(wait_arg) {
+                let f = if is_single(wait_arg) { f32.from_bits((wait_arg >> 32).to_u32()).to_f64() } else { f64.from_bits(load(wait_arg - TAG_OBJECT + 8)) }
+                if f <= 0.0 {
+                    0
+                } else if f >= 1000000000.0 {
+                    1000000000000000000 + 2
+                } else {
+                    (f * 1000000000.0).to_u64() + 2
+                }
+            } else {
+                fail refuse("ACQUIRE-LOCK timeout must be a real number or NIL")
+            }
             sync_thread_roots(rt)
             let ok = Sys.lock_acquire(sp, rt.thread, lid, wait_p)
             read_back_thread_roots(mut rt)
