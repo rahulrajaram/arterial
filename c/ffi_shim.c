@@ -7,6 +7,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <ffi.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -412,4 +414,300 @@ int32_t arterial_ffi_call(uint64_t fn_ptr, uint32_t ret_type,
         }
     }
     return 0;
+}
+
+// =========================================================================
+// GC-rooted libffi closure callbacks
+// =========================================================================
+
+#define ART_FFI_CB_MAX_DEPTH 16u
+
+typedef struct ArtFfiCallback {
+    int      in_use;
+    uint64_t idx;
+    ffi_closure *closure;
+    void    *code_ptr;
+    ffi_cif  cif;
+    ffi_type *arg_types[ART_FFI_MAX_ARGS];
+    uint32_t ret_code;
+    uint32_t arg_codes[ART_FFI_MAX_ARGS];
+    uint32_t n_args;
+    uint64_t lisp_fn;
+} ArtFfiCallback;
+
+static pthread_mutex_t g_cb_mutex = PTHREAD_MUTEX_INITIALIZER;
+static ArtFfiCallback **g_callbacks = NULL;
+static uint64_t g_cb_len = 0;
+static uint64_t g_cb_cap = 0;
+static _Atomic uint64_t g_unregistered_refusals = 0;
+
+static _Thread_local uint64_t t_cb_state_stack[ART_FFI_CB_MAX_DEPTH];
+static _Thread_local uint32_t t_cb_depth = 0;
+
+extern int32_t arterial_ffi_callback_dispatch(uint64_t cb_idx, uint64_t args_ptr, uint64_t ret_ptr);
+
+static void art_ffi_zero_ret(void *ret, uint32_t ret_code) {
+    if (!ret) return;
+    switch (ret_code) {
+        case ART_FFI_VOID:    break;
+        case ART_FFI_INT8:    *(ffi_sarg *)ret = 0; break;
+        case ART_FFI_UINT8:   *(ffi_arg *)ret = 0; break;
+        case ART_FFI_INT16:   *(ffi_sarg *)ret = 0; break;
+        case ART_FFI_UINT16:  *(ffi_arg *)ret = 0; break;
+        case ART_FFI_INT32:   *(ffi_sarg *)ret = 0; break;
+        case ART_FFI_UINT32:  *(ffi_arg *)ret = 0; break;
+        case ART_FFI_INT64:   *(ffi_sarg *)ret = 0; break;
+        case ART_FFI_UINT64:  *(ffi_arg *)ret = 0; break;
+        case ART_FFI_FLOAT:   *(float *)ret = 0.0f; break;
+        case ART_FFI_DOUBLE:  *(double *)ret = 0.0; break;
+        case ART_FFI_POINTER:
+        case ART_FFI_STRING:  *(void **)ret = NULL; break;
+        default: break;
+    }
+}
+
+static void art_ffi_closure_handler(ffi_cif *cif, void *ret, void **args, void *user_data) {
+    (void)cif;
+    ArtFfiCallback *cb = (ArtFfiCallback *)user_data;
+    if (!cb || !cb->in_use) {
+        if (cb) art_ffi_zero_ret(ret, cb->ret_code);
+        return;
+    }
+    if (t_cb_depth == 0 || t_cb_state_stack[t_cb_depth - 1] == 0) {
+        // Refuse cleanly when invoked from an unregistered foreign OS thread
+        // or outside an active Arterial foreign-call. Never touch r13!
+        atomic_fetch_add_explicit(&g_unregistered_refusals, 1, memory_order_relaxed);
+        art_ffi_zero_ret(ret, cb->ret_code);
+        return;
+    }
+    int32_t rc = arterial_ffi_callback_dispatch(
+        cb->idx,
+        (uint64_t)(uintptr_t)args,
+        (uint64_t)(uintptr_t)ret
+    );
+    if (rc != 0) {
+        art_ffi_zero_ret(ret, cb->ret_code);
+    }
+}
+
+int32_t arterial_ffi_cb_create(uint64_t lisp_fn, uint32_t ret_type,
+                               const uint32_t *arg_types, uint32_t n_args,
+                               uint64_t *out_code_ptr,
+                               char *errbuf, uint64_t errlen) {
+    set_err(errbuf, errlen, NULL);
+    if (!out_code_ptr) {
+        set_err(errbuf, errlen, "callback output pointer is NULL");
+        return -1;
+    }
+    if (n_args > ART_FFI_MAX_ARGS) {
+        set_err(errbuf, errlen, "too many callback arguments (max 64)");
+        return -1;
+    }
+    ffi_type *rtype = type_for_code(ret_type);
+    if (!rtype) {
+        set_err(errbuf, errlen, "unsupported callback return type");
+        return -1;
+    }
+    ArtFfiCallback *cb = (ArtFfiCallback *)calloc(1u, sizeof(ArtFfiCallback));
+    if (!cb) {
+        set_err(errbuf, errlen, "out of C heap memory allocating callback slot");
+        return -1;
+    }
+    cb->ret_code = ret_type;
+    cb->n_args = n_args;
+    cb->lisp_fn = lisp_fn;
+    for (uint32_t i = 0; i < n_args; i++) {
+        uint32_t code = arg_types[i];
+        if (code == ART_FFI_VOID) {
+            free(cb);
+            set_err(errbuf, errlen, ":void is not valid as a callback argument type");
+            return -1;
+        }
+        ffi_type *at = type_for_code(code);
+        if (!at) {
+            free(cb);
+            set_err(errbuf, errlen, "unsupported callback argument type");
+            return -1;
+        }
+        cb->arg_codes[i] = code;
+        cb->arg_types[i] = at;
+    }
+    if (ffi_prep_cif(&cb->cif, FFI_DEFAULT_ABI, n_args, rtype, cb->arg_types) != FFI_OK) {
+        free(cb);
+        set_err(errbuf, errlen, "ffi_prep_cif failed for callback");
+        return -1;
+    }
+    cb->closure = (ffi_closure *)ffi_closure_alloc(sizeof(ffi_closure), &cb->code_ptr);
+    if (!cb->closure || !cb->code_ptr) {
+        if (cb->closure) ffi_closure_free(cb->closure);
+        free(cb);
+        set_err(errbuf, errlen, "ffi_closure_alloc failed");
+        return -1;
+    }
+    if (ffi_prep_closure_loc(cb->closure, &cb->cif, art_ffi_closure_handler, cb, cb->code_ptr) != FFI_OK) {
+        ffi_closure_free(cb->closure);
+        free(cb);
+        set_err(errbuf, errlen, "ffi_prep_closure_loc failed");
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_cb_mutex);
+    uint64_t slot = g_cb_len;
+    for (uint64_t i = 0; i < g_cb_len; i++) {
+        if (!g_callbacks[i]) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == g_cb_len) {
+        if (g_cb_len == g_cb_cap) {
+            uint64_t next_cap = g_cb_cap ? g_cb_cap * 2 : 32;
+            ArtFfiCallback **next = (ArtFfiCallback **)realloc(g_callbacks, (size_t)(next_cap * sizeof(ArtFfiCallback *)));
+            if (!next) {
+                pthread_mutex_unlock(&g_cb_mutex);
+                ffi_closure_free(cb->closure);
+                free(cb);
+                set_err(errbuf, errlen, "out of C heap memory growing callback table");
+                return -1;
+            }
+            g_callbacks = next;
+            g_cb_cap = next_cap;
+        }
+        g_cb_len++;
+    }
+    cb->idx = slot;
+    cb->in_use = 1;
+    g_callbacks[slot] = cb;
+    *out_code_ptr = (uint64_t)(uintptr_t)cb->code_ptr;
+    pthread_mutex_unlock(&g_cb_mutex);
+    return 0;
+}
+
+int32_t arterial_ffi_cb_free(uint64_t code_ptr) {
+    if (code_ptr == 0) return 1;
+    pthread_mutex_lock(&g_cb_mutex);
+    for (uint64_t i = 0; i < g_cb_len; i++) {
+        ArtFfiCallback *cb = g_callbacks[i];
+        if (cb && cb->in_use && (uint64_t)(uintptr_t)cb->code_ptr == code_ptr) {
+            cb->in_use = 0;
+            cb->lisp_fn = 0;
+            g_callbacks[i] = NULL;
+            pthread_mutex_unlock(&g_cb_mutex);
+            ffi_closure_free(cb->closure);
+            free(cb);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&g_cb_mutex);
+    return -1;
+}
+
+uint64_t arterial_ffi_cb_len(void) {
+    return g_cb_len;
+}
+
+uint64_t arterial_ffi_cb_get_fn(uint64_t idx) {
+    if (idx >= g_cb_len) return 0;
+    ArtFfiCallback *cb = g_callbacks[idx];
+    return (cb && cb->in_use) ? cb->lisp_fn : 0;
+}
+
+void arterial_ffi_cb_set_fn(uint64_t idx, uint64_t lisp_fn) {
+    if (idx >= g_cb_len) return;
+    ArtFfiCallback *cb = g_callbacks[idx];
+    if (cb && cb->in_use) {
+        cb->lisp_fn = lisp_fn;
+    }
+}
+
+uint32_t arterial_ffi_cb_ret_code(uint64_t idx) {
+    if (idx >= g_cb_len || !g_callbacks[idx]) return ART_FFI_VOID;
+    return g_callbacks[idx]->ret_code;
+}
+
+uint32_t arterial_ffi_cb_n_args(uint64_t idx) {
+    if (idx >= g_cb_len || !g_callbacks[idx]) return 0;
+    return g_callbacks[idx]->n_args;
+}
+
+uint32_t arterial_ffi_cb_arg_code(uint64_t idx, uint32_t arg_idx) {
+    if (idx >= g_cb_len || !g_callbacks[idx]) return ART_FFI_VOID;
+    if (arg_idx >= g_callbacks[idx]->n_args) return ART_FFI_VOID;
+    return g_callbacks[idx]->arg_codes[arg_idx];
+}
+
+uint64_t arterial_ffi_cb_read_arg(uint64_t args_ptr, uint32_t arg_idx, uint32_t type_code) {
+    if (args_ptr == 0) return 0;
+    void **args = (void **)(uintptr_t)args_ptr;
+    const void *src = args[arg_idx];
+    if (!src) return 0;
+    switch (type_code) {
+        case ART_FFI_INT8:   { int8_t v;   memcpy(&v, src, sizeof(v)); return (uint64_t)(int64_t)v; }
+        case ART_FFI_UINT8:  { uint8_t v;  memcpy(&v, src, sizeof(v)); return (uint64_t)v; }
+        case ART_FFI_INT16:  { int16_t v;  memcpy(&v, src, sizeof(v)); return (uint64_t)(int64_t)v; }
+        case ART_FFI_UINT16: { uint16_t v; memcpy(&v, src, sizeof(v)); return (uint64_t)v; }
+        case ART_FFI_INT32:  { int32_t v;  memcpy(&v, src, sizeof(v)); return (uint64_t)(int64_t)v; }
+        case ART_FFI_UINT32: { uint32_t v; memcpy(&v, src, sizeof(v)); return (uint64_t)v; }
+        case ART_FFI_INT64:  { int64_t v;  memcpy(&v, src, sizeof(v)); return (uint64_t)v; }
+        case ART_FFI_UINT64: { uint64_t v; memcpy(&v, src, sizeof(v)); return v; }
+        case ART_FFI_FLOAT:  { uint32_t v; memcpy(&v, src, sizeof(v)); return (uint64_t)v; }
+        case ART_FFI_DOUBLE: { uint64_t v; memcpy(&v, src, sizeof(v)); return v; }
+        case ART_FFI_POINTER:
+        case ART_FFI_STRING: { void *p;    memcpy(&p, src, sizeof(p)); return (uint64_t)(uintptr_t)p; }
+        default: return 0;
+    }
+}
+
+void arterial_ffi_cb_write_ret(uint64_t ret_ptr, uint32_t type_code, uint64_t bits) {
+    if (ret_ptr == 0) return;
+    void *dst = (void *)(uintptr_t)ret_ptr;
+    switch (type_code) {
+        case ART_FFI_VOID:    break;
+        case ART_FFI_INT8:    *(ffi_sarg *)dst = (ffi_sarg)(int8_t)(int64_t)bits; break;
+        case ART_FFI_UINT8:   *(ffi_arg *)dst  = (ffi_arg)(uint8_t)bits; break;
+        case ART_FFI_INT16:   *(ffi_sarg *)dst = (ffi_sarg)(int16_t)(int64_t)bits; break;
+        case ART_FFI_UINT16:  *(ffi_arg *)dst  = (ffi_arg)(uint16_t)bits; break;
+        case ART_FFI_INT32:   *(ffi_sarg *)dst = (ffi_sarg)(int32_t)(int64_t)bits; break;
+        case ART_FFI_UINT32:  *(ffi_arg *)dst  = (ffi_arg)(uint32_t)bits; break;
+        case ART_FFI_INT64:   *(ffi_sarg *)dst = (ffi_sarg)(int64_t)bits; break;
+        case ART_FFI_UINT64:  *(ffi_arg *)dst  = (ffi_arg)bits; break;
+        case ART_FFI_FLOAT: {
+            uint32_t b = (uint32_t)bits;
+            memcpy(dst, &b, sizeof(float));
+            break;
+        }
+        case ART_FFI_DOUBLE: {
+            memcpy(dst, &bits, sizeof(double));
+            break;
+        }
+        case ART_FFI_POINTER:
+        case ART_FFI_STRING: {
+            void *p = (void *)(uintptr_t)bits;
+            memcpy(dst, &p, sizeof(void *));
+            break;
+        }
+        default: break;
+    }
+}
+
+void arterial_ffi_cb_call_enter(uint64_t state_buf) {
+    if (t_cb_depth < ART_FFI_CB_MAX_DEPTH) {
+        t_cb_state_stack[t_cb_depth++] = state_buf;
+    }
+}
+
+void arterial_ffi_cb_call_leave(void) {
+    if (t_cb_depth > 0) {
+        t_cb_depth--;
+        t_cb_state_stack[t_cb_depth] = 0;
+    }
+}
+
+uint64_t arterial_ffi_cb_active_state(void) {
+    if (t_cb_depth == 0) return 0;
+    return t_cb_state_stack[t_cb_depth - 1];
+}
+
+uint64_t arterial_ffi_cb_unregistered_refusals(void) {
+    return atomic_load_explicit(&g_unregistered_refusals, memory_order_relaxed);
 }

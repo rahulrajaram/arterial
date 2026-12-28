@@ -158,3 +158,100 @@ test "ffi blocking usleep allows concurrent STW GC and heavy allocation without 
         }
     }
 }
+
+test "ffi foreign-errno and foreign-pointer-p" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((open-fn (arterial:foreign-symbol "open"))
+       (fd (arterial:foreign-call open-fn :int :string "/nonexistent-arterial-ffi" :int 0))
+       (err (arterial:foreign-errno))
+       (p (arterial:foreign-alloc 8)))
+  (let ((res (list fd
+                   (> err 0)
+                   (arterial:foreign-pointer-p p)
+                   (arterial:foreign-pointer-p (arterial:make-foreign-pointer 0))
+                   (arterial:foreign-pointer-p 42)
+                   (arterial:foreign-pointer-p "hi")
+                   (arterial:foreign-pointer-p nil))))
+    (arterial:foreign-free p)
+    res))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(-1 T T T NIL NIL NIL)"
+            }
+        }
+    }
+}
+
+test "ffi qsort with Lisp comparator callback surviving GC inside callback" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((qsort-fn (arterial:foreign-symbol "qsort"))
+       (n 8)
+       (buf (arterial:foreign-alloc (* n 4)))
+       (vals (list 42 -7 19 0 100 -100 5 1))
+       (cb-count 0)
+       (cmp (arterial:make-foreign-callback
+              (lambda (a b)
+                (setq cb-count (+ cb-count 1))
+                (when (= cb-count 3)
+                  (arterial:gc))
+                ;; Allocate inside callback to exercise heap movement under GC.
+                (let ((x (arterial:foreign-ref a :int32 0))
+                      (y (arterial:foreign-ref b :int32 0))
+                      (tmp (list cb-count 'alive)))
+                  (declare (ignore tmp))
+                  (cond ((< x y) -1)
+                        ((> x y) 1)
+                        (t 0))))
+              :int :pointer :pointer)))
+  (let ((i 0))
+    (dolist (v vals)
+      (setf (arterial:foreign-ref buf :int32 (* i 4)) v)
+      (setq i (+ i 1))))
+  ;; Warm lazy foreign-ref before entering qsort callback.
+  (arterial:foreign-ref buf :int32 0)
+  (arterial:gc)
+  (arterial:foreign-call qsort-fn :void :pointer buf :uint64 n :uint64 4 :pointer cmp)
+  (let ((sorted nil))
+    (dotimes (j n)
+      (push (arterial:foreign-ref buf :int32 (* j 4)) sorted))
+    (arterial:free-foreign-callback cmp)
+    (arterial:foreign-free buf)
+    (list (reverse sorted) (> cb-count 0) (arterial:foreign-pointer-p cmp))))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "((-100 -7 0 1 5 19 42 100) T T)"
+            }
+        }
+    }
+}
+
+test "ffi callback errors on bad args and freeing unknown pointer" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(flet ((fails-p (fn)
+         (handler-case (progn (funcall fn) nil)
+           (error () t))))
+  (list
+    (fails-p (lambda () (arterial:make-foreign-callback 123 :int)))
+    (fails-p (lambda () (arterial:make-foreign-callback (lambda () 0) :bogus)))
+    (fails-p (lambda () (arterial:make-foreign-callback (lambda (x) x) :int :void)))
+    (fails-p (lambda () (arterial:free-foreign-callback (arterial:make-foreign-pointer 12345))))
+    (null (arterial:free-foreign-callback (arterial:make-foreign-pointer 0)))))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(T T T T T)"
+            }
+        }
+    }
+}

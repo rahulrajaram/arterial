@@ -21,6 +21,8 @@ const FFI_ERR_OFF: u64 = 4096
 const FFI_ATYPES_OFF: u64 = 5120
 const FFI_AVALS_OFF: u64 = 5376
 const FFI_RET_OFF: u64 = 5888
+const FFI_CB_STATE_OFF: u64 = 5952
+const FFI_CB_ARGS_OFF: u64 = 6208
 const FFI_ERR_LEN: u64 = 1024
 const FFI_MAX_ARGS: u64 = 64
 
@@ -62,8 +64,21 @@ fn ffi_mark(name: str) -> u64 {
         | "FOREIGN-ALLOC" | "FOREIGN-FREE" | "FOREIGN-NULL-P"
         | "FOREIGN-ADDRESS" | "MAKE-FOREIGN-POINTER"
         | "FOREIGN-REF" | "FOREIGN-CALL"
-        | "FOREIGN-STRING-TO-LISP" | "LISP-STRING-TO-FOREIGN" => LIBRARY_FUNCTION
+        | "FOREIGN-STRING-TO-LISP" | "LISP-STRING-TO-FOREIGN"
+        | "FOREIGN-ERRNO" | "FOREIGN-POINTER-P"
+        | "MAKE-FOREIGN-CALLBACK" | "FREE-FOREIGN-CALLBACK" => LIBRARY_FUNCTION
         _ => 0
+    }
+}
+
+/// Forwards all live Lisp closure roots registered in the libffi callback table.
+fn forward_ffi_callbacks(mut c: Copier) needs { Sys, std.Unsafe } {
+    let n = Sys.ffi_cb_len()
+    for i in 0..n {
+        let f = Sys.ffi_cb_get_fn(i)
+        if f != 0 {
+            Sys.ffi_cb_set_fn(i, forward(mut c, f))
+        }
     }
 }
 
@@ -204,8 +219,7 @@ fn ffi_ptr_addr(v: u64, nil_val: u64) -> Option<u64> needs { std.Unsafe } {
     .None
 }
 
-fn ffi_make_ptr(mut rt: Rt, addr: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
-    let tag = internal(mut rt, "%foreign-pointer")?
+fn ffi_make_ptr_with_tag(mut rt: Rt, tag: u64, addr: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     let addr_need = if addr >> 62 == 0 { 0 } else if addr >> 63 == 0 { object_size(header(KIND_INTEGER, 0, 8)) } else { object_size(header(KIND_INTEGER, 0, 16)) }
     let vec_need = object_size(header(KIND_VECTOR, 2, 0))
     if !has_room(mut rt, addr_need + vec_need) { return heap_error(rt) }
@@ -214,6 +228,11 @@ fn ffi_make_ptr(mut rt: Rt, addr: u64) -> Outcome needs { Sys, std.Unsafe } fail
     store(at + 8, tag)
     store(at + 16, addr_val)
     .Value(at + TAG_OBJECT)
+}
+
+fn ffi_make_ptr(mut rt: Rt, addr: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let tag = internal(mut rt, "%foreign-pointer")?
+    ffi_make_ptr_with_tag(mut rt, tag, addr)?
 }
 
 fn ffi_read_lisp_string(mut rt: Rt, addr: u64, max_len: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
@@ -448,9 +467,52 @@ fn ffi_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
                 std.ffi.MutPtr.from_raw<u64>(avals_buf + n_args * 8).write(bits)
                 n_args += 1
             }
+            let state_buf = base + FFI_CB_STATE_OFF
+            let mt = is_mt(rt)
+            store(state_buf + 0 * 8, rt.ctx)
+            store(state_buf + 1 * 8, rt.shared)
+            store(state_buf + 2 * 8, rt.thread)
+            store(state_buf + 3 * 8, if mt { 1 } else { 0 })
+            store(state_buf + 4 * 8, rt.enter_callback_at)
+            store(state_buf + 5 * 8, rt.resume_at)
+            store(state_buf + 6 * 8, ctx_get(rt, CTX_SAVED_RSP))
+            store(state_buf + 7 * 8, ctx_get(rt, CTX_SAVED_RBP))
+            store(state_buf + 8 * 8, ctx_get(rt, CTX_STACK_TOP))
+            store(state_buf + 9 * 8, rt.heap)
+            store(state_buf + 10 * 8, rt.heap_end)
+            store(state_buf + 11 * 8, rt.space_bytes)
+            store(state_buf + 12 * 8, rt.spare)
+            store(state_buf + 13 * 8, rt.reserved_end)
+            store(state_buf + 14 * 8, rt.collect_at)
+            store(state_buf + 15 * 8, rt.kept_end)
+            store(state_buf + 16 * 8, if rt.stress { 1 } else { 0 })
+            store(state_buf + 17 * 8, rt.constants)
+            store(state_buf + 18 * 8, rt.symbol_bytes_used)
+            store(state_buf + 19 * 8, rt.symbol_count)
+            store(state_buf + 20 * 8, rt.symbol_free_head)
+            store(state_buf + 21 * 8, rt.collections)
+            store(state_buf + 22 * 8, rt.bytes_copied)
+            store(state_buf + 23 * 8, rt.allocated)
+            store(state_buf + 24 * 8, if !rt.is_worker { internal(mut rt, "%foreign-pointer")? } else { 0 })
+            Sys.ffi_cb_call_enter(state_buf)
             ffi_enter_blocked(rt)
             let rc = Sys.ffi_call(fn_ptr, ret_code, atypes_buf, n_args.to_u32(), avals_buf, retbuf, errbuf, FFI_ERR_LEN)
             ffi_leave_blocked(mut rt)
+            Sys.ffi_cb_call_leave()
+            if !mt {
+                rt.heap = load(state_buf + 9 * 8)
+                rt.heap_end = load(state_buf + 10 * 8)
+                rt.spare = load(state_buf + 12 * 8)
+                rt.collect_at = load(state_buf + 14 * 8)
+                rt.kept_end = load(state_buf + 15 * 8)
+                rt.constants = load(state_buf + 17 * 8)
+                rt.symbol_bytes_used = load(state_buf + 18 * 8)
+                rt.symbol_count = load(state_buf + 19 * 8)
+                rt.symbol_free_head = load(state_buf + 20 * 8)
+                rt.collections = load(state_buf + 21 * 8)
+                rt.bytes_copied = load(state_buf + 22 * 8)
+                rt.allocated = load(state_buf + 23 * 8)
+            }
             ffi_free_temps(temps)
             if rc != 0 { return ffi_buf_error(mut rt, "foreign-call failed")? }
             ffi_encode_value(mut rt, ret_code, load(retbuf))?
@@ -471,8 +533,278 @@ fn ffi_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             let ptr = ffi_alloc_cstr(s)? ?? return ffi_error(mut rt, "lisp-string-to-foreign: argument must be a string or NIL")?
             ffi_make_ptr(mut rt, ptr)?
         }
+        .FfiErrno => {
+            ffi_from_i64(mut rt, Sys.ffi_errno().to_i64())?
+        }
+        .FfiPointerP => {
+            .Value(if ffi_is_ptr(argument(rt, 1, 0)) { rt.t } else { rt.nil })
+        }
+        .FfiMakeCallback => {
+            let lisp_fn = argument(rt, 3, 0)
+            if !is_function(lisp_fn) {
+                return ffi_error(mut rt, "make-foreign-callback: first argument must be a function")?
+            }
+            let ret_code = ffi_type_code(argument(rt, 3, 1)) ?? return ffi_error(mut rt, "make-foreign-callback: unsupported return type")?
+            let cur = argument(rt, 3, 2)
+            let n_args: u64 = 0
+            while cur != rt.nil {
+                if !is_cons(cur) {
+                    return ffi_error(mut rt, "make-foreign-callback: argument types must be a proper list")?
+                }
+                if n_args >= FFI_MAX_ARGS {
+                    return ffi_error(mut rt, "make-foreign-callback: too many argument types (max 64)")?
+                }
+                let acode = ffi_type_code(car(cur)) ?? return ffi_error(mut rt, "make-foreign-callback: unsupported argument type")?
+                if acode == FFI_TYPE_VOID {
+                    return ffi_error(mut rt, "make-foreign-callback: :void is not valid as an argument type")?
+                }
+                std.ffi.MutPtr.from_raw<u32>(atypes_buf + n_args * 4).write(acode)
+                n_args += 1
+                cur = cdr(cur)
+            }
+            let rc = Sys.ffi_cb_create(lisp_fn, ret_code, atypes_buf, n_args.to_u32(), retbuf, errbuf, FFI_ERR_LEN)
+            if rc != 0 { return ffi_buf_error(mut rt, "make-foreign-callback failed")? }
+            ffi_make_ptr(mut rt, load(retbuf))?
+        }
+        .FfiFreeCallback => {
+            let p = ffi_ptr_addr(argument(rt, 1, 0), rt.nil) ?? return ffi_error(mut rt, "free-foreign-callback: argument must be a foreign pointer")?
+            let rc = Sys.ffi_cb_free(p)
+            if rc < 0 { return ffi_error(mut rt, "free-foreign-callback: unknown callback pointer")? }
+            .Value(rt.nil)
+        }
         _ => fail refuse("unknown foreign request")
     }
+}
+
+/// Dispatches a libffi closure callback into the Lisp closure on the calling registered thread.
+/// Saves and restores all outer `CTX_*` fields so re-entering Lisp is safe even when GC triggers inside the callback.
+@c_fn("arterial_ffi_callback_dispatch") pub fn ffi_callback_dispatch(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                ffi_callback_dispatch_inner(cb_idx, args_ptr, ret_ptr)
+            }
+        }
+    }
+}
+
+fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 needs { Sys, execmem.Sys, std.Unsafe } {
+    let state_buf = Sys.ffi_cb_active_state()
+    if state_buf == 0 { return -1 }
+
+    let ctx = load(state_buf + 0 * 8)
+    let shared = load(state_buf + 1 * 8)
+    let tp = load(state_buf + 2 * 8)
+    let mt = load(state_buf + 3 * 8) != 0
+    let enter_cb_at = load(state_buf + 4 * 8)
+    let resume_at = load(state_buf + 5 * 8)
+    let outer_rsp = load(state_buf + 6 * 8)
+    let outer_rbp = load(state_buf + 7 * 8)
+    let outer_top = load(state_buf + 8 * 8)
+
+    if mt {
+        Sys.gc_leave_blocked(tp)
+    }
+
+    // Save outer context fields that the outer %ffi-call frame depends on.
+    let saved_error = load(ctx + CTX_ERROR)
+    let saved_datum = load(ctx + CTX_DATUM)
+    let saved_needed = load(ctx + CTX_NEEDED)
+    let saved_resume = load(ctx + CTX_RESUME)
+    let saved_request = load(ctx + CTX_REQUEST)
+    let saved_count = load(ctx + CTX_COUNT)
+    let saved_rax = load(ctx + CTX_SAVED_RAX)
+    let saved_rdx = load(ctx + CTX_SAVED_RDX)
+    let saved_rsi = load(ctx + CTX_SAVED_RSI)
+    let saved_rdi = load(ctx + CTX_SAVED_RDI)
+    let saved_rsp = load(ctx + CTX_SAVED_RSP)
+    let saved_rbp = load(ctx + CTX_SAVED_RBP)
+    let saved_top = load(ctx + CTX_STACK_TOP)
+    let saved_chain = load(ctx + CTX_CHAIN)
+
+    let cb_top = (outer_rsp - 64) / 16 * 16
+    store(ctx + CTX_STACK_TOP, cb_top)
+
+    let cb_rt = Rt {
+        ctx: ctx
+        code: execmem.Region.empty()
+        symbol_space: Sys.shared_get_field(shared, 13)
+        stress: load(state_buf + 16 * 8) != 0
+        heap: load(state_buf + 9 * 8)
+        heap_end: load(state_buf + 10 * 8)
+        space_bytes: load(state_buf + 11 * 8)
+        spare: load(state_buf + 12 * 8)
+        reserved_end: load(state_buf + 13 * 8)
+        collect_at: load(state_buf + 14 * 8)
+        kept_end: load(state_buf + 15 * 8)
+        stack_end: 0
+        nil: Sys.shared_get_field(shared, 17)
+        t: Sys.shared_get_field(shared, 18)
+        undefined: Sys.shared_get_field(shared, 19)
+        removed: Sys.shared_get_field(shared, 20)
+        package: Sys.shared_get_field(shared, 21)
+        handlers: Sys.shared_get_field(shared, 31)
+        restarts: Sys.shared_get_field(shared, 32)
+        formatting: Sys.shared_get_field(shared, 33)
+        standard_text: Sys.shared_get_field(shared, 34)
+        constants: load(state_buf + 17 * 8)
+        symbol_bytes_used: load(state_buf + 18 * 8)
+        symbol_count: load(state_buf + 19 * 8)
+        symbol_free_head: load(state_buf + 20 * 8)
+        collections: load(state_buf + 21 * 8)
+        bytes_copied: load(state_buf + 22 * 8)
+        allocated: load(state_buf + 23 * 8)
+        shared: shared
+        thread: tp
+        shared_sym_bytes_addr: Sys.shared_field_addr(shared, 14)
+        shared_sym_count_addr: Sys.shared_field_addr(shared, 15)
+        shared_sym_free_addr: Sys.shared_field_addr(shared, 39)
+        shared_const_addr: Sys.shared_field_addr(shared, 16)
+        is_worker: mt
+        enter_at: Sys.shared_get_field(shared, 22)
+        enter_closure_at: Sys.shared_get_field(shared, 35)
+        enter_callback_at: enter_cb_at
+        resume_at: resume_at
+        unwind_at: Sys.shared_get_field(shared, 24)
+        go_on_at: Sys.shared_get_field(shared, 25)
+        stop_at: Sys.shared_get_field(shared, 26)
+        begin_at: Sys.shared_get_field(shared, 27)
+    }
+    cb_rt.extra_segments.push(Segment { rsp: outer_rsp, rbp: outer_rbp, top: outer_top })
+    for _ in 0..16 { cb_rt.made.push(Made {}) }
+
+    if mt {
+        sync_rt_from_shared(mut cb_rt)
+    }
+
+    let n_args = Sys.ffi_cb_n_args(cb_idx)
+    let ret_code = Sys.ffi_cb_ret_code(cb_idx)
+    let ptr_tag = load(state_buf + 24 * 8)
+    let args_buf = ctx + PAGE + FFI_CB_ARGS_OFF
+    store(args_buf, n_args.to_u64())
+
+    let failed = false
+    for i in 0..n_args {
+        let acode = Sys.ffi_cb_arg_code(cb_idx, i)
+        let bits = Sys.ffi_cb_read_arg(args_ptr, i, acode)
+        let boxed: Outcome = try {
+            if acode == FFI_TYPE_POINTER {
+                ffi_make_ptr_with_tag(mut cb_rt, ptr_tag, bits)?
+            } else {
+                ffi_encode_value(mut cb_rt, acode, bits)?
+            }
+        } catch {
+            Refused { .. } => { failed = true; .Value(cb_rt.nil) }
+        }
+        if failed { break }
+        if boxed is .Value(bv) {
+            store(args_buf + (i.to_u64() + 1) * 8, bv)
+        } else {
+            failed = true
+            break
+        }
+    }
+
+    let rc: i32 = -1
+    if !failed {
+        let func = Sys.ffi_cb_get_fn(cb_idx)
+        if func != 0 {
+            ctx_set(cb_rt, CTX_ERROR, 0)
+            let v = execmem.call(enter_cb_at, func, ctx, args_buf)
+            while true {
+                let stopped = ctx_get(cb_rt, CTX_ERROR)
+                if stopped == 0 {
+                    if ret_code == FFI_TYPE_VOID {
+                        rc = 0
+                    } else {
+                        let temps: Vec<u64> = []
+                        let decoded: Option<u64> = try {
+                            ffi_decode_value(ret_code, v, cb_rt.nil, mut temps)?
+                        } catch {
+                            Refused { .. } => .None
+                        }
+                        if decoded is .Some(bits) {
+                            Sys.ffi_cb_write_ret(ret_ptr, ret_code, bits)
+                            rc = 0
+                        }
+                        ffi_free_temps(temps)
+                    }
+                    break
+                } else if stopped == WANTS_ROOM {
+                    let needed = ctx_get(cb_rt, CTX_NEEDED)
+                    let ok = if mt {
+                        make_room_mt(mut cb_rt, true, needed)
+                    } else {
+                        collect(mut cb_rt, true, needed)
+                    }
+                    if ok {
+                        ctx_set(cb_rt, CTX_ERROR, 0)
+                        v = execmem.call(resume_at, 0, ctx, 0)
+                    } else {
+                        break
+                    }
+                } else if stopped == WANTS_SAFEPOINT {
+                    if mt {
+                        Sys.gc_safepoint(tp, 1)
+                        sync_rt_from_shared(mut cb_rt)
+                    }
+                    ctx_set(cb_rt, CTX_ERROR, 0)
+                    v = execmem.call(resume_at, 0, ctx, 0)
+                } else if stopped == WANTS_ANSWER {
+                    let outcome: Outcome = try {
+                        answer_or_blame(mut cb_rt)?
+                    } catch {
+                        Refused { .. } => .Exit
+                    }
+                    if outcome is .Value(_) {
+                        ctx_set(cb_rt, CTX_ERROR, 0)
+                        v = execmem.call(resume_at, 0, ctx, 0)
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    if !mt {
+        store(state_buf + 9 * 8, cb_rt.heap)
+        store(state_buf + 10 * 8, cb_rt.heap_end)
+        store(state_buf + 12 * 8, cb_rt.spare)
+        store(state_buf + 14 * 8, cb_rt.collect_at)
+        store(state_buf + 15 * 8, cb_rt.kept_end)
+        store(state_buf + 17 * 8, cb_rt.constants)
+        store(state_buf + 18 * 8, cb_rt.symbol_bytes_used)
+        store(state_buf + 19 * 8, cb_rt.symbol_count)
+        store(state_buf + 20 * 8, cb_rt.symbol_free_head)
+        store(state_buf + 21 * 8, cb_rt.collections)
+        store(state_buf + 22 * 8, cb_rt.bytes_copied)
+        store(state_buf + 23 * 8, cb_rt.allocated)
+    }
+
+    // Restore outer context fields.
+    store(ctx + CTX_ERROR, saved_error)
+    store(ctx + CTX_DATUM, saved_datum)
+    store(ctx + CTX_NEEDED, saved_needed)
+    store(ctx + CTX_RESUME, saved_resume)
+    store(ctx + CTX_REQUEST, saved_request)
+    store(ctx + CTX_COUNT, saved_count)
+    store(ctx + CTX_SAVED_RAX, saved_rax)
+    store(ctx + CTX_SAVED_RDX, saved_rdx)
+    store(ctx + CTX_SAVED_RSI, saved_rsi)
+    store(ctx + CTX_SAVED_RDI, saved_rdi)
+    store(ctx + CTX_SAVED_RSP, saved_rsp)
+    store(ctx + CTX_SAVED_RBP, saved_rbp)
+    store(ctx + CTX_STACK_TOP, saved_top)
+    store(ctx + CTX_CHAIN, saved_chain)
+
+    if mt {
+        sync_thread_roots(cb_rt)
+        Sys.gc_enter_blocked(tp, 1)
+    }
+    rc
 }
 
 /// Lisp definitions of the exported general CFFI/FFI API in `ARTERIAL`.
@@ -513,6 +845,16 @@ fn ffi_symbol_text(name: str) -> Option<str> {
     (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
         "LISP-STRING-TO-FOREIGN" => .Some(r#"(defun arterial:lisp-string-to-foreign (string)
   (let ((r (%ffi-lisp-to-str string)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "FOREIGN-ERRNO" => .Some(r#"(defun arterial:foreign-errno ()
+  (%ffi-errno))"#)
+        "FOREIGN-POINTER-P" => .Some(r#"(defun arterial:foreign-pointer-p (object)
+  (%ffi-pointer-p object))"#)
+        "MAKE-FOREIGN-CALLBACK" => .Some(r#"(defun arterial:make-foreign-callback (function ret-type &rest arg-types)
+  (let ((r (%ffi-make-callback function ret-type arg-types)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "FREE-FOREIGN-CALLBACK" => .Some(r#"(defun arterial:free-foreign-callback (ptr)
+  (let ((r (%ffi-free-callback ptr)))
     (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
         _ => .None
     }
