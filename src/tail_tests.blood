@@ -1,0 +1,65 @@
+/// Self-tail-call optimization for fixed-arity DEFUN and LABELS functions.
+namespace arterial
+
+test "self-tail-call DEFUN runs 5,000,000 iterations without STACK-EXHAUSTED" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(defun sum-tail (n acc) (if (= n 0) acc (sum-tail (- n 1) (+ acc n)))) (sum-tail 5000000 0)") == "SUM-TAIL\n12500002500000\n"
+        // Also works inside a lexical LET inside the tail position (frame depth > loop_depth).
+        assert result_of("(defun sum-let (n acc) (if (= n 0) acc (let ((next-n (- n 1)) (next-acc (+ acc n))) (sum-let next-n next-acc)))) (sum-let 5000000 0)") == "SUM-LET\n12500002500000\n"
+        // Base case returning multiple values flows cleanly out of a self-tail-call loop.
+        assert result_of("(defun mv-tail (n a b) (if (= n 0) (values a b) (mv-tail (- n 1) b (+ a b)))) (multiple-value-list (mv-tail 10 0 1))") == "MV-TAIL\n(55 89)\n"
+        // 0-arg tail-recursive function runs cleanly via side-effect counter.
+        assert result_of("(defvar *countdown* 5000000) (defun zero-tail () (if (= *countdown* 0) :done (progn (setq *countdown* (- *countdown* 1)) (zero-tail)))) (zero-tail)") == "*COUNTDOWN*\nZERO-TAIL\n:DONE\n"
+        // COND / AND / OR / PROGN / MULTIPLE-VALUE-BIND / BLOCK (no exit capture) propagate tail position.
+        assert result_of("(defun cond-tail (n acc) (cond ((= n 0) acc) (t (cond-tail (- n 1) (+ acc n))))) (cond-tail 5000000 0)") == "COND-TAIL\n12500002500000\n"
+        assert result_of("(defun mvb-tail (n acc) (if (= n 0) acc (multiple-value-bind (q r) (floor n 1) (mvb-tail (- q 1) (+ acc q r))))) (mvb-tail 5000000 0)") == "MVB-TAIL\n12500002500000\n"
+        assert result_of("(defun blk-tail (n acc) (block b (if (= n 0) acc (blk-tail (- n 1) (+ acc n))))) (blk-tail 5000000 0)") == "BLK-TAIL\n12500002500000\n"
+    } }
+}
+
+test "self-tail-call LABELS handles simultaneous parameter swap and closures" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Simultaneous parameter swap (a b) -> (b (+ a b)) without clobbering a.
+        assert result_of("(labels ((loop-fn (a b n) (if (= n 0) a (loop-fn b (+ a b) (- n 1))))) (loop-fn 0 1 10))") == "55\n"
+        assert result_of("(labels ((loop-fn (a b n) (if (= n 0) a (loop-fn b (+ a b) (- n 1))))) (loop-fn 0 1 20))") == "6765\n"
+        // 5,000,000 iterations in a LABELS local function capturing a lexical variable (f.itself preserved).
+        assert result_of("(let ((step 1)) (labels ((step-loop (n acc) (if (= n 0) acc (step-loop (- n step) (+ acc n))))) (step-loop 5000000 0)))") == "12500002500000\n"
+        // Parameter swap across 5,000,000 iterations.
+        assert result_of("(labels ((swap-n (a b n) (if (= n 0) (list a b) (swap-n b a (- n 1))))) (swap-n 'x 'y 5000001))") == "(Y X)\n"
+    } }
+}
+
+test "self-tail-call preserves DEFUN redefinition, FLET shadowing, and boxed parameters" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Redefining the symbol function while evaluating a tail-call argument dispatches to the new definition.
+        assert result_of("(defun redef-me (n) (if (= n 0) :old (redef-me (progn (when (= n 2) (setf (symbol-function 'redef-me) (lambda (k) (list :new k)))) (- n 1))))) (redef-me 4)") == "REDEF-ME\n(:NEW 1)\n"
+        // FMAKUNBOUND during tail-call argument evaluation signals UNDEFINED-FUNCTION.
+        assert result_of("(defun unbind-me (n) (if (= n 0) :ok (unbind-me (progn (when (= n 1) (fmakunbound 'unbind-me)) (- n 1))))) (handler-case (unbind-me 3) (undefined-function () :unbound))") == "UNBIND-ME\n:UNBOUND\n"
+        // FLET shadowing a global function of the same name calls the global function, not itself.
+        assert result_of("(defun shadow-fn (x) (list :global x)) (flet ((shadow-fn (x) (shadow-fn (+ x 10)))) (shadow-fn 5))") == "SHADOW-FN\n(:GLOBAL 15)\n"
+        // Boxed parameters (captured in closures) get a fresh box on every tail iteration.
+        assert result_of("(defun box-tail (n acc) (if (= n 0) (mapcar #'funcall acc) (box-tail (- n 1) (cons (lambda () n) acc)))) (box-tail 4 nil)") == "BOX-TAIL\n(1 2 3 4)\n"
+        // Wrong-arity self-call still signals PROGRAM-ERROR.
+        assert result_of("(defun bad-arity (n) (if (= n 0) :ok (bad-arity 1 2))) (handler-case (bad-arity 1) (program-error () :err))") == "BAD-ARITY\n:ERR\n"
+    } }
+}
+
+test "non-tail, UNWIND-PROTECT, special LET, and CATCH self-calls keep full semantics" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Non-tail self-call still accumulates normally.
+        assert result_of("(defun fact (n) (if (= n 0) 1 (* n (fact (- n 1))))) (fact 10)") == "FACT\n3628800\n"
+        // UNWIND-PROTECT around self-call runs cleanup at every level.
+        assert result_of("(defvar *log* nil) (defun uwp-rec (n) (if (= n 0) 0 (unwind-protect (uwp-rec (- n 1)) (push n *log*)))) (list (uwp-rec 4) *log*)") == "*LOG*\nUWP-REC\n(0 (4 3 2 1))\n"
+        // Special binding around self-call binds and unbinds at every level.
+        assert result_of("(defvar *dyn* 0) (defvar *seen* nil) (defun dyn-rec (n) (push *dyn* *seen*) (if (= n 0) *dyn* (let ((*dyn* (+ *dyn* n))) (dyn-rec (- n 1))))) (list (dyn-rec 3) (nreverse *seen*))") == "*DYN*\n*SEEN*\nDYN-REC\n(6 (0 3 5 6))\n"
+        // CATCH around self-call stays active for THROW from a deeper call.
+        assert result_of("(defun catch-rec (n) (if (= n 0) (throw 'hit :caught) (catch 'other (catch-rec (- n 1))))) (catch 'hit (catch-rec 3))") == "CATCH-REC\n:CAUGHT\n"
+    } }
+}
+
+test "WITH-CALL-LIMIT interrupts infinite self-tail-recursive DEFUN and LABELS" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(defun inf-defun (n) (inf-defun (+ n 1))) (handler-case (arterial:with-call-limit (500) (inf-defun 0)) (arterial:call-limit-exceeded () :stopped))") == "INF-DEFUN\n:STOPPED\n"
+        assert result_of("(handler-case (arterial:with-call-limit (500) (labels ((inf-lbl (n) (inf-lbl (+ n 1)))) (inf-lbl 0))) (arterial:call-limit-exceeded () :stopped))") == ":STOPPED\n"
+    } }
+}
