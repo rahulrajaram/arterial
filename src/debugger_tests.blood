@@ -1,0 +1,81 @@
+/// Tests for BREAK, INVOKE-DEBUGGER REPL, STEP macro, and ABORT/USE-VALUE restarts.
+namespace arterial
+
+test "BREAK honors *debugger-hook* and binds CONTINUE restart returning NIL" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let got = result_of("(let ((seen nil)) (let ((*debugger-hook* (lambda (c h) (declare (ignore h)) (setq seen (princ-to-string c)) (continue c)))) (list (break \"hi ~D\" 42) seen)))")
+        assert got == "(NIL \"hi 42\")\n"
+    } }
+}
+
+test "BREAK debugger REPL handles :c, :a, :bt, :up, :down, :r N, :help, and Lisp eval on *debug-io*" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // :c continues and BREAK returns NIL
+        let c_res = result_of("(with-input-from-string (in (format nil \":c~%\")) (with-output-to-string (out) (let ((*debug-io* (make-two-way-stream in out))) (prin1 (break \"msg ~A\" 7) out))))")
+        assert c_res.contains("debugger invoked on SIMPLE-CONDITION: msg 7")
+        assert c_res.contains("[CONTINUE]")
+        assert c_res.contains("NIL")
+
+        // :a invokes active ABORT restart
+        let a_res = result_of("(restart-case (with-input-from-string (in (format nil \":a~%\")) (let ((*debug-io* (make-two-way-stream in (make-string-output-stream)))) (break \"bye\"))) (abort () 'aborted))")
+        assert a_res == "ABORTED\n"
+
+        // :bt, :up, :down, :help, Lisp eval, and :r 0
+        let bt_res = result_of("(defun inner-fn (x) (break \"at ~D\" x)) (defun outer-fn (y) (inner-fn (+ y 1))) (with-input-from-string (in (format nil \":bt~%:up~%:down~%(+ 10 20)~%:help~%:r 0~%\")) (with-output-to-string (out) (let ((*debug-io* (make-two-way-stream in out))) (outer-fn 4))))")
+        assert bt_res.contains("INNER-FN")
+        assert bt_res.contains("OUTER-FN")
+        assert bt_res.contains("30")
+        assert bt_res.contains("Debugger commands:")
+    } }
+}
+
+test "BREAK and INVOKE-DEBUGGER exit cleanly on EOF on *debug-io* without hanging" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // With an active ABORT restart, EOF invokes ABORT.
+        let r1 = result_of("(restart-case (with-input-from-string (in \"\") (let ((*debug-io* (make-two-way-stream in (make-string-output-stream)))) (break \"eof test\"))) (abort () 'eof-aborted))")
+        assert r1 == "EOF-ABORTED\n"
+
+        // Without an active ABORT restart, EOF falls back to normal condition error reporting.
+        let r2 = result_of("(with-input-from-string (in \"\") (let ((*debug-io* (make-two-way-stream in (make-string-output-stream)))) (break \"eof fail\")))")
+        assert r2 == "ERROR SIMPLE-CONDITION\n"
+    } }
+}
+
+test "STEP preserves multiple values, lexical bindings, handles EOF silently, and honors :step/:next/:continue/:abort" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // EOF on *debug-io* runs silently and preserves multiple values and lexical bindings.
+        let s1 = result_of("(let ((x 10)) (with-input-from-string (in \"\") (with-output-to-string (out) (let ((*debug-io* (make-two-way-stream in out))) (prin1 (multiple-value-list (step (values (+ x 1) (+ x 2)))) out)))))")
+        assert s1 == "\"(11 12)\"\n"
+
+        // :step prints form and result; :continue finishes remaining forms.
+        let s2 = result_of("(with-input-from-string (in (format nil \":s~%:s~%:c~%\")) (with-output-to-string (out) (let ((*debug-io* (make-two-way-stream in out))) (prin1 (step (+ 1 (* 2 3))) out))))")
+        assert s2.contains("step[0]> (+ 1 (* 2 3))")
+        assert s2.contains("=> 7")
+
+        // :next skips subform prompts and shows result of outer form.
+        let s3 = result_of("(with-input-from-string (in (format nil \":n~%\")) (with-output-to-string (out) (let ((*debug-io* (make-two-way-stream in out))) (prin1 (step (+ 1 (* 2 3))) out))))")
+        assert s3.contains("step[0]> (+ 1 (* 2 3))")
+        assert !s3.contains("step[1]>")
+        assert s3.contains("=> 7")
+
+        // :abort invokes STEP's ABORT restart.
+        let s4 = result_of("(with-input-from-string (in (format nil \":a~%\")) (let ((*debug-io* (make-two-way-stream in (make-string-output-stream)))) (step (+ 1 2))))")
+        assert s4 == "NIL\n"
+    } }
+}
+
+test "ABORT and USE-VALUE restarts work programmatically including OPEN and LOAD" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // LOAD binds an ABORT restart returning NIL.
+        let l_res = result_of("(let ((s (make-string-input-stream \"(abort)\"))) (load s))")
+        assert l_res == "NIL\n"
+
+        // USE-VALUE restart via restart-case and CL:USE-VALUE invoker.
+        let u_res = result_of("(handler-bind ((error (lambda (c) (use-value 99 c)))) (restart-case (error \"missing\") (use-value (v) v)))")
+        assert u_res == "99\n"
+
+        // OPEN binds a USE-VALUE restart on file-error when a file does not exist.
+        let o_res = result_of("(let ((used nil)) (handler-bind ((file-error (lambda (c) (unless used (setq used t) (use-value \"/dev/null\" c))))) (let ((s (open \"/nonexistent-arterial-debugger-test-file\"))) (prog1 (streamp s) (close s)))))")
+        assert o_res == "T\n"
+    } }
+}

@@ -18,15 +18,15 @@ check 0 "ERROR" "'error"
 check 1 "ERROR TYPE-ERROR | 2" "(car 1) 2"
 check 1 "1 | ERROR UNDEFINED-FUNCTION NO-SUCH" "1 (no-such)"
 check 1 "ERROR TYPE-ERROR | ERROR UNBOUND-VARIABLE X | 3" "(car 1) x 3"
-check 3 "1" "1 (break \"x\") 2"
-check 3 "ERROR TYPE-ERROR" "(car 1) (break \"x\") 2"
+check 3 "1" "1 (dribble \"x\") 2"
+check 3 "ERROR TYPE-ERROR" "(car 1) (dribble \"x\") 2"
 check 1 "ERROR TYPE-ERROR | ERROR END-OF-FILE" "(car 1) (list 1"
 check 1 "1 | ERROR READER-ERROR" "1 ) 2"
 check 1 "ERROR READER-ERROR" "(no-package:f) 2"
 check 0 '1 | (#P"a") | 2' '1 (list #p"a") 2'
 check 3 "1" '1 (list #p"a[b]") 2'
 # A refusal where handlers wait says why none of them saw it.
-printf '(handler-case (break "x") (error () 1))' >"$tmp/p.lisp"
+printf '(handler-case (dribble "x") (error () 1))' >"$tmp/p.lisp"
 timeout 10 ./arterial "$tmp/p.lisp" 2>&1 | grep -q 'note: arterial stopped on purpose' || { echo "FAIL a refusal inside HANDLER-CASE has no note"; bad=1; }
 runs=$((runs + 1)); timeout 10 ./arterial "$tmp/none.lisp" 2>/dev/null; [ $? = 2 ] || { echo "FAIL a missing file: want status 2"; bad=1; }
 # The file of diagnostics must not take the place of the program, by whatever name.

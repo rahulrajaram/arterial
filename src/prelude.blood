@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1364] = [
+const LIBRARY: [Definition; 1372] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1407,11 +1407,128 @@ const LIBRARY: [Definition; 1364] = [
     (unwind-protect (progn (setq text (let ((%standard-text :report)) (%report-text condition))) (setq is-made t))
       (if (and (not is-made) (= reports (%count-reports nil))) (%end-report "its report failed: it left for a place outside of it")))
     (%end-report text)))"# },
-    // The debugger is the report that ends the form, so all that can come before it is the function of the program.
+    // The debugger checks *DEBUGGER-HOOK* first, then enters the debugger REPL on *DEBUG-IO*.
+    // On EOF on *DEBUG-IO*, it invokes an active ABORT restart if present, or falls back to %uncaught.
     Definition { name: "INVOKE-DEBUGGER", text: r#"(defun invoke-debugger (condition)
   (unless (%is-condition condition (%condition-number 'condition)) (%wrong-type condition 16 0))
   (%call-debugger-hook condition)
+  (let ((res (%debug-repl condition)))
+    (when (eq res :eof)
+      (let ((ab (find-restart 'abort condition)))
+        (when ab (invoke-restart ab)))))
   (%uncaught condition))"# },
+    Definition { name: "%dbg-trim", text: r#"(defun %dbg-trim (s)
+  (let ((len (length s)) (start 0) (end 0))
+    (setq end len)
+    (tagbody l
+      (when (and (< start end)
+                 (let ((c (char s start)))
+                   (or (char= c #\Space) (char= c #\Tab) (char= c #\Return))))
+        (setq start (+ start 1)) (go l)))
+    (tagbody r
+      (when (and (> end start)
+                 (let ((c (char s (- end 1))))
+                   (or (char= c #\Space) (char= c #\Tab) (char= c #\Return))))
+        (setq end (- end 1)) (go r)))
+    (subseq s start end)))"# },
+    Definition { name: "%dbg-show-restarts", text: r#"(defun %dbg-show-restarts (restarts io)
+  (if (null restarts)
+      (write-line "restarts: (none)" io)
+      (let ((i 0))
+        (write-line "restarts:" io)
+        (dolist (r restarts)
+          (format io "  ~D: [~A] ~A~%" i (restart-name r) r)
+          (setq i (+ i 1))))))"# },
+    Definition { name: "%dbg-show-bt", text: r#"(defun %dbg-show-bt (frames current io)
+  (if (null frames)
+      (write-line "backtrace: (empty)" io)
+      (let ((i 0))
+        (dolist (f frames)
+          (format io "~A ~2D: ~A~%" (if (= i current) ">" " ") i f)
+          (setq i (+ i 1))))))"# },
+    Definition { name: "%dbg-parse-restart-arg", text: r#"(defun %dbg-parse-restart-arg (cmd)
+  (let ((sp (position #\Space cmd)))
+    (when sp
+      (let ((arg (%dbg-trim (subseq cmd (+ sp 1)))))
+        (when (> (length arg) 0)
+          (ignore-errors (parse-integer arg :junk-allowed nil)))))))"# },
+    Definition { name: "%dbg-print-banner", text: r#"(defun %dbg-print-banner (condition restarts frames io)
+  (format io "~&debugger invoked on ~S: ~A~%" (type-of condition) condition)
+  (%dbg-show-restarts restarts io)
+  (when frames
+    (format io "  (~D frame~:P; :bt to inspect)~%" (length frames))))"# },
+    Definition { name: "%debug-repl", text: r#"(defun %debug-repl (condition)
+  (let* ((io *debug-io*)
+         (restarts (compute-restarts condition))
+         (frames (%backtrace 50))
+         (frame-idx 0)
+         (max-idx (if frames (- (length frames) 1) 0))
+         (banner-shown nil)
+         (eof (list :eof))
+         (first-line (read-line io nil eof)))
+    (when (eq first-line eof)
+      (return-from %debug-repl :eof))
+    (let ((pending first-line))
+      (tagbody loop
+        (unless banner-shown
+          (%dbg-print-banner condition restarts frames io)
+          (setq banner-shown t))
+        (let ((raw (if pending
+                       (let ((p pending)) (setq pending nil) p)
+                       (progn
+                         (write-string "debug> " io)
+                         (finish-output io)
+                         (read-line io nil eof)))))
+          (when (eq raw eof)
+            (return-from %debug-repl :eof))
+          (let* ((line (%dbg-trim raw))
+                 (lower (string-downcase line)))
+            (cond
+              ((= (length line) 0) nil)
+              ((or (string= lower ":continue") (string= lower ":c"))
+               (let ((r (find-restart 'continue condition)))
+                 (if r
+                     (invoke-restart r)
+                     (write-line "No CONTINUE restart is active." io))))
+              ((or (string= lower ":abort") (string= lower ":a")
+                   (string= lower ":quit") (string= lower ":q"))
+               (let ((r (find-restart 'abort condition)))
+                 (if r
+                     (invoke-restart r)
+                     (return-from %debug-repl :abort))))
+              ((or (string= lower ":bt") (string= lower ":backtrace"))
+               (%dbg-show-bt frames frame-idx io))
+              ((string= lower ":up")
+               (if frames
+                   (progn
+                     (if (< frame-idx max-idx) (setq frame-idx (+ frame-idx 1)))
+                     (format io "> ~2D: ~A~%" frame-idx (nth frame-idx frames)))
+                   (write-line "No frames." io)))
+              ((string= lower ":down")
+               (if frames
+                   (progn
+                     (if (> frame-idx 0) (setq frame-idx (- frame-idx 1)))
+                     (format io "> ~2D: ~A~%" frame-idx (nth frame-idx frames)))
+                   (write-line "No frames." io)))
+              ((or (string= lower ":help") (string= lower ":h"))
+               (write-line "Debugger commands: :continue (:c), :abort (:a), :restart N (:r N), :bt (:backtrace), :up, :down, :help (:h), :quit (:q), or a Lisp form." io))
+              ((or (and (>= (length lower) 8) (string= (subseq lower 0 8) ":restart"))
+                   (and (>= (length lower) 2) (string= (subseq lower 0 2) ":r")
+                        (or (= (length lower) 2) (char= (char lower 2) #\Space))))
+               (let ((n (%dbg-parse-restart-arg line)))
+                 (if (and (integerp n) (>= n 0) (< n (length restarts)))
+                     (invoke-restart-interactively (nth n restarts))
+                     (format io "Invalid restart number.~%"))))
+              (t
+               (handler-case
+                   (let ((vals (multiple-value-list (eval (read-from-string line)))))
+                     (if vals
+                         (dolist (v vals) (prin1 v io) (terpri io))
+                         (write-line "; No value" io)))
+                 (error (e)
+                   (format io "Error: ~A~%" e))))))
+          (finish-output io)
+          (go loop))))))"# },
     Definition { name: "%call-debugger-hook", text: r#"(defun %call-debugger-hook (condition)
   (let ((hook *debugger-hook*))
     (when hook (let ((*debugger-hook* nil)) (%call-program hook condition hook)))))"# },
@@ -1992,7 +2109,8 @@ const LIBRARY: [Definition; 1364] = [
           (*readtable* *readtable*)
           (eof (cons nil nil)))
       (unwind-protect
-          (let ((first (peek-char nil stream nil eof)))
+          (restart-case
+              (let ((first (peek-char nil stream nil eof)))
             (if (and (characterp first) (char= first #\A))
                 (let ((head (make-string 8)) (n 0))
                   (tagbody rd
@@ -2050,6 +2168,7 @@ const LIBRARY: [Definition; 1364] = [
                       (let ((val (eval (%fasl-rewrite-bq form))))
                         (when print (format t "~S~%" val)))
                       (go next))))))
+            (abort () :report "Abort loading file." (return-from load nil)))
         (unless is-stream (close stream)))
       t)))"# },
     Definition { name: "%mc-table", text: r#"(defun %mc-table ()
@@ -2337,7 +2456,19 @@ const LIBRARY: [Definition; 1364] = [
         (if (< fd 0)
             (if (or (null if-does-not-exist) (null if-exists))
                 nil
-                (error 'file-error :pathname path))
+                (let ((retry-path path))
+                  (tagbody open-retry
+                    (restart-case (error 'file-error :pathname retry-path)
+                      (use-value (new-filespec)
+                        :report "Use a different pathname."
+                        (setq retry-path (%physical-pathname new-filespec))
+                        (let* ((rname (%native-namestring retry-path))
+                               (rfd (if rname (%file-open rname flags) -1)))
+                          (when (>= rfd 0)
+                            (let ((st (%make-structure stream (vector 'file-stream nil "" 0 0 nil 0 rfd direction retry-path upgraded (if (> width 0) (cons width signed-p) nil)))))
+                              (when (eq direction :probe) (close st))
+                              (return-from open st)))
+                          (go open-retry)))))))
             (let ((bspec (if (> width 0) (cons width signed-p) nil))
                   (st (%make-structure stream (vector 'file-stream nil "" 0 0 nil 0 fd direction (pathname filespec) upgraded (if (> width 0) (cons width signed-p) nil)))))
               (when (eq direction :probe) (close st))
@@ -3272,8 +3403,12 @@ const LIBRARY: [Definition; 1364] = [
            (setq %trace-active nil))
          (%reverse removed)))))"# },
     Definition { name: "BREAK", text: r#"(defun break (&optional (format-control "Break") &rest format-arguments)
-  (declare (ignore format-arguments))
-  (%refuse "BREAK interactive debugger is not supported:" format-control))"# },
+  (let ((condition (make-condition 'simple-condition
+                                   :format-control format-control
+                                   :format-arguments format-arguments)))
+    (with-simple-restart (continue "Return from BREAK.")
+      (invoke-debugger condition)))
+  nil)"# },
     Definition { name: "DEFINE-MODIFY-MACRO", text: r#"(defmacro define-modify-macro (name lambda-list function &optional doc-string)
   (unless (symbolp name) (%malformed "DEFINE-MODIFY-MACRO needs a symbol name:" name))
   (unless (symbolp function) (%malformed "DEFINE-MODIFY-MACRO needs a symbol function:" function))
@@ -8462,7 +8597,94 @@ const LIBRARY: [Definition; 1364] = [
     Definition { name: "INSPECT", text: r#"(defun inspect (object) object)"# },
     Definition { name: "ED", text: r#"(defun ed (&optional x) (declare (ignore x)) nil)"# },
     Definition { name: "DRIBBLE", text: r#"(defun dribble (&optional pathname) (%refuse "DRIBBLE is not supported:" pathname))"# },
-    Definition { name: "STEP", text: r#"(defmacro step (form) form)"# },
+    Definition { name: "%step-form", text: r#"(defun %step-form (state form thunk)
+  (let ((mode (svref state 0))
+        (depth (svref state 1))
+        (target (svref state 2))
+        (io *debug-io*)
+        (eof (list :eof)))
+    (when (eq mode :continue)
+      (return-from %step-form (values-list (funcall thunk))))
+    (when (and (eq mode :next) (> depth target))
+      (setf (svref state 1) (+ depth 1))
+      (unwind-protect
+          (return-from %step-form (values-list (funcall thunk)))
+        (setf (svref state 1) depth)))
+    (let ((line (read-line io nil eof)))
+      (when (eq line eof)
+        (setf (svref state 0) :continue)
+        (return-from %step-form (values-list (funcall thunk))))
+      (let* ((cmd (string-downcase (%dbg-trim line)))
+             (show-result t))
+        (cond
+          ((or (string= cmd ":continue") (string= cmd ":c"))
+           (setf (svref state 0) :continue)
+           (setq show-result nil))
+          ((or (string= cmd ":abort") (string= cmd ":a")
+               (string= cmd ":quit") (string= cmd ":q"))
+           (abort))
+          ((or (string= cmd ":next") (string= cmd ":n"))
+           (setf (svref state 0) :next)
+           (setf (svref state 2) depth))
+          (t
+           (setf (svref state 0) :step)))
+        (format io "~&step[~D]> ~S~%" depth form)
+        (finish-output io)
+        (setf (svref state 1) (+ depth 1))
+        (let ((vals (unwind-protect (funcall thunk)
+                      (setf (svref state 1) depth))))
+          (when show-result
+            (if vals
+                (format io "  => ~{~S~^, ~}~%" vals)
+                (format io "  => (no values)~%"))
+            (finish-output io))
+          (values-list vals))))))"# },
+    Definition { name: "%step-instrument", text: r#"(defun %step-instrument (state form &optional (expand-depth 0))
+  (cond
+    ((atom form)
+     `(%step-form ,state ',form (lambda () (multiple-value-list ,form))))
+    ((not (symbolp (car form)))
+     `(%step-form ,state ',form (lambda () (multiple-value-list ,form))))
+    ((or (eq (car form) 'quote) (eq (car form) 'function) (eq (car form) 'go))
+     form)
+    ((eq (car form) 'progn)
+     `(%step-form ,state ',form
+        (lambda () (multiple-value-list (progn ,@(mapcar (lambda (x) (%step-instrument state x expand-depth)) (cdr form)))))))
+    ((eq (car form) 'if)
+     (let ((test (cadr form))
+           (then-f (caddr form))
+           (has-else (cdddr form))
+           (else-f (cadddr form)))
+       `(%step-form ,state ',form
+          (lambda () (multiple-value-list
+            (if ,(%step-instrument state test expand-depth)
+                ,(%step-instrument state then-f expand-depth)
+                ,@(if has-else (list (%step-instrument state else-f expand-depth)) nil)))))))
+    ((eq (car form) 'setq)
+     (let ((pairs nil) (rest (cdr form)))
+       (tagbody p
+         (when (and (consp rest) (consp (cdr rest)))
+           (setq pairs (cons (%step-instrument state (cadr rest) expand-depth) (cons (car rest) pairs)))
+           (setq rest (cddr rest))
+           (go p)))
+       `(%step-form ,state ',form
+          (lambda () (multiple-value-list (setq ,@(nreverse pairs)))))))
+    ((special-operator-p (car form))
+     `(%step-form ,state ',form (lambda () (multiple-value-list ,form))))
+    ((and (< expand-depth 16) (macro-function (car form)))
+     (multiple-value-bind (expanded expanded-p) (macroexpand-1 form)
+       (if expanded-p
+           (%step-instrument state expanded (+ expand-depth 1))
+           `(%step-form ,state ',form (lambda () (multiple-value-list ,form))))))
+    (t
+     `(%step-form ,state ',form
+        (lambda () (multiple-value-list (,(car form) ,@(mapcar (lambda (x) (%step-instrument state x expand-depth)) (cdr form)))))))))"# },
+    Definition { name: "STEP", text: r#"(defmacro step (form)
+  (let ((st (gensym "STEP-STATE")))
+    `(restart-case
+         (let ((,st (vector :step 0 0)))
+           ,(%step-instrument st form))
+       (abort () :report "Abort STEP." nil))))"# },
     Definition { name: "STREAM-EXTERNAL-FORMAT", text: r#"(defun stream-external-format (stream)
   (unless (streamp stream) (error 'type-error :datum stream :expected-type 'stream))
   :default)"# },
