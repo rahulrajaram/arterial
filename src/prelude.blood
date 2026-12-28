@@ -232,7 +232,8 @@ const LIBRARY: [Definition; 1309] = [
     Definition { name: "LENGTH", text: r#"(defun length (x)
   (cond ((stringp x) (%string-length x)) ((simple-vector-p x) (%vector-length x)) ((%filled-p x) (%filled x)) ((%bits-p x) (%bits-length x)) (t (let ((n (%conses x))) (when (< n 0) (setq n 0) (dolist (y x) (setq n (1+ n)))) n))))"# },
     Definition { name: "REVERSE", text: r#"(defun reverse (x)
-  (cond ((%empty-string-p x) (%make-string 0 nil)) ((stringp x) (%reverse-string x)) ((%textp x) (%reverse-string (%copy-filled x)))
+  (cond ((%empty-string-p x) (if (zerop (length x)) (%make-string 0 nil) (%reverse-string x)))
+        ((stringp x) (%reverse-string x)) ((%textp x) (%reverse-string (%copy-filled x)))
         ((bit-vector-p x) (%bits-of (%reverse (%elements x 0 nil)) (length x)))
         ((vectorp x) (%vector-of (%reverse (%elements x 0 nil)) (length x))) (t (%reverse x))))"# },
     Definition { name: "%reverse", text: r#"(defun %reverse (list) (let ((out nil)) (dolist (x list out) (setq out (cons x out)))))"# },
@@ -584,6 +585,7 @@ const LIBRARY: [Definition; 1309] = [
       (broadcast-stream (if behind (%element-type-of (car (last behind))) t))
       (synonym-stream (%element-type-of (car behind)))
       (file-stream (if (>= (length state) 11) (svref state 10) 'character))
+      (string-stream (if (and (consp state) (eq (car state) :nil)) nil 'character))
       (t 'character))))"# },
 
     Definition { name: "STREAMP", text: r#"(defun streamp (object) (%structure-p object stream))"# },
@@ -870,8 +872,16 @@ const LIBRARY: [Definition; 1309] = [
     (return-from %equal
       (cond ((eq a b) t)
             ((consp a) (when (and (consp b) (%equal (car a) (car b))) (setq a (cdr a)) (setq b (cdr b)) (go next)))
-            ((and (stringp a) (stringp b)) (%equal-strings a b))
-            ((and (%textp a) (%textp b)) (%equal-strings (%name a) (%name b)))
+            ((and (stringp a) (stringp b))
+             (cond ((and (or (%nil-string-p a) (%nil-string-p b)) (= (%string-length a) (%string-length b)) (plusp (%string-length a)))
+                    (%refuse "cannot read elements of an array of element type NIL:" (if (%nil-string-p a) a b)))
+                   (t (%equal-strings a b))))
+            ((and (%textp a) (%textp b))
+             (cond ((or (%empty-string-p a) (%empty-string-p b))
+                    (cond ((/= (length a) (length b)) nil)
+                          ((zerop (length a)) t)
+                          (t (%refuse "cannot read elements of an array of element type NIL:" (if (%empty-string-p a) a b)))))
+                   (t (%equal-strings (%name a) (%name b)))))
             ((pathnamep a) (%same-pathnames a b))
             ((bit-vector-p a) (and (bit-vector-p b) (%equal-bits a b)))
             (t (eql a b))))))"# },
@@ -995,7 +1005,13 @@ const LIBRARY: [Definition; 1309] = [
     Definition { name: "SIGNAL", text: r#"(defun signal (datum &rest arguments) (%signal (%to-condition datum 'simple-condition arguments)) nil)"# },
     // The host calls this for an error that it has found, at the place where the error is.
     Definition { name: "%error-found", text: r#"(defun %error-found (type code datum address frame)
-  (let* ((detail (%error-detail)) (expected (if (eq type 'type-error) (or (%expected-type code) %expected '%unknown))) (%expected nil))
+  (let* ((detail (%error-detail))
+         (expected (if (eq type 'type-error)
+                       (let ((found (%expected-type code)))
+                         (cond ((eq found '%nil-type) nil)
+                               (found found)
+                               (t (or %expected '%unknown))))))
+         (%expected nil))
     (%offer (%make-condition (if (and detail (eq type 'program-error)) 0 type)
                               (cond ((eq type 'type-error) (list :datum datum :expected-type expected))
                                     ((or (eq type 'unbound-variable) (eq type 'undefined-function)) (list :name datum))
@@ -2003,7 +2019,13 @@ const LIBRARY: [Definition; 1309] = [
                     (if (eq (%file-write (svref st 7) string) t)
                         (error 'stream-error :stream stream))))
                  (t (%write stream string))))
-          ((null (cdr parts)) (%add-part parts string))
+          ((null (cdr parts))
+           (if (eq (car parts) :nil)
+               (when (< 0 (%string-length string))
+                 (if (%nil-string-p string)
+                     (%refuse "cannot read elements of an array of element type NIL:" string)
+                     (error 'type-error :datum (char string 0) :expected-type nil)))
+               (%add-part parts string)))
           ((eq (cdr parts) :closed) (error 'stream-error :stream stream))
           ((not (consp (cdr parts))) (%refuse "this stream is used after the WITH-OUTPUT-TO-STRING or FORMAT that made it:" stream))
           ((eq (car (cdr parts)) :block) (if (< 0 (%string-length string)) (%record parts string)))
@@ -2047,10 +2069,14 @@ const LIBRARY: [Definition; 1309] = [
     Definition { name: "%finish", text: r#"(defun %finish (stream)
   (let ((text (%stream-text stream))) (%set-cdr (%slot stream stream 0) t) text))"# },
     Definition { name: "MAKE-STRING-OUTPUT-STREAM", text: r#"(defun make-string-output-stream (&key (element-type 'character))
-  (unless (%memq (%known-type element-type) '(character base-char standard-char)) (%refuse "this element type of a string stream is not supported:" element-type))
-  (%string-stream))"# },
+  (let ((kind (%upgraded element-type t)))
+    (cond ((null kind) (%make-structure stream (list :nil)))
+          ((eq kind 'character) (%string-stream))
+          (t (%refuse "this element type of a string stream is not supported:" element-type)))))"# },
     Definition { name: "GET-OUTPUT-STREAM-STRING", text: r#"(defun get-output-stream-string (stream)
-  (let ((text (%stream-text stream))) (%set-car (%slot stream stream 0) nil) text))"# },
+  (let ((text (%stream-text stream)))
+    (unless (eq (car (%slot stream stream 0)) :nil) (%set-car (%slot stream stream 0) nil))
+    text))"# },
     // The part of a string that :START and :END give.
     Definition { name: "%bounded", text: r#"(defun %bounded (string start end)
   (unless (stringp string) (if (%textp string) (setq string (%copy-filled string)) (%wrong-type string 6 0)))
@@ -2087,12 +2113,14 @@ const LIBRARY: [Definition; 1309] = [
   (if (simple-vector-p state) (return-from %begins-line (if (svref state 2) (%begins-line (car (last (svref state 2)))) t)))
   (setq parts (car state))
   (if (consp (cdr state)) (return-from %begins-line (%begins-line (car (cdr state)))))
+  (if (eq parts :nil) (return-from %begins-line t))
   (if parts (eq (char (car parts) (- (%string-length (car parts)) 1)) #\Newline) t))"# },
     // How many characters stand on the line that has begun.
     Definition { name: "%column", text: r#"(defun %column (stream &aux (state (%slot (setq stream (%writer-of stream)) stream 0)) (count 0))
   (if (integerp state) (return-from %column (%column-of state)))
   (if (simple-vector-p state) (return-from %column (if (svref state 2) (%column (car (last (svref state 2)))) 0)))
   (if (consp (cdr state)) (return-from %column (%column (car (cdr state)))))
+  (if (eq (car state) :nil) (return-from %column 0))
   (dolist (part (car state) count)
     (let ((i (%string-length part)))
       (tagbody next
@@ -2244,7 +2272,7 @@ const LIBRARY: [Definition; 1309] = [
   (if (or (not (%structure-p stream stream)) (not (eq (%stream-type stream) 'string-stream))) (%wrong-type stream 26 0))
   (if (simple-vector-p (%slot stream stream 0)) (%wrong-type stream 43 0))
   (if (consp (cdr (%slot stream stream 0))) (%refuse "the text of a stream inside ~( of FORMAT cannot be taken:" stream))
-  (%join (car (%slot stream stream 0))))"# },
+  (if (eq (car (%slot stream stream 0)) :nil) (%make-string 0 nil) (%join (car (%slot stream stream 0)))))"# },
     Definition { name: "PRINC-TO-STRING", text: r#"(defun princ-to-string (object) (let ((*print-escape* nil) (*print-readably* nil)) (%shown object nil)))"# },
     Definition { name: "PRIN1-TO-STRING", text: r#"(defun prin1-to-string (object) (%shown object t))"# },
     // Writes what PRIN1 writes, or PRINC. A report gets the stream itself: it can ask where a line begins, or use it by its name.
@@ -4939,7 +4967,7 @@ const LIBRARY: [Definition; 1309] = [
         ((%keywordp object) 'keyword)
         ((symbolp object) 'symbol)
         ((consp object) 'cons)
-        ((%empty-string-p object) (list (if (stringp object) 'simple-array 'array) nil '(0)))
+        ((%empty-string-p object) (list (if (stringp object) 'simple-array 'array) nil (list (array-total-size object))))
         ((stringp object) 'string)
         ((%textp object) (list 'vector 'character (array-total-size object)))
         ((simple-vector-p object) 'simple-vector)
@@ -6801,8 +6829,10 @@ const LIBRARY: [Definition; 1309] = [
         ((symbolp x) (%sxhash-depth (symbol-name x) (- depth 1)))
         ((stringp x)
          (let ((h 0) (n (%string-length x)))
-           (dotimes (i (min n 64) h)
-             (setq h (logand (+ (* h 31) (char-code (char x i))) 536870911)))))
+           (if (and (%nil-string-p x) (plusp n))
+               (logand n 536870911)
+               (dotimes (i (min n 64) h)
+                 (setq h (logand (+ (* h 31) (char-code (char x i))) 536870911))))))
         ((%textp x) (%sxhash-depth (%copy-filled x) (- depth 1)))
         ((bit-vector-p x)
          (let ((h 3) (n (length x)))
@@ -7249,7 +7279,10 @@ const LIBRARY: [Definition; 1309] = [
     Definition { name: "CHAR-EQUAL", text: r#"(defun char-equal (x &rest more)
   (let ((so t) (x (char-upcase x))) (dolist (y more so) (unless (eq x (char-upcase y)) (setq so nil)))))"# },
     Definition { name: "STRING=", text: r#"(defun string= (a b &key (start1 0) end1 (start2 0) end2)
-  (if (and (stringp a) (stringp b) (eq start1 0) (eq start2 0) (not end1) (not end2)) (%equal-strings a b)
+  (if (and (stringp a) (stringp b) (eq start1 0) (eq start2 0) (not end1) (not end2))
+    (if (and (or (%nil-string-p a) (%nil-string-p b)) (= (%string-length a) (%string-length b)) (plusp (%string-length a)))
+        (%refuse "cannot read elements of an array of element type NIL:" (if (%nil-string-p a) a b))
+        (%equal-strings a b))
     (%equal-strings (%bounded (%name a) start1 end1) (%bounded (%name b) start2 end2))))"# },
     Definition { name: "STRING-EQUAL", text: r#"(defun string-equal (a b &key (start1 0) end1 (start2 0) end2)
   (%equal-folded (%bounded (%name a) start1 end1) (%bounded (%name b) start2 end2)))"# },
@@ -7297,7 +7330,7 @@ const LIBRARY: [Definition; 1309] = [
     (let ((n (if (stringp s) (%string-length s) (%filled s))))
       (unless end (setq end n))
       (%check-bounds start end n)
-      (cond ((%empty-string-p s) (%make-string 0 nil))
+      (cond ((%empty-string-p s) (if (= start end) (%make-string 0 nil) (%make-string (- end start) nil)))
             ((stringp s) (%part s start end))
             ((= start end) (%make-string 0 (code-char 0)))
             (t (let ((at (%array-offset s))) (%part (%elements-of s) (+ at start) (+ at end))))))
@@ -7428,7 +7461,9 @@ const LIBRARY: [Definition; 1309] = [
       (cond ((eq a b) t)
             ((consp a) (when (and (consp b) (%equalp (car a) (car b))) (setq a (cdr a)) (setq b (cdr b)) (go next)))
             ((and (stringp a) (stringp b))
-             (%equal-folded a b))
+             (cond ((and (or (%nil-string-p a) (%nil-string-p b)) (= (%string-length a) (%string-length b)) (plusp (%string-length a)))
+                    (%refuse "cannot read elements of an array of element type NIL:" (if (%nil-string-p a) a b)))
+                   (t (%equal-folded a b))))
             ((and (%characterp a) (%characterp b)) (setq a (%string a)) (setq b (%string b)) (go next))
             ((vectorp a)
              (and (vectorp b) (= (length a) (length b))
@@ -8058,7 +8093,7 @@ const LIBRARY: [Definition; 1309] = [
     (unless (or (%memq fill-pointer '(nil t)) (and (integerp fill-pointer) (<= 0 fill-pointer))) (%wrong-type fill-pointer 19 0))
     (if (and (integerp fill-pointer) (< n fill-pointer)) (error "the fill pointer ~A is beyond the ~A elements of the array" fill-pointer n))
     (if (and given listed) (error "MAKE-ARRAY takes only one of :INITIAL-ELEMENT and :INITIAL-CONTENTS"))
-    (when (and (null element) (or given (plusp n))) (%refuse "a nonempty or initialized array of element type NIL is not supported:" n))
+    (when (and (null element) (or given (and listed (plusp n)))) (%refuse "a nonempty or initialized array of element type NIL is not supported:" n))
     (when (eq fill-pointer t) (setq fill-pointer n))
     (when displaced-to
       (return-from make-array (%make-view n element displaced-to displaced-index-offset fill-pointer)))
@@ -8066,7 +8101,7 @@ const LIBRARY: [Definition; 1309] = [
            (let ((l (%elements initial-contents 0 nil)))
              (unless (= (length l) n) (error "~A elements are given for an array of ~A" (length l) n))
              (cond ((null element) (%make-string 0 nil)) (characters (%string-of l)) (bits (%bits-of l n)) (t (%vector-of l n)))))
-          ((null element) (%make-string 0 nil))
+          ((null element) (%make-string n nil))
           (bits (%make-bits n (if given initial-element 0)))
           (characters
            (unless (or (not given) (%characterp initial-element)) (%wrong-type initial-element 13 0))
@@ -8129,6 +8164,7 @@ const LIBRARY: [Definition; 1309] = [
         (when (< n (%reach (%array-vector array)))
           (%refuse "ADJUST-ARRAY would shrink below a displaced view's extent:" n))
         (%check-target array displaced-to))
+      (when (and (null kind) (plusp n)) (%refuse "a nonempty array of element type NIL is not supported:" n))
       (let ((fresh (cond (displaced-to (make-array new :element-type kind :displaced-to displaced-to :displaced-index-offset displaced-index-offset))
                          (listed (make-array new :element-type kind :initial-contents initial-contents))
                          (given (make-array new :element-type kind :initial-element initial-element))
@@ -8798,7 +8834,7 @@ const LIBRARY: [Definition; 1309] = [
         (test (lambda (x) (funcall test item x)))
         (t (lambda (x) (eql item x)))))"# },
     // LIST as a sequence like S.
-    Definition { name: "%like", text: r#"(defun %like (s list) (cond ((listp s) list) ((%empty-string-p s) (%make-string 0 nil)) ((%textp s) (%string-of list)) ((bit-vector-p s) (%bits-of list (length list))) (t (%vector-of list (length list)))))"# },
+    Definition { name: "%like", text: r#"(defun %like (s list) (cond ((listp s) list) ((%empty-string-p s) (if (null list) (%make-string 0 nil) (%refuse "cannot store elements in an array of element type NIL:" list))) ((%textp s) (%string-of list)) ((bit-vector-p s) (%bits-of list (length list))) (t (%vector-of list (length list)))))"# },
     // S without the elements for which F is true, at most COUNT of them, or with NEW in their place if REPLACE.
     // IS-NOT means the elements for which F is false.
     Definition { name: "%edit", text: r#"(defun %edit (f is-not s key from-end start end count replace new)
@@ -9062,7 +9098,7 @@ const LIBRARY: [Definition; 1309] = [
   (cond ((eq kind 'list) list)
         ((eq kind 'string) (%string-of list))
         ((eq kind 'bit-vector) (%bits-of list (length list)))
-        ((eq kind '%nil-vector) (make-array (length list) :element-type nil))
+        ((eq kind '%nil-vector) (if (null list) (make-array 0 :element-type nil) (%refuse "cannot store elements in an array of element type NIL:" list)))
         (t (%vector-of list (length list)))))"# },
     Definition { name: "MAKE-SEQUENCE", text: r#"(defun make-sequence (type size &key (initial-element nil given))
   (unless (and (integerp size) (<= 0 size)) (%wrong-type size 19 0))

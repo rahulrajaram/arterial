@@ -496,22 +496,46 @@ fn compare_character(mut f: Fn) {
     f.a.bind(done)
 }
 
-/// Strings compare by character bytes, ignoring the NIL element type marker.
+/// Strings compare by character bytes, or by length when either is a NIL-element string.
 /// Other raw objects must also have identical headers.
 fn compare_words(mut f: Fn, done: x64.Label, strings: bool) {
     let next = f.a.new_label()
     f.a.load(.Rcx, object_cell(.Rdx, 0))
     if strings {
+        let rdx_ok = f.a.new_label()
+        let rax_ok = f.a.new_label()
         f.a.load(.Rsi, object_cell(.Rax, 0))
-        f.a.shift(.Right, .Rcx, 36)
-        f.a.shift(.Right, .Rsi, 36)
+        // Compute fixnum length (length * 2) for both strings.
+        // For a NIL-element string (header bit 8 set), cell 1 holds length * 2.
+        // For an ordinary string, header >> 37 is (bytes >> 1) = length * 2.
+        f.a.mov(.R8, .Rcx)
+        f.a.shift(.Right, .Rcx, 37)
+        f.a.shift(.Right, .R8, 8)
+        f.a.test8_imm(.R8, 1)
+        f.a.jump_if(.Equal, rdx_ok)
+        f.a.load(.Rcx, object_cell(.Rdx, 8))
+        f.a.bind(rdx_ok)
+        f.a.mov(.R8, .Rsi)
+        f.a.shift(.Right, .Rsi, 37)
+        f.a.shift(.Right, .R8, 8)
+        f.a.test8_imm(.R8, 1)
+        f.a.jump_if(.Equal, rax_ok)
+        f.a.load(.Rsi, object_cell(.Rax, 8))
+        f.a.bind(rax_ok)
         f.a.alu(.Cmp, .Rcx, .Rsi)
-    } else { f.a.alu_load(.Cmp, .Rcx, object_cell(.Rax, 0)) }
-    f.a.jump_if(.NotEqual, done)
-    if !strings { f.a.shift(.Right, .Rcx, 36) }
-    f.a.alu_imm(.Add, .Rcx, 7)
-    f.a.shift(.Right, .Rcx, 3)
-    f.a.jump_if(.Equal, done)
+        f.a.jump_if(.NotEqual, done)
+        // rcx = length * 2; words = (length + 1) / 2 = (rcx + 2) >> 2.
+        f.a.alu_imm(.Add, .Rcx, 2)
+        f.a.shift(.Right, .Rcx, 2)
+        f.a.jump_if(.Equal, done)
+    } else {
+        f.a.alu_load(.Cmp, .Rcx, object_cell(.Rax, 0))
+        f.a.jump_if(.NotEqual, done)
+        f.a.shift(.Right, .Rcx, 36)
+        f.a.alu_imm(.Add, .Rcx, 7)
+        f.a.shift(.Right, .Rcx, 3)
+        f.a.jump_if(.Equal, done)
+    }
     // From the last word to the first, which follows the header.
     f.a.bind(next)
     f.a.load(.Rsi, x64.at_index(.Rdx, .Rcx, .Eight, 0 - TAG_OBJECT.to_i64()))
@@ -1847,9 +1871,20 @@ fn emit_pop_list(mut f: Fn) {
         }
         .StringLength => {
             gen_child(mut f, t, args, 0)?
+            let done = f.a.new_label()
+            let is_nil = f.a.new_label()
+            f.a.load(.Rcx, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+            f.a.mov(.Rdx, .Rcx)
+            f.a.shift(.Right, .Rdx, 8)
+            f.a.test8_imm(.Rdx, 1)
+            f.a.jump_if(.NotEqual, is_nil)
             // The header's upper bits are the number of bytes, 4 for each character.
-            f.a.load(.Rax, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+            f.a.mov(.Rax, .Rcx)
             f.a.shift(.Right, .Rax, 37)
+            f.a.jump(done)
+            f.a.bind(is_nil)
+            f.a.load(.Rax, x64.at(.Rax, 8 - TAG_OBJECT.to_i64()))
+            f.a.bind(done)
         }
         .FilledCell(cell) => { gen_child(mut f, t, args, 0)?; f.a.load(.Rax, object_cell(.Rax, cell.to_u64())) }
         .SetFilled(cell) => { gen_pair(mut f, t, args)?; pop_left(mut f); emit_set(mut f, object_cell(.Rdx, cell.to_u64()), .Rax) }
@@ -1872,14 +1907,7 @@ fn emit_pop_list(mut f: Fn) {
             unwrap_vector(mut f, t, args)
             f.a.jump(again)
             f.a.bind(is_ordinary)
-            f.a.mov(.Rdx, .Rax)
-            f.a.mov(.Rax, .Rsi)
-            f.a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
-            f.a.shift(.Right, .Rcx, 37)
-            check_fixnum(mut f, t, args, 1, AN_INDEX)
-            // Unsigned, so that a negative index is too large.
-            f.a.alu(.Cmp, .Rax, .Rcx)
-            trap_child(mut f, t, args, 1, .AboveEqual, AN_INDEX, 0)
+            emit_character_index(mut f, t, args, false)
             f.a.load32(.Rax, x64.at_index(.Rdx, .Rax, .Two, 8 - TAG_OBJECT.to_i64()))
             f.a.shift(.Left, .Rax, 8)
             f.a.alu_imm(.Or, .Rax, CHARACTER.to_i64())
@@ -1965,9 +1993,28 @@ fn emit_vector_length(mut f: Fn, r: x64.Reg) {
 }
 
 /// Checks that rsi is an index into the string in rax, and leaves the string in rdx and the index in rax.
-fn emit_character_index(mut f: Fn, t: Tree, args: List) {
+/// Signals a TYPE-ERROR on in-bounds access to a string of element type NIL.
+fn emit_character_index(mut f: Fn, t: Tree, args: List, is_store: bool) {
+    let normal = f.a.new_label()
     f.a.mov(.Rdx, .Rax)
     f.a.mov(.Rax, .Rsi)
+    f.a.load8(.R8, x64.at(.Rdx, 1 - TAG_OBJECT.to_i64()))
+    f.a.test8_imm(.R8, 1)
+    f.a.jump_if(.Equal, normal)
+    f.a.load(.Rcx, x64.at(.Rdx, 8 - TAG_OBJECT.to_i64()))
+    check_fixnum(mut f, t, args, 1, AN_INDEX)
+    f.a.alu(.Cmp, .Rax, .Rcx)
+    trap_child(mut f, t, args, 1, .AboveEqual, AN_INDEX, 0)
+    if is_store {
+        f.a.load(.Rax, slot(f.depth))
+        let l = stub(mut f, ERR_TYPE, false, packed_want(A_NIL_ELEMENT, argument_of(f, t, args, 2), 0))
+        f.a.jump(l)
+    } else {
+        f.a.mov(.Rax, .Rdx)
+        let l = stub(mut f, ERR_TYPE, false, packed_want(A_NON_NIL_ARRAY, argument_of(f, t, args, 0), 0))
+        f.a.jump(l)
+    }
+    f.a.bind(normal)
     f.a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
     f.a.shift(.Right, .Rcx, 37)
     check_fixnum(mut f, t, args, 1, AN_INDEX)
@@ -2040,7 +2087,7 @@ fn unwrap_vector(mut f: Fn, t: Tree, args: List) {
     f.a.shift(.Left, .Rax, 1)
     f.a.jump(done)
     f.a.bind(is_string)
-    emit_character_index(mut f, t, args)
+    emit_character_index(mut f, t, args, false)
     f.a.load32(.Rax, x64.at_index(.Rdx, .Rax, .Two, 8 - TAG_OBJECT.to_i64()))
     f.a.shift(.Left, .Rax, 8)
     f.a.alu_imm(.Or, .Rax, CHARACTER.to_i64())
@@ -2086,7 +2133,7 @@ fn unwrap_vector(mut f: Fn, t: Tree, args: List) {
     f.a.alu_store(.Xor, bits_at_place(), .R8)
     f.a.jump(done)
     f.a.bind(is_string)
-    emit_character_index(mut f, t, args)
+    emit_character_index(mut f, t, args, true)
     f.a.mov(.Rsi, .Rax)
     f.a.load(.Rax, slot(f.depth))
     compare_character(mut f)
