@@ -16,10 +16,14 @@
 ///   - Read-only condition/structure metadata (`%condition-number`, `%is-condition`, `%type-fact`,
 ///     `%new-condition`, `%condition-slot`, `%set-condition-slot`, `%condition-slots`,
 ///     `%condition-part`), `PACKAGE-NAME`, `FIND-PACKAGE`, `SYMBOL-PACKAGE`, `FIND-SYMBOL`
-///     (`%find-status`), and existing-symbol `INTERN` are served from `meta_mutex`-guarded mirrors
-///     in `ArterialShared` with zero races on main's Blood `Vec`/`Map` fields.
-///   - Mutating compiler/package-table host requests (`EVAL`, `DEFPACKAGE`, `DEFINE-CONDITION`,
-///     interning a brand-new absent symbol) remain cleanly refused on secondary threads.
+///     (`%find-status`), and `INTERN` (both existing and brand-new absent symbols) are served from
+///     `meta_mutex`-guarded mirrors in `ArterialShared` with zero races on main's Blood `Vec`/`Map`
+///     fields. Newly interned symbols are queued and drained into main's package maps on package
+///     requests and `join-thread`.
+///   - `JOIN-THREAD` preserves all returned multiple values (0..`MAX_VALUES`) and re-signals
+///     abnormal worker exits (unhandled Lisp conditions / runtime refusals) on the joining thread.
+///   - Mutating compiler/package-table host requests (`EVAL`, `DEFPACKAGE`, `DEFINE-CONDITION`)
+///     remain cleanly refused on secondary threads.
 ///   - `drain_finalizers` remains main-thread-only because finalizer callbacks invoke arbitrary
 ///     Lisp code and may call `compile_library` or acquire `meta_mutex` (reentrancy/deadlock risk).
 namespace arterial
@@ -80,7 +84,7 @@ fn thread_symbol_text(name: str) -> Option<str> {
                        (funcall orig)))))))
     (%make-thread fn (if name (string name) ""))))"#)
         "JOIN-THREAD" => .Some(r#"(defun arterial:join-thread (thread)
-  (%join-thread thread))"#)
+  (values-list (%join-thread thread)))"#)
         "THREAD-ALIVE-P" => .Some(r#"(defun arterial:thread-alive-p (thread)
   (%thread-alive-p thread))"#)
         "THREAD-NAME" => .Some(r#"(defun arterial:thread-name (thread)
@@ -337,10 +341,20 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
         let t_seg_len = Sys.thread_get_field(tp, 14)
         let t_seg_base = Sys.thread_get_field(tp, 15)
 
-        // Forward entry_fn, result, and thread_obj even if thread just exited (unjoined result must stay valid!).
+        // Forward entry_fn, result, results[], exit_condition, and thread_obj even if thread just exited.
         Sys.thread_set_field(tp, 3, forward(mut c, t_entry))
         Sys.thread_set_field(tp, 4, forward(mut c, t_result))
         Sys.thread_set_field(tp, 5, forward(mut c, t_obj))
+        let t_cond = Sys.thread_get_field(tp, 18)
+        Sys.thread_set_field(tp, 18, forward(mut c, t_cond))
+        let t_rcount = Sys.thread_get_field(tp, 19)
+        let t_rbase = Sys.thread_get_field(tp, 20)
+        if t_rbase != 0 {
+            let rn = std.num.min(t_rcount, MAX_VALUES)
+            for i in 0..rn {
+                forward_cell(mut c, t_rbase + i * 8)
+            }
+        }
 
         if t_state != 3 {
             if t_waiting {
@@ -502,7 +516,7 @@ fn prewarm_thread_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fai
         prewarm_one(mut rt, sym, rsp, rbp, count, top)?
     }
     for name in ["%old-values", "%set-all", "%changeable", "%known-variable", "%lacking-variable-p", "%set-gethash",
-                 "%to-condition", "%make-condition", "%signal", "%offer",
+                 "%to-condition", "%make-condition", "%signal", "%offer", "%say-error", "%error-text", "%format-to-string", "%format-run", "%format-part", "%format-write", "%string-stream", "%stream-text", "%stream-type", "%write", "%output", "%writer-of", "%add-part", "%gray-stream-p", "%name", "%textp", "%list*", "%uncaught", "%call-debugger-hook", "%report-text", "%told",
                  "%is-class", "%type-of-class", "%reverse", "%memq", "%initarg", "%no-condition-type"] {
         let sym = internal(mut rt, name)?
         prewarm_one(mut rt, sym, rsp, rbp, count, top)?
@@ -550,6 +564,8 @@ fn prewarm_thread_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fai
         }
     }
     if rt.shared != 0 {
+        Sys.shared_set_field(rt.shared, 14, rt.symbol_bytes_used)
+        Sys.shared_set_field(rt.shared, 15, rt.symbol_count)
         sync_conditions_to_shared(mut rt)?
         for i in 1..rt.packages.len() {
             sync_pkg_to_shared(rt, i)
@@ -595,11 +611,59 @@ fn thread_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, execmem.Sys, s
         .JoinThread => {
             let tobj = argument(rt, 1, 0)
             let .Some(tid) = handle_id(tobj, THREAD_TAG_THREAD) else { fail refuse("JOIN-THREAD expected a thread") }
+            let out_buf = rt.ctx + PAGE + OUTPUT_BUFFER + 1024
+            let msg_buf = rt.ctx + PAGE + OUTPUT_BUFFER + 512
             sync_thread_roots(rt)
-            let res = Sys.thread_join_val(sp, rt.thread, tid)
+            let _ = Sys.thread_join_full(sp, rt.thread, tid, out_buf, msg_buf)
             read_back_thread_roots(mut rt)
             sync_rt_from_shared(mut rt)
-            .Value(res)
+            let err = load(out_buf)
+            let rcount = load(out_buf + 8)
+            let exit_cond = load(out_buf + 16)
+            let msg_len = load(out_buf + 24)
+            if err != 0 {
+                if !rt.is_worker { sync_pending_symbols(mut rt) }
+                if err == ERR_SIMPLE {
+                    if is_string(exit_cond) {
+                        rt.detail = designated_name(exit_cond) ?? ""
+                    } else if msg_len > 0 {
+                        let codes: Vec<u32> = []
+                        for i in 0..msg_len {
+                            codes.push(std.ffi.Ptr.from_raw<u8>(msg_buf + i).read().to_u64().to_u32())
+                        }
+                        if !has_room_for_string(mut rt, codes.len())? { return heap_error(rt) }
+                        let msg_str = new_string(mut rt, codes)?
+                        rt.detail = designated_name(msg_str) ?? "thread exited abnormally"
+                    } else {
+                        rt.detail = "thread exited abnormally"
+                    }
+                    // Pass datum = NIL so error_found offers ERR_SIMPLE to the joining thread's
+                    // handlers instead of assuming the worker's error was already offered here.
+                    return .Error { code: ERR_SIMPLE, datum: rt.nil }
+                }
+                return .Error { code: err, datum: exit_cond }
+            }
+            let n = std.num.min(rcount, MAX_VALUES)
+            if n == 0 {
+                if !rt.is_worker { sync_pending_symbols(mut rt) }
+                return .Value(rt.nil)
+            }
+            // Keep returned values rooted across has_room() in case allocating the list triggers STW GC.
+            let base = rt.held.len()
+            for i in 0..n { rt.held.push(load(out_buf + 32 + i * 8)) }
+            if !rt.is_worker { sync_pending_symbols(mut rt) }
+            let ok = has_room(mut rt, n * 16 + 32)
+            let out = rt.nil
+            if ok {
+                let i = n
+                while i > 0 {
+                    i -= 1
+                    out = cons(rt, rt.held[base + i], out)?
+                }
+            }
+            rt.held.truncate(base)
+            if !ok { return heap_error(rt) }
+            .Value(out)
         }
         .ThreadAliveP => {
             let tobj = argument(rt, 1, 0)
@@ -833,7 +897,18 @@ fn run_worker_thread(tp: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
     while true {
         let stopped = ctx_get(wrt, CTX_ERROR)
         if stopped == 0 {
-            Sys.thread_finish(tp, v, 0)
+            let count = ctx_get(wrt, CTX_COUNT)
+            if count == 1 {
+                Sys.thread_finish(tp, v, 0)
+            } else {
+                let n = std.num.min(count, MAX_VALUES)
+                let val_buf = ctx + PAGE + OUTPUT_BUFFER + 1024
+                if n > 0 { store(val_buf, v) }
+                for i in 1..n {
+                    store(val_buf + i * 8, load(ctx + CTX_VALUES + i * 8))
+                }
+                Sys.thread_finish_full(tp, v, n, val_buf, 0, nil_v, 0, 0)
+            }
             return 0
         } else if stopped == WANTS_ROOM {
             let needed = ctx_get(wrt, CTX_NEEDED)
@@ -841,7 +916,7 @@ fn run_worker_thread(tp: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
                 ctx_set(wrt, CTX_ERROR, 0)
                 v = execmem.call(resume_at, 0, ctx, 0)
             } else {
-                Sys.thread_finish(tp, nil_v, ERR_HEAP)
+                Sys.thread_finish_full(tp, nil_v, 0, 0, ERR_HEAP, nil_v, 0, 0)
                 return ERR_HEAP
             }
         } else if stopped == WANTS_SAFEPOINT {
@@ -863,8 +938,13 @@ fn run_worker_thread(tp: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
                 }
             } catch {
                 Refused { what, .. } => {
-                    let _ = what
-                    Sys.thread_finish(tp, nil_v, ERR_SIMPLE)
+                    let bytes = std.bytes.of_str(what)
+                    let mlen = std.num.min(bytes.len(), 255)
+                    let msg_buf = ctx + PAGE + OUTPUT_BUFFER + 512
+                    for i in 0..mlen {
+                        std.ffi.MutPtr.from_raw<u8>(msg_buf + i).write(bytes[i])
+                    }
+                    Sys.thread_finish_full(tp, nil_v, 0, 0, ERR_SIMPLE, nil_v, msg_buf, mlen)
                     return ERR_SIMPLE
                 }
             }
@@ -874,17 +954,17 @@ fn run_worker_thread(tp: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } {
                     v = execmem.call(resume_at, 0, ctx, 0)
                 }
                 .Error { code, datum } => {
-                    let _ = datum
-                    Sys.thread_finish(tp, nil_v, code)
+                    Sys.thread_finish_full(tp, nil_v, 0, 0, code, datum, 0, 0)
                     return code
                 }
                 .Exit => {
-                    Sys.thread_finish(tp, nil_v, ERR_CONTROL)
+                    Sys.thread_finish_full(tp, nil_v, 0, 0, ERR_CONTROL, nil_v, 0, 0)
                     return ERR_CONTROL
                 }
             }
         } else {
-            Sys.thread_finish(tp, nil_v, stopped)
+            let datum = ctx_get(wrt, CTX_DATUM)
+            Sys.thread_finish_full(tp, nil_v, 0, 0, stopped, datum, 0, 0)
             return stopped
         }
     }

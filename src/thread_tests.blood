@@ -630,23 +630,146 @@ test "worker threads perform package-name, find-package, symbol-package, find-sy
     }
 }
 
-test "worker thread refuses interning a brand-new absent symbol cleanly" {
+test "workers concurrently intern brand-new unique and colliding symbols visible on main" {
     provide { std.Unsafe } {
         provide { Sys } {
             provide { execmem.Sys } {
                 let code = r#"
 (let* ((user-pkg (find-package "COMMON-LISP-USER"))
-       (th (arterial:make-thread
-             (lambda ()
-               (intern "BRAND-NEW-WORKER-ONLY-SYM-C16" user-pkg))
-             :name "intern-refuse")))
-  (arterial:join-thread th))
+       (kw-pkg (find-package "KEYWORD"))
+       (colliders nil)
+       (uniques nil)
+       (kw-threads nil))
+  (dotimes (i 6)
+    (let ((id i))
+      (push (arterial:make-thread
+              (lambda ()
+                (arterial:gc)
+                (intern "C16W3-COLLIDE-SYM" user-pkg))
+              :name "collide")
+            colliders)
+      (push (arterial:make-thread
+              (lambda ()
+                (let ((nm (cond ((= id 0) "C16W3-UNIQ-0")
+                                ((= id 1) "C16W3-UNIQ-1")
+                                ((= id 2) "C16W3-UNIQ-2")
+                                ((= id 3) "C16W3-UNIQ-3")
+                                ((= id 4) "C16W3-UNIQ-4")
+                                (t "C16W3-UNIQ-5"))))
+                  (arterial:gc)
+                  (intern nm user-pkg)))
+              :name "uniq")
+            uniques)
+      (push (arterial:make-thread
+              (lambda ()
+                (intern "C16W3-KW-COLLIDE" kw-pkg))
+              :name "kw-collide")
+            kw-threads)))
+  (let ((c-syms nil) (u-syms nil) (k-syms nil))
+    (dolist (th colliders) (push (arterial:join-thread th) c-syms))
+    (dolist (th uniques) (push (arterial:join-thread th) u-syms))
+    (dolist (th kw-threads) (push (arterial:join-thread th) k-syms))
+    (let* ((first-c (car c-syms))
+           (first-k (car k-syms))
+           (all-eq-c t)
+           (all-eq-k t)
+           (found-u t)
+           (fs-c (multiple-value-list (find-symbol "C16W3-COLLIDE-SYM" user-pkg)))
+           (fs-k (multiple-value-list (find-symbol "C16W3-KW-COLLIDE" kw-pkg)))
+           (sp-ok (eq (symbol-package first-c) user-pkg))
+           (kw-ok (and (keywordp first-k) (eq (symbol-package first-k) kw-pkg) (eq (car fs-k) first-k) (eq (cadr fs-k) :external)))
+           (seen-in-do-symbols nil))
+      (dolist (s c-syms) (unless (eq s first-c) (setq all-eq-c nil)))
+      (dolist (s k-syms) (unless (eq s first-k) (setq all-eq-k nil)))
+      (dolist (s u-syms) (unless (eq (find-symbol (symbol-name s) user-pkg) s) (setq found-u nil)))
+      (do-symbols (s user-pkg)
+        (when (eq s first-c)
+          (setq seen-in-do-symbols t)))
+      (list all-eq-c
+            (eq (car fs-c) first-c)
+            (eq (cadr fs-c) :internal)
+            found-u
+            sp-ok
+            all-eq-k
+            kw-ok
+            seen-in-do-symbols))))
 "#
-                let s = Session.with(code, Memory { bytes: 8388608 })?
-                let out: Vec<str> = []
-                while s.next()? is .Some(line) { out.push(line) }
+                let out = run_thread_program(code, Memory { bytes: 8388608 })?
                 assert out.len() == 1
-                assert out[0] == "NIL"
+                assert out[0] == "(T T T T T T T T)"
+            }
+        }
+    }
+}
+
+test "join-thread preserves multiple values and zero values across STW GC" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((t-multi (arterial:make-thread
+                  (lambda ()
+                    (let ((a (cons 1 2))
+                          (b (cons 3 4)))
+                      (arterial:gc)
+                      (values 10 a 30 b)))
+                  :name "mv-4"))
+       (t-zero (arterial:make-thread
+                 (lambda ()
+                   (arterial:gc)
+                   (values))
+                 :name "mv-0"))
+       (t-one (arterial:make-thread
+                (lambda ()
+                  (arterial:gc)
+                  99)
+                :name "mv-1"))
+       (r-multi (progn
+                  (arterial:gc)
+                  (multiple-value-list (arterial:join-thread t-multi))))
+       (r-zero (multiple-value-list (arterial:join-thread t-zero)))
+       (r-one (multiple-value-list (arterial:join-thread t-one))))
+  (list r-multi r-zero r-one))
+"#
+                let out = run_thread_program(code, Memory { bytes: 8388608 })?
+                assert out.len() == 1
+                assert out[0] == "((10 (1 . 2) 30 (3 . 4)) NIL (99))"
+            }
+        }
+    }
+}
+
+test "join-thread re-signals unhandled worker errors and refusals as catchable conditions" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((t-err (arterial:make-thread
+                (lambda ()
+                  (error "worker-boom-msg"))
+                :name "err-worker"))
+       (t-type (arterial:make-thread
+                 (lambda ()
+                   (car 123))
+                 :name "type-err-worker"))
+       (t-div (arterial:make-thread
+                (lambda ()
+                  (error "second-boom"))
+                :name "err2-worker"))
+       (c1 (handler-case
+               (progn (arterial:join-thread t-err) :no-error)
+             (simple-error (c) (list :simple (car (simple-condition-format-arguments c))))))
+       (c2 (handler-case
+               (progn (arterial:join-thread t-type) :no-error)
+             (type-error (c) (list :type (type-error-datum c)))))
+       (c3 (handler-case
+               (progn (arterial:join-thread t-div) :no-error)
+             (simple-error (c) (list :simple (car (simple-condition-format-arguments c)))))))
+  (list c1 c2 c3))
+"#
+                let out = run_thread_program(code, Memory { bytes: 8388608 })?
+                assert out.len() == 1
+                assert out[0] == "((:SIMPLE \"worker-boom-msg\") (:TYPE 123) (:SIMPLE \"second-boom\"))"
             }
         }
     }

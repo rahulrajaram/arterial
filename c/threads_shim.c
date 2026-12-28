@@ -29,6 +29,31 @@
 #define ARTERIAL_MAX_LOCKS       4096ULL
 #define ARTERIAL_MAX_CVS         4096ULL
 #define ARTERIAL_MAX_THREADS     4096ULL
+#define ARTERIAL_MAX_VALUES      64ULL
+#define ARTERIAL_ERR_MSG_CAP     256ULL
+
+// Symbol layout constants (must match src/object.blood & src/standard.blood & src/heap.blood).
+#define ARTERIAL_TAG_SYMBOL      3ULL
+#define ARTERIAL_TAG_OBJECT      7ULL
+#define ARTERIAL_TAG_HEADER      15ULL
+#define ARTERIAL_KIND_SYMBOL     1ULL
+#define ARTERIAL_KIND_BYTES      2ULL
+#define ARTERIAL_SYMBOL_NAME     8ULL
+#define ARTERIAL_SYMBOL_FUNCTION 16ULL
+#define ARTERIAL_SYMBOL_MACRO    24ULL
+#define ARTERIAL_SYMBOL_FLAGS    32ULL
+#define ARTERIAL_SYMBOL_VALUE    40ULL
+#define ARTERIAL_SYMBOL_VALUES   5ULL
+#define ARTERIAL_SYMBOL_BYTES    268435456ULL
+#define ARTERIAL_MAX_SYMBOLS     500000ULL
+#define ARTERIAL_KEYWORD_FLAG    8ULL
+#define ARTERIAL_INTERNAL_FLAG   16ULL
+#define ARTERIAL_PACKAGE_SHIFT   28ULL
+#define ARTERIAL_EXPORTED_BIT    1ULL
+#define ARTERIAL_COMMON_LISP_PKG 1ULL
+#define ARTERIAL_KEYWORD_PKG     3ULL
+#define ARTERIAL_INTERNAL_PKG    4ULL
+#define ARTERIAL_ARTERIAL_PKG    5ULL
 
 // Blood entry point called on each spawned pthread.
 extern uint64_t arterial_thread_entry(uint64_t thread_ptr);
@@ -66,6 +91,12 @@ typedef struct ArterialPkgAlias {
     uint64_t len;
     uint64_t obj;
 } ArterialPkgAlias;
+
+typedef struct ArterialPendingSym {
+    uint64_t pkg_idx;
+    uint64_t sym;
+    uint64_t entry_bits;
+} ArterialPendingSym;
 
 typedef struct ArterialSymEntry {
     char *name;
@@ -129,8 +160,13 @@ typedef struct ArterialThread {
     // GC-traced per-thread roots.
     uint64_t entry_fn;
     uint64_t result;
+    uint64_t result_count;
+    uint64_t results[ARTERIAL_MAX_VALUES];
+    uint64_t exit_condition;
     uint64_t thread_obj;
     uint64_t error_code;
+    uint64_t error_msg_len;
+    char error_msg[ARTERIAL_ERR_MSG_CAP];
 
     // Worker-side held roots & saved stack segments for nested entries.
     uint64_t *held_base;
@@ -324,6 +360,11 @@ struct ArterialShared {
     ArterialPkgAlias *pkg_aliases;
     uint64_t pkg_alias_len;
     uint64_t pkg_alias_cap;
+
+    // Pending worker-created symbols to be drained into main's rt.packages[p].names (guarded by meta_mutex).
+    ArterialPendingSym *pending_syms;
+    _Atomic uint64_t pending_syms_len;
+    uint64_t pending_syms_cap;
 
     // Shared read-only condition/structure metadata mirror (guarded by meta_mutex).
     ArterialCondType *cond_types;
@@ -797,6 +838,11 @@ uint64_t arterial_thread_register_main(uint64_t sp, uint64_t ctx, uint64_t stack
     if (!t) return 0;
     uint64_t *tls = alloc_tls_array();
     if (!tls) return 0;
+    uint64_t *held = (uint64_t *)map_anon(ARTERIAL_HELD_CAP * sizeof(uint64_t));
+    if (!held) {
+        munmap(tls, (size_t)(ARTERIAL_MAX_TLS_SLOTS * sizeof(uint64_t)));
+        return 0;
+    }
 
     t->shared = s;
     t->ctx = ctx;
@@ -804,6 +850,9 @@ uint64_t arterial_thread_register_main(uint64_t sp, uint64_t ctx, uint64_t stack
     t->stack_end = stack_end;
     t->tls = tls;
     t->tls_cap = ARTERIAL_MAX_TLS_SLOTS;
+    t->held_base = held;
+    t->held_len = 0;
+    t->held_cap = ARTERIAL_HELD_CAP;
     t->tid = pthread_self();
     atomic_init(&t->state, ARTERIAL_STATE_RUNNING);
     atomic_init(&t->alive, 1);
@@ -815,8 +864,13 @@ uint64_t arterial_thread_register_main(uint64_t sp, uint64_t ctx, uint64_t stack
     t->is_main = 1;
     t->entry_fn = s->nil;
     t->result = s->nil;
+    t->result_count = 1;
+    t->results[0] = s->nil;
+    t->exit_condition = s->nil;
     t->thread_obj = s->nil;
     t->error_code = 0;
+    t->error_msg_len = 0;
+    t->error_msg[0] = '\0';
     copy_name(t->name, &t->name_len, (uint64_t)(uintptr_t)"main", 4);
 
     pthread_mutex_init(&t->done_mutex, NULL);
@@ -880,8 +934,13 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
     t->is_main = 0;
     t->entry_fn = entry_fn;
     t->result = s->nil;
+    t->result_count = 1;
+    t->results[0] = s->nil;
+    t->exit_condition = s->nil;
     t->thread_obj = s->nil;
     t->error_code = 0;
+    t->error_msg_len = 0;
+    t->error_msg[0] = '\0';
     t->held_base = held;
     t->held_len = 0;
     t->held_cap = ARTERIAL_HELD_CAP;
@@ -985,13 +1044,33 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
     return tid_num;
 }
 
-void arterial_thread_finish(uint64_t tp, uint64_t result, uint64_t error_code) {
+void arterial_thread_finish_full(uint64_t tp, uint64_t result, uint64_t result_count,
+                                 uint64_t vals_ptr, uint64_t error_code, uint64_t exit_cond,
+                                 uint64_t msg_ptr, uint64_t msg_len) {
     ArterialThread *t = (ArterialThread *)(uintptr_t)tp;
     ArterialShared *s = t->shared;
 
     pthread_mutex_lock(&s->gc_mutex);
     t->result = result;
+    uint64_t n = (result_count > ARTERIAL_MAX_VALUES) ? ARTERIAL_MAX_VALUES : result_count;
+    t->result_count = n;
+    if (vals_ptr && n > 0) {
+        memcpy(t->results, (const void *)(uintptr_t)vals_ptr, (size_t)(n * sizeof(uint64_t)));
+    } else if (n > 0) {
+        t->results[0] = result;
+        for (uint64_t i = 1; i < n; i++) t->results[i] = s->nil;
+    }
     t->error_code = error_code;
+    t->exit_condition = exit_cond ? exit_cond : s->nil;
+    if (msg_ptr && msg_len > 0) {
+        uint64_t clen = (msg_len >= ARTERIAL_ERR_MSG_CAP) ? (ARTERIAL_ERR_MSG_CAP - 1) : msg_len;
+        memcpy(t->error_msg, (const void *)(uintptr_t)msg_ptr, (size_t)clen);
+        t->error_msg[clen] = '\0';
+        t->error_msg_len = clen;
+    } else {
+        t->error_msg_len = 0;
+        t->error_msg[0] = '\0';
+    }
     t->waiting = 0;
     t->seg_len = 0;
     t->held_len = 0;
@@ -1008,17 +1087,38 @@ void arterial_thread_finish(uint64_t tp, uint64_t result, uint64_t error_code) {
     pthread_mutex_unlock(&t->done_mutex);
 }
 
+void arterial_thread_finish(uint64_t tp, uint64_t result, uint64_t error_code) {
+    ArterialThread *t = (ArterialThread *)(uintptr_t)tp;
+    uint64_t nil_v = t->shared->nil;
+    arterial_thread_finish_full(tp, result, 1ULL, 0ULL, error_code, nil_v, 0ULL, 0ULL);
+}
+
 // Joins target thread id, parking the caller in STATE_BLOCKED so STW GC never stalls.
-uint64_t arterial_thread_join(uint64_t sp, uint64_t caller_tp, uint64_t target_id,
-                              uint64_t *error_out) {
+// Copies result_count, results[], error_code, exit_condition, and error_msg into out_buf:
+//   out_buf[0] = error_code
+//   out_buf[1] = result_count
+//   out_buf[2] = exit_condition
+//   out_buf[3] = error_msg_len
+//   out_buf[4..4+63] = results[0..63]
+//   msg_buf (if non-null) receives up to ARTERIAL_ERR_MSG_CAP bytes of error_msg.
+uint64_t arterial_thread_join_full(uint64_t sp, uint64_t caller_tp, uint64_t target_id,
+                                   uint64_t out_ptr, uint64_t msg_ptr) {
     ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
     ArterialThread *caller = (ArterialThread *)(uintptr_t)caller_tp;
     (void)caller;
+    uint64_t *out = (uint64_t *)(uintptr_t)out_ptr;
 
     pthread_mutex_lock(&s->gc_mutex);
     ArterialThread *target = lookup_thread_locked(s, target_id);
     if (!target || target->is_main) {
         pthread_mutex_unlock(&s->gc_mutex);
+        if (out) {
+            out[0] = 0;
+            out[1] = 1;
+            out[2] = s->nil;
+            out[3] = 0;
+            out[4] = s->nil;
+        }
         return s->nil;
     }
     target->join_waiters++;
@@ -1052,6 +1152,22 @@ uint64_t arterial_thread_join(uint64_t sp, uint64_t caller_tp, uint64_t target_i
     pthread_mutex_lock(&s->gc_mutex);
     uint64_t res = target->result;
     uint64_t err = target->error_code;
+    uint64_t rcount = target->result_count;
+    uint64_t cond = target->exit_condition;
+    uint64_t mlen = target->error_msg_len;
+    if (out) {
+        out[0] = err;
+        out[1] = rcount;
+        out[2] = cond;
+        out[3] = mlen;
+        if (rcount > 0) {
+            uint64_t n = (rcount > ARTERIAL_MAX_VALUES) ? ARTERIAL_MAX_VALUES : rcount;
+            memcpy(&out[4], target->results, (size_t)(n * sizeof(uint64_t)));
+        }
+    }
+    if (msg_ptr && mlen > 0) {
+        memcpy((void *)(uintptr_t)msg_ptr, target->error_msg, (size_t)mlen);
+    }
     target->join_waiters--;
     if (target->joined && target->join_waiters == 0 && !target->freed) {
         // Reclaim large per-thread mmap blocks, unlink descriptor, and recycle slot with
@@ -1070,6 +1186,7 @@ uint64_t arterial_thread_join(uint64_t sp, uint64_t caller_tp, uint64_t target_i
         target->held_len = 0;
         target->seg_len = 0;
         target->entry_fn = s->nil;
+        target->exit_condition = s->nil;
         target->freed = 1;
         unlink_thread_locked(s, target);
         recycle_thread_slot_locked(s, target->thread_id);
@@ -1090,7 +1207,14 @@ uint64_t arterial_thread_join(uint64_t sp, uint64_t caller_tp, uint64_t target_i
         free(target);
     }
 
-    if (error_out) *error_out = err;
+    return res;
+}
+
+uint64_t arterial_thread_join(uint64_t sp, uint64_t caller_tp, uint64_t target_id,
+                              uint64_t *error_out) {
+    uint64_t out[4 + ARTERIAL_MAX_VALUES];
+    uint64_t res = arterial_thread_join_full(sp, caller_tp, target_id, (uint64_t)(uintptr_t)out, 0ULL);
+    if (error_out) *error_out = out[0];
     return res;
 }
 
@@ -1174,6 +1298,9 @@ uint64_t arterial_thread_get_field(uint64_t tp, uint64_t which) {
         case 15: return (uint64_t)(uintptr_t)t->segments;
         case 16: return t->thread_id;
         case 17: return (uint64_t)atomic_load_explicit(&t->alive, memory_order_acquire);
+        case 18: return t->exit_condition;
+        case 19: return t->result_count;
+        case 20: return (uint64_t)(uintptr_t)t->results;
         default: return 0;
     }
 }
@@ -1189,6 +1316,7 @@ void arterial_thread_set_field(uint64_t tp, uint64_t which, uint64_t val) {
         case 10: t->main_held_ptr = val; break;
         case 11: t->main_held_len = val; break;
         case 14: t->seg_len = val; break;
+        case 18: t->exit_condition = val; break;
         default: break;
     }
 }
@@ -2010,6 +2138,180 @@ uint64_t arterial_sym_table_find(uint64_t sp, uint64_t idx, uint64_t name_ptr, u
         memcpy((void *)(uintptr_t)sym_out_ptr, &found_sym, sizeof(found_sym));
     }
     return status;
+}
+
+static void pending_sym_push_locked(ArterialShared *s, uint64_t pkg_idx, uint64_t sym, uint64_t entry_bits) {
+    uint64_t len = atomic_load_explicit(&s->pending_syms_len, memory_order_relaxed);
+    if (len == s->pending_syms_cap) {
+        uint64_t next_cap = s->pending_syms_cap ? s->pending_syms_cap * 2 : 64;
+        ArterialPendingSym *next = (ArterialPendingSym *)realloc(s->pending_syms, (size_t)(next_cap * sizeof(ArterialPendingSym)));
+        if (!next) return;
+        s->pending_syms = next;
+        s->pending_syms_cap = next_cap;
+    }
+    s->pending_syms[len].pkg_idx = pkg_idx;
+    s->pending_syms[len].sym = sym;
+    s->pending_syms[len].entry_bits = entry_bits;
+    atomic_store_explicit(&s->pending_syms_len, len + 1, memory_order_release);
+}
+
+uint64_t arterial_sym_pending_len(uint64_t sp) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    return atomic_load_explicit(&s->pending_syms_len, memory_order_acquire);
+}
+
+// Pops one pending symbol entry into out[0]=pkg_idx, out[1]=sym, out[2]=entry_bits.
+// Returns 1 if an entry was popped, 0 if empty.
+uint64_t arterial_sym_pending_pop(uint64_t sp, uint64_t out_ptr) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    if (!out_ptr) return 0;
+    uint64_t *out = (uint64_t *)(uintptr_t)out_ptr;
+    pthread_mutex_lock(&s->meta_mutex);
+    uint64_t len = atomic_load_explicit(&s->pending_syms_len, memory_order_relaxed);
+    if (len == 0) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return 0;
+    }
+    len--;
+    ArterialPendingSym e = s->pending_syms[len];
+    atomic_store_explicit(&s->pending_syms_len, len, memory_order_release);
+    pthread_mutex_unlock(&s->meta_mutex);
+    out[0] = e.pkg_idx;
+    out[1] = e.sym;
+    out[2] = e.entry_bits;
+    return 1;
+}
+
+static inline uint64_t make_header(uint64_t kind, uint64_t values, uint64_t bytes) {
+    return ARTERIAL_TAG_HEADER | (kind << 4) | (values << 8) | (bytes << 36);
+}
+
+static inline uint64_t sym_obj_size(uint64_t h) {
+    uint64_t values = (h >> 8) & ((1ULL << 28) - 1ULL);
+    uint64_t bytes = h >> 36;
+    return (8ULL + values * 8ULL + bytes + 15ULL) / 16ULL * 16ULL;
+}
+
+// Looks up or creates & interns a symbol in package `idx` under `meta_mutex`.
+// Returns:
+//   1 = found INTERNAL
+//   2 = found EXTERNAL
+//   3 = found INHERITED
+//   4 = newly created, inserted into C mirror, and queued in pending_syms for main sync
+//   0 = refused (invalid/deleted package, CL/ARTERIAL absent symbol, or symbol_space full)
+uint64_t arterial_sym_table_intern(uint64_t sp, uint64_t idx, uint64_t name_ptr, uint64_t name_len, uint64_t sym_out_ptr) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    if (!name_ptr) return 0;
+    const char *src = (const char *)(uintptr_t)name_ptr;
+    uint64_t hash = fnv1a_bytes(src, name_len);
+
+    pthread_mutex_lock(&s->meta_mutex);
+    if (idx == 0 || idx >= s->pkg_cap || !s->pkg_meta || s->pkg_meta[idx].is_deleted) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return 0;
+    }
+
+    ArterialPkgMeta *m = &s->pkg_meta[idx];
+    const ArterialSymEntry *e = sym_table_lookup_locked(m, src, name_len, hash);
+    if (e) {
+        uint64_t status = e->exported ? 2ULL : 1ULL;
+        uint64_t sym = e->sym;
+        pthread_mutex_unlock(&s->meta_mutex);
+        if (sym_out_ptr) memcpy((void *)(uintptr_t)sym_out_ptr, &sym, sizeof(sym));
+        return status;
+    }
+    for (uint64_t i = 0; i < m->uses_len; i++) {
+        uint64_t u = m->uses[i];
+        if (u < s->pkg_cap) {
+            const ArterialSymEntry *ue = sym_table_lookup_locked(&s->pkg_meta[u], src, name_len, hash);
+            if (ue && ue->exported) {
+                uint64_t sym = ue->sym;
+                pthread_mutex_unlock(&s->meta_mutex);
+                if (sym_out_ptr) memcpy((void *)(uintptr_t)sym_out_ptr, &sym, sizeof(sym));
+                return 3ULL;
+            }
+        }
+    }
+
+    // Refuse creating brand-new absent symbols in COMMON-LISP or ARTERIAL.
+    if (idx == ARTERIAL_COMMON_LISP_PKG || idx == ARTERIAL_ARTERIAL_PKG) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return 0;
+    }
+
+    // Check symbol table limits.
+    if (s->symbol_count >= ARTERIAL_MAX_SYMBOLS || name_len >= ARTERIAL_SYMBOL_BYTES) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return 0;
+    }
+    uint64_t sym_h = make_header(ARTERIAL_KIND_SYMBOL, ARTERIAL_SYMBOL_VALUES, 0ULL);
+    uint64_t sym_sz = sym_obj_size(sym_h); // 48 bytes
+    uint64_t name_h = make_header(ARTERIAL_KIND_BYTES, 0ULL, name_len);
+    uint64_t name_sz = sym_obj_size(name_h);
+    uint64_t used = s->symbol_bytes_used + sym_sz + name_sz;
+    if (used > ARTERIAL_SYMBOL_BYTES) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return 0;
+    }
+
+    // Initialize the entire non-moving symbol and name object before advancing symbol_bytes_used.
+    uint64_t at = s->symbol_space + s->symbol_bytes_used;
+    uint64_t name_at = at + sym_sz;
+    memset((void *)(uintptr_t)name_at, 0, (size_t)name_sz);
+    memcpy((void *)(uintptr_t)name_at, &name_h, sizeof(name_h));
+    if (name_len > 0) {
+        memcpy((void *)(uintptr_t)(name_at + 8ULL), src, (size_t)name_len);
+    }
+
+    uint64_t sym = at + ARTERIAL_TAG_SYMBOL;
+    uint64_t name_obj = name_at + ARTERIAL_TAG_OBJECT;
+    uint64_t marks = (idx == ARTERIAL_KEYWORD_PKG) ? ARTERIAL_KEYWORD_FLAG
+                   : (idx == ARTERIAL_INTERNAL_PKG) ? ARTERIAL_INTERNAL_FLAG : 0ULL;
+    uint64_t sym_flags = marks | (idx << ARTERIAL_PACKAGE_SHIFT);
+    uint64_t entry_bits = (idx == ARTERIAL_KEYWORD_PKG) ? ARTERIAL_EXPORTED_BIT : 0ULL;
+    uint64_t val = (idx == ARTERIAL_KEYWORD_PKG) ? sym : s->undefined;
+    uint64_t zero = 0ULL;
+
+    memcpy((void *)(uintptr_t)at, &sym_h, sizeof(sym_h));
+    memcpy((void *)(uintptr_t)(at + ARTERIAL_SYMBOL_NAME), &name_obj, sizeof(name_obj));
+    memcpy((void *)(uintptr_t)(at + ARTERIAL_SYMBOL_FUNCTION), &s->undefined, sizeof(s->undefined));
+    memcpy((void *)(uintptr_t)(at + ARTERIAL_SYMBOL_MACRO), &zero, sizeof(zero));
+    memcpy((void *)(uintptr_t)(at + ARTERIAL_SYMBOL_FLAGS), &sym_flags, sizeof(sym_flags));
+    memcpy((void *)(uintptr_t)(at + ARTERIAL_SYMBOL_VALUE), &val, sizeof(val));
+
+    // Ensure all symbol fields are visible before STW GC or other readers observe the new bump.
+    atomic_thread_fence(memory_order_release);
+    s->symbol_bytes_used = used;
+    s->symbol_count += 1;
+
+    // Insert into C mirror table.
+    if (m->syms_cap == 0 || (m->syms_len + 1) * 10 >= m->syms_cap * 7) {
+        sym_table_grow_locked(m);
+    }
+    if (m->syms && m->syms_cap > 0) {
+        uint64_t mask = m->syms_cap - 1;
+        uint64_t pos = hash & mask;
+        while (m->syms[pos].used) pos = (pos + 1) & mask;
+        char *dup = (char *)malloc((size_t)name_len + 1);
+        if (dup) {
+            if (name_len > 0) memcpy(dup, src, (size_t)name_len);
+            dup[name_len] = '\0';
+            m->syms[pos].name = dup;
+            m->syms[pos].len = name_len;
+            m->syms[pos].hash = hash;
+            m->syms[pos].sym = sym;
+            m->syms[pos].exported = (uint32_t)(entry_bits != 0);
+            m->syms[pos].used = 1;
+            m->syms_len++;
+        }
+    }
+
+    // Queue for main thread to drain into rt.packages[idx].names.
+    pending_sym_push_locked(s, idx, sym, entry_bits);
+
+    pthread_mutex_unlock(&s->meta_mutex);
+    if (sym_out_ptr) memcpy((void *)(uintptr_t)sym_out_ptr, &sym, sizeof(sym));
+    return 4ULL;
 }
 
 // =========================================================================

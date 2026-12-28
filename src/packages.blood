@@ -606,6 +606,9 @@ fn add_package(mut rt: Rt, move p: Package) -> u64 needs { std.Unsafe } fails { 
     if rt.symbol_bytes_used + object_size(h) > SYMBOL_BYTES { fail refuse("the names of the symbols take too much memory") }
     let at = rt.symbol_space + rt.symbol_bytes_used
     rt.symbol_bytes_used += object_size(h)
+    if rt.shared_sym_bytes_addr != 0 {
+        store(rt.shared_sym_bytes_addr, rt.symbol_bytes_used)
+    }
     store(at, h)
     store(at + 8, n * 2)
     p.object = at + TAG_OBJECT
@@ -728,7 +731,24 @@ fn sync_pkg_symbols_to_shared(rt: Rt, p: u64) needs { Sys, std.Unsafe } {
     }
 }
 
+fn sync_pending_symbols(mut rt: Rt) needs { Sys, std.Unsafe } {
+    if rt.shared == 0 || rt.is_worker { return }
+    if Sys.sym_pending_len(rt.shared) == 0 { return }
+    let out = rt.ctx + PAGE + OUTPUT_BUFFER + 1024
+    while Sys.sym_pending_pop(rt.shared, out) != 0 {
+        let p = load(out)
+        let s = load(out + 8)
+        let entry_bits = load(out + 16)
+        if p > 0 && p < rt.packages.len() && is_symbol(s) {
+            rt.packages[p].names.insert(symbol_name(s), s & ~ENTRY_BITS | entry_bits)
+        }
+    }
+    rt.symbol_bytes_used = Sys.shared_get_field(rt.shared, 14)
+    rt.symbol_count = Sys.shared_get_field(rt.shared, 15)
+}
+
 fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fails { Refused, NoPackage } {
+    if !rt.is_worker { sync_pending_symbols(mut rt) }
     if r is .DefinePackage {
         let p = define_package(mut rt, argument(rt, 3, 0), argument(rt, 3, 1), argument(rt, 3, 2) / 4)?
         sync_pkg_to_shared(rt, p)
@@ -745,19 +765,35 @@ fn package_request(mut rt: Rt, r: Request) -> u64 needs { Sys, std.Unsafe } fail
             let (np, nl) = write_pkg_name_scratch(rt, name)
             let sym_out = rt.ctx + PAGE + OUTPUT_BUFFER + 1024
             store(sym_out, 0)
-            let status = Sys.sym_table_find(rt.shared, p, np, nl, sym_out)
             if r is .FindStatus {
+                let status = Sys.sym_table_find(rt.shared, p, np, nl, sym_out)
                 if status == 0 { return rt.nil }
                 let kw = Sys.pkg_get_keyword(rt.shared, status)
                 return if kw == 0 { rt.nil } else { kw }
             }
+            let status = Sys.sym_table_intern(rt.shared, p, np, nl, sym_out)
             if status != 0 {
                 let s = load(sym_out)
                 if s != 0 { return s }
             }
-            fail refuse("interning a new symbol on a secondary thread is not yet supported")
+            fail refuse("cannot intern symbol $name on secondary thread")
         }
         if r is .Intern {
+            if rt.shared != 0 && is_mt(rt) && find_entry(rt, p, name) is .None {
+                let (np, nl) = write_pkg_name_scratch(rt, name)
+                let sym_out = rt.ctx + PAGE + OUTPUT_BUFFER + 1024
+                store(sym_out, 0)
+                let status = Sys.sym_table_intern(rt.shared, p, np, nl, sym_out)
+                if status == 0 {
+                    if p == COMMON_LISP { fail refuse("COMMON-LISP has no symbol $name, and no new one can be made there") }
+                    if p == ARTERIAL_PACKAGE { fail refuse("ARTERIAL has no symbol $name, and no new one can be made there") }
+                    fail refuse("cannot intern symbol $name")
+                }
+                let s = load(sym_out)
+                sync_pending_symbols(mut rt)
+                note_from_text(mut rt, s)
+                return s
+            }
             let s = intern_in(mut rt, p, name)?
             note_from_text(mut rt, s)
             if rt.shared != 0 && is_mt(rt) {
