@@ -21,8 +21,8 @@ PACKAGES='\n'.join(f'(defpackage "Q{i}")' for i in range(4086))
 LIMITS=[
 ('1 GiB of live data',BUILD+'(consp (build 67100000))','T',BUILD+'(consp (build 67108864))','HEAP-EXHAUSTED'),
 ('about 2 million nested calls',DOWN+'(down 2000000)','2000000',DOWN+'(down 2200000)','STACK-EXHAUSTED'),
-('1,000,000 live symbols',"(consp '("+names(999000)+'))','T',"(consp '("+names(1000000)+'))','a program can use at most 1000000 symbols'),
-('reclaimed by GC','(dotimes (i 1100000) (gensym)) :end',':END',"(let ((l nil)) (dotimes (i 1000000) (push (gensym) l)) (length l))",'a program can use at most 1000000 symbols'),
+('Live symbols: dynamically growable',"(consp '("+names(999000)+'))','T',"(let ((l nil)) (dotimes (i 1200000) (push (gensym) l)) (length l))",'1200000'),
+('reclaimed by GC','(dotimes (i 1100000) (gensym)) :end',':END',"(let ((l nil)) (dotimes (i 1200000) (push (gensym) l)) (length l))",'1200000'),
 ('between 1 and 2 million definitions',AGAIN%1500000,':END',AGAIN%2000000,'code memory exhausted'),
 ('or about 900,000 calls of `compile`',COMPILES%900000,':END',COMPILES%1000000,'code memory exhausted'),
 ('Integers of 1,048,575 bits and a sign','(let ((x (expt 2 1048574))) (list (integer-length (+ (- x 1) x)) (integer-length (- (+ (- x 1) x))) (integer-length (* -2 x))))','(1048575 1048575 1048575)','(let ((x (expt 2 1048574))) (+ x x))','an integer can have at most 1048575 bits and a sign'),
@@ -138,13 +138,13 @@ def check(what,ok,got):
 def refused(r,message): return r[0]==3 and message in r[2]
 for what,at,want,beyond,end in LIMITS:
     r=run(at); check(what,r[:2]==(0,want),r)
-    r=run(beyond); check(what,r[:2]==(1,'ERROR '+end) if re.fullmatch('[A-Z-]+',end) else refused(r,end),r)
+    r=run(beyond); check(what,r[:2]==(0,end) if re.fullmatch('[0-9]+',end) else (r[:2]==(1,'ERROR '+end) if re.fullmatch('[A-Z-]+',end) else refused(r,end)),r)
 # The same limit of a string, met by what makes one of something else, and names that are longer than all names together may be.
 ROW='67,108,863 characters'
 r=run('(length (prin1-to-string (make-string 67108862)))'); check(ROW,refused(r,'a string can have at most 67108863 characters'),r)
 r=run('(let ((s (make-string 33554432))) (length (symbol-name (gensym (format nil "~a~a" s (subseq s 1))))))'); check(ROW,refused(r,'a string can have at most 67108863 characters'),r)
-# Fill SYMBOL_BYTES (256 MiB) with two gensyms under the 67,108,863-character string cap so symbol memory fails first.
-r=run('(dotimes (i 1000) (gensym)) (let ((s (make-string 33554429 :initial-element (code-char 128512)))) (gensym (format nil "~a~a" s s)) (gensym (make-string 100 :initial-element #\\x)))'); check(ROW,refused(r,'the names of the symbols take too much memory'),r)
+# Spilling past chunk 0 (256 MiB) with a near-max gensym name now grows into an overflow chunk instead of refusing.
+r=run('(dotimes (i 1000) (gensym)) (let ((s (make-string 33554429 :initial-element (code-char 128512)))) (gensym (format nil "~a~a" s s)) (length (symbol-name (gensym (make-string 100 :initial-element #\\x)))))'); check(ROW,r[:2]==(0,'104'),r)
 for what,source,message in REFUSED:
     r=run(source); check(what,refused(r,message),r)
 for what,source,message in EVERYDAY:

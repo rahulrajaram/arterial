@@ -40,35 +40,51 @@ fn present_symbols(rt: Rt) -> u64 {
     n
 }
 
-test "1,000,000 symbols fit, one more is refused, and those that exist can still be read" {
+test "more than 1,000,000 live symbols fit, remain readable, and survive GC" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
         let car = intern(mut rt, "CAR") catch { _ => 0 }
         let made = present_symbols(rt)
         let last: u64 = 0
-        for i in made..1000000 { last = intern(mut rt, "S$i") catch { _ => 0 }; if last == 0 { break } }
-        assert last != 0 && symbol_name(last) == "S999999"
-        let extra = try { let _ = intern(mut rt, "ONE-MORE")?; "" } catch { Refused { what, .. } => what }
-        assert extra == "a program can use at most 1000000 symbols"
-        let keyword = try { let _ = intern_keyword(mut rt, "ONE-MORE")?; "" } catch { Refused { what, .. } => what }
-        assert keyword == extra
-        assert (intern(mut rt, "S999999") catch { _ => 0 }) == last
+        for i in made..1200000 { last = intern(mut rt, "S$i") catch { _ => 0 }; if last == 0 { break } }
+        assert last != 0 && symbol_name(last) == "S1199999"
+        let extra = intern(mut rt, "ONE-MORE") catch { _ => 0 }
+        assert extra != 0 && symbol_name(extra) == "ONE-MORE"
+        let keyword = intern_keyword(mut rt, "ONE-MORE") catch { _ => 0 }
+        assert keyword != 0 && symbol_name(keyword) == "ONE-MORE"
+        assert (intern(mut rt, "S1199999") catch { _ => 0 }) == last
         assert car != 0 && (intern(mut rt, "CAR") catch { _ => 0 }) == car
-        // A standard symbol that nothing has named yet is a new one too.
-        assert (intern(mut rt, "CDR") catch { _ => 0 }) == 0
-        assert collect(mut rt, false, 0) && symbol_name(last) == "S999999"
+        // A standard symbol that nothing has named yet can still be interned past 1,000,000.
+        assert (intern(mut rt, "CDR") catch { _ => 0 }) != 0
+        assert collect(mut rt, false, 0) && symbol_name(last) == "S1199999"
     } }
 }
 
-test "a name that no longer fits in the symbol space is refused, and a shorter one still fits" {
+test "a name that no longer fits in chunk 0 spills into an overflow symbol chunk and survives GC" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
-        // As if earlier names had filled all but the last 4 KiB.
+        // As if earlier names had filled all but the last 4 KiB of chunk 0.
         rt.symbol_bytes_used = SYMBOL_BYTES - 4096
-        let long = try { let _ = intern(mut rt, repeat("X", 5000))?; "" } catch { Refused { what, .. } => what }
-        assert long == "the names of the symbols take too much memory"
+        let spilled = intern(mut rt, repeat("X", 5000)) catch { _ => 0 }
+        assert spilled != 0 && symbol_name(spilled).len() == 5000
+        assert Sys.sym_chunk_count(rt.shared) == 1
+        assert in_symbol_space(rt, spilled) && !(spilled >= rt.symbol_space && spilled < rt.symbol_space + SYMBOL_BYTES)
+        // A shorter name still fits in chunk 0.
         let short = intern(mut rt, "SHORT") catch { _ => 0 }
         assert short != 0 && symbol_name(short) == "SHORT" && rt.symbol_bytes_used <= SYMBOL_BYTES
+        // Verify symbol_number/numbered_symbol round-trip across the overflow chunk.
+        let num = symbol_number(rt, spilled)
+        assert num >= SYMBOL_BYTES / 16 && numbered_symbol(rt, num) == spilled
+        // Verify uninterned overflow symbol is reclaimed when unreachable and preserved when reachable.
+        let live_uninterned = new_symbol(mut rt, repeat("Y", 5000), 0) catch { _ => 0 }
+        let dead_uninterned = new_symbol(mut rt, repeat("Z", 5000), 0) catch { _ => 0 }
+        assert live_uninterned != 0 && dead_uninterned != 0
+        rt.held.push(live_uninterned)
+        let before = rt.symbol_count
+        let _ = collect(mut rt, false, 0)
+        assert rt.symbol_count == before - 1
+        assert symbol_name(live_uninterned).len() == 5000
+        assert symbol_name(spilled).len() == 5000
     } }
 }
 

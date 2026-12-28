@@ -65,6 +65,10 @@ pub extern service Sys {
     fn shared_field_addr(sp: u64, which: u64) -> u64 = "arterial_shared_field_addr";
     fn shared_get_field(sp: u64, which: u64) -> u64 = "arterial_shared_get_field";
     fn shared_set_field(sp: u64, which: u64, val: u64) = "arterial_shared_set_field";
+    fn sym_chunk_count(sp: u64) -> u64 = "arterial_sym_chunk_count";
+    fn sym_chunk_get(sp: u64, idx: u64, field: u64) -> u64 = "arterial_sym_chunk_get";
+    fn sym_chunk_set_used(sp: u64, idx: u64, used: u64) = "arterial_sym_chunk_set_used";
+    fn sym_chunk_alloc(sp: u64, min_bytes: u64) -> u64 = "arterial_sym_chunk_alloc";
     fn meta_lock(sp: u64) = "arterial_meta_lock";
     fn meta_unlock(sp: u64) = "arterial_meta_unlock";
     fn io_lock(sp: u64) = "arterial_io_lock";
@@ -199,9 +203,8 @@ const CODE_BYTES: u64 = 268435456
 const MAX_CONSTANTS: u64 = 8388608
 const STACK_BYTES: u64 = 67108864
 const SYMBOL_BYTES: u64 = 268435456
-/// Every collection visits every symbol. Raised from 500,000 to 1,000,000 to support programs
-/// that legitimately intern more than 500k symbols within the 256 MiB symbol space.
-const MAX_SYMBOLS: u64 = 1000000
+/// Initial and default size of overflow symbol arena chunks (64 MiB).
+const SYMBOL_CHUNK_BYTES: u64 = 67108864
 const PAGE: u64 = 4096
 const PROT_NONE: i32 = 0
 const PROT_READ_WRITE: i32 = 3
@@ -706,6 +709,8 @@ struct Rt {
     shared_sym_bytes_addr: u64 = 0
     shared_sym_count_addr: u64 = 0
     shared_sym_free_addr: u64 = 0
+    shared_sym_chunks_addr: u64 = 0
+    shared_sym_chunks_len_addr: u64 = 0
     shared_const_addr: u64 = 0
     is_worker: bool = false
     notes_epoch: u64 = 0
@@ -885,6 +890,8 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     rt.shared_sym_bytes_addr = Sys.shared_field_addr(sp, 14)
     rt.shared_sym_count_addr = Sys.shared_field_addr(sp, 15)
     rt.shared_sym_free_addr = Sys.shared_field_addr(sp, 39)
+    rt.shared_sym_chunks_addr = Sys.shared_field_addr(sp, 40)
+    rt.shared_sym_chunks_len_addr = Sys.shared_field_addr(sp, 41)
     rt.shared_const_addr = Sys.shared_field_addr(sp, 16)
     for i in 1..rt.packages.len() {
         sync_pkg_to_shared(rt, i)
@@ -1011,11 +1018,66 @@ fn sync_symbol_state_from_shared(mut rt: Rt) needs { Sys } {
     rt.symbol_free_head = Sys.shared_get_field(sp, 39)
 }
 
-/// Allocates a symbol in `symbol_space`. In MT mode, callers MUST hold `meta_mutex` and have
-/// synced `symbol_bytes_used`, `symbol_count`, and `symbol_free_head` from `ArterialShared`.
-fn new_symbol_unlocked(mut rt: Rt, name: str, flags: u64) -> u64 needs { std.Unsafe } fails { Refused } {
-    if rt.symbol_count >= MAX_SYMBOLS { fail Refused { what: "a program can use at most $MAX_SYMBOLS symbols" } }
-    // Before `header`, which such a name would not fit.
+/// Whether `addr` falls within any overflow symbol arena chunk using cached raw addresses (no `Sys` effect).
+@inline(always) fn in_symbol_chunks_raw(chunks_ptr_addr: u64, chunks_len_addr: u64, addr: u64) -> bool needs { std.Unsafe } {
+    if chunks_len_addr == 0 { return false }
+    let n = load(chunks_len_addr)
+    if n == 0 { return false }
+    let arr = load(chunks_ptr_addr)
+    for i in 0..n {
+        let entry = arr + i * 32
+        let base = load(entry)
+        let used = load(entry + 8)
+        if addr >= base && addr < base + used { return true }
+    }
+    false
+}
+
+/// Whether `addr` falls within chunk 0 or any overflow symbol arena chunk registered in `sp`.
+@inline(always) fn in_symbol_chunks(sp: u64, addr: u64) -> bool needs { Sys } {
+    if sp == 0 { return false }
+    let n = Sys.sym_chunk_count(sp)
+    for i in 0..n {
+        let base = Sys.sym_chunk_get(sp, i, 0)
+        let used = Sys.sym_chunk_get(sp, i, 1)
+        if addr >= base && addr < base + used { return true }
+    }
+    false
+}
+
+/// Whether `addr` falls within `rt`'s live symbol arena (chunk 0 or any overflow chunk).
+@inline(always) fn in_symbol_space(rt: Rt, addr: u64) -> bool needs { std.Unsafe } {
+    if addr >= rt.symbol_space && addr < rt.symbol_space + rt.symbol_bytes_used { return true }
+    in_symbol_chunks_raw(rt.shared_sym_chunks_addr, rt.shared_sym_chunks_len_addr, addr)
+}
+
+/// Allocates `need` bytes from overflow symbol arena chunks (creating a new mmap chunk if needed).
+/// In MT mode, callers MUST hold `meta_mutex`.
+fn alloc_overflow_symbol_bytes(rt: Rt, need: u64) -> u64 needs { Sys } fails { Refused } {
+    if rt.shared == 0 { fail Refused { what: "the names of the symbols take too much memory" } }
+    let n = Sys.sym_chunk_count(rt.shared)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let base = Sys.sym_chunk_get(rt.shared, i, 0)
+        let used = Sys.sym_chunk_get(rt.shared, i, 1)
+        let cap = Sys.sym_chunk_get(rt.shared, i, 2)
+        if used + need <= cap {
+            Sys.sym_chunk_set_used(rt.shared, i, used + need)
+            return base + used
+        }
+    }
+    let idx = Sys.sym_chunk_alloc(rt.shared, need)
+    if idx == std.u64.MAX { fail Refused { what: "the names of the symbols take too much memory" } }
+    let base = Sys.sym_chunk_get(rt.shared, idx, 0)
+    Sys.sym_chunk_set_used(rt.shared, idx, need)
+    base
+}
+
+/// Allocates a symbol in `symbol_space` (or an overflow chunk). In MT mode, callers MUST hold
+/// `meta_mutex` and have synced `symbol_bytes_used`, `symbol_count`, and `symbol_free_head` from `ArterialShared`.
+fn new_symbol_unlocked(mut rt: Rt, name: str, flags: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    // Sanity check before `header`: a single symbol name must fit inside SYMBOL_BYTES.
     if name.len() >= SYMBOL_BYTES { fail Refused { what: "the names of the symbols take too much memory" } }
     let h = header(KIND_SYMBOL, SYMBOL_VALUES, 0)
     let sym_size = object_size(h)
@@ -1052,11 +1114,14 @@ fn new_symbol_unlocked(mut rt: Rt, name: str, flags: u64) -> u64 needs { std.Uns
         cur = next
     }
     if at == 0 {
-        at = rt.symbol_space + rt.symbol_bytes_used
         let used = rt.symbol_bytes_used + need
-        if used > SYMBOL_BYTES { fail Refused { what: "the names of the symbols take too much memory" } }
-        rt.symbol_bytes_used = used
-        if rt.shared_sym_bytes_addr != 0 { store(rt.shared_sym_bytes_addr, used) }
+        if used <= SYMBOL_BYTES {
+            at = rt.symbol_space + rt.symbol_bytes_used
+            rt.symbol_bytes_used = used
+            if rt.shared_sym_bytes_addr != 0 { store(rt.shared_sym_bytes_addr, used) }
+        } else {
+            at = alloc_overflow_symbol_bytes(rt, need)?
+        }
     }
     rt.symbol_count += 1
     if rt.shared_sym_count_addr != 0 {
@@ -1092,16 +1157,18 @@ fn new_symbol(mut rt: Rt, name: str, flags: u64) -> u64 needs { Sys, std.Unsafe 
     made
 }
 
-/// Reserves `bytes` bytes at the end of `symbol_space` for non-moving fixed objects
+/// Reserves `bytes` bytes in `symbol_space` (or an overflow chunk) for non-moving fixed objects
 /// (packages, streams, float constants), serialized under `meta_mutex` when `is_mt(rt)` is true.
 fn alloc_symbol_space_bytes(mut rt: Rt, bytes: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
     if !is_mt(rt) {
         let used = rt.symbol_bytes_used + bytes
-        if used > SYMBOL_BYTES { fail refuse("the names of the symbols take too much memory") }
-        let at = rt.symbol_space + rt.symbol_bytes_used
-        rt.symbol_bytes_used = used
-        if rt.shared_sym_bytes_addr != 0 { store(rt.shared_sym_bytes_addr, used) }
-        return at
+        if used <= SYMBOL_BYTES {
+            let at = rt.symbol_space + rt.symbol_bytes_used
+            rt.symbol_bytes_used = used
+            if rt.shared_sym_bytes_addr != 0 { store(rt.shared_sym_bytes_addr, used) }
+            return at
+        }
+        return alloc_overflow_symbol_bytes(rt, bytes)?
     }
     Sys.meta_lock(rt.shared)
     let cur = Sys.shared_get_field(rt.shared, 14)
@@ -1111,6 +1178,8 @@ fn alloc_symbol_space_bytes(mut rt: Rt, bytes: u64) -> u64 needs { Sys, std.Unsa
         at = rt.symbol_space + cur
         rt.symbol_bytes_used = used
         store(rt.shared_sym_bytes_addr, used)
+    } else {
+        at = alloc_overflow_symbol_bytes(rt, bytes) catch { _ => 0 }
     }
     Sys.meta_unlock(rt.shared)
     if at == 0 { fail refuse("the names of the symbols take too much memory") }

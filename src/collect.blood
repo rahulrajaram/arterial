@@ -17,6 +17,8 @@ struct Copier {
     free: u64
     symbol_space: u64 = 0
     symbol_end: u64 = 0
+    sym_chunks_addr: u64 = 0
+    sym_chunks_len_addr: u64 = 0
     sym_work: Vec<u64> = []
 }
 
@@ -28,7 +30,8 @@ struct Copier {
 
 /// Marks a reachable collectible uninterned symbol and pushes it onto `c.sym_work` so its cells are traced.
 @inline(always) fn mark_symbol(mut c: Copier, s: u64) needs { std.Unsafe } {
-    if s < c.symbol_space || s >= c.symbol_end { return }
+    let in_space = (s >= c.symbol_space && s < c.symbol_end) || in_symbol_chunks_raw(c.sym_chunks_addr, c.sym_chunks_len_addr, s)
+    if !in_space { return }
     let f = flags(s)
     if ((f >> PACKAGE_SHIFT) & (MAX_PACKAGES - 1)) == 0
         && (f & (STANDARD | INTERNAL | KEYWORD | SYMBOL_PINNED | SYMBOL_MARK)) == 0
@@ -79,11 +82,31 @@ fn forward_fixed_roots(mut c: Copier, start: u64, end: u64) needs { std.Unsafe }
     }
 }
 
-/// Sweeps `symbol_space` [start, end), converting unmarked uninterned symbols into coalesced
-/// inert `KIND_BYTES` free blocks and clearing `SYMBOL_MARK` on survivors.
+/// Writes a coalesced free run `[run_start, run_start + run_size)` as one or more `KIND_BYTES`
+/// blocks (splitting runs >= `MAX_FIELD` so each block header fits in 28 bits).
+fn push_free_run(run_start: u64, run_size: u64, mut free_head: u64) needs { std.Unsafe } {
+    let at = run_start
+    let left = run_size
+    while left > 0 {
+        let part = std.num.min(left, MAX_FIELD - 16)
+        if left > part && left - part < MIN_SYMBOL_BLOCK {
+            part -= MIN_SYMBOL_BLOCK
+        }
+        store(at, header(KIND_BYTES, 0, part - 8))
+        if part >= MIN_SYMBOL_BLOCK {
+            store(at + 8, free_head)
+            free_head = at
+        } else {
+            store(at + 8, 0)
+        }
+        at += part
+        left -= part
+    }
+}
+
+/// Sweeps one symbol arena chunk `[start, end)`, prepending reclaimed blocks onto `free_head`.
 /// Returns `(new_free_head, reclaimed_symbol_count)`.
-fn sweep_symbols(start: u64, end: u64) -> (u64, u64) needs { std.Unsafe } {
-    let free_head: u64 = 0
+fn sweep_symbol_chunk(start: u64, end: u64, mut free_head: u64) -> (u64, u64) needs { std.Unsafe } {
     let reclaimed: u64 = 0
     let run_start: u64 = 0
     let run_size: u64 = 0
@@ -108,13 +131,7 @@ fn sweep_symbols(start: u64, end: u64) -> (u64, u64) needs { std.Unsafe } {
             } else {
                 if collectible && f & SYMBOL_MARK != 0 { set_flags(s, f & ~SYMBOL_MARK) }
                 if run_size > 0 {
-                    store(run_start, header(KIND_BYTES, 0, run_size - 8))
-                    if run_size >= MIN_SYMBOL_BLOCK {
-                        store(run_start + 8, free_head)
-                        free_head = run_start
-                    } else {
-                        store(run_start + 8, 0)
-                    }
+                    push_free_run(run_start, run_size, mut free_head)
                     run_size = 0
                 }
             }
@@ -128,25 +145,35 @@ fn sweep_symbols(start: u64, end: u64) -> (u64, u64) needs { std.Unsafe } {
             at += span
         } else {
             if run_size > 0 {
-                store(run_start, header(KIND_BYTES, 0, run_size - 8))
-                if run_size >= MIN_SYMBOL_BLOCK {
-                    store(run_start + 8, free_head)
-                    free_head = run_start
-                } else {
-                    store(run_start + 8, 0)
-                }
+                push_free_run(run_start, run_size, mut free_head)
                 run_size = 0
             }
             at += object_size(h)
         }
     }
     if run_size > 0 {
-        store(run_start, header(KIND_BYTES, 0, run_size - 8))
-        if run_size >= MIN_SYMBOL_BLOCK {
-            store(run_start + 8, free_head)
-            free_head = run_start
-        } else {
-            store(run_start + 8, 0)
+        push_free_run(run_start, run_size, mut free_head)
+    }
+    (free_head, reclaimed)
+}
+
+/// Sweeps chunk 0 `[start, end)` and all overflow symbol arena chunks in `sp`.
+fn sweep_symbols(start: u64, end: u64) -> (u64, u64) needs { std.Unsafe } {
+    let fh: u64 = 0
+    sweep_symbol_chunk(start, end, mut fh)
+}
+
+fn sweep_all_symbols(sp: u64, start: u64, end: u64) -> (u64, u64) needs { Sys, std.Unsafe } {
+    let fh: u64 = 0
+    let (free_head, reclaimed) = sweep_symbol_chunk(start, end, mut fh)
+    if sp != 0 {
+        let n = Sys.sym_chunk_count(sp)
+        for i in 0..n {
+            let base = Sys.sym_chunk_get(sp, i, 0)
+            let used = Sys.sym_chunk_get(sp, i, 1)
+            let (next_fh, r) = sweep_symbol_chunk(base, base + used, mut free_head)
+            free_head = next_fh
+            reclaimed += r
         }
     }
     (free_head, reclaimed)
@@ -303,7 +330,13 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     let to = next_space(rt)
     let sym_end = rt.symbol_space + rt.symbol_bytes_used
     clear_symbol_marks(rt.symbol_space, sym_end)
-    let c = Copier { from: rt.heap, from_end: used_end, free: to, symbol_space: rt.symbol_space, symbol_end: sym_end }
+    let sym_chunk_n = if rt.shared != 0 { Sys.sym_chunk_count(rt.shared) } else { 0 }
+    for i in 0..sym_chunk_n {
+        let base = Sys.sym_chunk_get(rt.shared, i, 0)
+        let used = Sys.sym_chunk_get(rt.shared, i, 1)
+        clear_symbol_marks(base, base + used)
+    }
+    let c = Copier { from: rt.heap, from_end: used_end, free: to, symbol_space: rt.symbol_space, symbol_end: sym_end, sym_chunks_addr: rt.shared_sym_chunks_addr, sym_chunks_len_addr: rt.shared_sym_chunks_len_addr }
     let reclaim_code = !is_mt(rt) && !waiting && rt.nesting == 0 && rt.compiling == 0 && !rt.noted.is_on && rt.units.any(|u| u.group != 0 && !u.is_library)
     let slot_owner: Vec<u64> = []
     let group_consts: Map<u64, (u64, u64)> = Map.new()
@@ -342,6 +375,11 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     }
     for s in segments(rt, waiting) { forward_frames(mut c, s) }
     forward_fixed_roots(mut c, rt.symbol_space, sym_end)
+    for i in 0..sym_chunk_n {
+        let base = Sys.sym_chunk_get(rt.shared, i, 0)
+        let used = Sys.sym_chunk_get(rt.shared, i, 1)
+        forward_fixed_roots(mut c, base, base + used)
+    }
     if reclaim_code {
         for i in 0..rt.constants {
             if slot_owner[i] == 0 || slot_owner[i] == CONST_PINNED {
@@ -411,7 +449,7 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     }
     update_weak_pointers(rt, c, weak_ptrs)
     update_finalizers(rt, c)
-    let (new_free_head, reclaimed_syms) = sweep_symbols(rt.symbol_space, sym_end)
+    let (new_free_head, reclaimed_syms) = sweep_all_symbols(rt.shared, rt.symbol_space, sym_end)
     rt.symbol_free_head = new_free_head
     rt.symbol_count -= reclaimed_syms
     let reclaimed_any = false

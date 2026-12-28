@@ -51,6 +51,22 @@ fn symbols_of(rt: Rt) -> Vec<u64> needs { std.Unsafe } {
         if header_kind(load(at)) == KIND_SYMBOL { out.push(at) }
         at += object_size(load(at))
     }
+    if rt.shared_sym_chunks_len_addr != 0 {
+        let n = load(rt.shared_sym_chunks_len_addr)
+        if n > 0 {
+            let arr = load(rt.shared_sym_chunks_addr)
+            for i in 0..n {
+                let entry = arr + i * 32
+                let base = load(entry)
+                let used = load(entry + 8)
+                let p = base
+                while p < base + used {
+                    if header_kind(load(p)) == KIND_SYMBOL { out.push(p) }
+                    p += object_size(load(p))
+                }
+            }
+        }
+    }
     out
 }
 
@@ -81,7 +97,7 @@ fn census(rt: Rt, waiting: bool) -> Census needs { Sys, std.Unsafe } {
             let v = todo[todo.len() - 1]
             todo.truncate(todo.len() - 1)
             if is_symbol(v) {
-                if v >= rt.symbol_space && v < sym_end && is_collectible_symbol(v) && !seen_syms.contains(v) {
+                if in_symbol_space(rt, v) && is_collectible_symbol(v) && !seen_syms.contains(v) {
                     seen_syms.insert(v, true)
                     let sym_at = v - TAG_SYMBOL
                     for i in 1..SYMBOL_VALUES + 1 { todo.push(load(sym_at + i * 8)) }
@@ -117,12 +133,12 @@ fn census(rt: Rt, waiting: bool) -> Census needs { Sys, std.Unsafe } {
                     let k_at = key / 16 * 16
                     let v_at = val / 16 * 16
                     let k_live = if is_symbol(key) {
-                        key < rt.symbol_space || key >= sym_end || !is_collectible_symbol(key) || seen_syms.contains(key)
+                        !in_symbol_space(rt, key) || !is_collectible_symbol(key) || seen_syms.contains(key)
                     } else {
                         !is_movable(key) || !is_in_heap(rt, k_at) || seen[(k_at - rt.heap) / 16]
                     }
                     let v_live = if is_symbol(val) {
-                        val < rt.symbol_space || val >= sym_end || !is_collectible_symbol(val) || seen_syms.contains(val)
+                        !in_symbol_space(rt, val) || !is_collectible_symbol(val) || seen_syms.contains(val)
                     } else {
                         !is_movable(val) || !is_in_heap(rt, v_at) || seen[(v_at - rt.heap) / 16]
                     }
@@ -187,27 +203,34 @@ fn check_collection(rt: Rt, waiting: bool, before: Census, old: u64, old_end: u6
     if !reclaimed_code { assert after == before }
     let is_symbol_start: Vec<bool> = []
     for _ in 0..rt.symbol_bytes_used / 16 { is_symbol_start.push(false) }
-    for s in symbols_of(rt) { is_symbol_start[(s - rt.symbol_space) / 16] = true }
-    for cell in cells { check_value(rt, load(cell), starts, is_symbol_start) }
-    for v in rt.held { check_value(rt, v, starts, is_symbol_start) }
+    let overflow_starts: Set<u64> = Set.new()
+    for s in symbols_of(rt) {
+        if s >= rt.symbol_space && s < rt.symbol_space + rt.symbol_bytes_used {
+            is_symbol_start[(s - rt.symbol_space) / 16] = true
+        } else {
+            overflow_starts.insert(s)
+        }
+    }
+    for cell in cells { check_value(rt, load(cell), starts, is_symbol_start, overflow_starts) }
+    for v in rt.held { check_value(rt, v, starts, is_symbol_start, overflow_starts) }
     if rt.shared != 0 {
-        for i in 0..Sys.fin_pending_len(rt.shared) { check_value(rt, Sys.fin_pending_get(rt.shared, i), starts, is_symbol_start) }
+        for i in 0..Sys.fin_pending_len(rt.shared) { check_value(rt, Sys.fin_pending_get(rt.shared, i), starts, is_symbol_start, overflow_starts) }
         for i in 0..Sys.fin_len(rt.shared) {
-            check_value(rt, Sys.fin_get_fn(rt.shared, i), starts, is_symbol_start)
-            check_value(rt, Sys.fin_get_obj(rt.shared, i), starts, is_symbol_start)
+            check_value(rt, Sys.fin_get_fn(rt.shared, i), starts, is_symbol_start, overflow_starts)
+            check_value(rt, Sys.fin_get_obj(rt.shared, i), starts, is_symbol_start, overflow_starts)
         }
     }
     for i in 0..Sys.ffi_cb_len() {
         let cb_fn = Sys.ffi_cb_get_fn(i)
-        if cb_fn != 0 { check_value(rt, cb_fn, starts, is_symbol_start) }
+        if cb_fn != 0 { check_value(rt, cb_fn, starts, is_symbol_start, overflow_starts) }
     }
     for i in 0..rt.notes.len() {
         assert i == 0 || rt.notes[i - 1].at < rt.notes[i].at
-        check_value(rt, rt.notes[i].at + TAG_CONS, starts, is_symbol_start)
+        check_value(rt, rt.notes[i].at + TAG_CONS, starts, is_symbol_start, overflow_starts)
     }
     for i in 0..rt.symbol_notes.len() {
         assert i == 0 || rt.symbol_notes[i - 1].at < rt.symbol_notes[i].at
-        check_value(rt, rt.symbol_notes[i].at + TAG_CONS, starts, is_symbol_start)
+        check_value(rt, rt.symbol_notes[i].at + TAG_CONS, starts, is_symbol_start, overflow_starts)
     }
     check_units(rt)
     check_no_old_address(rt, waiting, old, old_end)
@@ -257,15 +280,19 @@ fn check_string(rt: Rt, at: u64) needs { std.Unsafe } {
     }
 }
 
-fn check_value(rt: Rt, v: u64, starts: Vec<u8>, is_symbol_start: Vec<bool>) needs { std.Unsafe } {
+fn check_value(rt: Rt, v: u64, starts: Vec<u8>, is_symbol_start: Vec<bool>, overflow_starts: Set<u64>) needs { std.Unsafe } {
     if is_fixnum(v) { return }
     if is_single(v) { assert v >> 8 & 0xff_ffff == 0 && !is_beyond(v >> 32, false); return }
     if v & 15 == CHARACTER { assert is_character(v) && is_character_code(v >> 8); return }
     if v == rt.undefined { return }
     if v == TAG_FORWARDED { return } // NO_TLS_BINDING sentinel saved by RECORD_BIND / RECORD_REBIND
     let at = v / 16 * 16
-    let is_fixed = at >= rt.symbol_space && at < rt.symbol_space + rt.symbol_bytes_used
-    if is_fixed && is_symbol(v) { assert is_symbol_start[(at - rt.symbol_space) / 16]; return }
+    let is_chunk0 = at >= rt.symbol_space && at < rt.symbol_space + rt.symbol_bytes_used
+    let is_fixed = is_chunk0 || in_symbol_chunks_raw(rt.shared_sym_chunks_addr, rt.shared_sym_chunks_len_addr, at)
+    if is_fixed && is_symbol(v) {
+        if is_chunk0 { assert is_symbol_start[(at - rt.symbol_space) / 16] } else { assert overflow_starts.contains(at) }
+        return
+    }
     if is_fixed { assert v & 15 == TAG_OBJECT && is_header(load(at)) && header_kind(load(at)) != KIND_SYMBOL; return }
     assert is_movable(v) && is_in_heap(rt, at)
     assert starts[(at - rt.heap) / 16] == (if is_cons(v) { 1u8 } else if is_function(v) { 2 } else { 3 })
@@ -278,6 +305,14 @@ fn check_no_old_address(rt: Rt, waiting: bool, old: u64, old_end: u64) needs { S
     }
     for s in segments(rt, waiting) { check_words(s.rsp, s.top, old, old_end) }
     check_words(rt.symbol_space, rt.symbol_space + rt.symbol_bytes_used, old, old_end)
+    if rt.shared != 0 {
+        let n = Sys.sym_chunk_count(rt.shared)
+        for i in 0..n {
+            let base = Sys.sym_chunk_get(rt.shared, i, 0)
+            let used = Sys.sym_chunk_get(rt.shared, i, 1)
+            check_words(base, base + used, old, old_end)
+        }
+    }
     check_words(constant_at(rt, 0), constant_at(rt, rt.constants), old, old_end)
     let t_tls = ctx_get(rt, CTX_TLS)
     let t_tls_next_addr = ctx_get(rt, CTX_TLS_NEXT)

@@ -45,7 +45,7 @@
 #define ARTERIAL_SYMBOL_VALUE    40ULL
 #define ARTERIAL_SYMBOL_VALUES   5ULL
 #define ARTERIAL_SYMBOL_BYTES    268435456ULL
-#define ARTERIAL_MAX_SYMBOLS     1000000ULL
+#define ARTERIAL_SYM_CHUNK_BYTES (64ULL * 1024ULL * 1024ULL)
 #define ARTERIAL_KEYWORD_FLAG    8ULL
 #define ARTERIAL_INTERNAL_FLAG   16ULL
 #define ARTERIAL_PACKAGE_SHIFT   28ULL
@@ -106,6 +106,14 @@ typedef struct ArterialSymEntry {
     uint32_t exported;
     uint32_t used;
 } ArterialSymEntry;
+
+// Overflow non-moving symbol arena chunk (chunk 0 lives in execmem data before code).
+typedef struct {
+    uint64_t base;
+    uint64_t used;
+    uint64_t cap;
+    uint64_t base_num;
+} ArterialSymChunk;
 
 typedef struct ArterialPkgMeta {
     char *name;
@@ -247,6 +255,10 @@ struct ArterialShared {
     uint64_t symbol_bytes_used;
     uint64_t symbol_count;
     uint64_t symbol_free_head;
+    ArterialSymChunk *sym_chunks;
+    uint64_t sym_chunks_len;
+    uint64_t sym_chunks_cap;
+    uint64_t sym_next_base_num;
     uint64_t constants;
     _Atomic uint64_t gensyms;
 
@@ -485,6 +497,11 @@ uint64_t arterial_shared_new(uint64_t heap, uint64_t heap_end, uint64_t space_by
     s->symbol_space = symbol_space;
     s->symbol_bytes_used = 0;
     s->symbol_count = 0;
+    s->symbol_free_head = 0;
+    s->sym_chunks = NULL;
+    s->sym_chunks_len = 0;
+    s->sym_chunks_cap = 0;
+    s->sym_next_base_num = ARTERIAL_SYMBOL_BYTES / 16ULL;
     s->constants = 0;
     atomic_init(&s->gensyms, 1);
 
@@ -615,6 +632,8 @@ uint64_t arterial_shared_field_addr(uint64_t sp, uint64_t which) {
         case 15: return (uint64_t)(uintptr_t)&s->symbol_count;
         case 16: return (uint64_t)(uintptr_t)&s->constants;
         case 39: return (uint64_t)(uintptr_t)&s->symbol_free_head;
+        case 40: return (uint64_t)(uintptr_t)&s->sym_chunks;
+        case 41: return (uint64_t)(uintptr_t)&s->sym_chunks_len;
         default: return 0;
     }
 }
@@ -2200,6 +2219,65 @@ static inline uint64_t sym_obj_size(uint64_t h) {
     return (8ULL + values * 8ULL + bytes + 15ULL) / 16ULL * 16ULL;
 }
 
+static uint64_t sym_chunk_alloc_locked(ArterialShared *s, uint64_t min_bytes) {
+    uint64_t page = 4096ULL;
+    uint64_t cap = ARTERIAL_SYM_CHUNK_BYTES;
+    if (min_bytes > cap) {
+        if (min_bytes > UINT64_MAX - page) return UINT64_MAX;
+        cap = (min_bytes + page - 1ULL) / page * page;
+    }
+    void *mem = map_anon(cap);
+    if (!mem) return UINT64_MAX;
+    if (s->sym_chunks_len == s->sym_chunks_cap) {
+        uint64_t new_cap = s->sym_chunks_cap ? s->sym_chunks_cap * 2ULL : 8ULL;
+        ArterialSymChunk *next = (ArterialSymChunk *)realloc(s->sym_chunks, (size_t)(new_cap * sizeof(ArterialSymChunk)));
+        if (!next) {
+            munmap(mem, (size_t)cap);
+            return UINT64_MAX;
+        }
+        s->sym_chunks = next;
+        s->sym_chunks_cap = new_cap;
+    }
+    uint64_t idx = s->sym_chunks_len;
+    s->sym_chunks[idx].base = (uint64_t)(uintptr_t)mem;
+    s->sym_chunks[idx].used = 0ULL;
+    s->sym_chunks[idx].cap = cap;
+    s->sym_chunks[idx].base_num = s->sym_next_base_num;
+    s->sym_next_base_num += cap / 16ULL;
+    s->sym_chunks_len = idx + 1ULL;
+    return idx;
+}
+
+uint64_t arterial_sym_chunk_count(uint64_t sp) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    return s ? s->sym_chunks_len : 0ULL;
+}
+
+uint64_t arterial_sym_chunk_get(uint64_t sp, uint64_t idx, uint64_t field) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    if (!s || idx >= s->sym_chunks_len) return 0ULL;
+    switch (field) {
+        case 0: return s->sym_chunks[idx].base;
+        case 1: return s->sym_chunks[idx].used;
+        case 2: return s->sym_chunks[idx].cap;
+        case 3: return s->sym_chunks[idx].base_num;
+        default: return 0ULL;
+    }
+}
+
+void arterial_sym_chunk_set_used(uint64_t sp, uint64_t idx, uint64_t used) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    if (!s || idx >= s->sym_chunks_len) return;
+    s->sym_chunks[idx].used = used;
+}
+
+uint64_t arterial_sym_chunk_alloc(uint64_t sp, uint64_t min_bytes) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    if (!s) return UINT64_MAX;
+    uint64_t idx = sym_chunk_alloc_locked(s, min_bytes);
+    return idx;
+}
+
 // Looks up or creates & interns a symbol in package `idx` under `meta_mutex`.
 // Returns:
 //   1 = found INTERNAL
@@ -2247,8 +2325,8 @@ uint64_t arterial_sym_table_intern(uint64_t sp, uint64_t idx, uint64_t name_ptr,
         return 0;
     }
 
-    // Check symbol table limits.
-    if (s->symbol_count >= ARTERIAL_MAX_SYMBOLS || name_len >= ARTERIAL_SYMBOL_BYTES) {
+    // Sanity check: a single symbol name must fit in ARTERIAL_SYMBOL_BYTES.
+    if (name_len >= ARTERIAL_SYMBOL_BYTES) {
         pthread_mutex_unlock(&s->meta_mutex);
         return 0;
     }
@@ -2256,14 +2334,37 @@ uint64_t arterial_sym_table_intern(uint64_t sp, uint64_t idx, uint64_t name_ptr,
     uint64_t sym_sz = sym_obj_size(sym_h); // 48 bytes
     uint64_t name_h = make_header(ARTERIAL_KIND_BYTES, 0ULL, name_len);
     uint64_t name_sz = sym_obj_size(name_h);
-    uint64_t used = s->symbol_bytes_used + sym_sz + name_sz;
-    if (used > ARTERIAL_SYMBOL_BYTES) {
-        pthread_mutex_unlock(&s->meta_mutex);
-        return 0;
+    uint64_t need = sym_sz + name_sz;
+    uint64_t at = 0ULL;
+    uint64_t chunk_idx = UINT64_MAX;
+    uint64_t new_used = 0ULL;
+    if (s->symbol_bytes_used + need <= ARTERIAL_SYMBOL_BYTES) {
+        at = s->symbol_space + s->symbol_bytes_used;
+        new_used = s->symbol_bytes_used + need;
+    } else {
+        for (uint64_t ci = s->sym_chunks_len; ci > 0; ci--) {
+            ArterialSymChunk *ch = &s->sym_chunks[ci - 1];
+            if (ch->used + need <= ch->cap) {
+                at = ch->base + ch->used;
+                new_used = ch->used + need;
+                chunk_idx = ci - 1;
+                break;
+            }
+        }
+        if (at == 0ULL) {
+            uint64_t ci = sym_chunk_alloc_locked(s, need);
+            if (ci == UINT64_MAX) {
+                pthread_mutex_unlock(&s->meta_mutex);
+                return 0;
+            }
+            ArterialSymChunk *ch = &s->sym_chunks[ci];
+            at = ch->base;
+            new_used = need;
+            chunk_idx = ci;
+        }
     }
 
-    // Initialize the entire non-moving symbol and name object before advancing symbol_bytes_used.
-    uint64_t at = s->symbol_space + s->symbol_bytes_used;
+    // Initialize the entire non-moving symbol and name object before advancing bump offset.
     uint64_t name_at = at + sym_sz;
     memset((void *)(uintptr_t)name_at, 0, (size_t)name_sz);
     memcpy((void *)(uintptr_t)name_at, &name_h, sizeof(name_h));
@@ -2289,7 +2390,11 @@ uint64_t arterial_sym_table_intern(uint64_t sp, uint64_t idx, uint64_t name_ptr,
 
     // Ensure all symbol fields are visible before STW GC or other readers observe the new bump.
     atomic_thread_fence(memory_order_release);
-    s->symbol_bytes_used = used;
+    if (chunk_idx == UINT64_MAX) {
+        s->symbol_bytes_used = new_used;
+    } else {
+        s->sym_chunks[chunk_idx].used = new_used;
+    }
     s->symbol_count += 1;
 
     // Insert into C mirror table.
