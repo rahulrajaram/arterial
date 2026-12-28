@@ -21,8 +21,8 @@ PACKAGES='\n'.join(f'(defpackage "Q{i}")' for i in range(4086))
 LIMITS=[
 ('1 GiB of live data',BUILD+'(consp (build 67100000))','T',BUILD+'(consp (build 67108864))','HEAP-EXHAUSTED'),
 ('about 2 million nested calls',DOWN+'(down 2000000)','2000000',DOWN+'(down 2200000)','STACK-EXHAUSTED'),
-('500,000 live symbols',"(consp '("+names(499000)+'))','T',"(consp '("+names(500000)+'))','a program can use at most 500000 symbols'),
-('reclaimed by GC','(dotimes (i 600000) (gensym)) :end',':END',"(let ((l nil)) (dotimes (i 500000) (push (gensym) l)) (length l))",'a program can use at most 500000 symbols'),
+('1,000,000 live symbols',"(consp '("+names(999000)+'))','T',"(consp '("+names(1000000)+'))','a program can use at most 1000000 symbols'),
+('reclaimed by GC','(dotimes (i 1100000) (gensym)) :end',':END',"(let ((l nil)) (dotimes (i 1000000) (push (gensym) l)) (length l))",'a program can use at most 1000000 symbols'),
 ('between 1 and 2 million definitions',AGAIN%1500000,':END',AGAIN%2000000,'code memory exhausted'),
 ('or about 900,000 calls of `compile`',COMPILES%900000,':END',COMPILES%1000000,'code memory exhausted'),
 ('Integers of 1,048,575 bits and a sign','(let ((x (expt 2 1048574))) (list (integer-length (+ (- x 1) x)) (integer-length (- (+ (- x 1) x))) (integer-length (* -2 x))))','(1048575 1048575 1048575)','(let ((x (expt 2 1048574))) (+ x x))','an integer can have at most 1048575 bits and a sign'),
