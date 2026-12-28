@@ -963,7 +963,19 @@ fn new_string(mut rt: Rt, codes: [u32]) -> u64 needs { std.Unsafe } fails { Refu
 /// Minimum reusable symbol+name block size in `symbol_space` (48-byte KIND_SYMBOL + 16-byte min KIND_BYTES).
 const MIN_SYMBOL_BLOCK: u64 = 64
 
-fn new_symbol(mut rt: Rt, name: str, flags: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+/// Syncs only the `symbol_space` allocation state from `ArterialShared` (fields 14, 15, 39).
+/// Callers in MT mode must hold `meta_mutex` (or be the exclusive STW GC coordinator).
+fn sync_symbol_state_from_shared(mut rt: Rt) needs { Sys } {
+    if rt.shared == 0 { return }
+    let sp = rt.shared
+    rt.symbol_bytes_used = Sys.shared_get_field(sp, 14)
+    rt.symbol_count = Sys.shared_get_field(sp, 15)
+    rt.symbol_free_head = Sys.shared_get_field(sp, 39)
+}
+
+/// Allocates a symbol in `symbol_space`. In MT mode, callers MUST hold `meta_mutex` and have
+/// synced `symbol_bytes_used`, `symbol_count`, and `symbol_free_head` from `ArterialShared`.
+fn new_symbol_unlocked(mut rt: Rt, name: str, flags: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     if rt.symbol_count >= MAX_SYMBOLS { fail Refused { what: "a program can use at most $MAX_SYMBOLS symbols" } }
     // Before `header`, which such a name would not fit.
     if name.len() >= SYMBOL_BYTES { fail Refused { what: "the names of the symbols take too much memory" } }
@@ -1024,6 +1036,49 @@ fn new_symbol(mut rt: Rt, name: str, flags: u64) -> u64 needs { std.Unsafe } fai
     s
 }
 
+/// Allocates a symbol in `symbol_space`, serializing under `meta_mutex` (leaf lock, never held
+/// across GC safepoints or `stw_collect`) when `is_mt(rt)` is true.
+fn new_symbol(mut rt: Rt, name: str, flags: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    if !is_mt(rt) { return new_symbol_unlocked(mut rt, name, flags)? }
+    Sys.meta_lock(rt.shared)
+    sync_symbol_state_from_shared(mut rt)
+    let made: u64 = 0
+    let err = ""
+    try {
+        made = new_symbol_unlocked(mut rt, name, flags)?
+    } catch {
+        Refused { what, .. } => { err = what }
+    }
+    Sys.meta_unlock(rt.shared)
+    if made == 0 { fail Refused { what: err } }
+    made
+}
+
+/// Reserves `bytes` bytes at the end of `symbol_space` for non-moving fixed objects
+/// (packages, streams, float constants), serialized under `meta_mutex` when `is_mt(rt)` is true.
+fn alloc_symbol_space_bytes(mut rt: Rt, bytes: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    if !is_mt(rt) {
+        let used = rt.symbol_bytes_used + bytes
+        if used > SYMBOL_BYTES { fail refuse("the names of the symbols take too much memory") }
+        let at = rt.symbol_space + rt.symbol_bytes_used
+        rt.symbol_bytes_used = used
+        if rt.shared_sym_bytes_addr != 0 { store(rt.shared_sym_bytes_addr, used) }
+        return at
+    }
+    Sys.meta_lock(rt.shared)
+    let cur = Sys.shared_get_field(rt.shared, 14)
+    let used = cur + bytes
+    let at: u64 = 0
+    if used <= SYMBOL_BYTES {
+        at = rt.symbol_space + cur
+        rt.symbol_bytes_used = used
+        store(rt.shared_sym_bytes_addr, used)
+    }
+    Sys.meta_unlock(rt.shared)
+    if at == 0 { fail refuse("the names of the symbols take too much memory") }
+    at
+}
+
 /// Where entry `i` of the constant table is.
 @inline fn constant_at(rt: Rt, i: u64) -> u64 { rt.symbol_space + SYMBOL_BYTES + i * 8 }
 
@@ -1038,7 +1093,7 @@ fn add_constant(mut rt: Rt, v: u64) -> u64 needs { std.Unsafe } fails { Refused 
 }
 
 /// A symbol for arterial's own use, distinct from every symbol a program can write.
-fn internal(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused } {
+fn internal(mut rt: Rt, name: str) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
     if rt.packages[INTERNAL_PACKAGE].names.lookup_str(name) is .Some(e) { return entry_symbol(e) }
     let s = add_symbol(mut rt, INTERNAL_PACKAGE, name, INTERNAL | library_mark(name), 0)?
     add_operator(mut rt, s, name)
@@ -1046,7 +1101,7 @@ fn internal(mut rt: Rt, name: str) -> u64 needs { std.Unsafe } fails { Refused }
 }
 
 /// The same for a variable of one level of a pattern. There can be more of these than operator numbers, and none needs one.
-fn internal_at(mut rt: Rt, name: str, level: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+fn internal_at(mut rt: Rt, name: str, level: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
     let full = "$name$level"
     if rt.packages[INTERNAL_PACKAGE].names.lookup_str(full) is .Some(e) { return entry_symbol(e) }
     add_symbol(mut rt, INTERNAL_PACKAGE, full, INTERNAL, 0)?

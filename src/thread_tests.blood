@@ -944,3 +944,116 @@ test "redefining a function while a worker executes the old definition stays saf
         }
     }
 }
+
+test "concurrent worker interning and main uninterned/reader symbol allocation with GC" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r##"
+(defpackage #:sym-race (:use #:cl))
+(let* ((pkg (find-package "SYM-RACE"))
+       (n-workers 4)
+       (n-unique 150)
+       (n-shared 150)
+       (shared-names nil)
+       (worker-names nil)
+       (threads nil)
+       (main-ok t)
+       (main-uninterned nil))
+  ;; Build fresh symbol name strings before spawning (so workers spend 100% of time racing in INTERN).
+  (dotimes (i n-shared)
+    (push (concatenate 'string "S-" (princ-to-string i)) shared-names))
+  (setq shared-names (nreverse shared-names))
+  (dotimes (w n-workers)
+    (let ((u nil)
+          (wp (concatenate 'string "U-" (princ-to-string w) "-")))
+      (dotimes (i n-unique)
+        (push (concatenate 'string wp (princ-to-string i)) u))
+      (push (nreverse u) worker-names)))
+  (setq worker-names (nreverse worker-names))
+  ;; Warm library functions used inside workers before spawning threads.
+  (let ((w0 (intern "WARM" pkg)))
+    (equal (symbol-name w0) "WARM")
+    (symbol-package w0))
+  (let ((w-lists worker-names))
+    (dotimes (w n-workers)
+      (let ((u-names (car w-lists)))
+        (setq w-lists (cdr w-lists))
+        (push (arterial:make-thread
+                (lambda ()
+                  (let ((u-syms nil)
+                        (s-syms nil)
+                        (ok t))
+                    (dolist (nm u-names)
+                      (let ((s (intern nm pkg)))
+                        (unless (and (symbolp s)
+                                     (equal (symbol-name s) nm)
+                                     (eq (symbol-package s) pkg))
+                          (setq ok nil))
+                        (push s u-syms)))
+                    (dolist (nm shared-names)
+                      (let ((s (intern nm pkg)))
+                        (unless (and (symbolp s)
+                                     (equal (symbol-name s) nm)
+                                     (eq (symbol-package s) pkg))
+                          (setq ok nil))
+                        (push s s-syms)))
+                    (if ok (cons (nreverse u-syms) (nreverse s-syms)) :bad)))
+                :name "sym-race")
+              threads))))
+  ;; Main thread concurrently allocates uninterned symbols, reads fresh symbols, and triggers GC.
+  (let ((*package* pkg))
+    (dotimes (i 200)
+      (let* ((g (gensym "MAIN-G"))
+             (idx (princ-to-string i))
+             (m-name (concatenate 'string "MAIN-M-" idx))
+             (r-un-name (concatenate 'string "R-UN-" idx))
+             (r-in-name (concatenate 'string "R-IN-" idx))
+             (m (make-symbol m-name))
+             (r-un (read-from-string (concatenate 'string "#:" r-un-name)))
+             (r-in (read-from-string r-in-name)))
+        (unless (and (symbolp g) (null (symbol-package g))
+                     (symbolp m) (null (symbol-package m))
+                     (equal (symbol-name m) m-name)
+                     (symbolp r-un) (null (symbol-package r-un))
+                     (equal (symbol-name r-un) r-un-name)
+                     (symbolp r-in) (eq (symbol-package r-in) pkg)
+                     (equal (symbol-name r-in) r-in-name))
+          (setq main-ok nil))
+        (push g main-uninterned)
+        (push m main-uninterned)
+        (push r-un main-uninterned)
+        (if (= (mod i 40) 0) (progn (arterial:gc) (cons 1 2))))))
+  (let* ((results (mapcar #'arterial:join-thread (nreverse threads)))
+         (workers-ok (every #'consp results))
+         (shared-eq-ok t)
+         (ref-shared (if workers-ok (cdr (car results)) nil))
+         (pkg-count 0)
+         (expected-total (+ (* n-workers n-unique) n-shared 201)))
+    (when workers-ok
+      (dolist (res results)
+        (let ((a ref-shared)
+              (b (cdr res)))
+          (loop while (and a b) do
+            (unless (eq (car a) (car b))
+              (setq shared-eq-ok nil))
+            (setq a (cdr a))
+            (setq b (cdr b))))))
+    ;; Trigger another GC after draining/joining and verify package table & uninterned symbols.
+    (arterial:gc)
+    (cons 1 2)
+    (let ((uninterned-ok (every (lambda (s) (and (symbolp s) (null (symbol-package s))))
+                                main-uninterned)))
+      ;; Touch do-symbols visibility on main after workers finished.
+      (do-symbols (sym pkg)
+        (when (eq (symbol-package sym) pkg)
+          (setq pkg-count (1+ pkg-count))))
+      (list main-ok workers-ok shared-eq-ok uninterned-ok (= pkg-count expected-total)))))
+"##
+                let out = run_thread_program(code, Memory { bytes: 8388608 })?
+                assert out.len() == 2
+                assert out[1] == "(T T T T T)"
+            }
+        }
+    }
+}
