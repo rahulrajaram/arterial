@@ -469,6 +469,14 @@ struct Rt {
     reclaimed_units: u64 = 0
     /// Upper bound on `u.constants_end` across all units currently in `rt.units`.
     max_unit_constants: u64 = FIXED_CONSTANTS
+    /// Free list of reclaimed non-trailing constant slot indices (`FIXED_CONSTANTS <= i < rt.constants`).
+    const_free: Vec<u64> = []
+    /// Monotonic count of pops from `const_free`, checked by `drop_units` to avoid rewinding across reused slots.
+    const_free_popped: u64 = 0
+    /// Reused constant slots popped during the current `compile_function` before `group` is assigned.
+    const_reused_pending: Vec<u64> = []
+    /// Ownership map (`slot -> group`) for live constant slots popped from `const_free`.
+    const_reused_owner: Map<u64, u64> = Map.new()
     table: Vec<u8> = []
     uses: Vec<u64> = []
     /// What the definitions being compiled use so far, and where that begins for the current top-level form.
@@ -1098,6 +1106,16 @@ fn alloc_symbol_space_bytes(mut rt: Rt, bytes: u64) -> u64 needs { Sys, std.Unsa
 
 /// Adds `v` to the constant table and returns where it is.
 fn add_constant(mut rt: Rt, v: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    if rt.const_free.len() > 0 && !rt.loading && rt.compiling > 0 {
+        let idx = rt.const_free.pop() catch { _ => rt.constants }
+        if idx < rt.constants {
+            let at = constant_at(rt, idx)
+            store(at, v)
+            rt.const_free_popped += 1
+            rt.const_reused_pending.push(idx)
+            return at
+        }
+    }
     if rt.constants >= MAX_CONSTANTS { fail Refused { what: "too many constants" } }
     let at = constant_at(rt, rt.constants)
     store(at, v)
@@ -1106,8 +1124,38 @@ fn add_constant(mut rt: Rt, v: u64) -> u64 needs { std.Unsafe } fails { Refused 
     at
 }
 
+/// Assigns any pending reused constant slots from `[start..len)` to `group`.
+fn commit_reused_constants(mut rt: Rt, start: u64, group: u64) {
+    while rt.const_reused_pending.len() > start {
+        let slot = rt.const_reused_pending.pop() catch { _ => { break } }
+        if group != 0 { rt.const_reused_owner.insert(slot, group) }
+    }
+}
+
+/// Returns any uncommitted reused constant slots from `[start..len)` to `rt.const_free`.
+fn rollback_reused_constants(mut rt: Rt, start: u64) needs { std.Unsafe } {
+    while rt.const_reused_pending.len() > start {
+        let slot = rt.const_reused_pending.pop() catch { _ => { break } }
+        if slot >= FIXED_CONSTANTS && slot < rt.constants {
+            store(constant_at(rt, slot), rt.nil)
+            rt.const_free.push(slot)
+        }
+    }
+}
+
 /// A symbol for arterial's own use, distinct from every symbol a program can write.
 fn internal(mut rt: Rt, name: str) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    if rt.is_worker {
+        if rt.shared != 0 {
+            let (np, nl) = write_pkg_name_scratch(rt, name)
+            let sym_out = rt.ctx + PAGE + OUTPUT_BUFFER + 1024
+            if Sys.sym_table_find(rt.shared, INTERNAL_PACKAGE, np, nl, sym_out) != 0 {
+                let s = load(sym_out)
+                if s != 0 { return s }
+            }
+        }
+        fail refuse("cannot intern internal symbol $name on a worker thread")
+    }
     if rt.packages[INTERNAL_PACKAGE].names.lookup_str(name) is .Some(e) { return entry_symbol(e) }
     let s = add_symbol(mut rt, INTERNAL_PACKAGE, name, INTERNAL | library_mark(name), 0)?
     add_operator(mut rt, s, name)
@@ -1117,6 +1165,17 @@ fn internal(mut rt: Rt, name: str) -> u64 needs { Sys, std.Unsafe } fails { Refu
 /// The same for a variable of one level of a pattern. There can be more of these than operator numbers, and none needs one.
 fn internal_at(mut rt: Rt, name: str, level: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
     let full = "$name$level"
+    if rt.is_worker {
+        if rt.shared != 0 {
+            let (np, nl) = write_pkg_name_scratch(rt, full)
+            let sym_out = rt.ctx + PAGE + OUTPUT_BUFFER + 1024
+            if Sys.sym_table_find(rt.shared, INTERNAL_PACKAGE, np, nl, sym_out) != 0 {
+                let s = load(sym_out)
+                if s != 0 { return s }
+            }
+        }
+        fail refuse("cannot intern internal symbol $full on a worker thread")
+    }
     if rt.packages[INTERNAL_PACKAGE].names.lookup_str(full) is .Some(e) { return entry_symbol(e) }
     add_symbol(mut rt, INTERNAL_PACKAGE, full, INTERNAL, 0)?
 }
@@ -1173,7 +1232,7 @@ const MAX_PRINTED: u64 = 67108864
 /// `open` has what is being printed: for a list what follows the current element, and for a structure or vector the object and, above it, the number of its next slot or
 /// element, counted from 1, with a tag that no value has. Each of the `depth` lists, structures and vectors will still need a parenthesis. A list that goes round through
 /// its CAR opens one with every byte, so they must be small.
-fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) -> bool needs { std.Unsafe } {
+fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) -> bool needs { Sys, std.Unsafe } {
     if !rt.is_styled || !rt.style.labels { let none = Labels {}; return print_with(rt, v, limit, mut out, mut none) }
     let labels = Labels { step: .Counting }
     // This text is thrown away.
@@ -1183,7 +1242,7 @@ fn print_up_to(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes) -> bool nee
     print_with(rt, v, limit, mut out, mut labels)
 }
 
-fn print_with(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes, mut labels: Labels) -> bool needs { std.Unsafe } {
+fn print_with(rt: Rt, v: u64, limit: u64, mut out: std.bytes.Bytes, mut labels: Labels) -> bool needs { Sys, std.Unsafe } {
     let is_labelling = labels.step != .Off
     let open: Vec<u64> = []
     let depth: u64 = 0
@@ -1413,7 +1472,7 @@ fn print_styled_rational(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.U
     if rt.style.shows_radix && base == 10 { out.push_str(".") }
 }
 
-fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
+fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { Sys, std.Unsafe } {
     if rt.is_styled && is_rational(v) && (rt.style.shows_radix || rt.style.base != 10) { print_styled_rational(rt, v, mut out); return }
     if is_fixnum(v) { out.push_i64(v.to_i64() / 2); return }
     if is_big(v) { print_integer(v, mut out); return }
@@ -1445,9 +1504,23 @@ fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
         return
     }
     if is_package(v) {
-        if rt.packages[package_number(v)].is_deleted { out.push_str("#<deleted PACKAGE>"); return }
+        let p = package_number(v)
+        if rt.is_worker {
+            if rt.shared == 0 || Sys.pkg_is_deleted(rt.shared, p) != 0 { out.push_str("#<deleted PACKAGE>"); return }
+            out.push_str("#<PACKAGE \"")
+            let dst = rt.ctx + PAGE + OUTPUT_BUFFER + 512
+            let len = Sys.pkg_get_name(rt.shared, p, dst, 511)
+            for i in 0..len {
+                let c = std.ffi.Ptr.from_raw<u8>(dst + i).read()
+                if c == 34 || c == 92 { out.push_byte(92) }
+                out.push_byte(c)
+            }
+            out.push_str("\">")
+            return
+        }
+        if rt.packages[p].is_deleted { out.push_str("#<deleted PACKAGE>"); return }
         out.push_str("#<PACKAGE \"")
-        for c in std.bytes.of_str(rt.packages[package_number(v)].name) {
+        for c in std.bytes.of_str(rt.packages[p].name) {
             if c == 34 || c == 92 { out.push_byte(92) }
             out.push_byte(c)
         }

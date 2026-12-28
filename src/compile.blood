@@ -2648,8 +2648,12 @@ fn gen_chain(mut f: Fn, t: Tree, args: List, c: x64.Cond) fails { Refused } {
 /// Compiles a function, with all that are written in it, and returns the address of its code. `name` is the
 /// symbol it defines, or 0.
 fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let reused_start = rt.const_reused_pending.len()
     rt.compiling += 1
-    defer { rt.compiling -= 1 }
+    defer {
+        rollback_reused_constants(mut rt, reused_start)
+        rt.compiling -= 1
+    }
     let constants = rt.constants
     let start_of_uses = rt.using.len()
     let t = Tree { place: rt.place, is_library: rt.loading, is_form: name == 0, macros: rt.macros }
@@ -2659,6 +2663,7 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execm
     let _ = read_function_body(mut rt, mut t, name, l, NO_BODY)?
     // From the inside out, as each function needs the addresses of those in it.
     let group: u64 = if rt.loading { 0 } else { rt.next_group += 1; rt.next_group }
+    commit_reused_constants(mut rt, reused_start, group)
     let n = t.functions.len()
     while n > 0 {
         n -= 1
@@ -2668,6 +2673,7 @@ fn compile_function(mut rt: Rt, name: u64, l: Lowered) -> u64 needs { Sys, execm
             // One object serves every time this is evaluated.
             let function = new_function(mut rt, entry)?
             t.functions[n].constant = add_constant(mut rt, function)?
+            commit_reused_constants(mut rt, reused_start, group)
         }
     }
     if t.functions.len() > 1 { share_uses(mut rt, group, t) }
@@ -2892,10 +2898,10 @@ fn stop(mut rt: Rt, code: u64, datum: u64, address: u64) -> Outcome needs { Sys,
 }
 
 /// How much was compiled when a form began.
-struct Begun { code: execmem.Mark, units: u64, constants: u64, max_constants: u64, table: u64, uses: u64, epoch: u64 }
+struct Begun { code: execmem.Mark, units: u64, constants: u64, max_constants: u64, table: u64, uses: u64, epoch: u64, const_free_popped: u64 }
 
 fn begin_form(mut rt: Rt) -> Begun {
-    Begun { code: rt.code.mark(), units: rt.units.len(), constants: rt.constants, max_constants: rt.max_unit_constants, table: rt.table.len(), uses: rt.uses.len(), epoch: rt.code_epoch }
+    Begun { code: rt.code.mark(), units: rt.units.len(), constants: rt.constants, max_constants: rt.max_unit_constants, table: rt.table.len(), uses: rt.uses.len(), epoch: rt.code_epoch, const_free_popped: rt.const_free_popped }
 }
 
 /// Drops the unit of a form that has ended. If anything compiled after the form began is still there,
@@ -2904,7 +2910,7 @@ fn end_form(mut rt: Rt, b: Begun) { drop_units(mut rt, b, 1) }
 
 /// Drops what was compiled since `b`, if that is not more than `most` units.
 fn drop_units(mut rt: Rt, b: Begun, most: u64) {
-    if b.epoch != rt.code_epoch || rt.units.len() > b.units + most || rt.code.free_bytes() > 0 { rt.code.keep(b.code); return }
+    if b.epoch != rt.code_epoch || b.const_free_popped != rt.const_free_popped || rt.units.len() > b.units + most || rt.code.free_bytes() > 0 { rt.code.keep(b.code); return }
     if b.max_constants > b.constants { rt.code.keep(b.code); return }
     rt.code.rewind(b.code)
     rt.units.truncate(b.units)
