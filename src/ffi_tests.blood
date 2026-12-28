@@ -1,0 +1,160 @@
+/// Focused tests for the libffi 3.4.8 general CFFI/FFI runtime,
+/// covering libc/libm calls, C-heap memory peek/poke, string roundtrips,
+/// error conditions, and STW-GC safety across blocking foreign calls.
+namespace arterial
+
+fn run_ffi_program(code: str, memory: Memory) -> Vec<str> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let s = Session.with(code, memory)?
+    let out: Vec<str> = []
+    while s.next()? is .Some(line) { out.push(line) }
+    out
+}
+
+test "ffi libc strlen, abs, snprintf, and libm fabs/sqrt/sinf" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((strlen-fn (arterial:foreign-symbol "strlen"))
+       (abs-fn (arterial:foreign-symbol "abs"))
+       (snprintf-fn (arterial:foreign-symbol "snprintf"))
+       (libm (arterial:foreign-open "libm.so.6"))
+       (fabs-fn (arterial:foreign-symbol "fabs" libm))
+       (sqrt-fn (arterial:foreign-symbol "sqrt" libm))
+       (sinf-fn (arterial:foreign-symbol "sinf" libm))
+       (buf (arterial:foreign-alloc 128)))
+  (let* ((l1 (arterial:foreign-call strlen-fn :uint64 :string "hello"))
+         (l2 (arterial:foreign-call strlen-fn :uint64 :string ""))
+         (a1 (arterial:foreign-call abs-fn :int :int -42))
+         (a2 (arterial:foreign-call abs-fn :int :int 17))
+         (f1 (arterial:foreign-call fabs-fn :double :double -3.5d0))
+         (s1 (arterial:foreign-call sqrt-fn :double :double 9.0d0))
+         (sn (arterial:foreign-call sinf-fn :float :float 0.0f0))
+         (n  (arterial:foreign-call snprintf-fn :int
+                                    :pointer buf
+                                    :uint64 128
+                                    :string "n=%d s=%s d=%.1f"
+                                    :int 7
+                                    :string "ok"
+                                    :double 2.5d0))
+         (formatted (arterial:foreign-string-to-lisp buf)))
+    (arterial:foreign-free buf)
+    (arterial:foreign-close libm)
+    (list l1 l2 a1 a2 f1 s1 sn n formatted)))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(5 0 42 17 3.5d0 3.0d0 0.0 14 \"n=7 s=ok d=2.5\")"
+            }
+        }
+    }
+}
+
+test "ffi alloc, peek/poke all scalar types, setf foreign-ref, and string roundtrip" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let ((buf (arterial:foreign-alloc 128))
+      (nullp (arterial:make-foreign-pointer 0))
+      (cstr (arterial:lisp-string-to-foreign "hello arterial")))
+  (setf (arterial:foreign-ref buf :int8 0) -12)
+  (setf (arterial:foreign-ref buf :uint8 1) 250)
+  (setf (arterial:foreign-ref buf :int16 2) -1234)
+  (setf (arterial:foreign-ref buf :uint16 4) 50000)
+  (setf (arterial:foreign-ref buf :int32 8) -100000)
+  (setf (arterial:foreign-ref buf :uint32 12) 3000000000)
+  (setf (arterial:foreign-ref buf :int64 16) -9876543210)
+  (setf (arterial:foreign-ref buf :uint64 24) 12345678901234)
+  (setf (arterial:foreign-ref buf :float 32) 1.5f0)
+  (setf (arterial:foreign-ref buf :double 40) 3.25d0)
+  (setf (arterial:foreign-ref buf :pointer 48) cstr)
+  (let* ((ptr-back (arterial:foreign-ref buf :pointer 48))
+         (str-back (arterial:foreign-string-to-lisp ptr-back))
+         (res (list (arterial:foreign-null-p nullp)
+                    (arterial:foreign-null-p buf)
+                    (arterial:foreign-address nullp)
+                    (> (arterial:foreign-address buf) 0)
+                    (arterial:foreign-ref buf :int8 0)
+                    (arterial:foreign-ref buf :uint8 1)
+                    (arterial:foreign-ref buf :int16 2)
+                    (arterial:foreign-ref buf :uint16 4)
+                    (arterial:foreign-ref buf :int32 8)
+                    (arterial:foreign-ref buf :uint32 12)
+                    (arterial:foreign-ref buf :int64 16)
+                    (arterial:foreign-ref buf :uint64 24)
+                    (arterial:foreign-ref buf :float 32)
+                    (arterial:foreign-ref buf :double 40)
+                    str-back
+                    (arterial:foreign-string-to-lisp nullp))))
+    (arterial:foreign-free cstr)
+    (arterial:foreign-free buf)
+    res))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(T NIL 0 T -12 250 -1234 50000 -100000 3000000000 -9876543210 12345678901234 1.5 3.25d0 \"hello arterial\" NIL)"
+            }
+        }
+    }
+}
+
+test "ffi errors on bad type specs, odd args, null deref, missing symbol, and void arg" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let ((strlen-fn (arterial:foreign-symbol "strlen"))
+      (nullp (arterial:make-foreign-pointer 0)))
+  (flet ((fails-p (fn)
+           (handler-case (progn (funcall fn) nil)
+             (error () t))))
+    (list
+      (fails-p (lambda () (arterial:foreign-open "/no/such/libarterial_missing.so")))
+      (fails-p (lambda () (arterial:foreign-symbol "arterial_no_such_symbol_xyz")))
+      (fails-p (lambda () (arterial:foreign-call nullp :void)))
+      (fails-p (lambda () (arterial:foreign-call strlen-fn :bogus :string "a")))
+      (fails-p (lambda () (arterial:foreign-call strlen-fn :int :void 0)))
+      (fails-p (lambda () (arterial:foreign-call strlen-fn :int :string)))
+      (fails-p (lambda () (arterial:foreign-ref nullp :int 0)))
+      (fails-p (lambda () (arterial:foreign-ref (arterial:make-foreign-pointer 1) :bogus 0))))))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(T T T T T T T T)"
+            }
+        }
+    }
+}
+
+test "ffi blocking usleep allows concurrent STW GC and heavy allocation without stalling" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((usleep-fn (arterial:foreign-symbol "usleep"))
+       ;; Ensure lazy foreign-call wrapper is compiled on main thread before spawning.
+       (_warm (arterial:foreign-call usleep-fn :int :uint32 0))
+       (w (arterial:make-thread
+            (lambda ()
+              (arterial:foreign-call usleep-fn :int :uint32 50000)
+              (arterial:foreign-call usleep-fn :int :uint32 50000)
+              :done)
+            :name "ffi-sleeper"))
+       (acc 0))
+  (declare (ignore _warm))
+  (dotimes (i 5)
+    (arterial:gc)
+    (let ((tmp nil))
+      (dotimes (j 2000)
+        (push (cons j i) tmp))
+      (setq acc (+ acc (length tmp)))))
+  (list (arterial:join-thread w) acc))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(:DONE 10000)"
+            }
+        }
+    }
+}

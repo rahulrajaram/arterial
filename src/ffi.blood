@@ -1,0 +1,519 @@
+/// General CFFI/FFI runtime backed by libffi 3.4.8 (`c/ffi_shim.c`).
+///
+/// Safety guarantees:
+///   - Foreign allocations live on the C heap (`calloc`/`free`), never the movable Lisp heap.
+///   - Lisp strings passed as `:string` are copied to temporary C-heap buffers before calling
+///     C and freed immediately after the call returns.
+///   - `arterial_ffi_call` is bracketed by `ffi_enter_blocked` / `ffi_leave_blocked` (guarded
+///     by `is_mt(rt)`) so blocking foreign calls (e.g. `usleep`) never stall STW GC.
+///   - Foreign pointers are represented as 2-element simple-vectors `#(%foreign-pointer addr)`
+///     where `addr` is an unsigned integer (fixnum or bignum).
+///
+/// Honest scope / deferred follow-ups:
+///   - Callbacks / libffi closures (`ffi_closure_alloc`) are deferred to a follow-up slice
+///     so unrooted Lisp closures cannot destabilize STW GC.
+///   - Structs-by-value / unions / varargs promotion specs beyond standard x86-64 scalar
+///     ABI (`ffi_prep_cif`) are deferred to a follow-up slice.
+namespace arterial
+
+const FFI_PATH_OFF: u64 = 0
+const FFI_ERR_OFF: u64 = 4096
+const FFI_ATYPES_OFF: u64 = 5120
+const FFI_AVALS_OFF: u64 = 5376
+const FFI_RET_OFF: u64 = 5888
+const FFI_ERR_LEN: u64 = 1024
+const FFI_MAX_ARGS: u64 = 64
+
+const FFI_TYPE_VOID: u32 = 0
+const FFI_TYPE_INT8: u32 = 1
+const FFI_TYPE_UINT8: u32 = 2
+const FFI_TYPE_INT16: u32 = 3
+const FFI_TYPE_UINT16: u32 = 4
+const FFI_TYPE_INT32: u32 = 5
+const FFI_TYPE_UINT32: u32 = 6
+const FFI_TYPE_INT64: u32 = 7
+const FFI_TYPE_UINT64: u32 = 8
+const FFI_TYPE_FLOAT: u32 = 9
+const FFI_TYPE_DOUBLE: u32 = 10
+const FFI_TYPE_POINTER: u32 = 11
+const FFI_TYPE_STRING: u32 = 12
+
+/// Enters STW-GC-safe BLOCKED state before a potentially blocking foreign call.
+@inline fn ffi_enter_blocked(rt: Rt) needs { Sys, std.Unsafe } {
+    if is_mt(rt) {
+        sync_thread_roots(rt)
+        Sys.gc_enter_blocked(rt.thread, 1)
+    }
+}
+
+/// Leaves BLOCKED state and refreshes `rt` roots and heap bounds if a STW GC ran while blocked.
+@inline fn ffi_leave_blocked(mut rt: Rt) needs { Sys, std.Unsafe } {
+    if is_mt(rt) {
+        Sys.gc_leave_blocked(rt.thread)
+        read_back_thread_roots(mut rt)
+        sync_rt_from_shared(mut rt)
+    }
+}
+
+/// Library mark for lazily-interned FFI symbols in ARTERIAL.
+fn ffi_mark(name: str) -> u64 {
+    match name {
+        "FOREIGN-OPEN" | "FOREIGN-CLOSE" | "FOREIGN-SYMBOL"
+        | "FOREIGN-ALLOC" | "FOREIGN-FREE" | "FOREIGN-NULL-P"
+        | "FOREIGN-ADDRESS" | "MAKE-FOREIGN-POINTER"
+        | "FOREIGN-REF" | "FOREIGN-CALL"
+        | "FOREIGN-STRING-TO-LISP" | "LISP-STRING-TO-FOREIGN" => LIBRARY_FUNCTION
+        _ => 0
+    }
+}
+
+fn ffi_clear_err(rt: Rt) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(rt.ctx + PAGE + FFI_ERR_OFF).write(0u8)
+}
+
+fn ffi_read_cstr(buf: u64, cap: u64) -> str needs { std.Unsafe } {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < cap {
+        let b = std.ffi.MutPtr.from_raw<u8>(buf + i).read()
+        if b == 0 { break }
+        bytes.push_byte(b)
+        i += 1
+    }
+    bytes.to_str() ?? "foreign call error"
+}
+
+fn ffi_put_cstr(buf: u64, cap: u64, s: u64, nil_val: u64) -> bool needs { std.Unsafe } fails { Refused } {
+    if s == nil_val {
+        std.ffi.MutPtr.from_raw<u8>(buf).write(0u8)
+        return true
+    }
+    if !is_text(s) { return false }
+    let out = std.bytes.Bytes.new()
+    for i in 0..text_length(s) {
+        let c = text_code(s, i)
+        if c == 0 { fail refuse("foreign string argument cannot contain NUL") }
+        let _ = out.push_scalar(c)
+    }
+    let text = out.to_str() ?? fail refuse("foreign string argument must be valid UTF-8")
+    if text.len() >= cap { fail refuse("foreign string argument is too long") }
+    let i: u64 = 0
+    while i < text.len() {
+        std.ffi.MutPtr.from_raw<u8>(buf + i).write(text.byte(i))
+        i += 1
+    }
+    std.ffi.MutPtr.from_raw<u8>(buf + text.len()).write(0u8)
+    true
+}
+
+fn ffi_alloc_cstr(s: u64) -> Option<u64> needs { Sys, std.Unsafe } fails { Refused } {
+    if !is_text(s) { return .None }
+    let out = std.bytes.Bytes.new()
+    for i in 0..text_length(s) {
+        let c = text_code(s, i)
+        if c == 0 { fail refuse("foreign string argument cannot contain NUL") }
+        let _ = out.push_scalar(c)
+    }
+    let text = out.to_str() ?? fail refuse("foreign string argument must be valid UTF-8")
+    let ptr = Sys.ffi_alloc(text.len() + 1)
+    if ptr == 0 { fail refuse("out of C heap memory in foreign string allocation") }
+    let i: u64 = 0
+    while i < text.len() {
+        std.ffi.MutPtr.from_raw<u8>(ptr + i).write(text.byte(i))
+        i += 1
+    }
+    std.ffi.MutPtr.from_raw<u8>(ptr + text.len()).write(0u8)
+    .Some(ptr)
+}
+
+fn ffi_error(mut rt: Rt, msg: str) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let codes: Vec<u32> = []
+    for c in msg.chars() { codes.push(c.to_u64().to_u32()) }
+    let need = object_size(header(KIND_STRING, 0, codes.len() * 4)) + 16
+    if !has_room(mut rt, need) { return heap_error(rt) }
+    let s = new_string(mut rt, codes)?
+    let tag = intern_keyword(mut rt, "FFI-ERROR")?
+    .Value(cons(rt, tag, s)?)
+}
+
+fn ffi_buf_error(mut rt: Rt, fallback: str) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let msg = ffi_read_cstr(rt.ctx + PAGE + FFI_ERR_OFF, FFI_ERR_LEN)
+    if msg == "" { msg = fallback.clone() }
+    ffi_error(mut rt, msg)?
+}
+
+fn ffi_to_u64(v: u64) -> Option<u64> needs { std.Unsafe } {
+    if is_fixnum(v) { return .Some((v.to_i64() >> 1).to_u64()) }
+    if is_big(v) {
+        let words = words_of(v)
+        if words.len() == 1 { return .Some(words[0]) }
+        if words.len() == 2 && words[1] == 0 { return .Some(words[0]) }
+    }
+    .None
+}
+
+fn ffi_to_i64(v: u64) -> Option<i64> needs { std.Unsafe } {
+    if is_fixnum(v) { return .Some(v.to_i64() >> 1) }
+    if is_big(v) {
+        let words = words_of(v)
+        if words.len() == 1 { return .Some(words[0].to_i64()) }
+    }
+    .None
+}
+
+fn ffi_to_f64(v: u64) -> Option<f64> needs { std.Unsafe } {
+    if is_double(v) { return .Some(std.f64.from_bits(double_bits(v))) }
+    if is_single(v) { return .Some(std.f32.from_bits((v >> 32).to_u32()).to_f64()) }
+    if is_fixnum(v) { return .Some((v.to_i64() >> 1).to_f64()) }
+    .None
+}
+
+fn ffi_to_f32(v: u64) -> Option<f32> needs { std.Unsafe } {
+    if is_single(v) { return .Some(std.f32.from_bits((v >> 32).to_u32())) }
+    if is_double(v) { return .Some(std.f64.from_bits(double_bits(v)).to_f32()) }
+    if is_fixnum(v) { return .Some((v.to_i64() >> 1).to_f32()) }
+    .None
+}
+
+fn ffi_from_i64(mut rt: Rt, x: i64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let u = x.to_u64()
+    if fits_fixnum(u) { return .Value(u << 1) }
+    if !has_room(mut rt, object_size(header(KIND_INTEGER, 0, 8))) { return heap_error(rt) }
+    .Value(integer_of(mut rt, [u])?)
+}
+
+fn ffi_from_u64(mut rt: Rt, x: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    if x >> 62 == 0 { return .Value(x << 1) }
+    if x >> 63 == 0 {
+        if !has_room(mut rt, object_size(header(KIND_INTEGER, 0, 8))) { return heap_error(rt) }
+        return .Value(integer_of(mut rt, [x])?)
+    }
+    if !has_room(mut rt, object_size(header(KIND_INTEGER, 0, 16))) { return heap_error(rt) }
+    .Value(integer_of(mut rt, [x, 0])?)
+}
+
+fn ffi_is_ptr(v: u64) -> bool needs { std.Unsafe } {
+    if !is_row(v) || row_length(v) != 2 { return false }
+    let tag = row_element(v, 0)
+    is_symbol(tag) && home_of(tag) == INTERNAL_PACKAGE && symbol_name(tag) == "%foreign-pointer"
+}
+
+fn ffi_ptr_addr(v: u64, nil_val: u64) -> Option<u64> needs { std.Unsafe } {
+    if v == nil_val { return .Some(0) }
+    if ffi_is_ptr(v) { return ffi_to_u64(row_element(v, 1)) }
+    .None
+}
+
+fn ffi_make_ptr(mut rt: Rt, addr: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let tag = internal(mut rt, "%foreign-pointer")?
+    let addr_need = if addr >> 62 == 0 { 0 } else if addr >> 63 == 0 { object_size(header(KIND_INTEGER, 0, 8)) } else { object_size(header(KIND_INTEGER, 0, 16)) }
+    let vec_need = object_size(header(KIND_VECTOR, 2, 0))
+    if !has_room(mut rt, addr_need + vec_need) { return heap_error(rt) }
+    let addr_val = if addr >> 62 == 0 { addr << 1 } else if addr >> 63 == 0 { integer_of(mut rt, [addr])? } else { integer_of(mut rt, [addr, 0])? }
+    let at = alloc_object(mut rt, KIND_VECTOR, 2, 0)?
+    store(at + 8, tag)
+    store(at + 16, addr_val)
+    .Value(at + TAG_OBJECT)
+}
+
+fn ffi_read_lisp_string(mut rt: Rt, addr: u64, max_len: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    if addr == 0 { return .Value(rt.nil) }
+    let n = Sys.ffi_cstr_len(addr, max_len)
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        bytes.push_byte(std.ffi.MutPtr.from_raw<u8>(addr + i).read())
+        i += 1
+    }
+    let text = bytes.to_str() ?? ""
+    let codes: Vec<u32> = []
+    for c in text.chars() { codes.push(c.to_u64().to_u32()) }
+    if !has_room_for_string(mut rt, codes.len())? { return heap_error(rt) }
+    .Value(new_string(mut rt, codes)?)
+}
+
+fn ffi_type_code(sym: u64) -> Option<u32> needs { std.Unsafe } {
+    if !is_symbol(sym) { return .None }
+    match symbol_name(sym) {
+        "VOID" => .Some(FFI_TYPE_VOID)
+        "CHAR" | "INT8" => .Some(FFI_TYPE_INT8)
+        "UCHAR" | "UINT8" => .Some(FFI_TYPE_UINT8)
+        "SHORT" | "INT16" => .Some(FFI_TYPE_INT16)
+        "USHORT" | "UINT16" => .Some(FFI_TYPE_UINT16)
+        "INT" | "INT32" => .Some(FFI_TYPE_INT32)
+        "UINT" | "UINT32" => .Some(FFI_TYPE_UINT32)
+        "LONG" | "INT64" => .Some(FFI_TYPE_INT64)
+        "ULONG" | "UINT64" => .Some(FFI_TYPE_UINT64)
+        "FLOAT" => .Some(FFI_TYPE_FLOAT)
+        "DOUBLE" => .Some(FFI_TYPE_DOUBLE)
+        "POINTER" => .Some(FFI_TYPE_POINTER)
+        "STRING" => .Some(FFI_TYPE_STRING)
+        _ => .None
+    }
+}
+
+fn ffi_decode_value(code: u32, v: u64, nil_val: u64, mut c_strings: Vec<u64>) -> Option<u64> needs { Sys, std.Unsafe } fails { Refused } {
+    match code {
+        FFI_TYPE_INT8 | FFI_TYPE_INT16 | FFI_TYPE_INT32 | FFI_TYPE_INT64 => {
+            if ffi_to_i64(v) is .Some(i) { .Some(i.to_u64()) } else { .None }
+        }
+        FFI_TYPE_UINT8 | FFI_TYPE_UINT16 | FFI_TYPE_UINT32 | FFI_TYPE_UINT64 => {
+            ffi_to_u64(v)
+        }
+        FFI_TYPE_FLOAT => {
+            if ffi_to_f32(v) is .Some(f) { .Some(f.to_bits().to_u64()) } else { .None }
+        }
+        FFI_TYPE_DOUBLE => {
+            if ffi_to_f64(v) is .Some(d) { .Some(d.to_bits()) } else { .None }
+        }
+        FFI_TYPE_POINTER => {
+            if v == nil_val { return .Some(0) }
+            if ffi_is_ptr(v) { return ffi_to_u64(row_element(v, 1)) }
+            ffi_to_u64(v)
+        }
+        FFI_TYPE_STRING => {
+            if v == nil_val { return .Some(0) }
+            if ffi_is_ptr(v) { return ffi_to_u64(row_element(v, 1)) }
+            if ffi_alloc_cstr(v)? is .Some(p) {
+                c_strings.push(p)
+                return .Some(p)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn ffi_encode_value(mut rt: Rt, code: u32, bits: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    match code {
+        FFI_TYPE_VOID => .Value(rt.nil)
+        FFI_TYPE_INT8 | FFI_TYPE_INT16 | FFI_TYPE_INT32 | FFI_TYPE_INT64 => ffi_from_i64(mut rt, bits.to_i64())?
+        FFI_TYPE_UINT8 | FFI_TYPE_UINT16 | FFI_TYPE_UINT32 | FFI_TYPE_UINT64 => ffi_from_u64(mut rt, bits)?
+        FFI_TYPE_FLOAT => {
+            let f = std.f32.from_bits(bits.to_u32())
+            if is_beyond(bits & 0xffff_ffff, false) { return ffi_error(mut rt, "foreign call returned NaN or infinity for :float")? }
+            .Value(single(f))
+        }
+        FFI_TYPE_DOUBLE => {
+            let d = std.f64.from_bits(bits)
+            if is_beyond(bits, true) { return ffi_error(mut rt, "foreign call returned NaN or infinity for :double")? }
+            if !has_room(mut rt, object_size(header(KIND_NUMBER, 0, 8))) { return heap_error(rt) }
+            .Value(double_object(mut rt, d)?)
+        }
+        FFI_TYPE_POINTER => ffi_make_ptr(mut rt, bits)?
+        FFI_TYPE_STRING => ffi_read_lisp_string(mut rt, bits, 0)?
+        _ => ffi_error(mut rt, "unsupported foreign type")?
+    }
+}
+
+fn ffi_free_temps(temps: Vec<u64>) needs { Sys } {
+    for p in temps { Sys.ffi_free(p) }
+}
+
+/// Dispatches all general CFFI/FFI host requests.
+fn ffi_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let base = rt.ctx + PAGE
+    let pathbuf = base + FFI_PATH_OFF
+    let errbuf = base + FFI_ERR_OFF
+    let atypes_buf = base + FFI_ATYPES_OFF
+    let avals_buf = base + FFI_AVALS_OFF
+    let retbuf = base + FFI_RET_OFF
+    ffi_clear_err(rt)
+    match r {
+        .FfiOpen => {
+            if !ffi_put_cstr(pathbuf, 4096, argument(rt, 1, 0), rt.nil)? {
+                return ffi_error(mut rt, "foreign-open: path must be a string or NIL")?
+            }
+            let arg_ptr = if argument(rt, 1, 0) == rt.nil { 0 } else { pathbuf }
+            let h = Sys.ffi_open(arg_ptr, errbuf, FFI_ERR_LEN)
+            if h == 0 { return ffi_buf_error(mut rt, "foreign-open failed")? }
+            ffi_make_ptr(mut rt, h)?
+        }
+        .FfiClose => {
+            let h = ffi_ptr_addr(argument(rt, 1, 0), rt.nil) ?? return ffi_error(mut rt, "foreign-close: handle must be a foreign pointer")?
+            let rc = Sys.ffi_close(h, errbuf, FFI_ERR_LEN)
+            if rc != 0 { return ffi_buf_error(mut rt, "foreign-close failed")? }
+            .Value(rt.t)
+        }
+        .FfiSym => {
+            let h = ffi_ptr_addr(argument(rt, 2, 1), rt.nil) ?? return ffi_error(mut rt, "foreign-symbol: handle must be a foreign pointer or NIL")?
+            if argument(rt, 2, 0) == rt.nil || !ffi_put_cstr(pathbuf, 4096, argument(rt, 2, 0), rt.nil)? {
+                return ffi_error(mut rt, "foreign-symbol: name must be a string")?
+            }
+            let sym = Sys.ffi_sym(h, pathbuf, errbuf, FFI_ERR_LEN)
+            let err = ffi_read_cstr(errbuf, FFI_ERR_LEN)
+            if err != "" { return ffi_error(mut rt, err)? }
+            ffi_make_ptr(mut rt, sym)?
+        }
+        .FfiAlloc => {
+            let sz = ffi_to_i64(argument(rt, 1, 0)) ?? return ffi_error(mut rt, "foreign-alloc: size must be a non-negative integer")?
+            if sz < 0 { return ffi_error(mut rt, "foreign-alloc: size must be non-negative")? }
+            let p = Sys.ffi_alloc(sz.to_u64())
+            if p == 0 { return ffi_error(mut rt, "foreign-alloc: out of C heap memory")? }
+            ffi_make_ptr(mut rt, p)?
+        }
+        .FfiFree => {
+            let p = ffi_ptr_addr(argument(rt, 1, 0), rt.nil) ?? return ffi_error(mut rt, "foreign-free: argument must be a foreign pointer")?
+            Sys.ffi_free(p)
+            .Value(rt.nil)
+        }
+        .FfiNullP => {
+            let p = ffi_ptr_addr(argument(rt, 1, 0), rt.nil) ?? return ffi_error(mut rt, "foreign-null-p: argument must be a foreign pointer")?
+            .Value(if p == 0 { rt.t } else { rt.nil })
+        }
+        .FfiAddress => {
+            let p = ffi_ptr_addr(argument(rt, 1, 0), rt.nil) ?? return ffi_error(mut rt, "foreign-address: argument must be a foreign pointer")?
+            ffi_from_u64(mut rt, p)?
+        }
+        .FfiMakePtr => {
+            let v = argument(rt, 1, 0)
+            let addr = if v == rt.nil { 0 } else if ffi_is_ptr(v) {
+                ffi_to_u64(row_element(v, 1)) ?? return ffi_error(mut rt, "make-foreign-pointer: invalid address")?
+            } else {
+                ffi_to_u64(v) ?? return ffi_error(mut rt, "make-foreign-pointer: address must be a non-negative integer")?
+            }
+            ffi_make_ptr(mut rt, addr)?
+        }
+        .FfiRef => {
+            let p = ffi_ptr_addr(argument(rt, 3, 0), rt.nil) ?? return ffi_error(mut rt, "foreign-ref: first argument must be a foreign pointer")?
+            let code = ffi_type_code(argument(rt, 3, 1)) ?? return ffi_error(mut rt, "foreign-ref: unsupported foreign type")?
+            let off = ffi_to_i64(argument(rt, 3, 2)) ?? return ffi_error(mut rt, "foreign-ref: offset must be an integer")?
+            if code == FFI_TYPE_VOID { return ffi_error(mut rt, "foreign-ref: cannot dereference :void")? }
+            if p == 0 { return ffi_error(mut rt, "foreign-ref: cannot dereference NULL pointer")? }
+            let eff = (p.to_i64() + off).to_u64()
+            if code == FFI_TYPE_STRING { return ffi_read_lisp_string(mut rt, eff, 0)? }
+            if Sys.ffi_peek(eff, code, retbuf) != 0 {
+                return ffi_error(mut rt, "foreign-ref: failed to read foreign memory")?
+            }
+            ffi_encode_value(mut rt, code, load(retbuf))?
+        }
+        .FfiSetRef => {
+            let val = argument(rt, 4, 0)
+            let p = ffi_ptr_addr(argument(rt, 4, 1), rt.nil) ?? return ffi_error(mut rt, "(setf foreign-ref): pointer must be a foreign pointer")?
+            let code = ffi_type_code(argument(rt, 4, 2)) ?? return ffi_error(mut rt, "(setf foreign-ref): unsupported foreign type")?
+            let off = ffi_to_i64(argument(rt, 4, 3)) ?? return ffi_error(mut rt, "(setf foreign-ref): offset must be an integer")?
+            if code == FFI_TYPE_VOID || code == FFI_TYPE_STRING {
+                return ffi_error(mut rt, "(setf foreign-ref): cannot store :void or :string directly; use lisp-string-to-foreign")?
+            }
+            if p == 0 { return ffi_error(mut rt, "(setf foreign-ref): cannot write to NULL pointer")? }
+            let temps: Vec<u64> = []
+            let bits = ffi_decode_value(code, val, rt.nil, mut temps)? ?? {
+                ffi_free_temps(temps)
+                return ffi_error(mut rt, "(setf foreign-ref): value does not match foreign type")?
+            }
+            ffi_free_temps(temps)
+            let eff = (p.to_i64() + off).to_u64()
+            if Sys.ffi_poke(eff, code, bits) != 0 {
+                return ffi_error(mut rt, "(setf foreign-ref): failed to write foreign memory")?
+            }
+            .Value(val)
+        }
+        .FfiCall => {
+            let fn_ptr = ffi_ptr_addr(argument(rt, 3, 0), rt.nil) ?? return ffi_error(mut rt, "foreign-call: function must be a foreign pointer")?
+            if fn_ptr == 0 { return ffi_error(mut rt, "foreign-call: cannot call NULL function pointer")? }
+            let ret_code = ffi_type_code(argument(rt, 3, 1)) ?? return ffi_error(mut rt, "foreign-call: unsupported return type")?
+            let cur = argument(rt, 3, 2)
+            let n_args: u64 = 0
+            let temps: Vec<u64> = []
+            while cur != rt.nil {
+                if !is_cons(cur) {
+                    ffi_free_temps(temps)
+                    return ffi_error(mut rt, "foreign-call: arguments must be a proper list of (type value) pairs")?
+                }
+                let type_sym = car(cur)
+                cur = cdr(cur)
+                if cur == rt.nil || !is_cons(cur) {
+                    ffi_free_temps(temps)
+                    return ffi_error(mut rt, "foreign-call: odd number of type/value arguments")?
+                }
+                let val = car(cur)
+                cur = cdr(cur)
+                if n_args >= FFI_MAX_ARGS {
+                    ffi_free_temps(temps)
+                    return ffi_error(mut rt, "foreign-call: too many arguments (max 64)")?
+                }
+                let acode = ffi_type_code(type_sym) ?? {
+                    ffi_free_temps(temps)
+                    return ffi_error(mut rt, "foreign-call: unsupported argument type")?
+                }
+                if acode == FFI_TYPE_VOID {
+                    ffi_free_temps(temps)
+                    return ffi_error(mut rt, "foreign-call: :void is not valid as an argument type")?
+                }
+                let bits = ffi_decode_value(acode, val, rt.nil, mut temps)? ?? {
+                    ffi_free_temps(temps)
+                    return ffi_error(mut rt, "foreign-call: argument value does not match type")?
+                }
+                std.ffi.MutPtr.from_raw<u32>(atypes_buf + n_args * 4).write(acode)
+                std.ffi.MutPtr.from_raw<u64>(avals_buf + n_args * 8).write(bits)
+                n_args += 1
+            }
+            ffi_enter_blocked(rt)
+            let rc = Sys.ffi_call(fn_ptr, ret_code, atypes_buf, n_args.to_u32(), avals_buf, retbuf, errbuf, FFI_ERR_LEN)
+            ffi_leave_blocked(mut rt)
+            ffi_free_temps(temps)
+            if rc != 0 { return ffi_buf_error(mut rt, "foreign-call failed")? }
+            ffi_encode_value(mut rt, ret_code, load(retbuf))?
+        }
+        .FfiStrToLisp => {
+            let p = ffi_ptr_addr(argument(rt, 2, 0), rt.nil) ?? return ffi_error(mut rt, "foreign-string-to-lisp: argument must be a foreign pointer")?
+            let max_arg = argument(rt, 2, 1)
+            let max_len: u64 = if max_arg == rt.nil { 0 } else {
+                let m = ffi_to_i64(max_arg) ?? return ffi_error(mut rt, "foreign-string-to-lisp: max-bytes must be a non-negative integer or NIL")?
+                if m < 0 { return ffi_error(mut rt, "foreign-string-to-lisp: max-bytes must be non-negative")? }
+                m.to_u64()
+            }
+            ffi_read_lisp_string(mut rt, p, max_len)?
+        }
+        .FfiLispToStr => {
+            let s = argument(rt, 1, 0)
+            if s == rt.nil { return ffi_make_ptr(mut rt, 0)? }
+            let ptr = ffi_alloc_cstr(s)? ?? return ffi_error(mut rt, "lisp-string-to-foreign: argument must be a string or NIL")?
+            ffi_make_ptr(mut rt, ptr)?
+        }
+        _ => fail refuse("unknown foreign request")
+    }
+}
+
+/// Lisp definitions of the exported general CFFI/FFI API in `ARTERIAL`.
+fn ffi_symbol_text(name: str) -> Option<str> {
+    match name {
+        "FOREIGN-OPEN" => .Some(r#"(defun arterial:foreign-open (&optional path)
+  (let ((r (%ffi-open path)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "FOREIGN-CLOSE" => .Some(r#"(defun arterial:foreign-close (handle)
+  (let ((r (%ffi-close handle)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "FOREIGN-SYMBOL" => .Some(r#"(defun arterial:foreign-symbol (name &optional handle)
+  (let ((r (%ffi-sym name handle)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "FOREIGN-ALLOC" => .Some(r#"(defun arterial:foreign-alloc (size)
+  (let ((r (%ffi-alloc size)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "FOREIGN-FREE" => .Some(r#"(defun arterial:foreign-free (ptr)
+  (let ((r (%ffi-free ptr)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "FOREIGN-NULL-P" => .Some(r#"(defun arterial:foreign-null-p (ptr)
+  (let ((r (%ffi-null-p ptr)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "FOREIGN-ADDRESS" => .Some(r#"(defun arterial:foreign-address (ptr)
+  (let ((r (%ffi-address ptr)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "MAKE-FOREIGN-POINTER" => .Some(r#"(defun arterial:make-foreign-pointer (address)
+  (let ((r (%ffi-make-ptr address)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "FOREIGN-REF" => .Some(r#"(defun arterial:foreign-ref (ptr type &optional (offset 0))
+  (let ((r (%ffi-ref ptr type offset)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "FOREIGN-CALL" => .Some(r#"(defun arterial:foreign-call (fn-ptr ret-type &rest args)
+  (let ((r (%ffi-call fn-ptr ret-type args)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "FOREIGN-STRING-TO-LISP" => .Some(r#"(defun arterial:foreign-string-to-lisp (ptr &optional max-bytes)
+  (let ((r (%ffi-str-to-lisp ptr max-bytes)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "LISP-STRING-TO-FOREIGN" => .Some(r#"(defun arterial:lisp-string-to-foreign (string)
+  (let ((r (%ffi-lisp-to-str string)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        _ => .None
+    }
+}
