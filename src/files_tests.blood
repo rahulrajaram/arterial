@@ -1,0 +1,74 @@
+/// Unit tests for files.blood: chunked UTF-8 reads across the 4096-byte boundary and invalid UTF-8 rejection.
+namespace arterial
+
+fn write_test_bytes(rt: Rt, path: str, prefix_len: u64, tail: [u8; 5], tail_len: u64) -> bool needs { Sys, std.Unsafe } {
+    let pbuf = rt.ctx + PAGE
+    for i in 0..path.len() { std.ffi.MutPtr.from_raw<u8>(pbuf + i).write(path.byte(i)) }
+    std.ffi.MutPtr.from_raw<u8>(pbuf + path.len()).write(0u8)
+    let fd = Sys.open_mode(pbuf, 1 | 64 | 512, 384) // O_WRONLY | O_CREAT | O_TRUNC, 0o600
+    if fd < 0 { return false }
+    let dbuf = rt.ctx + PAGE + 256
+    let rem = prefix_len
+    let chunk_cap: u64 = 1024
+    for i in 0..chunk_cap { std.ffi.MutPtr.from_raw<u8>(dbuf + i).write(97u8) } // 'a'
+    while rem > 0 {
+        let take = std.num.min(rem, chunk_cap)
+        let written: u64 = 0
+        while written < take {
+            let got = Sys.write(fd, dbuf + written, take - written) catch { _ => -1 }
+            if got <= 0 {
+                let _ = Sys.close(fd)
+                return false
+            }
+            written += got.to_u64()
+        }
+        rem -= take
+    }
+    for i in 0..tail_len { std.ffi.MutPtr.from_raw<u8>(dbuf + i).write(tail[i]) }
+    let tw: u64 = 0
+    while tw < tail_len {
+        let got = Sys.write(fd, dbuf + tw, tail_len - tw) catch { _ => -1 }
+        if got <= 0 {
+            let _ = Sys.close(fd)
+            return false
+        }
+        tw += got.to_u64()
+    }
+    let _ = Sys.close(fd)
+    true
+}
+
+fn unlink_test_file(rt: Rt, path: str) needs { Sys, std.Unsafe } {
+    let pbuf = rt.ctx + PAGE
+    for i in 0..path.len() { std.ffi.MutPtr.from_raw<u8>(pbuf + i).write(path.byte(i)) }
+    std.ffi.MutPtr.from_raw<u8>(pbuf + path.len()).write(0u8)
+    let _ = Sys.unlink(pbuf)
+}
+
+test "file_read_request seeks back cleanly when 2-, 3-, or 4-byte UTF-8 splits across a 4096-byte boundary" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let Session { rt, .. } = Session.new("") catch { _ => { assert false; return } }
+        let p2 = "/tmp/arterial_utf8_split_2.tmp"
+        let p3 = "/tmp/arterial_utf8_split_3.tmp"
+        let p4 = "/tmp/arterial_utf8_split_4.tmp"
+        let pbad = "/tmp/arterial_utf8_bad.tmp"
+        // 4095 'a' + 2-byte 'é' (0xC3 0xA9) + 'z'
+        assert write_test_bytes(rt, p2, 4095, [0xC3, 0xA9, 122, 0, 0], 3)
+        // 4094 'a' + 3-byte '€' (0xE2 0x82 0xAC) + 'z'
+        assert write_test_bytes(rt, p3, 4094, [0xE2, 0x82, 0xAC, 122, 0], 4)
+        // 4093 'a' + 4-byte '𝄞' (0xF0 0x9D 0x84 0x9E) + 'z'
+        assert write_test_bytes(rt, p4, 4093, [0xF0, 0x9D, 0x84, 0x9E, 122], 5)
+        // Invalid lone continuation byte at end of short read (not a split chunk)
+        assert write_test_bytes(rt, pbad, 3, [0x80, 0, 0, 0, 0], 1)
+
+        assert result_of("(with-open-file (s \"${p2}\") (let ((x (read-line s))) (list (length x) (char-code (char x 4094)) (char-code (char x 4095)) (char-code (char x 4096)))))") == "(4097 97 233 122)\n"
+        assert result_of("(with-open-file (s \"${p3}\") (let ((x (read-line s))) (list (length x) (char-code (char x 4093)) (char-code (char x 4094)) (char-code (char x 4095)))))") == "(4096 97 8364 122)\n"
+        assert result_of("(with-open-file (s \"${p4}\") (let ((x (read-line s))) (list (length x) (char-code (char x 4092)) (char-code (char x 4093)) (char-code (char x 4094)))))") == "(4095 97 119070 122)\n"
+        assert last_report("(with-open-file (s \"${pbad}\") (read-line s))").contains("file input is not UTF-8")
+
+        unlink_test_file(rt, p2)
+        unlink_test_file(rt, p3)
+        unlink_test_file(rt, p4)
+        unlink_test_file(rt, pbad)
+    } }
+}
