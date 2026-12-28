@@ -1023,7 +1023,7 @@ test "concurrent worker interning and main uninterned/reader symbol allocation w
         (push g main-uninterned)
         (push m main-uninterned)
         (push r-un main-uninterned)
-        (if (= (mod i 40) 0) (progn (arterial:gc) (cons 1 2))))))
+        (if (= (mod i 40) 0) (arterial:gc)))))
   (let* ((results (mapcar #'arterial:join-thread (nreverse threads)))
          (workers-ok (every #'consp results))
          (shared-eq-ok t)
@@ -1041,7 +1041,6 @@ test "concurrent worker interning and main uninterned/reader symbol allocation w
             (setq b (cdr b))))))
     ;; Trigger another GC after draining/joining and verify package table & uninterned symbols.
     (arterial:gc)
-    (cons 1 2)
     (let ((uninterned-ok (every (lambda (s) (and (symbolp s) (null (symbol-package s))))
                                 main-uninterned)))
       ;; Touch do-symbols visibility on main after workers finished.
@@ -1053,6 +1052,129 @@ test "concurrent worker interning and main uninterned/reader symbol allocation w
                 let out = run_thread_program(code, Memory { bytes: 8388608 })?
                 assert out.len() == 2
                 assert out[1] == "(T T T T T)"
+            }
+        }
+    }
+}
+
+test "worker known_package callers concurrent with main creating packages" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r##"
+(let ((n-workers 4)
+      (n-iters 50)
+      (threads nil)
+      (main-ok t))
+  ;; Warm print/intern helpers on main before spawning workers.
+  (princ-to-string 0)
+  (prin1-to-string "warm")
+  (intern "WARM-KP")
+  (length "x")
+  (equal "a" "b")
+  (dotimes (w n-workers)
+    (push (arterial:make-thread
+            (lambda ()
+              (let ((ok t))
+                (dotimes (i n-iters)
+                  (let* ((s1 (princ-to-string (+ (* w 1000) i)))
+                         (s2 (prin1-to-string "abc"))
+                         (s3 (princ-to-string (list i w))))
+                    (unless (and (stringp s1)
+                                 (> (length s1) 0)
+                                 (equal s2 "\"abc\"")
+                                 (stringp s3))
+                      (setq ok nil))))
+                ok))
+            :name "kp-worker")
+          threads))
+  ;; Concurrently create new packages on main while workers call known_package callers.
+  (dotimes (p 20)
+    (let* ((pname (concatenate 'string "KP-TEST-PKG-" (princ-to-string p)))
+           (pkg (make-package pname :use '(:cl))))
+      (unless (and (packagep pkg) (equal (package-name pkg) pname))
+        (setq main-ok nil))))
+  (let* ((results (mapcar #'arterial:join-thread (nreverse threads)))
+         (workers-ok (every (lambda (r) (eq r t)) results)))
+    (list main-ok workers-ok (length results))))
+"##
+                let out = run_thread_program(code, Memory { bytes: 8388608 })?
+                assert out.len() == 1
+                assert out[0] == "(T T 4)"
+            }
+        }
+    }
+}
+
+test "immediate allocation after arterial:gc on main and worker threads" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r##"
+(defstruct big-box a b c d e)
+(let ((n-workers 4)
+      (n-iters 10)
+      (threads nil)
+      (main-ok t))
+  ;; Warm constructor/allocators before spawning.
+  (make-big-box :a 1 :b 2 :c 3 :d 4 :e 5)
+  (make-string 8 :initial-element #\x)
+  (make-array 4 :initial-element 0)
+  (symbol-name (make-symbol "WARM"))
+  (length "x")
+  (vectorp (make-array 1))
+  (equal "a" "b")
+  (dotimes (w n-workers)
+    (push (arterial:make-thread
+            (lambda ()
+              (let ((ok t))
+                (dotimes (i n-iters)
+                  (arterial:gc)
+                  (let ((c (cons i w)))
+                    (unless (and (consp c) (= (car c) i)) (setq ok nil)))
+                  (arterial:gc)
+                  (let ((s (make-string 12 :initial-element #\a)))
+                    (unless (and (stringp s) (= (length s) 12)) (setq ok nil)))
+                  (arterial:gc)
+                  (let ((v (make-array 6 :initial-element i)))
+                    (unless (and (vectorp v) (= (length v) 6) (= (aref v 0) i)) (setq ok nil)))
+                  (arterial:gc)
+                  (let ((b (make-big-box :a i :b w :c 3 :d 4 :e 5)))
+                    (unless (and (big-box-p b) (= (big-box-a b) i) (= (big-box-e b) 5))
+                      (setq ok nil)))
+                  (arterial:gc)
+                  (let ((sym (make-symbol "POST-GC")))
+                    (unless (and (symbolp sym) (equal (symbol-name sym) "POST-GC"))
+                      (setq ok nil))))
+                ok))
+            :name "post-gc-worker")
+          threads))
+  ;; Main thread: immediate allocations after arterial:gc with no dummy (cons 1 2) workaround.
+  (dotimes (i n-iters)
+    (arterial:gc)
+    (let ((c (cons i 99)))
+      (unless (and (consp c) (= (car c) i)) (setq main-ok nil)))
+    (arterial:gc)
+    (let ((s (make-string 12 :initial-element #\b)))
+      (unless (and (stringp s) (= (length s) 12)) (setq main-ok nil)))
+    (arterial:gc)
+    (let ((v (make-array 6 :initial-element i)))
+      (unless (and (vectorp v) (= (length v) 6) (= (aref v 0) i)) (setq main-ok nil)))
+    (arterial:gc)
+    (let ((b (make-big-box :a i :b 2 :c 3 :d 4 :e 5)))
+      (unless (and (big-box-p b) (= (big-box-a b) i) (= (big-box-e b) 5))
+        (setq main-ok nil)))
+    (arterial:gc)
+    (let ((sym (make-symbol "MAIN-POST-GC")))
+      (unless (and (symbolp sym) (equal (symbol-name sym) "MAIN-POST-GC"))
+        (setq main-ok nil))))
+  (let* ((results (mapcar #'arterial:join-thread (nreverse threads)))
+         (workers-ok (every (lambda (r) (eq r t)) results)))
+    (list main-ok workers-ok (length results))))
+"##
+                let out = run_thread_program(code, Memory { bytes: 8388608 })?
+                assert out.len() == 2
+                assert out[1] == "(T T 4)"
             }
         }
     }

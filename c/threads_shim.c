@@ -1361,6 +1361,8 @@ void arterial_gc_enter_blocked(uint64_t tp, uint64_t waiting) {
     pthread_mutex_unlock(&s->gc_mutex);
 }
 
+uint64_t arterial_tlab_refill(uint64_t sp, uint64_t tp, uint64_t needed, uint64_t force);
+
 // Returns caller from BLOCKED to RUNNING, waiting if a STW GC is in progress.
 void arterial_gc_leave_blocked(uint64_t tp) {
     ArterialThread *t = (ArterialThread *)(uintptr_t)tp;
@@ -1378,6 +1380,9 @@ void arterial_gc_leave_blocked(uint64_t tp) {
               atomic_load_explicit(&s->gc_epoch, memory_order_acquire) * 2ULL);
     atomic_store_explicit(&t->state, ARTERIAL_STATE_RUNNING, memory_order_release);
     pthread_mutex_unlock(&s->gc_mutex);
+    if (ctx_read(t->ctx, s->layout.ctx_alloc) == 0 && s->stress == 0) {
+        (void)arterial_tlab_refill((uint64_t)(uintptr_t)s, tp, 0, 0);
+    }
 }
 
 // Called when a thread hits a safepoint poll (CTX_SAFEPOINT != 0).
@@ -1397,6 +1402,9 @@ void arterial_gc_safepoint(uint64_t tp, uint64_t waiting) {
               atomic_load_explicit(&s->gc_epoch, memory_order_acquire) * 2ULL);
     atomic_store_explicit(&t->state, ARTERIAL_STATE_RUNNING, memory_order_release);
     pthread_mutex_unlock(&s->gc_mutex);
+    if (ctx_read(t->ctx, s->layout.ctx_alloc) == 0 && s->stress == 0) {
+        (void)arterial_tlab_refill((uint64_t)(uintptr_t)s, tp, 0, 0);
+    }
 }
 
 // Requests a Stop-The-World GC.
