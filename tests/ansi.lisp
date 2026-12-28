@@ -252,6 +252,9 @@
               ;; (SETF NAME) is the name of a function.
               ((and (eq (car x) 'setf) (consp (cdr x)) (null (cddr x)) (symbolp (second x)))
                (map-symbols f (second x) t) (return))
+              ;; (:REPORT NAME) in DEFINE-CONDITION names a report function.
+              ((and (eq (car x) :report) (consp (cdr x)) (null (cddr x)) (symbolp (second x)))
+               (funcall f (second x) t) (return))
               ((and (member (car x) '(function quote)) (consp (cdr x)) (symbolp (second x)))
                (map-symbols f (second x) t) (return))
               ;; SATISFIES, TRACE and UNTRACE name functions too.
