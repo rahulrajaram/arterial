@@ -351,3 +351,70 @@ test "escaped Unicode and control chars, digits above *READ-BASE*, #:., and fres
         assert result_of("(let ((*readtable* (copy-readtable nil))) (handler-case (get-dispatch-macro-character (code-char 1) #\\a) (error () :err)))") == ":ERR\n"
     } }
 }
+
+test "ARTERIAL:READ-ONE-FROM-STRING accepts trailing whitespace and comments, blocks #. and rejects trailing input without interning" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Single object with trailing whitespace, line comments, and nested block comments.
+        for (text, want) in [
+            ("42", "42"),
+            ("(+ 1 2)   \t\n\r", "(+ 1 2)"),
+            ("42 ; trailing line comment", "42"),
+            ("42;no space\n   ", "42"),
+            ("42 #| block |#", "42"),
+            ("42 #||#", "42"),
+            ("42 #| outer #| inner |# still outer |# ; end\n ", "42"),
+            ("#| leading |# (a b) #| #| nested |# |# ; tail", "(A B)"),
+            ("42 ; #| unmatched block inside line comment", "42"),
+            ("(\"éλ𝄞\" a) #| comment |# ; end", "(\"éλ𝄞\" A)"),
+        ] {
+            let quoted = text.replace("\\", "\\\\").replace("\"", "\\\"")
+            assert "$text => ${result_of("(arterial:read-one-from-string \"$quoted\")")}" == "$text => $want\n"
+        }
+        // Form feed (code 12) is accepted as trailing whitespace too.
+        assert result_of("(arterial:read-one-from-string (format nil \"42~C\" (code-char 12)))") == "42\n"
+        // Returns exactly one value (not object + position).
+        assert result_of("(multiple-value-list (arterial:read-one-from-string \"42\"))") == "(42)\n"
+        // Trailing input signals ARTERIAL:TRAILING-INPUT (subtype of READER-ERROR) with zero speculative reading/interning.
+        for text in [
+            "42 SHOULD-NOT-INTERN",
+            "42 (SHOULD-NOT-INTERN)",
+            "42 #| ok |# SHOULD-NOT-INTERN",
+            "42 ; line\nSHOULD-NOT-INTERN",
+            "42 #| ; |# SHOULD-NOT-INTERN",
+            "42 #| ok |# |#",
+            "42 #+SHOULD-NOT-INTERN 1",
+            "42 #.(error \"boom\")",
+            "42 \"unterminated",
+            "(a)b",
+            "42 #",
+        ] {
+            let quoted = text.replace("\\", "\\\\").replace("\"", "\\\"")
+            let check = "(list (handler-case (arterial:read-one-from-string \"$quoted\") (arterial:trailing-input (c) (if (typep c 'reader-error) :trailing :bad-type)) (reader-error () :other-reader) (end-of-file () :eof)) (find-symbol \"SHOULD-NOT-INTERN\"))"
+            assert "$text => ${result_of(check)}" == "$text => (:TRAILING NIL)\n"
+        }
+        // *.`#.` read-time evaluation is blocked even when *READ-EVAL* is T in the caller, and *READ-EVAL* is restored.
+        for text in ["#.(+ 1 2)", "(#.(+ 1 2))", "'#.most-positive-fixnum"] {
+            let quoted = text.replace("\\", "\\\\").replace("\"", "\\\"")
+            let check = "(let ((*read-eval* t)) (list (handler-case (arterial:read-one-from-string \"$quoted\") (arterial:trailing-input () :trailing) (reader-error () :reader) (end-of-file () :eof)) *read-eval*))"
+            assert "$text => ${result_of(check)}" == "$text => (:READER T)\n"
+        }
+        // Empty and comment-only inputs (and unterminated trailing block comments) signal END-OF-FILE.
+        for text in ["", "   \t\n", "; only comment", "#| #| nested |# |#", "42 #| unterminated", "42 #| #| nested |#", "42 #|#||#", "(1 2"] {
+            let quoted = text.replace("\\", "\\\\").replace("\"", "\\\"")
+            let check = "(handler-case (arterial:read-one-from-string \"$quoted\") (arterial:trailing-input () :trailing) (reader-error () :reader) (end-of-file () :eof))"
+            assert "$text => ${result_of(check)}" == "$text => :EOF\n"
+        }
+        // Malformed first form signals READER-ERROR (not TRAILING-INPUT); non-string signals TYPE-ERROR.
+        for text in [")", "(a . b c)", "nopkg:sym"] {
+            let quoted = text.replace("\\", "\\\\").replace("\"", "\\\"")
+            let check = "(handler-case (arterial:read-one-from-string \"$quoted\") (arterial:trailing-input () :trailing) (reader-error () :reader) (end-of-file () :eof))"
+            assert "$text => ${result_of(check)}" == "$text => :READER\n"
+        }
+        assert result_of("(handler-case (arterial:read-one-from-string 123) (type-error () :type))") == ":TYPE\n"
+        // Package isolation and hierarchy checks.
+        assert result_of("(list (package-name (find-package \"ARTERIAL\")) (package-name (symbol-package 'arterial:read-one-from-string)) (multiple-value-list (subtypep 'arterial:trailing-input 'reader-error)) (find-symbol \"READ-ONE-FROM-STRING\" \"COMMON-LISP\") (find-symbol \"READ-ONE-FROM-STRING\" \"COMMON-LISP-USER\"))") == "(\"ARTERIAL\" \"ARTERIAL\" (T T) NIL NIL)\n"
+        assert result_of("(intern \"NOPE\" \"ARTERIAL\")").starts_with("refused: ARTERIAL has no symbol NOPE")
+        assert result_of("(delete-package \"ARTERIAL\")").starts_with("refused: DELETE-PACKAGE of ARTERIAL")
+        assert result_of("(rename-package \"ARTERIAL\" \"ALT\")").starts_with("refused: another name for the package ARTERIAL")
+    } }
+}

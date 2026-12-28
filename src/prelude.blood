@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1318] = [
+const LIBRARY: [Definition; 1323] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -324,6 +324,61 @@ const LIBRARY: [Definition; 1318] = [
   (multiple-value-bind (object place is-there)
       (%read-text nil nil (if (%textp string) (%name string) string) start end preserve-whitespace eof-error-p nil)
     (values (if is-there object eof-value) place)))"# },
+    // Scans strictly whitespace, `;` line comments, and nested `#|...|#` block comments after the first object, without reading or interning.
+    Definition { name: "%check-trailing-input", text: r#"(defun %check-trailing-input (text start)
+  (let ((i start) (end (length text)))
+    (tagbody next
+      (when (< i end)
+        (let ((code (char-code (char text i))))
+          (cond ((or (= code 32) (= code 9) (= code 10) (= code 12) (= code 13))
+                 (setq i (1+ i)) (go next))
+                ((= code 59)
+                 (setq i (1+ i))
+                 (tagbody eol
+                   (when (< i end)
+                     (let ((c (char-code (char text i))))
+                       (setq i (1+ i))
+                       (unless (= c 10) (go eol)))))
+                 (go next))
+                ((and (= code 35) (< (1+ i) end) (= (char-code (char text (1+ i))) 124))
+                 (let ((depth 1))
+                   (setq i (+ i 2))
+                   (tagbody block
+                     (cond ((>= (1+ i) end)
+                            (error (make-condition 'end-of-file :stream nil)))
+                           ((and (= (char-code (char text i)) 35)
+                                 (= (char-code (char text (1+ i))) 124))
+                            (setq depth (1+ depth)) (setq i (+ i 2)) (go block))
+                           ((and (= (char-code (char text i)) 124)
+                                 (= (char-code (char text (1+ i))) 35))
+                            (setq depth (1- depth)) (setq i (+ i 2))
+                            (when (> depth 0) (go block)))
+                           (t (setq i (1+ i)) (go block)))))
+                 (go next))
+                (t (error (make-condition 'arterial:trailing-input :stream nil)))))))
+    nil))"# },
+    // Reads exactly one object with *READ-EVAL* bound to NIL; trailing whitespace and `;`/`#|...|#` comments are accepted,
+    // any other trailing character signals ARTERIAL:TRAILING-INPUT without reading or interning a second form.
+    Definition { name: "READ-ONE-FROM-STRING", text: r#"(defun arterial:read-one-from-string (string)
+  (let ((text (if (%textp string) (%name string) string))
+        (*read-eval* nil))
+    (multiple-value-bind (object place is-there)
+        (%read-text nil nil text 0 nil t t nil)
+      (declare (ignore is-there))
+      (%check-trailing-input text place)
+      object)))"# },
+    Definition { name: "EXPECTED-COUNT", text: r#"(defun arterial:expected-count (condition) (%condition-slot condition 'arterial:value-count-error :expected-count))"# },
+    Definition { name: "ACTUAL-COUNT", text: r#"(defun arterial:actual-count (condition) (%condition-slot condition 'arterial:value-count-error :actual-count))"# },
+    Definition { name: "ASSERT-VALUE-COUNT", text: r#"(defmacro arterial:assert-value-count (expected form)
+  (let ((want (gensym "EXPECTED"))
+        (vals (gensym "VALUES"))
+        (got (gensym "ACTUAL")))
+    `(let* ((,want ,expected)
+            (,vals (multiple-value-list ,form))
+            (,got (length ,vals)))
+       (if (= ,got ,want)
+           (values-list ,vals)
+           (error (make-condition 'arterial:value-count-error :expected-count ,want :actual-count ,got))))))"# },
     // A constructor or read-time evaluation must not observe the unfinished storage of an outer array.
     // An earlier label can hide that reference in a shared list or array.
     Definition { name: "%check-read-arguments", text: r#"(defun %check-read-arguments (args arrays seen)
@@ -1383,6 +1438,11 @@ const LIBRARY: [Definition; 1318] = [
               ((%is-condition condition (%condition-number 'unbound-variable)) (format nil "the variable ~S has no value" (cell-error-name condition)))
               ((%is-condition condition (%condition-number 'undefined-function)) (format nil "there is no function ~S" (cell-error-name condition)))
               ((%is-condition condition (%condition-number 'end-of-file)) (format nil "~S is at its end" (stream-error-stream condition)))
+              ((%is-condition condition (%condition-number 'arterial:trailing-input)) "trailing input after first form")
+              ((%is-condition condition (%condition-number 'arterial:value-count-error))
+               (format nil "expected ~D values, got ~D"
+                       (%condition-slot condition 'arterial:value-count-error :expected-count)
+                       (%condition-slot condition 'arterial:value-count-error :actual-count)))
               (t (format nil "a condition of the type ~S" (type-of condition))))
       (unbound-slot () (format nil "a condition of the type ~S" (type-of condition))))))"# },
     // The stream that a function writes to (CLHS 21.1.4). T is the terminal, whatever *STANDARD-OUTPUT* is. The streams of the
@@ -9380,7 +9440,9 @@ const LIBRARY: [Definition; 1318] = [
 ]
 
 fn library_symbol(mut rt: Rt, d: Definition) -> u64 needs { std.Unsafe } fails { Refused } {
-    if d.name.starts_with("%") { internal(mut rt, d.name)? } else { standard_symbol(mut rt, d.name)? }
+    if d.name.starts_with("%") { internal(mut rt, d.name)? }
+    else if is_among(ARTERIAL_NAMES, d.name) { arterial_symbol(mut rt, d.name)? }
+    else { standard_symbol(mut rt, d.name)? }
 }
 
 /// How a new symbol is marked if the library defines something by its name, so that the first use is noticed.
