@@ -109,3 +109,76 @@ test "generic functions, their methods and what they remember live through colle
         assert generic_result("(defmethod f ((x integer)) x) (let ((g (let ((h #'f)) (lambda (x) (funcall h x))))) (fmakunbound 'f) (list (funcall g 1) (fboundp 'f)))", STRESS) == "(1 NIL)"
     } }
 }
+
+test "INVALID-METHOD-ERROR and METHOD-COMBINATION-ERROR signal formatted SIMPLE-ERRORs and check arity" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, want) in [
+            // Standard function metadata.
+            ("(list (fboundp 'invalid-method-error) (functionp #'invalid-method-error) (eq #'invalid-method-error (symbol-function 'invalid-method-error)) (fboundp 'method-combination-error) (functionp #'method-combination-error) (eq #'method-combination-error (symbol-function 'method-combination-error)))",
+                "(T T T T T T)"),
+            // Formatting, condition class, and safe ~ handling in formatted arguments.
+            ("(handler-case (invalid-method-error nil \"bad ~A ~D\" 'x 7) (simple-error (c) (list (type-of c) (search \"invalid method error for NIL method: bad X 7\" (princ-to-string c)))))",
+                "(SIMPLE-ERROR 0)"),
+            ("(handler-case (invalid-method-error nil \"msg ~A\" \"100~%\") (simple-error (c) (if (search \"msg 100~%\" (princ-to-string c)) t nil)))",
+                "T"),
+            ("(handler-case (invalid-method-error nil (formatter \"fmt ~D\") 9) (simple-error (c) (if (search \"fmt 9\" (princ-to-string c)) t nil)))",
+                "T"),
+            ("(handler-case (method-combination-error \"bad mc ~S ~D\" 'foo 3) (simple-error (c) (list (type-of c) (search \"method combination error in CLOS dispatch: bad mc FOO 3\" (princ-to-string c)))))",
+                "(SIMPLE-ERROR 0)"),
+            ("(handler-case (method-combination-error \"mc ~A\" \"a~Sb\") (simple-error (c) (if (search \"mc a~Sb\" (princ-to-string c)) t nil)))",
+                "T"),
+            ("(handler-case (method-combination-error (formatter \"mc-fmt ~A\") :ok) (simple-error (c) (if (search \"mc-fmt OK\" (princ-to-string c)) t nil)))",
+                "T"),
+            // Real method object appears in INVALID-METHOD-ERROR report.
+            ("(let ((m (defmethod f ((x integer)) x))) (handler-case (invalid-method-error m \"wrong\") (error (c) (if (search \"STANDARD-METHOD\" (princ-to-string c)) t nil))))",
+                "T"),
+            // Arity and format-control type checks.
+            ("(mapcar (lambda (fn) (handler-case (eval fn) (error (c) (type-of c)))) '((invalid-method-error) (invalid-method-error nil) (method-combination-error) (invalid-method-error nil 42) (method-combination-error 42)))",
+                "(PROGRAM-ERROR PROGRAM-ERROR PROGRAM-ERROR TYPE-ERROR TYPE-ERROR)"),
+        ] { assert "$form ${generic_result(form, Memory {})}" == "$form $want" }
+    } }
+}
+
+test "CALL-METHOD, MAKE-METHOD, and method-combination error helpers work in short and long DEFINE-METHOD-COMBINATION" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for (form, want) in [
+            // CALL-METHOD outside effective method form and macro-function contract.
+            ("(list (fboundp 'call-method) (functionp (macro-function 'call-method)) (handler-case (eval '(call-method m)) (error (c) (type-of c))) (handler-case (eval '(call-method)) (error (c) (type-of c))) (handler-case (eval '(call-method a b c)) (error (c) (type-of c))) (handler-case (eval (funcall (macro-function 'call-method) '(call-method m) nil)) (error (c) (type-of c))))",
+                "(T T SIMPLE-ERROR PROGRAM-ERROR PROGRAM-ERROR SIMPLE-ERROR)"),
+            // Short-form method combination with :operator, :identity-with-one-argument, :most-specific-last, and :around.
+            ("(define-method-combination mc-add () ((m *)) `(progn ,@m)) (define-method-combination mc-mul :operator * :identity-with-one-argument t) (defgeneric g (x) (:method-combination mc-mul :most-specific-last)) (defmethod g mc-mul ((x number)) 2) (defmethod g mc-mul ((x integer)) 3) (defmethod g :around ((x integer)) (list :around (call-next-method))) (list (g 5) (g 1.5))",
+                "((:AROUND 6) 2)"),
+            // Long-form DEFINE-METHOD-COMBINATION chaining primary methods via CALL-METHOD next-method-list.
+            ("(define-method-combination mc-chain () ((primary () :required t)) (if (rest primary) `(call-method ,(first primary) ,(rest primary)) `(call-method ,(first primary)))) (defgeneric g (x) (:method-combination mc-chain)) (defmethod g ((x t)) (note :t) (list :t x (next-method-p))) (defmethod g ((x number)) (note :num) (cons :num (cons (next-method-p) (call-next-method)))) (defmethod g ((x integer)) (note :int) (cons :int (call-next-method (+ x 10)))) (list (g 1) (reverse *l*))",
+                "((:INT :NUM T :T 11 NIL) (:INT :NUM :T))"),
+            // Long-form chaining multiple :around methods + primary methods via MAKE-METHOD.
+            ("(define-method-combination mc-full () ((around (:around)) (primary () :required t)) (let ((form (if (rest primary) `(call-method ,(first primary) ,(rest primary)) `(call-method ,(first primary))))) (if around `(call-method ,(first around) (,@(rest around) (make-method ,form))) form))) (defgeneric g (x) (:method-combination mc-full)) (defmethod g ((x t)) (note :pt) (list :pt x (next-method-p))) (defmethod g ((x integer)) (note :pi) (cons :pi (call-next-method))) (defmethod g :around ((x number)) (note :an) (list :an (next-method-p) (call-next-method))) (defmethod g :around ((x integer)) (note :ai) (list :ai (next-method-p) (call-next-method (+ x 1)))) (list (g 5) (reverse *l*))",
+                "((:AI T (:AN T (:PI :PT 6 NIL))) (:AI :AN :PI :PT))"),
+            // Direct MAKE-METHOD as first argument of CALL-METHOD and as fallback in next-method-list.
+            ("(define-method-combination mc-make () ((around (:around)) (primary ())) (if around `(call-method ,(first around) ((make-method (list :fallback ,@(mapcar (lambda (m) `(call-method ,m)) primary))))) `(call-method (make-method (list :direct ,@(mapcar (lambda (m) `(call-method ,m)) primary)))))) (defgeneric g (x) (:method-combination mc-make)) (defmethod g ((x t)) :base) (defmethod g :around ((x integer)) (list :wrap (next-method-p) (call-next-method))) (list (g 1) (g 'a))",
+                "((:WRAP T (:FALLBACK :BASE)) (:DIRECT :BASE))"),
+            // :arguments binding combined with CALL-METHOD and MAKE-METHOD.
+            ("(define-method-combination mc-args () ((primary () :required t)) (:arguments a &optional (b 99)) `(list ,a ,b (call-method ,(first primary) ,(rest primary)))) (defgeneric g (x &optional y) (:method-combination mc-args)) (defmethod g ((x t) &optional y) (list :t x y)) (defmethod g ((x integer) &optional y) (cons :i (call-next-method))) (list (g 3) (g 3 4))",
+                "((3 99 (:I :T 3 NIL)) (3 4 (:I :T 3 4)))"),
+            // Explicit INVALID-METHOD-ERROR inside a method-combination validator.
+            ("(define-method-combination mc-check () ((m *)) (dolist (x m) (when (member :bad (method-qualifiers x)) (invalid-method-error x \"qualifier :BAD is forbidden\"))) `(progn ,@(mapcar (lambda (x) `(call-method ,x)) m))) (defgeneric g (x) (:method-combination mc-check)) (defmethod g :bad ((x integer)) 1) (handler-case (g 1) (simple-error (c) (if (search \"qualifier :BAD is forbidden\" (princ-to-string c)) t nil)))",
+                "T"),
+            // Explicit METHOD-COMBINATION-ERROR for bad combination option.
+            ("(define-method-combination mc-opt (&optional (mode :ok)) ((primary () :required t)) (unless (eq mode :ok) (method-combination-error \"unsupported mode ~S\" mode)) `(call-method ,(first primary))) (defgeneric g (x) (:method-combination mc-opt :nope)) (defmethod g ((x t)) 1) (handler-case (g 1) (simple-error (c) (if (search \"unsupported mode :NOPE\" (princ-to-string c)) t nil)))",
+                "T"),
+            // Built-in standard, short-form, and long-form diagnostics use INVALID-METHOD-ERROR / METHOD-COMBINATION-ERROR.
+            ("(defgeneric g (x) (:method-combination list)) (defmethod g :wrong ((x t)) 1) (handler-case (g 1) (simple-error (c) (if (search \"invalid method error\" (princ-to-string c)) t nil)))",
+                "T"),
+            ("(defgeneric g (x) (:method-combination list)) (defmethod g :around ((x t)) 1) (handler-case (g 1) (simple-error (c) (if (search \"method combination error\" (princ-to-string c)) t nil)))",
+                "T"),
+            ("(defmethod g :before ((x t)) 1) (handler-case (g 1) (simple-error (c) (if (search \"method combination error\" (princ-to-string c)) t nil)))",
+                "T"),
+            ("(defmethod g :weird ((x t)) 1) (handler-case (g 1) (simple-error (c) (if (search \"invalid method error\" (princ-to-string c)) t nil)))",
+                "T"),
+            ("(define-method-combination mc-req () ((primary () :required t)) `(call-method ,(first primary))) (defgeneric g (x) (:method-combination mc-req)) (defmethod g ((x integer)) 1) (define-method-combination mc-none () ((primary ())) `(call-method)) (defgeneric h (x) (:method-combination mc-none)) (defmethod h ((x integer)) 1) (define-method-combination mc-badnext () ((primary ())) `(call-method ,(first primary) 42)) (defgeneric k (x) (:method-combination mc-badnext)) (defmethod k ((x integer)) 1) (define-method-combination mc-badmake () ((primary ())) `(call-method (make-method))) (defgeneric m (x) (:method-combination mc-badmake)) (defmethod m ((x integer)) 1) (list (handler-case (h 1) (simple-error (c) (if (search \"CALL-METHOD\" (princ-to-string c)) :arity))) (handler-case (k 1) (simple-error (c) (if (search \"next-method-list\" (princ-to-string c)) :next))) (handler-case (m 1) (simple-error (c) (if (search \"MAKE-METHOD\" (princ-to-string c)) :make))))",
+                "(:ARITY :NEXT :MAKE)"),
+        ] { assert "$form ${generic_result(form, Memory {})}" == "$form $want" }
+        // GC stress: long-form :around + MAKE-METHOD + primary chain lives through collections.
+        assert generic_result("(define-method-combination mc-s () ((around (:around)) (primary () :required t)) (let ((form (if (rest primary) `(call-method ,(first primary) ,(rest primary)) `(call-method ,(first primary))))) (if around `(call-method ,(first around) (,@(rest around) (make-method ,form))) form))) (defgeneric g (x) (:method-combination mc-s)) (defmethod g ((x t)) (list :t x)) (defmethod g ((x integer)) (cons :i (call-next-method))) (defmethod g :around ((x integer)) (list :a (call-next-method (1+ x)))) (g 4)", STRESS) == "(:A (:I :T 5))"
+    } }
+}

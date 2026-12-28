@@ -48,9 +48,9 @@ run -e '(princ 1)'; check "-e" 0 '1' ''
 run --print-values -e '(car 5)'; check "-e with an error" 1 'ERROR TYPE-ERROR\n' '<eval>:1:6: error[type-error/argument]: argument 1 of CAR must be a list, got 5
   1 | (car 5)
     |      ^\n'
-run eval '(method-combination-error 1)'; check "a refusal" 3 '' '<eval>:1:1: refused: METHOD-COMBINATION-ERROR is not supported here
-  1 | (method-combination-error 1)
-    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n'
+run eval '(translate-pathname 1)'; check "a refusal" 3 '' '<eval>:1:1: refused: TRANSLATE-PATHNAME is not supported here
+  1 | (translate-pathname 1)
+    | ^^^^^^^^^^^^^^^^^^^^^^\n'
 run eval -d e.json '(car 5)'; [ $code = 1 ] && grep -q '"file":"<eval>"' e.json || fail "eval writes its diagnostics: status $code"
 count=$((count + 1))
 run eval -- '-1'; check "an expression that starts with -" 0 '' ''

@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1311] = [
+const LIBRARY: [Definition; 1317] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -832,6 +832,13 @@ const LIBRARY: [Definition; 1311] = [
                                                       `(let* ,(mapcar #'list temps vals)
                                                          (multiple-value-bind ,stores ,val
                                                            ,set-form))))))))))
+                                  ((eq name 'call-method)
+                                   (lambda (form environment)
+                                     (declare (ignore environment))
+                                     (let ((args (cdr form)))
+                                       (if (and (consp args) (or (null (cdr args)) (null (cddr args))))
+                                           '(error "CALL-METHOD used outside an effective method form")
+                                           '(error 'program-error)))))
                                   ((eq name 'loop)
                                    (lambda (form environment)
                                      (declare (ignore environment))
@@ -1624,21 +1631,56 @@ const LIBRARY: [Definition; 1311] = [
         (setq p (cdr p))
         (go next)))
     `(let* ,(%reverse binds) ,@body)))"# },
+    Definition { name: "INVALID-METHOD-ERROR", text: r#"(defun invalid-method-error (method format-control &rest args)
+  (error "invalid method error for ~S method: ~A" method (apply #'format nil format-control args)))"# },
+    Definition { name: "METHOD-COMBINATION-ERROR", text: r#"(defun method-combination-error (format-control &rest args)
+  (error "method combination error in CLOS dispatch: ~A" (apply #'format nil format-control args)))"# },
+    Definition { name: "CALL-METHOD", text: r#"(defmacro call-method (&rest args)
+  (if (and (consp args) (or (null (cdr args)) (null (cddr args))))
+      '(error "CALL-METHOD used outside an effective method form")
+      '(error 'program-error)))"# },
+    Definition { name: "%mc-only-methods-p", text: r#"(defun %mc-only-methods-p (lst)
+  (or (null lst)
+      (and (consp lst)
+           (not (and (consp (car lst)) (eq (car (car lst)) 'make-method)))
+           (%mc-only-methods-p (cdr lst)))))"# },
+    Definition { name: "%mc-chain-methods", text: r#"(defun %mc-chain-methods (lst)
+  (if (null lst)
+      nil
+      (%method-function (car lst) (%mc-chain-methods (cdr lst)))))"# },
+    Definition { name: "%mc-build-next", text: r#"(defun %mc-build-next (nexts fns args entries)
+  (cond ((null nexts) (cons nil entries))
+        ((not (consp nexts)) (method-combination-error "CALL-METHOD next-method-list must be a proper list: ~S" nexts))
+        ((%mc-only-methods-p nexts) (cons (list 'svref fns (length entries)) (cons (%mc-chain-methods nexts) entries)))
+        ((and (consp (car nexts)) (eq (car (car nexts)) 'make-method))
+         (if (and (consp (cdr (car nexts))) (null (cddr (car nexts))))
+             (let ((p (multiple-value-call #'cons (%mc-replace-call (cadr (car nexts)) fns args entries))))
+               (cons (list 'lambda (list '&rest args) (car p)) (cdr p)))
+             (method-combination-error "MAKE-METHOD needs exactly one form: ~S" (car nexts))))
+        (t (let ((idx (length entries)) (p (%mc-build-next (cdr nexts) fns args (cons (car nexts) entries))))
+             (cons (list '%method-function (list 'svref fns idx) (car p)) (cdr p))))))"# },
     Definition { name: "%mc-replace-call", text: r#"(defun %mc-replace-call (form fns-sym args-sym entries)
   (cond ((atom form) (values form entries))
         ((and (eq (car form) 'quote) (consp (cdr form))) (values form entries))
         ((eq (car form) 'call-method)
-         (let* ((m (cadr form))
-                (idx (length entries))
-                (nexts (cddr form))
-                (fn (if (and (consp m) (eq (car m) 'make-method))
-                        nil
-                        (%method-function m nil))))
-           (declare (ignore nexts))
-           (if fn
-               (values `(apply (svref ,fns-sym ,idx) ,args-sym) (cons fn entries))
-               (multiple-value-bind (sub e2) (%mc-replace-call (cadr m) fns-sym args-sym entries)
-                 (values sub e2)))))
+         (unless (and (consp (cdr form)) (or (null (cddr form)) (and (consp (cddr form)) (null (cdddr form)))))
+           (method-combination-error "CALL-METHOD takes one or two arguments: ~S" form))
+         (let ((m (cadr form))
+               (nexts (if (consp (cddr form)) (caddr form) nil)))
+           (unless (listp nexts)
+             (method-combination-error "CALL-METHOD next-method-list must be a list: ~S" nexts))
+           (if (and (consp m) (eq (car m) 'make-method))
+               (progn
+                 (unless (and (consp (cdr m)) (null (cddr m)))
+                   (method-combination-error "MAKE-METHOD needs exactly one form: ~S" m))
+                 (%mc-replace-call (cadr m) fns-sym args-sym entries))
+               (if (%mc-only-methods-p nexts)
+                   (let ((idx (length entries))
+                         (fn (%method-function m (%mc-chain-methods nexts))))
+                     (values `(apply (svref ,fns-sym ,idx) ,args-sym) (cons fn entries)))
+                   (let ((idx (length entries))
+                         (p (%mc-build-next nexts fns-sym args-sym (cons m entries))))
+                     (values `(apply (%method-function (svref ,fns-sym ,idx) ,(car p)) ,args-sym) (cdr p)))))))
         (t
          (multiple-value-bind (a e1) (%mc-replace-call (car form) fns-sym args-sym entries)
            (multiple-value-bind (d e2) (%mc-replace-call (cdr form) fns-sym args-sym e1)
@@ -1688,7 +1730,7 @@ const LIBRARY: [Definition; 1311] = [
               (setq gbinds (cons `(,ov ,ord) gbinds))
               (setq gmatch (cons `((%mc-match ',pat ,qv) (setq ,gv (cons ,mv ,gv))) gmatch))
               (setq gchecks (cons `(if (eq ,ov :most-specific-last) nil (setq ,gv (%reverse ,gv))) gchecks))
-              (when req (setq gchecks (cons `(unless ,gv (error "no methods for required group ~S in ~S" ',gv ',name)) gchecks)))))
+              (when req (setq gchecks (cons `(unless ,gv (method-combination-error "no methods for required group ~S in ~S" ',gv ',name)) gchecks)))))
           `(progn
              (setf (gethash ',name (%mc-table))
                    (list :long
@@ -1702,7 +1744,8 @@ const LIBRARY: [Definition; 1311] = [
                                    (cond ,@(%reverse gmatch)
                                          (t (setq ,unmatched (cons ,mv ,unmatched))))))
                                (when ,unmatched
-                                 (error "invalid method qualifiers for method combination ~S" ',name))
+                                 (dolist (,mv ,unmatched)
+                                   (invalid-method-error ,mv "invalid method qualifiers ~S for method combination ~S" (method-qualifiers ,mv) ',name)))
                                ,@(%reverse gchecks)
                                (list (let ,(mapcar (lambda (v) `(,v ',v)) (%mc-arg-vars arg-spec))
                                        (locally ,@(%reverse head) (block ,name ,@body)))
@@ -5384,8 +5427,8 @@ const LIBRARY: [Definition; 1311] = [
                   (let ((q (svref (%slot method standard-object 1) 1)))
                     (cond ((and (consp q) (null (cdr q)) (eq (car q) comb)) (setq primary (cons method primary)))
                           ((and (consp q) (null (cdr q)) (eq (car q) :around)) (setq around (cons method around)))
-                          (t (error "the qualifiers ~S of a method of ~S are invalid for method combination ~S" q (svref state 0) comb)))))
-                (unless primary (error "~S has methods for these arguments, but no primary ~S method" (svref state 0) comb))
+                          (t (invalid-method-error method "the qualifiers ~S of a method of ~S are invalid for method combination ~S" q (svref state 0) comb)))))
+                (unless primary (method-combination-error "~S has methods for these arguments, but no primary ~S method" (svref state 0) comb))
                 (setq next (%combine-methods comb (if (eq order :most-specific-last) primary (%reverse primary))))
                 (dolist (m around next) (setq next (%method-function m next))))))
         (progn
@@ -5395,8 +5438,8 @@ const LIBRARY: [Definition; 1311] = [
                     ((eq (car q) :around) (setq around (cons method around)))
                     ((eq (car q) :before) (setq before (cons method before)))
                     ((eq (car q) :after) (setq after (cons method after)))
-                    (t (error "the qualifiers ~S of a method of ~S mean nothing in standard method combination" q (svref state 0))))))
-          (unless primary (error "~S has methods for these arguments, but no primary one" (svref state 0)))
+                    (t (invalid-method-error method "the qualifiers ~S of a method of ~S mean nothing in standard method combination" q (svref state 0))))))
+          (unless primary (method-combination-error "~S has methods for these arguments, but no primary one" (svref state 0)))
           ;; Each list has the least specific method first, which is the last one to go on to, and the first one of those :AFTER.
           (dolist (m primary) (setq next (%method-function m next)))
           (if (or before after) (setq next (%beside (%all-beside (%reverse before)) next (%all-beside after))))
