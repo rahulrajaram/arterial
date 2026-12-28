@@ -46,7 +46,7 @@ FAMILIES = {
     'places in an image': (r'PLACE_(SYMBOL|CONSTANT|UNIT)', below(16)),
     'reasons to stop': (r'WANTS_\w+', below(256)),
     'thread handle tags': (r'THREAD_TAG_\w+', lambda n, _: 0 < n < 16),
-    'weak hash table modes': (r'WEAK_(KEY|VALUE|KEY_AND_VALUE)', lambda n, _: 1 <= n <= 3),
+    'weak hash table modes': (r'WEAK_(KEY|VALUE|KEY_AND_VALUE|KEY_OR_VALUE)', lambda n, _: 1 <= n <= 4),
 }
 # Sizes, limits, shifts, masks, and values that stand alone.
 ALONE = r'''NOWHERE | COMPARED_CLOSELY | MINUS_ONE | SMALLEST_FIXNUM | PUSHED_HERE | MAX_\w+ | MOST_\w+ | FEWEST_\w+ | LARGEST_\w+ | DEEPEST_\w+ | HASHED_PARTS | \w+_BYTES | \w+_MARGIN | \w+_SHIFT | \w+_BITS | \w+_VALUES
