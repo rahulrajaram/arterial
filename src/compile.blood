@@ -100,6 +100,9 @@ const MAX_PARAMETERS: u64 = 8191
 /// An allocation: `full` is where it goes without room, and `retry` where it starts again.
 @derive(Copy) struct Room { full: x64.Label, retry: x64.Label, bytes: u64 }
 
+/// An out-of-line decrement for scoped call limits when `--max-calls` is not active.
+@derive(Copy) struct CallCheck { check: x64.Label, back: x64.Label, trap: x64.Label }
+
 struct Fn {
     a: x64.Asm = x64.Asm.new()
     depth: u64 = 0
@@ -134,6 +137,7 @@ struct Fn {
     /// The bindings of the LET* that gives parameters their values, if there is one.
     parameter_bindings: u64 = NO_BODY
     track_calls: bool = false
+    call_checks: Vec<CallCheck> = []
     records: Records = Records {}
 }
 
@@ -169,12 +173,31 @@ fn record(mut f: Fn) { f.records.add(Record { offset: f.a.len(), place: f.place,
 
 @inline(never) fn plain_stub(mut f: Fn, error: u64) -> x64.Label { stub(mut f, error, false, 0) }
 
-/// Decrements the operator-level call-limit counter and traps when exhausted.
-/// Emitted only when call-limit tracking is active (0 bytes/cycles when disabled).
+/// Decrements the active call-limit counter and traps when exhausted.
+/// With `--max-calls`, emits a direct decrement; otherwise uses a read-only zero check with an out-of-line stub so unlimited runs stay clean in L1 cache.
 fn emit_call_limit_check(mut f: Fn) {
-    if !f.track_calls { return }
-    f.a.alu_mem_imm(.Sub, field(CTX_CALLS_LEFT), 1)
-    trap_if(mut f, .Equal, ERR_CALL_LIMIT)
+    if f.track_calls {
+        f.a.alu_mem_imm(.Sub, field(CTX_CALLS_LEFT), 1)
+        trap_if(mut f, .Equal, ERR_CALL_LIMIT)
+        return
+    }
+    let check = f.a.new_label()
+    let back = f.a.new_label()
+    let trap = plain_stub(mut f, ERR_CALL_LIMIT)
+    f.a.alu_mem_imm(.Cmp, field(CTX_CALLS_LEFT), 0)
+    f.a.jump_if(.NotEqual, check)
+    f.a.bind(back)
+    f.call_checks.push(CallCheck { check: check, back: back, trap: trap })
+}
+
+fn emit_call_checks(mut f: Fn) {
+    for i in 0..f.call_checks.len() {
+        let c = f.call_checks[i]
+        f.a.bind(c.check)
+        f.a.alu_mem_imm(.Sub, field(CTX_CALLS_LEFT), 1)
+        f.a.jump_if(.Equal, c.trap)
+        f.a.jump(c.back)
+    }
 }
 
 fn trap_if(mut f: Fn, c: x64.Cond, error: u64) {
@@ -2571,6 +2594,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64) -> 
     emit_slow_ways(mut f)
     emit_landings(mut f)
     emit_protect_landings(mut f)
+    emit_call_checks(mut f)
     for i in 0..f.rooms.len() {
         let room = f.rooms[i]
         f.a.bind(room.full)

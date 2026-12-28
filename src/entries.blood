@@ -241,15 +241,22 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
             if !close(mut rt) { return .Exit }
             v = enter(rt, rt.go_on_at, 0)
         } else if stopped == ERR_CALL_LIMIT {
-            let rsp = ctx_get(rt, CTX_SAVED_RSP)
-            let address = load(rsp)
-            send_waiting(mut rt)
-            know_positions(mut rt)
-            let d = report(mut rt, ERR_CALL_LIMIT, rt.nil, address, "")
-            let msg = d.message.clone()
-            rt.reports.push(d)
-            rt.call_limit_exceeded = true
-            fail Refused { what: msg }
+            if consume_scoped_call_limit(mut rt) is .Some(limit) {
+                send_waiting(mut rt)
+                rt.detail = "call limit of $limit exceeded"
+                let datum = if fits_fixnum(limit) { limit << 1 } else { rt.nil }
+                v = raise_called(mut rt, ERR_CALL_LIMIT, datum)?
+            } else {
+                let rsp = ctx_get(rt, CTX_SAVED_RSP)
+                let address = load(rsp)
+                send_waiting(mut rt)
+                know_positions(mut rt)
+                let d = report(mut rt, ERR_CALL_LIMIT, rt.nil, address, "")
+                let msg = d.message.clone()
+                rt.reports.push(d)
+                rt.call_limit_exceeded = true
+                fail Refused { what: msg }
+            }
         } else if stopped == ERR_UNDEFINED && is_library_function(ctx_get(rt, CTX_DATUM)) {
             let error = first_call(mut rt, ctx_get(rt, CTX_DATUM))?
             v = if error == 0 { enter(rt, rt.begin_at, 0) } else { raise_called(mut rt, error, rt.nil)? }
@@ -258,6 +265,89 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
         }
     }
     .Exit
+}
+
+/// Pushes a scoped `arterial:with-call-limit` frame. Pure tightening only: never widens an outer or operator ceiling.
+fn push_call_limit_request(mut rt: Rt) -> Outcome needs { std.Unsafe } {
+    let arg = argument(rt, 1, 0)
+    let max_u64: u64 = std.u64.MAX - 2
+    let requested: u64 = if is_fixnum(arg) {
+        let n = arg.to_i64() >> 1
+        if n <= 0 { 1 } else { n.to_u64() }
+    } else {
+        max_u64
+    }
+    let raw = ctx_get(rt, CTX_CALLS_LEFT)
+    let id = rt.next_call_limit_id
+    rt.next_call_limit_id += 1
+    if raw == 0 {
+        ctx_set(rt, CTX_CALLS_LEFT, requested + 1)
+        rt.call_limits.push(CallLimitFrame { id: id, limit: requested, parent_slack: 0, has_parent: false, tightened: true })
+    } else {
+        let outer_remaining = raw - 1
+        if requested < outer_remaining {
+            let slack = outer_remaining - requested
+            ctx_set(rt, CTX_CALLS_LEFT, requested + 1)
+            rt.call_limits.push(CallLimitFrame { id: id, limit: requested, parent_slack: slack, has_parent: true, tightened: true })
+        } else {
+            rt.call_limits.push(CallLimitFrame { id: id, limit: outer_remaining, parent_slack: 0, has_parent: true, tightened: false })
+        }
+    }
+    .Value(id << 1)
+}
+
+/// Pops a scoped call-limit frame, returning unspent budget to the outer scope (never refunding spent calls).
+fn pop_call_limit_request(mut rt: Rt) -> Outcome needs { std.Unsafe } {
+    let token = argument(rt, 1, 0) >> 1
+    while rt.call_limits.len() > 0 {
+        let last = rt.call_limits.len() - 1
+        let fr = rt.call_limits[last]
+        rt.call_limits.truncate(last)
+        if fr.tightened && !fr.exhausted {
+            if fr.has_parent {
+                let raw = ctx_get(rt, CTX_CALLS_LEFT)
+                let inner_remaining = if raw > 0 { raw - 1 } else { 0 }
+                ctx_set(rt, CTX_CALLS_LEFT, inner_remaining + fr.parent_slack + 1)
+            } else {
+                ctx_set(rt, CTX_CALLS_LEFT, 0)
+            }
+        }
+        if fr.id == token { break }
+    }
+    .Value(rt.nil)
+}
+
+/// Returns remaining calls as a non-negative integer when any limit is active, or NIL when unlimited.
+fn calls_remaining_request(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let raw = ctx_get(rt, CTX_CALLS_LEFT)
+    if raw == 0 { return .Value(rt.nil) }
+    let rem = raw - 1
+    if fits_fixnum(rem) { return .Value(rem << 1) }
+    if !has_room(mut rt, 64) { return heap_error(rt) }
+    let v = if rem >> 63 == 0 { integer_of(mut rt, [rem])? } else { integer_of(mut rt, [rem, 0])? }
+    give_back_room(mut rt)
+    .Value(v)
+}
+
+/// If a scoped `with-call-limit` frame owns the exhausted ceiling, marks it exhausted, releases its reserved
+/// outer slack into `CTX_CALLS_LEFT` so handlers/cleanups stay bounded by the outer ceiling, and returns its limit.
+/// Returns `None` when the operator `--max-calls` ceiling itself was exhausted.
+fn consume_scoped_call_limit(mut rt: Rt) -> Option<u64> needs { std.Unsafe } {
+    let i = rt.call_limits.len()
+    while i > 0 {
+        i -= 1
+        if rt.call_limits[i].tightened && !rt.call_limits[i].exhausted {
+            let fr = rt.call_limits[i]
+            rt.call_limits[i].exhausted = true
+            if fr.has_parent {
+                ctx_set(rt, CTX_CALLS_LEFT, fr.parent_slack + 1)
+            } else {
+                ctx_set(rt, CTX_CALLS_LEFT, 0)
+            }
+            return .Some(fr.limit)
+        }
+    }
+    .None
 }
 
 /// Answers a request. If it finds that the program is wrong, that is a PROGRAM-ERROR of the call.
