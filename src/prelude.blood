@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1309] = [
+const LIBRARY: [Definition; 1311] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1274,8 +1274,6 @@ const LIBRARY: [Definition; 1309] = [
     (setq type (%define-condition name (list supertypes (%reverse own) (if defaults t nil) (if report t nil) (mapcar #'car functions))))
     `(progn
        (%together define-condition (%defined ,type)
-       ,@(mapcar (lambda (f) `(defun ,(car f) (condition) (%condition-slot condition ,type ',(cdr f)))) functions)
-       ,@(mapcar (lambda (f) `(defun (setf ,(car f)) (value condition) (%set-condition-slot condition ,type ',(cdr f) value))) writers)
        ,@(let ((out nil))
            (dolist (init (%reverse inits) out)
              (if init (setq out (cons `(defun ,(%condition-part type i) () ,(car init)) out)))
@@ -1286,6 +1284,8 @@ const LIBRARY: [Definition; 1309] = [
                  ,(if (%textp (car report))
                       `(%write stream ,(%name (car report)))
                       `(funcall (function ,(car report)) condition stream))))))
+       ,@(mapcar (lambda (f) `(%define-method ',(car f) nil (list (%class-of-type ,type)) '(1 0 nil nil nil nil) (%always (lambda (condition) (%condition-slot condition ,type ',(cdr f)))) nil nil)) functions)
+       ,@(mapcar (lambda (f) `(%define-method '(setf ,(car f)) nil (list (%system-class t) (%class-of-type ,type)) '(2 0 nil nil nil nil) (%always (lambda (value condition) (%set-condition-slot condition ,type ',(cdr f) value))) nil nil)) writers)
        ,@(mapcar (lambda (f) `(%note-reader ',(car f) ,type nil)) functions)
        ',name)))"# },
     // Forms that add to ARGUMENTS each of these initargs that is not there yet.
@@ -1416,8 +1416,9 @@ const LIBRARY: [Definition; 1309] = [
       (error 'file-error :pathname path))
     t))"# },
     Definition { name: "RENAME-FILE", text: r#"(defun rename-file (filespec new-name)
-  (let* ((old-path (%physical-pathname filespec))
-         (defaulted (merge-pathnames new-name old-path))
+  (let* ((orig (pathname filespec))
+         (defaulted (merge-pathnames new-name orig))
+         (old-path (%physical-pathname orig))
          (new-path (%physical-pathname defaulted))
          (old-str (%native-namestring old-path))
          (new-str (%native-namestring new-path)))
@@ -1742,6 +1743,12 @@ const LIBRARY: [Definition; 1309] = [
                  (values w nil (list 'unsigned-byte (* 8 w))))
                (let ((w (ceiling (1+ (max (integer-length lo) (integer-length hi))) 8)))
                  (values w t (list 'signed-byte (* 8 w)))))))
+        ((eq (catch '%work (and (not (%is-under etype nil)) (%is-under etype 'integer))) t)
+         (dolist (w '(1 2 4 8) (values nil nil nil))
+           (let ((ut (list 'unsigned-byte (* 8 w))))
+             (when (eq (catch '%work (%is-under etype ut)) t) (return (values w nil ut))))
+           (let ((st (list 'signed-byte (* 8 w))))
+             (when (eq (catch '%work (%is-under etype st)) t) (return (values w t st))))))
         (t (values nil nil nil))))"# },
     Definition { name: "OPEN", text: r#"(defun open (filespec &key (direction :input) (element-type 'character) (if-exists :error if-exists-p) (if-does-not-exist :error if-dne-p) (external-format :default))
   (unless (%memq direction '(:input :output :io :probe))
@@ -2691,10 +2698,14 @@ const LIBRARY: [Definition; 1309] = [
              (let ((merged (cons root (reverse parts))))
                (if (equal merged '(:relative)) nil merged))))))"# },
     Definition { name: "MERGE-PATHNAMES", text: r#"(defun merge-pathnames (pathname &optional (defaults *default-pathname-defaults*) (default-version :newest))
-  (let* ((p (pathname pathname))
-         (d (pathname defaults))
-         (logical (or (%structure-p p logical-pathname) (%structure-p d logical-pathname)))
-         (ignored (when logical (%refuse "MERGE-PATHNAMES with logical pathnames is not supported:" pathname)))
+  (unless (or (%memq default-version '(nil :wild :newest :unspecific))
+              (and (integerp default-version) (>= default-version 0)))
+    (let ((%expected '(or (integer 0 *) (member nil :newest :wild :unspecific)))) (%slot default-version 0 0)))
+  (let* ((d (pathname defaults))
+         (p (if (and (%textp pathname) (%structure-p d logical-pathname))
+                (parse-namestring pathname nil d)
+                (pathname pathname)))
+         (p-logical (%structure-p p logical-pathname))
          (path-directory (pathname-directory p))
          (default-directory (pathname-directory d))
          (directory (%merge-pathname-directory path-directory default-directory))
@@ -2703,10 +2714,9 @@ const LIBRARY: [Definition; 1309] = [
          (version (if (pathname-version p) (pathname-version p)
                       (if (pathname-name p) default-version
                           (or (pathname-version d) default-version)))))
-    (unless (or (%memq default-version '(nil :wild :newest :unspecific))
-                (and (integerp default-version) (>= default-version 0)))
-      (let ((%expected '(or (integer 0 *) (member nil :newest :wild :unspecific)))) (%slot default-version 0 0)))
-    (%make-structure pathname directory name type version)))"# },
+    (if p-logical
+        (%make-structure logical-pathname directory name type version (pathname-host p))
+        (%make-structure pathname directory name type version))))"# },
     Definition { name: "%enough-directory", text: r#"(defun %enough-directory (path-directory default-directory)
   (if (and path-directory default-directory
            (eq (car path-directory) :absolute) (eq (car default-directory) :absolute))
@@ -4526,6 +4536,7 @@ const LIBRARY: [Definition; 1309] = [
                ((eq type 'restart) (%structure-p object restart))
                ((eq type 'readtable) (%structure-p object readtable))
                ((eq type 'environment) (%structure-p object environment))
+               ((eq type 'pprint-dispatch-table) (%structure-p object pprint-dispatch-table))
                ((eq type 'pathname) (pathnamep object))
                ((eq type 'logical-pathname) (%structure-p object logical-pathname))
                ((eq type 'random-state) (random-state-p object))
@@ -4828,7 +4839,7 @@ const LIBRARY: [Definition; 1309] = [
     // The types that have a name but no other form here, except those a program defines and the conditions, each with all its supertypes.
     Definition { name: "%object-types", text: r#"(defun %object-types ()
   '((function) (compiled-function function) (generic-function function standard-object) (standard-generic-function generic-function function standard-object)
-    (package) (hash-table) (restart) (readtable) (environment) (random-state) (pathname) (logical-pathname pathname) (method-combination) (structure-object)
+    (package) (hash-table) (restart) (readtable) (environment) (pprint-dispatch-table) (random-state) (pathname) (logical-pathname pathname) (method-combination) (structure-object)
     (stream) (broadcast-stream stream) (concatenated-stream stream) (echo-stream stream) (file-stream stream) (string-stream stream) (synonym-stream stream) (two-way-stream stream)
     (standard-object) (class standard-object) (built-in-class class standard-object) (structure-class class standard-object) (standard-class class standard-object)
     (%condition-class class standard-object) (method standard-object) (standard-method method standard-object)))"# },
@@ -5749,6 +5760,14 @@ const LIBRARY: [Definition; 1309] = [
           (go next))))
     (%reverse out)))"# },
     Definition { name: "%has-names", text: r#"(defun %has-names (supers) (dolist (s supers nil) (if (or (symbolp s) (null (%classes-of-class s))) (return t))))"# },
+    Definition { name: "%has-instances-p", text: r#"(defun %has-instances-p (class)
+  (let ((parts (%slot class standard-object 1)))
+    (or (svref parts 13)
+        (dolist (sub (svref parts 5) nil)
+          (when (%has-instances-p sub) (return t))))))"# },
+    Definition { name: "%has-subclass-p", text: r#"(defun %has-subclass-p (class target)
+  (dolist (sub (svref (%slot class standard-object 1) 5) nil)
+    (when (or (eq sub target) (%has-subclass-p sub target)) (return t))))"# },
     // Nothing is changed before all that can be wrong has been looked at, so that a DEFCLASS that fails leaves the old class as it was.
     Definition { name: "%ensure-class", text: r#"(defun %ensure-class (name super-names slots defaults documentation)
   (let* ((entry (%defined-type (%check-type-name name))) (old (%class-named name)) (parts nil) (class nil) (supers nil) (order nil))
@@ -5760,9 +5779,13 @@ const LIBRARY: [Definition; 1309] = [
       (if (eq s name) (error "~S cannot be its own superclass" name))
       (setq supers (cons (%superclass s) supers)))
     (setq supers (or (%reverse supers) (list (%system-class 'standard-object))))
+    (when old
+      (dolist (s supers)
+        (when (and (%is-own-class s) (%has-subclass-p class s))
+          (error "the superclasses ~S of ~S leave no order for its class precedence list" super-names name))))
     (setq order (%precedence class supers))
     (unless order (error "the superclasses ~S of ~S leave no order for its class precedence list" super-names name))
-    (if (and old (or (svref parts 5) (svref parts 13)) (not (and (%same-parts supers (svref parts 4)) (%same-slots slots (svref parts 6)))))
+    (if (and old (%has-instances-p class) (not (and (%same-parts supers (svref parts 4)) (%same-slots slots (svref parts 6)))))
         (%refuse "other slots or superclasses for a class with instances or subclasses are not supported:" name))
     (dolist (slot slots)
       (dolist (r (svref slot 7)) (%check-accessor r 1))
@@ -7191,22 +7214,22 @@ const LIBRARY: [Definition; 1309] = [
     Definition { name: "UPPER-CASE-P", text: r#"(defun upper-case-p (x) (not (eq x (char-downcase x))))"# },
     Definition { name: "LOWER-CASE-P", text: r#"(defun lower-case-p (x) (not (eq x (char-upcase x))))"# },
     Definition { name: "BOTH-CASE-P", text: r#"(defun both-case-p (x) (or (upper-case-p x) (lower-case-p x)))"# },
-    // Beyond Latin-1 there are only the letters with two cases, and blocks without any: punctuation, arrows, mathematics, lines, shapes and pictures; and the Chinese characters.
+    // Beyond Latin-1 use Unicode alphabetic/alphanumeric properties from Blood's std.text.
     Definition { name: "ALPHA-CHAR-P", text: r#"(defun alpha-char-p (x)
   (let ((n (char-code x)))
     (cond ((< n 128) (or (<= 97 n 122) (<= 65 n 90)))
           ((< n 256) (or (= n 170) (= n 181) (= n 186) (and (<= 192 n) (/= n 215) (/= n 247))))
-          ((or (<= 8192 n 8303) (<= 8592 n 9371) (<= 9472 n 10495) (<= 127744 n 128591)) nil)
-          ((<= 19968 n 40938) t)
-          ((and (< n 8448) (both-case-p x)) t)
-          (t (%refuse "whether this character is a letter is not known here:" x)))))"# },
-    Definition { name: "ALPHANUMERICP", text: r#"(defun alphanumericp (x) (or (<= 48 (char-code x) 57) (alpha-char-p x)))"# },
+          (t (>= (%char-kind n) 2)))))"# },
+    Definition { name: "ALPHANUMERICP", text: r#"(defun alphanumericp (x)
+  (let ((n (char-code x)))
+    (cond ((< n 128) (or (<= 48 n 57) (<= 97 n 122) (<= 65 n 90)))
+          ((< n 256) (or (= n 170) (= n 181) (= n 186) (and (<= 192 n) (/= n 215) (/= n 247))))
+          (t (> (%char-kind n) 0)))))"# },
     Definition { name: "DIGIT-CHAR-P", text: r#"(defun digit-char-p (x &optional (radix 10))
   (unless (integerp radix) (%wrong-type radix 2 0))
   (unless (<= 2 radix 36) (let ((%expected '(integer 2 36))) (%slot radix 0 0)))
   (let* ((n (char-code x)) (digit (cond ((<= 48 n 57) (- n 48)) ((<= 65 n 90) (- n 55)) ((<= 97 n 122) (- n 87)))))
-    (cond ((< 127 n) (if (< n 1632) nil (if (or (<= 8192 n 10495) (<= 19968 n 40938) (<= 127744 n 128591) (and (< n 8448) (both-case-p x))) nil (%refuse "whether this character is a digit is not known here:" x))))
-          ((and digit (< digit radix)) digit))))"# },
+    (and digit (< digit radix) digit)))"# },
     Definition { name: "DIGIT-CHAR", text: r#"(defun digit-char (digit &optional (radix 10))
   (unless (integerp radix) (%wrong-type radix 2 0))
   (unless (<= 2 radix 36) (let ((%expected '(integer 2 36))) (%slot radix 0 0)))
