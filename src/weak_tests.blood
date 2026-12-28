@@ -1,0 +1,170 @@
+/// Tests for GC-integrated weak pointers and finalizers (`weak.blood`).
+namespace arterial
+
+test "weak pointers preserve live referents across GCs and clear dead ones" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let* ((obj (cons 1 2))
+       (wp (arterial:make-weak-pointer obj)))
+  (arterial:gc)
+  (arterial:gc :full t :verbose nil)
+  (let ((ok-live (multiple-value-bind (v1 live1) (arterial:weak-pointer-value wp)
+                   (and (arterial:weak-pointer-p wp)
+                        (not (arterial:weak-pointer-p obj))
+                        (not (arterial:weak-pointer-p nil))
+                        (eq v1 obj)
+                        (eq live1 t)))))
+    (setq obj nil)
+    (arterial:gc)
+    (multiple-value-bind (v2 live2) (arterial:weak-pointer-value wp)
+      (arterial:gc)
+      (multiple-value-bind (v3 live3) (arterial:weak-pointer-value wp)
+        (list ok-live v2 live2 v3 live3)))))"#
+        assert result_of(program) == "(T NIL NIL NIL NIL)\n"
+        let s = Session.with(program, SMALL) catch { _ => { assert false; return } }
+        assert next_of(mut s) == "(T NIL NIL NIL NIL)"
+    } }
+}
+
+test "weak pointers keep immediates, NIL, T, and symbols live forever" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let ((wps (list (arterial:make-weak-pointer 42)
+                  (arterial:make-weak-pointer #\A)
+                  (arterial:make-weak-pointer 1.5)
+                  (arterial:make-weak-pointer nil)
+                  (arterial:make-weak-pointer t)
+                  (arterial:make-weak-pointer 'foo)
+                  (arterial:make-weak-pointer (make-symbol "BAR")))))
+  (arterial:gc)
+  (arterial:gc)
+  (mapcar (lambda (wp)
+            (multiple-value-bind (v live) (arterial:weak-pointer-value wp)
+              (list (if (symbolp v) (symbol-name v) v) live)))
+          wps))"#
+        assert result_of(program) == "((42 T) (#\\A T) (1.5 T) (\"NIL\" T) (\"T\" T) (\"FOO\" T) (\"BAR\" T))\n"
+    } }
+}
+
+test "weak-pointer-value validates its argument and prints cleanly" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(list (handler-case (arterial:weak-pointer-value 123)
+        (type-error () :type-err))
+      (princ-to-string (arterial:make-weak-pointer 1)))"#
+        assert result_of(program) == "(:TYPE-ERR \"#<WEAK-POINTER>\")\n"
+    } }
+}
+
+test "weak pointer to weak pointer tracks reachability" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let* ((inner (arterial:make-weak-pointer (cons 7 8)))
+       (outer (arterial:make-weak-pointer inner)))
+  (arterial:gc)
+  (let ((before (multiple-value-bind (v1 l1) (arterial:weak-pointer-value outer)
+                  (and (eq v1 inner) l1))))
+    (setq inner nil)
+    (arterial:gc)
+    (multiple-value-bind (v2 l2) (arterial:weak-pointer-value outer)
+      (list before v2 l2))))"#
+        assert result_of(program) == "(T NIL NIL)\n"
+    } }
+}
+
+test "finalizer runs exactly once only after object becomes unreachable" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let ((count 0)
+       (obj (cons 10 20)))
+  (let ((ret (arterial:finalize obj (lambda () (setq count (+ count 1))))))
+    (let ((same (eq ret obj)))
+      (arterial:gc)
+      (let ((while-live count))
+        (setq obj nil)
+        (setq ret nil)
+        (arterial:gc)
+        (let ((after-gc1 count))
+          (arterial:gc)
+          (arterial:gc)
+          (list same while-live after-gc1 count))))))"#
+        assert result_of(program) == "(T 0 1 1)\n"
+        let s = Session.with(program, SMALL) catch { _ => { assert false; return } }
+        assert next_of(mut s) == "(T 0 1 1)"
+    } }
+}
+
+test "cancel-finalization prevents callback from firing even after moving GC" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let ((count 0)
+       (obj (vector 1 2 3)))
+  (arterial:finalize obj (lambda () (setq count (+ count 1))))
+  (arterial:gc)
+  (arterial:cancel-finalization obj)
+  (setq obj nil)
+  (arterial:gc)
+  (arterial:gc)
+  count)"#
+        assert result_of(program) == "0\n"
+    } }
+}
+
+test "multiple finalizers on one object all fire and survive copying GC" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let ((log nil)
+       (obj (list 'a 'b 'c)))
+  (arterial:finalize obj (lambda () (setq log (cons :one log))))
+  (arterial:finalize obj (lambda () (setq log (cons :two log))))
+  (arterial:finalize obj (lambda () (setq log (cons :three log))))
+  (arterial:gc)
+  (let ((before log))
+    (setq obj nil)
+    (arterial:gc)
+    (arterial:gc)
+    (list before (length log) (not (null (member :one log))) (not (null (member :two log))) (not (null (member :three log))))))"#
+        assert result_of(program) == "(NIL 3 T T T)\n"
+    } }
+}
+
+test "finalizer triggering GC and signalling error is handled without reentrancy" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"(let ((events nil)
+       (a (cons 1 1))
+       (b (cons 2 2)))
+  (arterial:finalize a (lambda ()
+                         (let ((tmp (list 1 2 3 4)))
+                           (declare (ignore tmp))
+                           (arterial:gc)
+                           (setq events (cons :a events)))))
+  (arterial:finalize b (lambda ()
+                         (setq events (cons :b events))
+                         (error "ignored inside finalizer")))
+  (setq a nil)
+  (setq b nil)
+  (arterial:gc)
+  (arterial:gc)
+  (list (length events) (not (null (member :a events))) (not (null (member :b events)))))"#
+        assert result_of(program) == "(2 T T)\n"
+    } }
+}
+
+test "finalizer fires from allocation-triggered GC and validates callable" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Test stress allocation-triggered GC (small loop).
+        let stress_prog = r#"(let ((fired 0))
+  (let ((obj (cons 99 100)))
+    (arterial:finalize obj (lambda () (setq fired (+ fired 1)))))
+  (dotimes (i 500)
+    (cons i i))
+  (list (= fired 1)
+        (handler-case (arterial:finalize (cons 1 2) 42)
+          (type-error () :bad-fn))))"#
+        assert result_with(stress_prog, STRESS) == "(T :BAD-FN)\n"
+        // Test normal copying GC triggered by allocation exceeding heap interval (600k conses > 4MB space).
+        let normal_prog = r#"(let ((fired 0))
+  (let ((obj (cons 99 100)))
+    (arterial:finalize obj (lambda () (setq fired (+ fired 1)))))
+  (dotimes (i 600000)
+    (cons i i))
+  (list (= fired 1)
+        (handler-case (arterial:finalize (cons 1 2) 42)
+          (type-error () :bad-fn))))"#
+        let s = Session.with(normal_prog, SMALL) catch { _ => { assert false; return } }
+        assert next_of(mut s) == "(T :BAD-FN)"
+    } }
+}

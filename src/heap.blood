@@ -259,6 +259,8 @@ struct Rt {
     begin_at: u64 = 0
     /// Calls a macro function. Its first two constants are that function and the form.
     expand_at: u64 = 0
+    /// Calls a 0-argument finalizer function placed in `CALLED_MACRO`.
+    finalize_at: u64 = 0
     stress: bool
     /// The space in use, its end, and the size of each space.
     heap: u64
@@ -513,6 +515,11 @@ struct Rt {
     /// Stack of active scoped `arterial:with-call-limit` frames and next frame token ID.
     call_limits: Vec<CallLimitFrame> = []
     next_call_limit_id: u64 = 1
+    /// Registered finalizers (weak `object`, strong `function`), pending callbacks to invoke at a safe point,
+    /// and a guard preventing reentrant finalizer execution.
+    finalizers: Vec<Finalizer> = []
+    pending_finalizers: Vec<u64> = []
+    running_finalizers: bool = false
 }
 
 @inline fn ctx_get(rt: Rt, off: u64) -> u64 needs { std.Unsafe } { load(rt.ctx + off) }
@@ -599,6 +606,9 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     let origin = rt.code.next()
     rt.expand_at = install(mut rt, expand_code(constant_at(rt, CALLED_MACRO), constant_at(rt, CALLED_FORM), constant_at(rt, CALLED_IN), origin))?
     rt.units.push(Unit { name: 0, code: origin, code_end: rt.code.next(), constants: 0, constants_end: FIXED_CONSTANTS, table: 0, table_end: 0, uses: 0, uses_end: 0, place: 0, is_library: false })
+    let fin_origin = rt.code.next()
+    rt.finalize_at = install(mut rt, finalize_code(constant_at(rt, CALLED_MACRO), fin_origin))?
+    rt.units.push(Unit { name: 0, code: fin_origin, code_end: rt.code.next(), constants: FIXED_CONSTANTS, constants_end: FIXED_CONSTANTS, table: 0, table_end: 0, uses: 0, uses_end: 0, place: 0, is_library: false })
     rt.quote = standard_symbol(mut rt, "QUOTE")?
     rt.handlers = internal(mut rt, "%handlers")?
     rt.reporting = internal(mut rt, "%reporting")?
@@ -1092,6 +1102,10 @@ fn print_atom(rt: Rt, v: u64, mut out: std.bytes.Bytes) needs { std.Unsafe } {
     }
     if is_table(v) {
         out.push_str("#<HASH-TABLE :TEST ${TEST_NAMES[table_number(v, TABLE_TEST)]} :COUNT ${table_number(v, TABLE_COUNT)}>")
+        return
+    }
+    if is_weak_pointer(v) {
+        out.push_str("#<WEAK-POINTER>")
         return
     }
     if is_package(v) {

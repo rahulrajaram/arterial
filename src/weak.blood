@@ -1,0 +1,98 @@
+/// GC-integrated weak pointers and finalizers.
+///
+/// A weak pointer uses `header(KIND_BOX, 0, 8)`: 0 traced value cells and 1 raw word at `WEAK_TARGET`.
+/// Because `header_values` is 0, strong tracing skips `WEAK_TARGET`. After the copying fixpoint finishes,
+/// `update_weak_pointers` updates surviving targets to their forwarded address and clears dead ones to
+/// `rt.removed` (an unforgeable internal symbol in symbol space, so a live weak pointer to NIL remains distinct).
+///
+/// Finalizers store `(object, function)` pairs on `Rt.finalizers`. During strong tracing, `function` is
+/// strongly retained while `object` is weak. After fixpoint, dead entries move their `function` to
+/// `Rt.pending_finalizers`, which is drained at structured safe points outside the collector.
+namespace arterial
+
+@derive(Copy) struct Finalizer { object: u64, function: u64 }
+
+/// Allocates a new weak pointer holding `target`. Caller must ensure room for 16 bytes.
+fn new_weak_pointer(mut rt: Rt, target: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let at = alloc_object(mut rt, KIND_BOX, 0, 8)?
+    store(at + WEAK_TARGET, target)
+    at + TAG_OBJECT
+}
+
+/// Updates every live weak pointer copied into to-space during this collection.
+fn update_weak_pointers(rt: Rt, c: Copier, weak_ptrs: [u64]) needs { std.Unsafe } {
+    for wp_at in weak_ptrs {
+        let target = load(wp_at + WEAK_TARGET)
+        if target >= c.from && target < c.from_end && is_movable(target) {
+            let first = load(target - (target & 15))
+            if first & 15 == TAG_FORWARDED {
+                store(wp_at + WEAK_TARGET, first - TAG_FORWARDED + (target & 15))
+            } else {
+                store(wp_at + WEAK_TARGET, rt.removed)
+            }
+        }
+    }
+}
+
+/// Updates surviving finalizer registrations and moves dead objects' callbacks to `rt.pending_finalizers`.
+/// `fin.function` has already been forwarded as a strong root during Phase 1.
+fn update_finalizers(mut rt: Rt, c: Copier) needs { std.Unsafe } {
+    if rt.finalizers.len() == 0 { return }
+    let kept: Vec<Finalizer> = []
+    for fin in rt.finalizers {
+        let obj = fin.object
+        if obj >= c.from && obj < c.from_end && is_movable(obj) {
+            let first = load(obj - (obj & 15))
+            if first & 15 == TAG_FORWARDED {
+                kept.push(Finalizer { object: first - TAG_FORWARDED + (obj & 15), function: fin.function })
+            } else {
+                rt.pending_finalizers.push(fin.function)
+            }
+        } else {
+            // Immediates, symbols, and non-moving objects never die.
+            kept.push(fin)
+        }
+    }
+    rt.finalizers = kept
+}
+
+/// Handles `%gc`, `%make-weak-pointer`, `%weak-pointer-value`, `%weak-dead-p`, `%weak-pointer-p`,
+/// `%finalize`, and `%cancel-finalization`.
+fn weak_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    match r {
+        .Gc => {
+            if rt.holding == 0 { let _ = collect(mut rt, true, 0) }
+            .Value(rt.nil)
+        }
+        .MakeWeakPointer => {
+            if !has_room(mut rt, object_size(header(KIND_BOX, 0, 8))) { return heap_error(rt) }
+            // Re-read after `has_room`, which may have moved the argument.
+            let target = argument(rt, 1, 0)
+            .Value(new_weak_pointer(mut rt, target)?)
+        }
+        .WeakPointerP => .Value(if is_weak_pointer(argument(rt, 1, 0)) { rt.t } else { rt.nil })
+        .WeakPointerValue => .Value(load(argument(rt, 1, 0) - TAG_OBJECT + WEAK_TARGET))
+        .WeakPointerDeadP => .Value(if argument(rt, 1, 0) == rt.removed { rt.t } else { rt.nil })
+        .Finalize => {
+            let obj = argument(rt, 2, 0)
+            let func = argument(rt, 2, 1)
+            rt.finalizers.push(Finalizer { object: obj, function: func })
+            .Value(obj)
+        }
+        .CancelFinalization => {
+            let obj = argument(rt, 1, 0)
+            if rt.finalizers.len() > 0 {
+                let kept: Vec<Finalizer> = []
+                for fin in rt.finalizers {
+                    if fin.object != obj { kept.push(fin) }
+                }
+                rt.finalizers = kept
+            }
+            .Value(rt.nil)
+        }
+        _ => {
+            assert false
+            .Value(rt.nil)
+        }
+    }
+}

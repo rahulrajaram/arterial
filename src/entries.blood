@@ -220,7 +220,12 @@ fn go(mut rt: Rt, first: u64, below: u64) -> Outcome needs { Sys, execmem.Sys, s
             end_part(mut rt)
             is_working = true
         } else if stopped == WANTS_ROOM {
-            v = if make_room(mut rt) { enter(rt, rt.resume_at, 0) } else { raise(mut rt, ERR_HEAP, rt.nil, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))? }
+            if make_room(mut rt) {
+                drain_finalizers(mut rt, true)
+                v = enter(rt, rt.resume_at, 0)
+            } else {
+                v = raise(mut rt, ERR_HEAP, rt.nil, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))?
+            }
         } else if stopped == WANTS_ANSWER {
             if ctx_get(rt, CTX_REQUEST) == EVAL_REQUEST {
                 let x = argument(rt, 1, 0)
@@ -241,7 +246,10 @@ fn go(mut rt: Rt, first: u64, below: u64) -> Outcome needs { Sys, execmem.Sys, s
                 match answer_or_blame(mut rt)? {
                     .Error { code, datum } => { v = raise(mut rt, code, datum, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))? }
                     .Exit => { v = enter(rt, if ctx_get(rt, CTX_SAVED_RDX) == 0 { rt.unwind_at } else { rt.go_on_at }, 0) }
-                    .Value(_) => { v = enter(rt, rt.resume_at, 0) }
+                    .Value(_) => {
+                        drain_finalizers(mut rt, true)
+                        v = enter(rt, rt.resume_at, 0)
+                    }
                 }
             }
         } else if stopped == WANTS_CROSSING {
@@ -1124,4 +1132,110 @@ fn expand(mut rt: Rt, form: u64, function: u64, environment: u64, nesting: u64, 
     rt.held.push(expansion)
     let _ = collect(mut rt, false, 0)
     rt.held.pop() ?? expansion
+}
+
+/// Runs any queued finalizer callbacks at a safe point outside the GC copy loop.
+/// Guarded against reentrancy: any GC triggered by a finalizer queues callbacks for this outer loop.
+fn drain_finalizers(mut rt: Rt, waits: bool) needs { Sys, execmem.Sys, std.Unsafe } {
+    if rt.running_finalizers || rt.pending_finalizers.len() == 0 || rt.holding > 0 { return }
+    rt.running_finalizers = true
+    let held_base = rt.held.len()
+    let rax_at = held_base
+    let rdx_at = held_base + 1
+    let cm_at = held_base + 2
+    let cf_at = held_base + 3
+    let ci_at = held_base + 4
+    let fd_at = held_base + 5
+    let h_at = held_base + 6
+    let mf_at = held_base + 7
+    let rd_at = held_base + 8
+    let res_at = held_base + 9
+    rt.held.push(if waits { ctx_get(rt, CTX_SAVED_RAX) } else { rt.nil })
+    rt.held.push(if waits { ctx_get(rt, CTX_SAVED_RDX) } else { rt.nil })
+    rt.held.push(load(constant_at(rt, CALLED_MACRO)))
+    rt.held.push(load(constant_at(rt, CALLED_FORM)))
+    rt.held.push(load(constant_at(rt, CALLED_IN)))
+    rt.held.push(load(constant_at(rt, FAILING_DATUM)))
+    rt.held.push(load(value_cell_of(rt.handlers)))
+    rt.held.push(load(value_cell_of(rt.macro_failing)))
+    rt.held.push(load(value_cell_of(rt.reading)))
+    rt.held.push(rt.result)
+    let saved_rsi = if waits { ctx_get(rt, CTX_SAVED_RSI) } else { 0 }
+    let saved_rdi = if waits { ctx_get(rt, CTX_SAVED_RDI) } else { 0 }
+    let saved_count = ctx_get(rt, CTX_COUNT)
+    let saved_req = ctx_get(rt, CTX_REQUEST)
+    let saved_err = ctx_get(rt, CTX_ERROR)
+    let saved_needed = ctx_get(rt, CTX_NEEDED)
+    let saved_result_count = rt.result_count
+    let saved_nesting = rt.nesting
+    let saved_vars = rt.unknown_variables
+    let saved_fns = rt.unknown_functions
+    let saved_wrong = rt.wrong.clone()
+    let saved_detail = rt.detail.clone()
+    let saved_failing = rt.failing.clone()
+    let saved_reports = rt.reports.len()
+    let saved_unhandled = rt.unhandled.clone()
+    let saved_place = rt.place
+    let saved_handling = rt.handling
+    let saved_calls_left = ctx_get(rt, CTX_CALLS_LEFT)
+    // Pause call-limit tracking while finalizers run so they neither exhaust nor leak the caller's budget.
+    ctx_set(rt, CTX_CALLS_LEFT, 0)
+    set_cell(value_cell_of(rt.handlers), rt.nil)
+    set_cell(value_cell_of(rt.macro_failing), rt.nil)
+    while rt.pending_finalizers.len() > 0 {
+        let cb = rt.pending_finalizers.pop() ?? break
+        if is_symbol(cb) && is_library_function(cb) {
+            let cb_slot = rt.held.len()
+            rt.held.push(cb)
+            let _ = try { compile_library(mut rt, cb)?; true } catch { _ => false }
+            cb = rt.held[cb_slot]
+            rt.held.truncate(cb_slot)
+        }
+        let callee = if is_symbol(cb) { function_of(cb) } else { cb }
+        if !is_function(callee) || callee == rt.undefined { continue }
+        if !open(mut rt, waits, false) {
+            rt.pending_finalizers.push(cb)
+            break
+        }
+        rt.entries[rt.entries.len() - 1].keeps_errors = true
+        store(constant_at(rt, CALLED_MACRO), callee)
+        let _ = try {
+            let _ = drive(mut rt, rt.finalize_at)?
+            true
+        } catch { _ => false }
+        rt.reports.truncate(saved_reports)
+        rt.failing = saved_failing.clone()
+        rt.unhandled = saved_unhandled.clone()
+        rt.wrong = saved_wrong.clone()
+        rt.detail = saved_detail.clone()
+        set_cell(value_cell_of(rt.handlers), rt.nil)
+        set_cell(value_cell_of(rt.macro_failing), rt.nil)
+    }
+    store(constant_at(rt, CALLED_MACRO), rt.held[cm_at])
+    store(constant_at(rt, CALLED_FORM), rt.held[cf_at])
+    store(constant_at(rt, CALLED_IN), rt.held[ci_at])
+    store(constant_at(rt, FAILING_DATUM), rt.held[fd_at])
+    set_cell(value_cell_of(rt.handlers), rt.held[h_at])
+    set_cell(value_cell_of(rt.macro_failing), rt.held[mf_at])
+    set_cell(value_cell_of(rt.reading), rt.held[rd_at])
+    rt.result = rt.held[res_at]
+    if waits {
+        ctx_set(rt, CTX_SAVED_RAX, rt.held[rax_at])
+        ctx_set(rt, CTX_SAVED_RDX, rt.held[rdx_at])
+        ctx_set(rt, CTX_SAVED_RSI, saved_rsi)
+        ctx_set(rt, CTX_SAVED_RDI, saved_rdi)
+    }
+    ctx_set(rt, CTX_COUNT, saved_count)
+    ctx_set(rt, CTX_REQUEST, saved_req)
+    ctx_set(rt, CTX_ERROR, saved_err)
+    ctx_set(rt, CTX_NEEDED, saved_needed)
+    ctx_set(rt, CTX_CALLS_LEFT, saved_calls_left)
+    rt.result_count = saved_result_count
+    rt.nesting = saved_nesting
+    rt.unknown_variables = saved_vars
+    rt.unknown_functions = saved_fns
+    rt.place = saved_place
+    rt.handling = saved_handling
+    rt.held.truncate(held_base)
+    rt.running_finalizers = false
 }

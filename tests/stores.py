@@ -59,6 +59,8 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('bits','set_bit|bits_request','bits_word.*','bits, which are no value'),
  ('filled','filled_request','at.*','an object being made'),
  ('vectors','new_filled_string','at .*','characters of a string being made'),
+ ('weak','new_weak_pointer',r'at \+ WEAK_TARGET','an object being made'),
+ ('weak','update_weak_pointers',r'wp_at \+ WEAK_TARGET','the collector'),
 ]
 def target(s):
     """The first argument of the call that `s` goes on with."""
