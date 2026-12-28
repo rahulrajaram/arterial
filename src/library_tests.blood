@@ -1237,6 +1237,10 @@ fn library_uses() -> Vec<Use> {
         Use { names: "DEFSETF", program: "(defun dsf-lt-g (x) (car x)) (defun dsf-lt-s (x v) (setf (car x) v)) (defsetf dsf-lt-g dsf-lt-s) (let ((p (list 1))) (setf (dsf-lt-g p) 2) p)", want: "DSF-LT-G\nDSF-LT-S\nDSF-LT-G\n(2)\n" },
         Use { names: "CHANGE-CLASS", program: "(defclass cc-lt-a () ((x :initarg :x))) (defclass cc-lt-b () (x)) (let ((i (make-instance 'cc-lt-a :x 1))) (change-class i 'cc-lt-b) (class-name (class-of i)))", want: "#<STANDARD-CLASS CC-LT-A>\n#<STANDARD-CLASS CC-LT-B>\nCC-LT-B\n" },
         Use { names: "MAKE-LOAD-FORM", program: "(defclass mlf-lt-c () ()) (make-load-form (find-class 'mlf-lt-c))", want: "#<STANDARD-CLASS MLF-LT-C>\n(FIND-CLASS (QUOTE MLF-LT-C))\n" },
+        Use { names: "READ-ONE-FROM-STRING", program: "(arterial:read-one-from-string \"(+ 1 2) ; ok\")", want: "(+ 1 2)\n" },
+        Use { names: "EXPECTED-COUNT", program: "(arterial:expected-count (make-condition 'arterial:value-count-error :expected-count 2 :actual-count 1))", want: "2\n" },
+        Use { names: "ACTUAL-COUNT", program: "(arterial:actual-count (make-condition 'arterial:value-count-error :expected-count 2 :actual-count 1))", want: "1\n" },
+        Use { names: "ASSERT-VALUE-COUNT", program: "(arterial:assert-value-count 1 42)", want: "42\n" },
     ]
 }
 
@@ -1280,23 +1284,34 @@ test "every library definition a program can name has a use here" {
 }
 
 /// One of every four uses, each as the first in a program and again.
-fn check_first_uses(from: u64) needs { Sys, execmem.Sys, std.Unsafe } {
+fn check_first_uses(from: u64) -> str needs { Sys, execmem.Sys, std.Unsafe } {
     let i: u64 = 0
     for u in library_uses() {
-        if i % 4 == from { assert "${u.program} ${result_of("${u.program} ${u.program}")}" == "${u.program} ${u.want}${u.want}" }
+        if i % 4 == from {
+            let s = Session.new("${u.program} ${u.program}") catch { Refused { what, .. } => { return "${u.names}: $what" } }
+            let out = std.bytes.Bytes.new()
+            while true {
+                let r = s.next() catch { Refused { what, .. } => { return "${u.names}: $what" } }
+                let .Some(line) = r else { break }
+                out.push_str("$line\n")
+            }
+            let got = out.to_str() ?? "?"
+            if got != "${u.want}${u.want}" { return "${u.names}: got [$got] want [${u.want}${u.want}]" }
+        }
         i += 1
     }
+    ""
 }
 
 // In parts, which run at the same time. tests/quick.sh leaves out what is tagged "full".
 @tag("full")
-test "each use of the library is right as the first in a program, and again: 1 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { check_first_uses(0) } } }
+test "each use of the library is right as the first in a program, and again: 1 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { assert check_first_uses(0) == "" } } }
 @tag("full")
-test "each use of the library is right as the first in a program, and again: 2 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { check_first_uses(1) } } }
+test "each use of the library is right as the first in a program, and again: 2 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { assert check_first_uses(1) == "" } } }
 @tag("full")
-test "each use of the library is right as the first in a program, and again: 3 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { check_first_uses(2) } } }
+test "each use of the library is right as the first in a program, and again: 3 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { assert check_first_uses(2) == "" } } }
 @tag("full")
-test "each use of the library is right as the first in a program, and again: 4 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { check_first_uses(3) } } }
+test "each use of the library is right as the first in a program, and again: 4 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { assert check_first_uses(3) == "" } } }
 
 /// The programs of one of every `step` uses in one, and their results.
 fn joined_uses(from: u64, step: u64, is_backward: bool) -> (str, str) {
@@ -1398,26 +1413,28 @@ test "nothing of the library is compiled before it is used" {
 }
 
 /// One of every four definitions. Each needs a session, which reserves 256 GiB of addresses here, and a process has only 128 TiB.
-fn check_first_definitions(from: u64) needs { Sys, execmem.Sys, std.Unsafe } {
+fn check_first_definitions(from: u64) -> str needs { Sys, execmem.Sys, std.Unsafe } {
     for i in 0..LIBRARY.len() {
         if i % 4 != from { continue }
-        let Session { rt, .. } = Session.with("", STRESS) catch { _ => { assert false; return } }
+        let Session { rt, .. } = Session.with("", STRESS) catch { _ => { assert false; return "session" } }
         let s = library_symbol(mut rt, LIBRARY[i]) catch { _ => 0 }
         let before = ctx_get(rt, CTX_ALLOC)
         // As if the compiler needed it far inside a form.
         rt.nesting = 900
         assert first_definition(mut rt, s) catch { _ => false }
         assert rt.nesting == 900
-        assert ctx_get(rt, CTX_ALLOC) - before <= LIBRARY_HEAP / 4
+        let used = ctx_get(rt, CTX_ALLOC) - before
+        if used > LIBRARY_HEAP / 4 { return "${LIBRARY[i].name} ($i) used $used > ${LIBRARY_HEAP / 4}" }
         assert !is_library_function(s) && !is_library_macro(s) && (macro_of(s) != 0 || !is_undefined(rt, s))
         assert rt.holding == 0 && !rt.loading && rt.held.len() == 0
     }
+    ""
 }
 
-test "each library definition compiles as the first, by itself, in the room set aside for it: 1 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { check_first_definitions(0) } } }
-test "each library definition compiles as the first, by itself, in the room set aside for it: 2 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { check_first_definitions(1) } } }
-test "each library definition compiles as the first, by itself, in the room set aside for it: 3 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { check_first_definitions(2) } } }
-test "each library definition compiles as the first, by itself, in the room set aside for it: 4 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { check_first_definitions(3) } } }
+test "each library definition compiles as the first, by itself, in the room set aside for it: 1 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { assert check_first_definitions(0) == "" } } }
+test "each library definition compiles as the first, by itself, in the room set aside for it: 2 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { assert check_first_definitions(1) == "" } } }
+test "each library definition compiles as the first, by itself, in the room set aside for it: 3 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { assert check_first_definitions(2) == "" } } }
+test "each library definition compiles as the first, by itself, in the room set aside for it: 4 of 4" { provide { std.Unsafe } { provide { Sys, execmem.Sys } { assert check_first_definitions(3) == "" } } }
 
 /// What `program` gives when only `stack` bytes may be used.
 fn result_with_stack(program: str, stack: u64) -> str needs { Sys, execmem.Sys, std.Unsafe } {

@@ -101,6 +101,8 @@ The others have `"event":"diagnostic"` and:
 | `frames`, `more` | up to 50 of `{"call":TEXT,"at":[LINE,COLUMN],"times":M}`, with `times` if it is more than 1, and how many are left out |
 | `notes` | the other notes |
 | `caused_by` | the place of the error that left the name undefined; only if this error has no report of its own in the text |
+| `tag` | active dynamic diagnostic tag string from `arterial:with-diagnostic-tag`; omitted when unset |
+| `restarts` | with `--diagnostics-restarts`, array of mechanically observed active restarts for unhandled errors (each with `name`, optional `args` or `required`/`rest`/`keys`, optional literal `report`, and optional `start`/`end`); omitted for exit-3 refusals and when the flag is off |
 
 The warning of a form found wrong before it runs is written after the top-level form that contains it, and never withdrawn. Other warnings are written before each form that can do more than define something, so they are there even if it never ends. A later form may settle one:
 then `{"event":"withdrawn","id":N,"reason":R}` follows, R being `defined`, also if a later form gives the name to FBOUNDP or another of those above, `happened` if an error has named it, also as a definition that failed, or `unread` if the run ends before the rest of the program is read, which may define it. Those left at the end are the ones in the text.

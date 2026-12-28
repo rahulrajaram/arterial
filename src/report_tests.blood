@@ -181,3 +181,91 @@ test "what a report says of code that macros and EVAL pass on is true" {
         assert wrong == ""
     } }
 }
+
+test "dynamic diagnostic tags propagate across 3 nested calls and clear/restore cleanly" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defun f3 (x) (car x))\n(defun f2 (x) (f3 x))\n(defun f1 (x) (f2 x))\n(arterial:with-diagnostic-tag (\"req-42\") (f1 5))\n(arterial:with-diagnostic-tag (\"outer\") (arterial:with-diagnostic-tag (\"inner\") (f1 5)))\n(arterial:with-diagnostic-tag (\"outer\") (arterial:with-diagnostic-tag (nil) (f1 5)))\n(f1 5)\n(arterial:with-diagnostic-tag (123) 1)"
+        let s = Session.new(program) catch { _ => { assert false; return } }
+        for _ in 0..3 { assert (s.next() catch { _ => .None }) is .Some(_) }
+        // 1: tag propagates across f1 -> f2 -> f3
+        assert (s.next() catch { _ => .None }) == .Some("ERROR TYPE-ERROR")
+        let d1 = newest_report(s.rt) ?? { assert false; return }
+        assert d1.tag == "req-42"
+        assert as_json(s.rt, d1).contains("\"tag\":\"req-42\"")
+        // 2: inner tag overrides outer
+        assert (s.next() catch { _ => .None }) == .Some("ERROR TYPE-ERROR")
+        let d2 = newest_report(s.rt) ?? { assert false; return }
+        assert d2.tag == "inner"
+        // 3: nil clears outer tag and omits "tag" key
+        assert (s.next() catch { _ => .None }) == .Some("ERROR TYPE-ERROR")
+        let d3 = newest_report(s.rt) ?? { assert false; return }
+        assert d3.tag == ""
+        assert !as_json(s.rt, d3).contains("\"tag\":")
+        // 4: untagged call omits "tag" key and "restarts" key when flag is off
+        assert (s.next() catch { _ => .None }) == .Some("ERROR TYPE-ERROR")
+        let d4 = newest_report(s.rt) ?? { assert false; return }
+        assert d4.tag == "" && !d4.has_restarts
+        let j4 = as_json(s.rt, d4)
+        assert !j4.contains("\"tag\":") && !j4.contains("\"restarts\":")
+        // 5: non-string non-nil tag signals TYPE-ERROR
+        assert (s.next() catch { _ => .None }) == .Some("ERROR TYPE-ERROR")
+    } }
+}
+
+test "condition-description, restart-description and available-restarts expose mechanical fields without :effect" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(define-condition bad-port (error) ((raw :initarg :raw :reader bad-port-raw)) (:report (lambda (c s) (format s \"bad port ~A\" (bad-port-raw c)))))
+(defun parse-port (s)
+  (restart-case (error 'bad-port :raw s)
+    (use-default () :report \"Use default port 8080\" 8080)
+    (use-value (value) :report \"Use supplied port\" value)))
+(let* ((desc (handler-case (parse-port \"abc\") (bad-port (c) (arterial:with-diagnostic-tag (\"parse\") (arterial:condition-description c)))))
+       (restarts (block outer (handler-bind ((bad-port (lambda (c) (return-from outer (arterial:available-restarts c))))) (parse-port \"abc\")))))
+  (list (getf desc :type)
+        (getf desc :message)
+        (getf desc :tag)
+        (cdr (assoc 'raw (getf desc :slots)))
+        (member 'error (getf desc :supertypes))
+        (getf desc :effect)
+        (mapcar (lambda (r) (list (getf r :name) (getf r :args) (getf r :report) (not (null (getf r :span))) (getf r :effect))) restarts)))"
+        let s = Session.new(program) catch { _ => { assert false; return } }
+        let _ = s.next() catch { _ => .None }
+        let _ = s.next() catch { _ => .None }
+        let res = (s.next() catch { _ => .None }) ?? ""
+        assert res.contains("(BAD-PORT \"bad port abc\" \"parse\" \"abc\"")
+        assert res.contains("NIL ((USE-DEFAULT NIL \"Use default port 8080\" T NIL) (USE-VALUE (VALUE) \"Use supplied port\" T NIL))")
+        // Verify RESTART-BIND exposes compiled parameter shape without fabricating names
+        let rb = "(block out (restart-bind ((fix (lambda (x y) (list x y)) :report-function (lambda (s) (write-string \"fix two\" s)))) (handler-bind ((error (lambda (c) (return-from out (arterial:available-restarts c))))) (error \"boom\"))))"
+        let sr = Session.new(rb) catch { _ => { assert false; return } }
+        let out = (sr.next() catch { _ => .None }) ?? ""
+        assert out.contains(":NAME FIX") && out.contains(":ARGS (:REQUIRED 2 :REST NIL)") && out.contains(":REPORT \"fix two\"") && !out.contains(":EFFECT")
+    } }
+}
+
+test "diagnostics-restarts records active restarts for unhandled errors and omits them for exit-3 refusals" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(defun parse-port (s)\n  (restart-case (error \"bad port ~A\" s)\n    (use-default () :report \"Use default port 8080\" 8080)\n    (use-value (value) :report \"Use supplied port\" value)))\n(arterial:with-diagnostic-tag (\"boot\") (parse-port \"xyz\"))"
+        let s = Session.new(program) catch { _ => { assert false; return } }
+        s.rt.diagnostics_restarts = true
+        let _ = s.next() catch { _ => .None }
+        assert (s.next() catch { _ => .None }) == .Some("ERROR SIMPLE-ERROR")
+        let d = newest_report(s.rt) ?? { assert false; return }
+        let j = as_json(s.rt, d)
+        assert j.contains("\"tag\":\"boot\"")
+        assert j.contains("\"restarts\":[{\"name\":\"USE-DEFAULT\",\"args\":\"()\",\"report\":\"Use default port 8080\"")
+        assert j.contains("{\"name\":\"USE-VALUE\",\"args\":\"(VALUE)\",\"report\":\"Use supplied port\"")
+        assert !j.contains("\"effect\"")
+        // Exit-3 refusal inside restart-case + handler-case stays unswallowable and restart-free
+        let ref_prog = "(arterial:with-diagnostic-tag (\"ref-ctx\") (restart-case (handler-case (funcall 'translate-pathname \"x\") (t () 'caught)) (use-default () :report \"fallback\" 0)))"
+        let sr = Session.new(ref_prog) catch { _ => { assert false; return } }
+        sr.rt.diagnostics_restarts = true
+        let refused = false
+        let _ = sr.next() catch { Refused { what, .. } => { refused = true; add_refusal(mut sr.rt, what); .None } }
+        assert refused
+        let rd = newest_report(sr.rt) ?? { assert false; return }
+        let rj = as_json(sr.rt, rd)
+        assert rj.contains("\"severity\":\"refused\"")
+        assert rj.contains("\"tag\":\"ref-ctx\"")
+        assert !rj.contains("\"restarts\"")
+    } }
+}

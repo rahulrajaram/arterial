@@ -139,7 +139,163 @@ fn report(mut rt: Rt, code: u64, datum: u64, address: u64, refusal: str) -> Diag
     }
     if maker_of(place) != 0 { push_expansion(rt, place, mut d) }
     add_frames(rt, innermost, mut d)
+    d.tag = current_diagnostic_tag(rt)
+    collect_restarts(rt, mut d)
     d
+}
+
+const MAX_RESTARTS: u64 = 64
+
+/// Reads up to `MAX_SHOWN` characters of a Lisp string without allocating on the Lisp heap.
+fn diagnostic_string_of(rt: Rt, v: u64) -> str needs { std.Unsafe } {
+    if !is_readable(rt, v) || !is_string(v) || is_nil_string(v) { return "" }
+    let len = std.num.min(string_length(v), MAX_SHOWN)
+    let out = std.bytes.Bytes.new()
+    for i in 0..len {
+        let code = string_code(v, i)
+        if code < 1114112 && !(code >= 55296 && code <= 57343) {
+            let _ = out.push_scalar(std.text.Char(code))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The active dynamic diagnostic tag string from `arterial:with-diagnostic-tag`, or "" if unset.
+fn current_diagnostic_tag(rt: Rt) -> str needs { std.Unsafe } {
+    if rt.diagnostic_tag == 0 { return "" }
+    let v = load(value_cell_of(rt.diagnostic_tag))
+    if v == rt.nil || !is_readable(rt, v) || !is_string(v) { return "" }
+    escaped(diagnostic_string_of(rt, v))
+}
+
+/// Source span `(start, end)` (1-based offsets as in `Rt.place`) of a restart's compiled function, or `(0, 0)` if unknown.
+fn restart_span_of(rt: Rt, r: u64) -> (u64, u64) needs { std.Unsafe } {
+    let f = slot_of(r, 1)
+    if !is_readable(rt, f) || !is_function(f) { return (0, 0) }
+    let .Some(u) = unit_at(rt, entry_of(f)) else { return (0, 0) }
+    if u.is_library { return (0, 0) }
+    let start = start_of(u.place)
+    if start == 0 { return (0, 0) }
+    (start, end_of_datum(rt, start))
+}
+
+/// Mechanically extracts fields of a restart object without allocating on the Lisp heap or calling Lisp code.
+fn restart_record_of(rt: Rt, r: u64) -> Option<RestartRecord> needs { std.Unsafe } {
+    if !is_readable(rt, r) || !is_structure(r) || structure_type(r) != RESTART_TYPE { return .None }
+    let name_sym = slot_of(r, 0)
+    if !is_readable(rt, name_sym) || !is_symbol(name_sym) { return .None }
+    let rec = RestartRecord { name: shown(rt, name_sym) }
+    let args_slot = slot_of(r, 4)
+    let is_unknown = is_readable(rt, args_slot) && is_symbol(args_slot) && home_of(args_slot) == INTERNAL_PACKAGE && symbol_name(args_slot) == "%unknown"
+    if !is_unknown && is_readable(rt, args_slot) {
+        rec.has_args = true
+        if args_slot == rt.nil { rec.args = "()" } else {
+            let b = std.bytes.Bytes.new()
+            push_value_shown(rt, args_slot, mut b)
+            rec.args = one_line(b)
+        }
+    } else {
+        let f = slot_of(r, 1)
+        if is_readable(rt, f) && is_function(f) {
+            if unit_at(rt, entry_of(f)) is .Some(u) && !u.is_library && u.table < u.table_end {
+                let at: u64 = 0
+                let params = shown_parameters(rt, u, mut at)
+                rec.has_table_shape = true
+                for p in params {
+                    if p.is_rest { rec.has_rest = true }
+                    else if p.key != 0 { rec.keys.push(shown(rt, p.key)) }
+                    else { rec.required += 1 }
+                }
+            }
+        }
+    }
+    let report_slot = slot_of(r, 5)
+    if report_slot != rt.nil && is_readable(rt, report_slot) && is_string(report_slot) {
+        rec.report = escaped(diagnostic_string_of(rt, report_slot))
+    }
+    let (start, end) = restart_span_of(rt, r)
+    rec.start = start
+    rec.end = end
+    .Some(rec)
+}
+
+/// Collects active restarts onto `d` when `--diagnostics-restarts` is enabled and `d` is a catchable error (never for refusals or call-limit exhaustion).
+fn collect_restarts(rt: Rt, mut d: Diagnostic) needs { std.Unsafe } {
+    if !rt.diagnostics_restarts || !d.is_error() || rt.call_limit_exceeded || d.code == "call-limit-exceeded" { return }
+    d.has_restarts = true
+    if rt.restarts == 0 { return }
+    let list = load(value_cell_of(rt.restarts))
+    let count: u64 = 0
+    while count < MAX_RESTARTS && is_readable(rt, list) && is_cons(list) {
+        if restart_record_of(rt, car(list)) is .Some(rec) { d.restarts.push(rec) }
+        list = cdr(list)
+        count += 1
+    }
+}
+
+/// (%restart-info RESTART): returns `(span . shape)` where `span` is NIL or `((start-line start-col) (end-line end-col))`
+/// and `shape` is NIL or `(:REQUIRED n :REST bool [:KEYS (...)])` from the restart function's compiled parameter table.
+fn restart_info_request(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let r = argument(rt, 1, 0)
+    if !is_structure(r) || structure_type(r) != RESTART_TYPE {
+        rt.wanted = .Some(Want { row: A_STRUCTURE, argument: 0, detail: RESTART_TYPE })
+        return .Error { code: ERR_TYPE, datum: r }
+    }
+    let (start, end) = restart_span_of(rt, r)
+    let has_span = start != 0
+    let start_line: u64 = 0
+    let start_col: u64 = 0
+    let end_line: u64 = 0
+    let end_col: u64 = 0
+    if has_span {
+        know_positions(mut rt)
+        let sp = position(rt.source, rt.positions, start - 1)
+        start_line = sp.line
+        start_col = sp.column
+        let adj_end = end
+        if adj_end < start && start <= rt.source.len() {
+            adj_end = start
+            while adj_end < rt.source.len() && rt.source[adj_end] & 192 == 128 { adj_end += 1 }
+        }
+        let ep = position(rt.source, rt.positions, std.num.max(adj_end, start - 1))
+        end_line = ep.line
+        end_col = ep.column
+    }
+    let has_shape = false
+    let required: u64 = 0
+    let has_rest = false
+    let keys: Vec<u64> = []
+    let f = slot_of(r, 1)
+    if is_readable(rt, f) && is_function(f) {
+        if unit_at(rt, entry_of(f)) is .Some(u) && !u.is_library && u.table < u.table_end {
+            let at: u64 = 0
+            let params = shown_parameters(rt, u, mut at)
+            has_shape = true
+            for p in params {
+                if p.is_rest { has_rest = true }
+                else if p.key != 0 { keys.push(p.key) }
+                else { required += 1 }
+            }
+        }
+    }
+    let k_required = intern_keyword(mut rt, "REQUIRED")?
+    let k_rest = intern_keyword(mut rt, "REST")?
+    let k_keys = intern_keyword(mut rt, "KEYS")?
+    if !has_room(mut rt, keys.len() * 16 + 256) { return heap_error(rt) }
+    let span = rt.nil
+    if has_span {
+        let s_pair = list_of(rt, [start_line * 2, start_col * 2])?
+        let e_pair = list_of(rt, [end_line * 2, end_col * 2])?
+        span = list_of(rt, [s_pair, e_pair])?
+    }
+    let shape = rt.nil
+    if has_shape {
+        let parts: Vec<u64> = [k_required, required * 2, k_rest, if has_rest { rt.t } else { rt.nil }]
+        if keys.len() > 0 { parts.push(k_keys); parts.push(list_of(rt, keys)?) }
+        shape = list_of(rt, parts)?
+    }
+    give_back_room(mut rt)
+    .Value(cons(rt, span, shape)?)
 }
 
 /// Makes finding a place in the text quick, for programs with many errors. Those without one need not pay for it.

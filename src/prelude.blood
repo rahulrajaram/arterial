@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1323] = [
+const LIBRARY: [Definition; 1326] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -1135,22 +1135,24 @@ const LIBRARY: [Definition; 1323] = [
   (let ((entries nil) (places nil) (i 0))
     (dolist (c clauses)
       (unless (and (consp c) (symbolp (car c)) (consp (cdr c)) (listp (car (cdr c)))) (%malformed "malformed clause in RESTART-CASE:" c))
-      (let ((place (%symbol-from 0 (list "restart " (%digits i 10)))) (rest (cdr (cdr c))) (report nil) (test nil) (interactive nil))
+      (let ((place (%symbol-from 0 (list "restart " (%digits i 10)))) (rest (cdr (cdr c))) (report nil) (report-text nil) (test nil) (interactive nil))
         (setq i (1+ i))
         (tagbody next
           (when (and (consp rest) (consp (cdr rest)) (%memq (car rest) '(:report :test :interactive)))
             (let ((value (car (cdr rest))))
               (cond ((eq (car rest) :report)
+                     (if (%textp value) (setq report-text value))
                      (setq report `(function ,(if (%textp value) `(lambda (%s) (write-string ,value %s)) value))))
                     ((eq (car rest) :test) (setq test (list 'function value)))
                     (t (setq interactive (list 'function value)))))
             (setq rest (cdr (cdr rest)))
             (go next)))
-        (setq entries (cons (if interactive
-                                `(%bound-restart ',(car c) (function (lambda (&rest %a) (setq %arguments %a) (go ,place)))
-                                                 :report-function ,report :test-function ,test :interactive-function ,interactive)
-                                `(%make-restart ',(car c) (function (lambda (&rest %a) (setq %arguments %a) (go ,place))) ,report ,test))
-                            entries))
+        (let ((maker `(%make-restart ',(car c) (function (lambda (&rest %a) (setq %arguments %a) (go ,place))) ,report ,test ',(car (cdr c)) ,report-text)))
+          (setq entries (cons (if interactive
+                                  (let ((rvar (%symbol-from 0 (list "restart-obj " (%digits i 10)))))
+                                    `(let ((,rvar ,maker)) (setf (gethash ,rvar (%restart-interactive)) ,interactive) ,rvar))
+                                  maker)
+                              entries)))
         (setq places (cons `(return-from %case (apply (function (lambda ,(car (cdr c)) ,@rest)) %arguments))
                            (cons place places)))))
     `(block %case
@@ -1177,7 +1179,7 @@ const LIBRARY: [Definition; 1323] = [
     (when interactive-function
       (setf (gethash r (%restart-interactive)) interactive-function))
     r))"# },
-    Definition { name: "%make-restart", text: r#"(defun %make-restart (name function report test) (%make-structure restart name function report test))"# },
+    Definition { name: "%make-restart", text: r#"(defun %make-restart (name function report test &optional (lambda-list '%unknown) report-text) (%make-structure restart name function report test lambda-list report-text))"# },
     Definition { name: "%signal-with", text: r#"(defun %signal-with (count name control datum &rest arguments)
   (let ((condition (%to-condition datum (cond ((eq name 'signal) 'simple-condition) ((eq name 'warn) 'simple-warning) (t 'simple-error))
                                    (if (and (eq name 'cerror) (%is-condition datum (%condition-number 'condition))) nil arguments)))
@@ -6638,6 +6640,33 @@ const LIBRARY: [Definition; 1323] = [
         (*print-pretty* nil))
     (prin1 form out)
     (terpri out)))"# },
+    Definition { name: "%fasl-read-file", text: r#"(defun %fasl-read-file (in-phys print state)
+  (let ((eof (cons nil nil)))
+    (with-open-file (in in-phys :direction :input :if-does-not-exist :error)
+      (tagbody next
+        (let ((form (read in nil eof)))
+          (unless (eq form eof)
+            (when print (format t "~&; ~S~%" form))
+            (%fasl-compile-form form state)
+            (go next)))))))"# },
+    Definition { name: "%fasl-payload", text: r#"(defun %fasl-payload (forms)
+  (let ((buf (%string-stream)))
+    (dolist (f forms)
+      (%fasl-print-form f buf))
+    (%stream-text buf)))"# },
+    Definition { name: "%fasl-write-file", text: r#"(defun %fasl-write-file (out-phys state)
+  (let* ((forms (nreverse (car (cdr (cdr (cdr (cdr state)))))))
+         (slot-count (car (cdr state)))
+         (payload (%fasl-payload forms))
+         (checksum (%fasl-checksum payload)))
+    (with-open-file (out out-phys :direction :output :if-exists :supersede :if-does-not-exist :create)
+      (write-string "ADAFASL1" out)
+      (write-string "0001" out)
+      (terpri out)
+      (write-string checksum out)
+      (terpri out)
+      (format out "~D~%" slot-count)
+      (write-string payload out))))"# },
     Definition { name: "COMPILE-FILE", text: r#"(defun compile-file (input-file &key (output-file nil out-p) (verbose *compile-verbose*) (print *compile-print*) (external-format :default))
   (declare (ignore external-format))
   (let* ((raw-in (pathname input-file))
@@ -6655,32 +6684,12 @@ const LIBRARY: [Definition; 1323] = [
     (let ((*compile-file-pathname* in-path)
           (*compile-file-truename* in-true)
           (*package* *package*)
-          (*readtable* *readtable*)
-          (eof (cons nil nil)))
+          (*readtable* *readtable*))
       (handler-bind ((style-warning (lambda (c) (declare (ignore c)) (setq warnings-p t) nil))
                      (warning (lambda (c) (declare (ignore c)) (setq warnings-p t) (setq failure-p t) nil))
                      (error (lambda (c) (declare (ignore c)) (setq warnings-p t) (setq failure-p t) nil)))
-        (with-open-file (in in-phys :direction :input :if-does-not-exist :error)
-          (tagbody next
-            (let ((form (read in nil eof)))
-              (unless (eq form eof)
-                (when print (format t "~&; ~S~%" form))
-                (%fasl-compile-form form state)
-                (go next))))))
-      (let* ((forms (nreverse (car (cdr (cdr (cdr (cdr state)))))))
-             (slot-count (car (cdr state)))
-             (payload (with-output-to-string (buf)
-                        (dolist (f forms)
-                          (%fasl-print-form f buf))))
-             (checksum (%fasl-checksum payload)))
-        (with-open-file (out out-phys :direction :output :if-exists :supersede :if-does-not-exist :create)
-          (write-string "ADAFASL1" out)
-          (write-string "0001" out)
-          (terpri out)
-          (write-string checksum out)
-          (terpri out)
-          (format out "~D~%" slot-count)
-          (write-string payload out)))
+        (%fasl-read-file in-phys print state))
+      (%fasl-write-file out-phys state)
       (values (truename out-phys) warnings-p failure-p))))"# },
     Definition { name: "MAKE-SYMBOL", text: r#"(defun make-symbol (name) (%new-symbol name nil))"# },
     Definition { name: "COPY-SYMBOL", text: r#"(defun copy-symbol (symbol &optional copy-properties)
@@ -9492,6 +9501,7 @@ fn is_library_macro(s: u64) -> bool needs { std.Unsafe } { flags(s) & LIBRARY_MA
 fn compile_library(mut rt: Rt, s: u64) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let name = symbol_name(s)
     let setter_text = open_setter_text(rt, s)
+    if setter_text is .None { setter_text = arterial_symbol_text(rt, s) }
     let d = if setter_text is .Some(_) { LIBRARY.len() } else { library_number(name) }
     // From here on it is an ordinary name, so a definition that needed itself would be refused.
     set_flags(s, flags(s) & ~(LIBRARY_FUNCTION | LIBRARY_MACRO))
