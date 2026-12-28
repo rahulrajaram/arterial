@@ -40,7 +40,7 @@ Output that fails for another reason, such as a full disk, ends the program with
 | About 8 million arguments through `apply` ✓ | error `STACK-EXHAUSTED` | They are passed on the stack. Use `reduce`. |
 | 64 values from one form ✓ | error `PROGRAM-ERROR` | Fixed space for them. Return a list. |
 | 1,000 slots in a structure or condition ✓ | refused | Put data into lists or tables. |
-| 4,095 packages, 6 of them arterial's own ✓ | refused | |
+| 4,095 packages, 8 of them arterial's own ✓ | refused | |
 | Numbers up to 100,000 as parameters of a `format` directive ✓ | refused | Guards against a slip that fills the memory. |
 
 Where nothing is said about the future, no change is planned.

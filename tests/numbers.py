@@ -31,7 +31,7 @@ FAMILIES = {
     'flags of a symbol': (r'STANDARD|STANDARD_VARIABLE|KEYWORD|INTERNAL|LIBRARY_(FUNCTION|MACRO)|CALLS_\w+|ASKS_BY_NAME|SPECIAL|CONSTANT|HAS_GRAMMAR|NAMES_A_FORM',
                           lambda n, all: n & (n - 1) == 0 and 1 < n < 1 << all['OPERATOR_SHIFT']),
     'flags of a name in a package': (r'EXPORTED|SHADOWING', lambda n, all: n & (n - 1) == 0 and n <= all['ENTRY_BITS']),
-    'packages': (r'COMMON_LISP|COMMON_LISP_USER|(?!THE_)\w+_PACKAGE', below(4096)),
+    'packages': (r'COMMON_LISP|COMMON_LISP_USER|(?!THE_|KIND_)\w+_PACKAGE', below(4096)),
     'uses': (r'USE_(?!KIND$)\w+', lambda n, all: n <= all['USE_KIND']),
     'fixed constants': (r'CALLED_MACRO|CALLED_FORM|CALLED_IN|FAILING_DATUM', lambda n, all: n < all['FIXED_CONSTANTS']),
     'lists of a package': (r'(INTERNAL|EXTERNAL|INHERITED|SHADOWING|ALL)_SYMBOLS|(USED|USING|ALL|THE)_PACKAGES?|NICKNAMES', lambda n, _: n > 0 and n & (n - 1) == 0),
@@ -42,7 +42,7 @@ FAMILIES = {
     'outputs': (r'STANDARD_INPUT|STANDARD_OUTPUT|ERROR_OUTPUT|TERMINAL', lambda n, _: n in (0, 1, 2, 3)),
     'first words of an image': (r'IMAGE_(?!END$)\w+', lambda n, all: n <= all['IMAGE_RECORDS']),
     'first words of a definition in an image': (r'READY_\w+', lambda n, all: n <= all['READY_START']),
-    'names in an image': (r'NAME_(STANDARD|INTERNAL|VARIABLE|KEYWORD|ARTERIAL|ASDF)', below(6)),
+    'names in an image': (r'NAME_(STANDARD|INTERNAL|VARIABLE|KEYWORD|ARTERIAL|ASDF|UIOP)', below(7)),
     'places in an image': (r'PLACE_(SYMBOL|CONSTANT|UNIT)', below(16)),
     'reasons to stop': (r'WANTS_\w+', below(256)),
 }
