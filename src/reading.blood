@@ -16,7 +16,7 @@ namespace arterial
 ///
 /// A program may read many objects from one long string, so the reader first gets only a short part, up to white space: there no name or number
 /// is cut in two. If it does not find a whole object there, it gets twice as much, and in the end everything.
-fn read_from(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+fn read_from(mut rt: Rt) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let string = argument(rt, READ_ARGUMENTS, 0)
     if !is_string(string) { return type_error(mut rt, string, A_STRING) }
     let obstacle = read_obstacle(rt)
@@ -40,6 +40,9 @@ fn read_from(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } 
     }
     if may_grow && limit == start / 2 { return .Value(NOT_WHOLE) }
     let part: u64 = FIRST_PART
+    let (_, _, ov) = load_readtable_syntax(rt)
+    if ov.len() > 0 { part = limit }
+    let held_base = rt.held.len()
     let is_second = false
     while true {
         let object = argument(rt, READ_ARGUMENTS, 0)
@@ -51,6 +54,9 @@ fn read_from(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } 
         for i in start / 2..to { let _ = text.push_scalar(string_code(object, i)) }
         let r = Reader.new(text.to_str() ?? "?")
         r.is_data = true
+        r.from_lisp = true
+        r.base_char = start / 2
+        r.end_char = to
         r.may_grow = may_grow
         let closing = argument(rt, READ_ARGUMENTS, 5)
         if closing != rt.nil {
@@ -60,27 +66,37 @@ fn read_from(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } 
         }
         // What waits for this has taken its part of the host's stack.
         r.nesting = std.num.min(rt.nesting, MAX_NESTING)
+        if is_from_stream(rt) && argument(rt, READ_ARGUMENTS, 3) != rt.nil && rt.read_quasi_stream is .Some(idx) && load(value_cell_of(rt.reading)) == rt.held[idx] {
+            r.quasi = rt.read_quasi
+        }
         let is_cut = false
         let outcome: Option<Outcome> = try {
             let o = read_object(mut rt, mut r)?
-            if !is_last && r.is_at_end { is_cut = true }
+            if !is_last && r.is_at_end && !r.callbacks_ran { is_cut = true }
             .Some(o)
         } catch {
             Refused { what, .. } => {
-                if what == NO_ROOM { .None } else if !is_all || may_grow && r.mistake == Mistake.End { is_cut = true; .None } else if r.mistake != Mistake.None {
+                if r.exited {
+                    rt.held.truncate(held_base)
+                    return if r.exit_code != 0 { .Error { code: r.exit_code, datum: r.exit_datum } } else { .Exit }
+                } else if what == NO_ROOM {
+                    if r.callbacks_ran { rt.held.truncate(held_base); return heap_error(rt) }
+                    .None
+                } else if !r.callbacks_ran && (!is_all || may_grow && r.mistake == Mistake.End) { is_cut = true; .None } else if r.mistake != Mistake.None {
                     rt.detail = move what
                     // What is wrong has been read, too, so a program that goes on after a mistake comes to an end.
                     r.at = if r.mistake == Mistake.End { r.text.len() } else { std.num.min(std.num.max(r.at, r.fault.to), r.text.len()) }
-                    if r.at == r.fault.from + 1 && r.text[r.fault.from] == 35 {
+                    if r.at == r.fault.from + 1 && r.fault.from < r.text.len() && r.text[r.fault.from] == 35 {
                         // A # with a number belongs to the character behind it.
                         while r.at < r.text.len() && is_digit(r.text[r.at]) { r.at += 1 }
                         if r.at < r.text.len() { r.at += 1 }
                     }
-                    set_cell(value_cell_of(rt.stopped_at), start + characters(r) * 2)
+                    set_cell(value_cell_of(rt.stopped_at), (if r.stream_refilled { 0 } else { start }) + characters(r) * 2)
                     .Some(Outcome.Error { code: if r.mistake == Mistake.End { ERR_END } else { ERR_READER }, datum: rt.nil })
-                } else { fail refuse("${if is_from_stream(rt) { "READ" } else { "READ-FROM-STRING" }}: $what") }
+                } else { rt.held.truncate(held_base); fail refuse("${if is_from_stream(rt) { "READ" } else { "READ-FROM-STRING" }}: $what") }
             }
         }
+        rt.held.truncate(held_base)
         if is_cut && is_all { return .Value(NOT_WHOLE) }
         if is_cut { part *= 2; continue }
         if outcome is .Some(o) { return o }
@@ -102,20 +118,21 @@ fn is_space_code(c: u32) -> bool { c == 32 || c == 9 || c == 10 || c == 12 || c 
 /// Whether the text is that of a stream.
 fn is_from_stream(rt: Rt) -> bool needs { std.Unsafe } { load(value_cell_of(rt.reading)) != rt.nil }
 
-fn read_object(mut rt: Rt, mut r: Reader) -> Outcome needs { std.Unsafe } fails { Refused } {
+fn read_object(mut rt: Rt, mut r: Reader) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let start = argument(rt, READ_ARGUMENTS, 1)
     let x = read(mut rt, mut r)?
     // What ends an object is no part of it, so one that goes up to the end might go on.
     r.is_at_end = r.at >= r.text.len() && !r.is_closed
+    let base = if r.stream_refilled { 0 } else { start }
     if x is .None {
         if r.is_at_end && r.may_grow { return .Value(NOT_WHOLE) }
         if argument(rt, READ_ARGUMENTS, 4) != rt.nil { fail ended(mut r, "before an object", 0) }
-        return .Value(start + characters(r) * 2)
+        return .Value(base + characters(r) * 2)
     }
-    if r.is_closed { return .Value(cons(rt, argument(rt, READ_ARGUMENTS, 0), start + characters(r) * 2)?) }
+    if r.is_closed { return .Value(cons(rt, argument(rt, READ_ARGUMENTS, 0), base + characters(r) * 2)?) }
     // One white character ends the object and is read with it, also if the object has an end of its own.
     if argument(rt, READ_ARGUMENTS, 3) == rt.nil && r.at < r.text.len() && is_whitespace(r.text[r.at]) { r.at += 1 }
-    let end = start + characters(r) * 2
+    let end = base + characters(r) * 2
     if r.has_marks { end = cons(rt, end, rt.nil)? }
     .Value(cons(rt, x ?? rt.nil, end)?)
 }

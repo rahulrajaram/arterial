@@ -147,7 +147,7 @@ fn call(mut rt: Rt, entry: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe 
 /// Runs the entry just opened to its end: the code at `first`, or if that is 0, the work it was given.
 fn drive(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let below = rt.entries.len() - 1
-    try { go(mut rt, first)? } catch {
+    try { go(mut rt, first, below)? } catch {
         Refused { what, is_error, fault, part } => {
             let place = rt.place
             let handling = rt.handling
@@ -166,7 +166,7 @@ fn drive(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe
     }
 }
 
-fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+fn go(mut rt: Rt, first: u64, below: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let v: u64 = if first == 0 { 0 } else { enter(rt, rt.enter_at, first) }
     let is_working = first == 0
     while true {
@@ -184,20 +184,23 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
             match step {
                 .Enter(code) => { v = enter(rt, rt.enter_at, code) }
                 .Done => {
-                    if !close(mut rt) { return .Value(rt.result) }
+                    let waits = close(mut rt)
+                    if !waits || rt.entries.len() == below { return .Value(rt.result) }
                     ctx_set(rt, CTX_SAVED_RAX, rt.result)
                     ctx_set(rt, CTX_COUNT, rt.result_count)
                     v = enter(rt, rt.resume_at, 0)
                 }
                 .Crossed => {
-                    if !close(mut rt) { return .Exit }
+                    let waits = close(mut rt)
+                    if !waits || rt.entries.len() == below { return .Exit }
                     // An exit from the whole form passes what an exit from the macro function did not.
                     v = enter(rt, if ctx_get(rt, CTX_SAVED_RDX) == 0 { rt.unwind_at } else { rt.go_on_at }, 0)
                 }
                 // None of the form has run. The error is one of the call of EVAL, if there is one.
                 .Malformed(wrong) => {
                     let place = rt.place
-                    if !close(mut rt) {
+                    let waits = close(mut rt)
+                    if !waits || rt.entries.len() == below {
                         know_positions(mut rt)
                         rt.reports.push(malformed_report(rt, place, wrong))
                         return .Error { code: ERR_ARGUMENTS, datum: rt.nil }
@@ -234,11 +237,16 @@ fn go(mut rt: Rt, first: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } 
                     add_work(mut rt, x, .One, place, 0)
                     is_working = true
                 } else { v = raise(mut rt, ERR_STACK, rt.nil, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))? }
-            } else if answer_or_blame(mut rt)? is .Error { code, datum } {
-                v = raise(mut rt, code, datum, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))?
-            } else { v = enter(rt, rt.resume_at, 0) }
+            } else {
+                match answer_or_blame(mut rt)? {
+                    .Error { code, datum } => { v = raise(mut rt, code, datum, ctx_get(rt, CTX_RESUME), ctx_get(rt, CTX_SAVED_RSP))? }
+                    .Exit => { v = enter(rt, if ctx_get(rt, CTX_SAVED_RDX) == 0 { rt.unwind_at } else { rt.go_on_at }, 0) }
+                    .Value(_) => { v = enter(rt, rt.resume_at, 0) }
+                }
+            }
         } else if stopped == WANTS_CROSSING {
-            if !close(mut rt) { return .Exit }
+            let waits = close(mut rt)
+            if !waits || rt.entries.len() == below { return .Exit }
             v = enter(rt, rt.go_on_at, 0)
         } else if stopped == ERR_CALL_LIMIT {
             if consume_scoped_call_limit(mut rt) is .Some(limit) {
@@ -351,7 +359,7 @@ fn consume_scoped_call_limit(mut rt: Rt) -> Option<u64> needs { std.Unsafe } {
 }
 
 /// Answers a request. If it finds that the program is wrong, that is a PROGRAM-ERROR of the call.
-fn answer_or_blame(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+fn answer_or_blame(mut rt: Rt) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     try { answer(mut rt)? } catch {
         Refused { what, is_error, fault, part } => {
             // What PRINC sets, for the case that it did not come to its end.
@@ -901,6 +909,130 @@ fn define_symbol_macro(mut rt: Rt) -> Outcome needs { std.Unsafe } fails { Refus
 fn has_hook(rt: Rt) -> bool needs { std.Unsafe } {
     let hook = load(value_cell_of(rt.hook))
     hook != rt.funcall && hook != function_of(rt.funcall) && !rt.loading
+}
+
+/// Runs `%run-reader-callback` synchronously on `kind` and `args`, keeping `r.items` and
+/// `r.labels` rooted across GC and preserving outer host/compiler state.
+fn call_reader_callback(mut rt: Rt, mut r: Reader, kind: u64, args: u64) -> Outcome needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let waits = rt.entries.len() > 0
+    // Root callback arguments, saved CALLED_* constants, r.items, r.labels values, and saved globals.
+    let held_base = rt.held.len()
+    rt.held.push(args)
+    rt.held.push(load(constant_at(rt, CALLED_MACRO)))
+    rt.held.push(load(constant_at(rt, CALLED_FORM)))
+    rt.held.push(load(constant_at(rt, CALLED_IN)))
+    let items_base = rt.held.len()
+    for x in r.items { rt.held.push(x) }
+    let labels_base = rt.held.len()
+    for k in r.label_keys { rt.held.push(r.labels.get(k) ?? rt.nil) }
+    let mf_at = rt.held.len()
+    rt.held.push(load(value_cell_of(rt.macro_failing)))
+    let fd_at = rt.held.len()
+    rt.held.push(load(constant_at(rt, FAILING_DATUM)))
+    let rd_at = rt.held.len()
+    rt.held.push(load(value_cell_of(rt.reading)))
+    let saved_nesting = rt.nesting
+    let saved_vars = rt.unknown_variables
+    let saved_fns = rt.unknown_functions
+    let saved_wrong = rt.wrong.clone()
+    let saved_detail = rt.detail.clone()
+    let saved_failing = rt.failing.clone()
+    let saved_reports = rt.reports.len()
+    let saved_result_count = rt.result_count
+    let saved_ctx_count = ctx_get(rt, CTX_COUNT)
+    let saved_ctx_req = ctx_get(rt, CTX_REQUEST)
+    let saved_ctx_err = ctx_get(rt, CTX_ERROR)
+    let before_case = if r.internal { ReadCase.Upcase } else { read_case(rt) }
+    let restore_base = rt.entries.len()
+    if !open(mut rt, waits, false) {
+        rt.held.truncate(held_base)
+        fail refuse("stack exhausted while running reader callback")
+    }
+    // Compile `%run-reader-callback` AFTER lowering CTX_STACK_TOP via `open` so it cannot overwrite a waiting caller's frame.
+    let runner = internal(mut rt, "%run-reader-callback") catch { e => {
+        let _ = close(mut rt)
+        rt.held.truncate(held_base)
+        fail e
+    } }
+    if is_library_function(runner) {
+        compile_library(mut rt, runner) catch { e => {
+            let _ = close(mut rt)
+            rt.held.truncate(held_base)
+            fail e
+        } }
+    }
+    store(constant_at(rt, CALLED_MACRO), function_of(runner))
+    store(constant_at(rt, CALLED_FORM), kind)
+    store(constant_at(rt, CALLED_IN), rt.held[held_base])
+    rt.nesting = r.nesting + EXPANDER_NESTING
+    rt.wrong = .None
+    let outcome = drive(mut rt, rt.expand_at) catch {
+        Refused { what, is_error, fault, part } => {
+            while rt.entries.len() > restore_base { let _ = close(mut rt) }
+            store(constant_at(rt, CALLED_MACRO), rt.held[held_base + 1])
+            store(constant_at(rt, CALLED_FORM), rt.held[held_base + 2])
+            store(constant_at(rt, CALLED_IN), rt.held[held_base + 3])
+            set_cell(value_cell_of(rt.reading), rt.held[rd_at])
+            rt.nesting = saved_nesting
+            rt.unknown_variables = saved_vars
+            rt.unknown_functions = saved_fns
+            rt.wrong = move saved_wrong
+            rt.held.truncate(held_base)
+            fail Refused { what: what, is_error: is_error, fault: fault, part: part }
+        }
+    }
+    for i in 0..r.items.len() { r.items[i] = rt.held[items_base + i] }
+    for i in 0..r.label_keys.len() { r.labels.insert(r.label_keys[i], rt.held[labels_base + i]) }
+    store(constant_at(rt, CALLED_MACRO), rt.held[held_base + 1])
+    store(constant_at(rt, CALLED_FORM), rt.held[held_base + 2])
+    store(constant_at(rt, CALLED_IN), rt.held[held_base + 3])
+    set_cell(value_cell_of(rt.reading), rt.held[rd_at])
+    rt.nesting = saved_nesting
+    rt.unknown_variables = saved_vars
+    rt.unknown_functions = saved_fns
+    if outcome is .Value(raw_res) {
+        let res = raw_res
+        rt.wrong = move saved_wrong
+        rt.detail = move saved_detail
+        rt.failing = move saved_failing
+        rt.reports.truncate(saved_reports)
+        set_cell(value_cell_of(rt.macro_failing), rt.held[mf_at])
+        store(constant_at(rt, FAILING_DATUM), rt.held[fd_at])
+        rt.result = rt.nil
+        rt.result_count = saved_result_count
+        if waits {
+            ctx_set(rt, CTX_SAVED_RAX, rt.nil)
+            ctx_set(rt, CTX_SAVED_RDX, rt.nil)
+            ctx_set(rt, CTX_SAVED_RSI, rt.nil)
+            ctx_set(rt, CTX_SAVED_RDI, rt.nil)
+        }
+        ctx_set(rt, CTX_COUNT, saved_ctx_count)
+        ctx_set(rt, CTX_REQUEST, saved_ctx_req)
+        ctx_set(rt, CTX_ERROR, saved_ctx_err)
+        rt.held.truncate(held_base)
+        if !r.internal {
+            let now_case = read_case(rt)
+            if now_case != before_case { r.read_case = now_case }
+        }
+        if r.from_lisp && rt.holding == 0 {
+            let free = rt.heap_end - ctx_get(rt, CTX_ALLOC)
+            if rt.stress || free < rt.space_bytes / 4 {
+                rt.held.push(res)
+                let base2 = rt.held.len()
+                for x in r.items { rt.held.push(x) }
+                let lbase2 = rt.held.len()
+                for k in r.label_keys { rt.held.push(r.labels.get(k) ?? rt.nil) }
+                let _ = collect(mut rt, waits, 0)
+                res = rt.held[held_base]
+                for i in 0..r.items.len() { r.items[i] = rt.held[base2 + i] }
+                for i in 0..r.label_keys.len() { r.labels.insert(r.label_keys[i], rt.held[lbase2 + i]) }
+                rt.held.truncate(held_base)
+            }
+        }
+        return .Value(res)
+    }
+    rt.held.truncate(held_base)
+    outcome
 }
 
 /// Expands the call `form` of the macro with the function `function` in `environment` once, for a compiler that is `nesting` forms deep. The caller may hold no value that

@@ -41,11 +41,28 @@ struct Reader {
     may_grow: bool = false
     /// The objects of `#n=` in the current datum by their numbers. While such an object is being read, a placeholder.
     labels: Map<u64, u64> = Map.new()
+    label_keys: Vec<u64> = []
     /// The elements read so far, of all lists that are not finished, and which of them are symbols to note.
     items: Vec<u64> = []
     starts: Vec<Start> = []
     /// What has been read holds marks of read_structure.blood.
     has_marks: bool = false
+    /// Whether this Reader is inside `read_from` (where `rt.reading` and `READ_ARGUMENTS` apply).
+    from_lisp: bool = false
+    /// Character offset in the underlying stream buffer corresponding to byte 0 of `r.text`.
+    base_char: u64 = 0
+    /// Character limit in the underlying stream buffer (for string input streams with :end).
+    end_char: u64 = 0
+    /// True once a file stream buffer was replaced by `%more-input` during a callback.
+    stream_refilled: bool = false
+    /// Optional index into `rt.held` holding the latest refilled stream buffer string.
+    stream_text_held: Option<u64> = .None
+    /// Whether any Lisp callback ran during this read (so `read_from` must not replay from start on NO_ROOM).
+    callbacks_ran: bool = false
+    /// Set when a callback exited non-locally (`.Exit` if `exit_code == 0`, else `.Error`).
+    exited: bool = false
+    exit_code: u64 = 0
+    exit_datum: u64 = 0
 }
 
 /// Which part of the text a mistake is about, its code if there is a special one, and what may help.
@@ -119,17 +136,190 @@ fn Reader.dispatch_override(r: Reader, disp_raw: u8, sub_code: u32) -> u32 {
     }
     0
 }
-fn check_dispatch_override(mut r: Reader, raw_c: u8) fails { Refused } {
-    if r.dispatch_overrides.len() == 0 { return }
+@derive(Copy) enum DispatchStep { None, Skipped, Value(u64) }
+
+fn byte_at_char(text: [u8], from: u64, count: u64) -> u64 {
+    let at = from
+    let left = count
+    while left > 0 && at < text.len() {
+        let b = text[at]
+        at += if b < 128 { 1 } else if b >= 240 { 4 } else if b >= 224 { 3 } else { 2 }
+        left -= 1
+    }
+    std.num.min(at, text.len())
+}
+
+fn utf8_codes_from(text: [u8], from: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = from
+    while at < text.len() {
+        let first = text[at].to_u32()
+        at += 1
+        if first < 128 { out.push(first); continue }
+        let more: u64 = if first >= 240 { 3 } else if first >= 224 { 2 } else { 1 }
+        if at + more > text.len() { out.push(first); break }
+        let code = first & (63u32 >> more.to_u32())
+        for _ in 0..more {
+            code = code << 6 | (text[at] & 63).to_u32()
+            at += 1
+        }
+        out.push(code)
+    }
+    out
+}
+
+fn fail_callback_outcome(mut r: Reader, outcome: Outcome) -> Refused {
+    r.exited = true
+    match outcome {
+        .Error { code, datum } => { r.exit_code = code; r.exit_datum = datum }
+        _ => { r.exit_code = 0; r.exit_datum = 0 }
+    }
+    Refused { what: "" }
+}
+
+fn call_read_eval(mut rt: Rt, mut r: Reader, form: u64, x_has_marks: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let args = list_of(rt, [form, if x_has_marks { rt.t } else { rt.nil }])?
+    let kind = intern_keyword(mut rt, "EVAL")?
+    r.callbacks_ran = true
+    let saved_q = rt.read_quasi
+    let saved_qs = rt.read_quasi_stream
+    rt.read_quasi = 0
+    rt.read_quasi_stream = .None
+    let outcome = call_reader_callback(mut rt, mut r, kind, args) catch { e => {
+        rt.read_quasi = saved_q
+        rt.read_quasi_stream = saved_qs
+        fail e
+    } }
+    rt.read_quasi = saved_q
+    rt.read_quasi_stream = saved_qs
+    match outcome {
+        .Value(v) => v
+        other => fail fail_callback_outcome(mut r, other)
+    }
+}
+
+fn apply_refilled_text(mut rt: Rt, mut r: Reader, new_text: u64, new_pos: u64, new_end: u64) needs { std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    for i in 0..new_end { let _ = b.push_scalar(string_code(new_text, i)) }
+    r.text = std.bytes.of_str(b.to_str() ?? "?")
+    r.at = byte_at_char(r.text, 0, new_pos)
+    r.base_char = 0
+    r.end_char = new_end
+    r.stream_refilled = true
+    if r.stream_text_held is .Some(idx) {
+        rt.held[idx] = new_text
+    } else {
+        r.stream_text_held = .Some(rt.held.len())
+        rt.held.push(new_text)
+    }
+}
+
+/// Fetches more text from a growable stream once a callback has already run, avoiding replay.
+fn ensure_more(mut rt: Rt, mut r: Reader) -> bool needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if !r.from_lisp || !r.may_grow || !r.callbacks_ran { return false }
+    let pos = r.base_char + characters(r)
+    let args = list_of(rt, [pos * 2])?
+    let kind = intern_keyword(mut rt, "MORE-INPUT")?
+    let outcome = call_reader_callback(mut rt, mut r, kind, args)?
+    match outcome {
+        .Value(res) => {
+            if !is_cons(res) { return false }
+            let new_text = car(res)
+            let new_pos = car(cdr(res)) / 2
+            let new_end = car(cdr(cdr(res))) / 2
+            let prev_len = r.text.len()
+            let prev_at = r.at
+            apply_refilled_text(mut rt, mut r, new_text, new_pos, new_end)
+            r.text.len() > r.at && !(new_pos == pos && r.text.len() == prev_len && r.at == prev_at)
+        }
+        other => fail fail_callback_outcome(mut r, other)
+    }
+}
+
+fn call_dispatch_override(mut rt: Rt, mut r: Reader, disp_code: u32, sub_code: u32, has_arg: bool, arg_digits: str) -> DispatchStep needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let arg_obj = if !has_arg { rt.nil } else { read_integer(mut rt, arg_digits, 10)? }
+    let text: u64 = 0
+    let base: u64 = 0
+    let limit: u64 = 0
+    let pos: u64 = 0
+    if r.from_lisp {
+        if r.stream_text_held is .Some(idx) {
+            text = rt.held[idx]
+            base = 0
+            limit = string_length(text)
+        } else {
+            text = argument(rt, READ_ARGUMENTS, 0)
+            base = r.base_char
+            limit = r.end_char
+        }
+        pos = characters(r)
+    } else {
+        let codes = utf8_codes_from(r.text, r.at)
+        text = new_string(mut rt, codes)?
+        base = 0
+        limit = codes.len()
+        pos = 0
+    }
+    let args = list_of(rt, [character(disp_code), character(sub_code), arg_obj, pos * 2, text, base * 2, limit * 2])?
+    let kind = intern_keyword(mut rt, "DISPATCH")?
+    r.callbacks_ran = true
+    let saved_q = rt.read_quasi
+    let saved_qs = rt.read_quasi_stream
+    let qs_held_base = rt.held.len()
+    let pushed_qs = r.quasi > 0 && r.from_lisp && is_from_stream(rt)
+    if pushed_qs {
+        rt.read_quasi = r.quasi
+        rt.read_quasi_stream = .Some(qs_held_base)
+        rt.held.push(load(value_cell_of(rt.reading)))
+    }
+    let outcome = call_reader_callback(mut rt, mut r, kind, args) catch { e => {
+        if pushed_qs { rt.held.truncate(qs_held_base) }
+        rt.read_quasi = saved_q
+        rt.read_quasi_stream = saved_qs
+        fail e
+    } }
+    if pushed_qs { rt.held.truncate(qs_held_base) }
+    rt.read_quasi = saved_q
+    rt.read_quasi_stream = saved_qs
+    match outcome {
+        .Value(res) => {
+            let vals = car(res)
+            let next_pos = car(cdr(res)) / 2
+            let new_text = car(cdr(cdr(res)))
+            let new_end = car(cdr(cdr(cdr(res)))) / 2
+            if new_text != rt.nil {
+                apply_refilled_text(mut rt, mut r, new_text, next_pos, new_end)
+            } else if r.from_lisp {
+                r.at = byte_at_char(r.text, 0, next_pos)
+            } else {
+                r.at = byte_at_char(r.text, r.at, next_pos)
+            }
+            if is_cons(vals) { .Value(car(vals)) } else { .Skipped }
+        }
+        other => fail fail_callback_outcome(mut r, other)
+    }
+}
+
+fn try_dispatch_override(mut rt: Rt, mut r: Reader, raw_c: u8) -> DispatchStep needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if r.dispatch_overrides.len() == 0 { return .None }
     let at = skip_digits(r.text, r.at + 1)
-    if at >= r.text.len() { return }
+    if at >= r.text.len() { return .None }
     let (sub_code, next_at) = peek_code_at(r, at)
     let ov = r.dispatch_override(raw_c, sub_code)
-    if ov == 109 { fail refuse_at(r, "SET-DISPATCH-MACRO-CHARACTER callback inside compound form is not supported") }
+    if ov == 0 { return .None }
     if ov == 99 {
         r.at = next_at
         fail wrong_token(mut r, "no reader macro starts with this dispatch character and sub-character", "", "")
     }
+    let has_arg = at > r.at + 1
+    let digits = std.bytes.Bytes.new()
+    if has_arg {
+        for i in r.at + 1..at { digits.push_byte(r.text[i]) }
+    }
+    r.at = next_at
+    let step = call_dispatch_override(mut rt, mut r, raw_c.to_u32(), sub_code, has_arg, digits.to_str() ?? "0")?
+    if step is .Value(_) { r.token_at = NOWHERE }
+    step
 }
 
 /// Skips white space and comments after `;`.
@@ -149,11 +339,12 @@ fn check_dispatch_override(mut r: Reader, raw_c: u8) fails { Refused } {
 /// The same where a form should begin.
 fn unfinished(mut r: Reader) -> Refused {
     let from = r.list_at
-    ended(mut r, if r.text[from] == 40 { "inside a list" } else { "inside a form" }, from)
+    let is_list = from < r.text.len() && r.text[from] == 40
+    ended(mut r, if is_list { "inside a list" } else { "inside a form" }, from)
 }
 
 /// The next datum, or `.None` at the end of the text.
-fn read(mut rt: Rt, mut r: Reader) -> Option<u64> needs { std.Unsafe } fails { Refused } {
+fn read(mut rt: Rt, mut r: Reader) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     r.read_case = if r.internal { .Upcase } else { read_case(rt) }
     if !r.internal {
         let (syn, org, ov) = load_readtable_syntax(rt)
@@ -173,12 +364,12 @@ fn read(mut rt: Rt, mut r: Reader) -> Option<u64> needs { std.Unsafe } fails { R
     if r.closing is .Some(c) && r.at + c.len() <= r.text.len() && r.text[r.at..r.at + c.len()] == std.bytes.of_str(c) { r.at += c.len(); r.is_closed = true; return .Some(rt.nil) }
     r.form_at = r.at
     r.list_at = r.at
-    if r.labels.len() > 0 { r.labels.clear() }
+    if r.labels.len() > 0 { r.labels.clear(); r.label_keys.clear() }
     if r.is_over { skip_datum(mut rt, mut r)?; return .Some(rt.nil) }
     .Some(read_datum(mut rt, mut r)?)
 }
 
-fn read_datum(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+fn read_datum(mut rt: Rt, mut r: Reader) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if r.nesting >= MAX_NESTING { fail refuse_at(r, "forms are nested more than $MAX_NESTING deep") }
     r.nesting += 1
     let x = read_nested(mut rt, mut r)?
@@ -186,86 +377,99 @@ fn read_datum(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Ref
     x
 }
 
-fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
-    skip_blank(mut rt, mut r)?
-    if r.at >= r.text.len() { fail unfinished(mut r) }
-    let raw_c = r.text[r.at]
-    let raw_syn = r.syn(raw_c)
-    if raw_syn == 117 || raw_syn == 118 { fail refuse_at(r, "SET-MACRO-CHARACTER callback inside compound form is not supported") }
-    let c = r.macro_char(raw_c)
-    if c == 40 {
-        let start = r.at + 1
-        let (lists, symbols) = (rt.notes.len(), rt.symbol_notes.len())
-        r.at += 1
-        let x = read_list(mut rt, mut r)?
-        // Nothing in quoted data has a place: as code it can only be what a macro returned.
-        if is_cons(x) && car(x) == rt.quote && r.quasi == 0 { forget_notes(mut rt, lists, symbols) }
-        // The lists of a template are not those of the form it makes.
-        if notes_symbols(r) { note(mut rt, x, start) }
+fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    while true {
+        skip_blank(mut rt, mut r)?
+        if r.at >= r.text.len() {
+            if ensure_more(mut rt, mut r)? { continue }
+            fail unfinished(mut r)
+        }
+        if r.at + 1 == r.text.len() && r.macro_char(r.text[r.at]) == 35 { let _ = ensure_more(mut rt, mut r)? }
+        let raw_c = r.text[r.at]
+        let raw_syn = r.syn(raw_c)
+        if raw_syn == 117 || raw_syn == 118 { fail refuse_at(r, "SET-MACRO-CHARACTER callback inside compound form is not supported") }
+        let c = r.macro_char(raw_c)
+        if c == 40 {
+            let start = r.at + 1
+            let (lists, symbols) = (rt.notes.len(), rt.symbol_notes.len())
+            r.at += 1
+            let x = read_list(mut rt, mut r)?
+            // Nothing in quoted data has a place: as code it can only be what a macro returned.
+            if is_cons(x) && car(x) == rt.quote && r.quasi == 0 { forget_notes(mut rt, lists, symbols) }
+            // The lists of a template are not those of the form it makes.
+            if notes_symbols(r) { note(mut rt, x, start) }
+            return x
+        }
+        if c == 41 { fail stray(mut r) }
+        if c == 39 {
+            r.at += 1
+            // In a template there can be code in it, after a comma.
+            let is_quoted = r.is_quoted
+            r.is_quoted = is_quoted || r.quasi == 0
+            let x = read_datum(mut rt, mut r)?
+            r.is_quoted = is_quoted
+            let form = wrap(mut rt, "QUOTE", x)?
+            note_symbol(mut rt, cdr(form), start_of_symbol(r, x))
+            return form
+        }
+        if c == 35 || c == 1 {
+            match try_dispatch_override(mut rt, mut r, raw_c)? {
+                .Skipped => continue
+                .Value(v) => return v
+                .None => {}
+            }
+        }
+        if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 40 {
+            let at = r.at + 1
+            return read_vector(mut rt, mut r, at)?
+        }
+        if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 39 {
+            r.at += 2
+            let x = read_datum(mut rt, mut r)?
+            let form = wrap(mut rt, "FUNCTION", x)?
+            note_symbol(mut rt, cdr(form), start_of_symbol(r, x))
+            return form
+        }
+        if c == 96 {
+            let start = r.at + 1
+            r.at += 1
+            if r.at + 1 < r.text.len() && r.text[r.at] == 44 && (r.text[r.at + 1] == 64 || r.text[r.at + 1] == 46) { fail wrong_at(mut r, "`,@` cannot stand outside a list") }
+            r.quasi += 1
+            let around = r.holds_template
+            r.holds_template = false
+            let x = read_datum(mut rt, mut r)?
+            r.quasi -= 1
+            let form = expand_quasi(mut rt, x, r.holds_template)?
+            r.holds_template = around || r.quasi > 0
+            if r.quasi == 0 && notes_places(r) { note(mut rt, form, start) }
+            return form
+        }
+        if c == 44 {
+            if r.quasi == 0 {
+                let at = r.at
+                fail wrong(mut r, "a comma outside a backquote", Unread { from: at, to: at + 1, code: "reader-error/comma", help: "a comma belongs in a template, which begins with a backquote; in ordinary code write the form without it" })
+            }
+            r.at += 1
+            // `,.` may reuse the list it splices; treating it as `,@` is allowed (CLHS 2.4.6).
+            let splice = r.at < r.text.len() && (r.text[r.at] == 64 || r.text[r.at] == 46)
+            if splice { r.at += 1 }
+            // The unquoted form is ordinary code, or part of the template around this one, whose commas can stand in it.
+            r.quasi -= 1
+            let x = read_datum(mut rt, mut r)?
+            // Where a symbol is written goes along, as `expand_quasi` makes its cons.
+            let start = start_of_symbol(r, x)
+            r.quasi += 1
+            return helper(mut rt, if splice { "%splice" } else { "%unquote" }, [x, start * 2])?
+        }
+        let x = read_atom(mut rt, mut r)?
+        if r.is_data && is_symbol(x) { note_from_text(mut rt, x) }
         return x
     }
-    if c == 41 { fail stray(mut r) }
-    if c == 39 {
-        r.at += 1
-        // In a template there can be code in it, after a comma.
-        let is_quoted = r.is_quoted
-        r.is_quoted = is_quoted || r.quasi == 0
-        let x = read_datum(mut rt, mut r)?
-        r.is_quoted = is_quoted
-        let form = wrap(mut rt, "QUOTE", x)?
-        note_symbol(mut rt, cdr(form), start_of_symbol(r, x))
-        return form
-    }
-    if c == 35 || c == 1 { check_dispatch_override(mut r, raw_c)? }
-    if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 40 {
-        let at = r.at + 1
-        return read_vector(mut rt, mut r, at)?
-    }
-    if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 39 {
-        r.at += 2
-        let x = read_datum(mut rt, mut r)?
-        let form = wrap(mut rt, "FUNCTION", x)?
-        note_symbol(mut rt, cdr(form), start_of_symbol(r, x))
-        return form
-    }
-    if c == 96 {
-        let start = r.at + 1
-        r.at += 1
-        if r.at + 1 < r.text.len() && r.text[r.at] == 44 && (r.text[r.at + 1] == 64 || r.text[r.at + 1] == 46) { fail wrong_at(mut r, "`,@` cannot stand outside a list") }
-        r.quasi += 1
-        let around = r.holds_template
-        r.holds_template = false
-        let x = read_datum(mut rt, mut r)?
-        r.quasi -= 1
-        let form = expand_quasi(mut rt, x, r.holds_template)?
-        r.holds_template = around || r.quasi > 0
-        if r.quasi == 0 && notes_places(r) { note(mut rt, form, start) }
-        return form
-    }
-    if c == 44 {
-        if r.quasi == 0 {
-            let at = r.at
-            fail wrong(mut r, "a comma outside a backquote", Unread { from: at, to: at + 1, code: "reader-error/comma", help: "a comma belongs in a template, which begins with a backquote; in ordinary code write the form without it" })
-        }
-        r.at += 1
-        // `,.` may reuse the list it splices; treating it as `,@` is allowed (CLHS 2.4.6).
-        let splice = r.at < r.text.len() && (r.text[r.at] == 64 || r.text[r.at] == 46)
-        if splice { r.at += 1 }
-        // The unquoted form is ordinary code, or part of the template around this one, whose commas can stand in it.
-        r.quasi -= 1
-        let x = read_datum(mut rt, mut r)?
-        // Where a symbol is written goes along, as `expand_quasi` makes its cons.
-        let start = start_of_symbol(r, x)
-        r.quasi += 1
-        return helper(mut rt, if splice { "%splice" } else { "%unquote" }, [x, start * 2])?
-    }
-    let x = read_atom(mut rt, mut r)?
-    if r.is_data && is_symbol(x) { note_from_text(mut rt, x) }
-    x
+    rt.nil
 }
 
 /// CLHS 2.4.8.3. The opening parenthesis of #(...) or #N(...) is at `at`.
-@inline(never) fn read_vector(mut rt: Rt, mut r: Reader, at: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+@inline(never) fn read_vector(mut rt: Rt, mut r: Reader, at: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let from = r.at
     let is_sized = at > from + 1
     let n: u64 = 0
@@ -320,7 +524,7 @@ fn read_nested(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Re
 }
 
 /// The objects up to the closing parenthesis. They are data, in a template too, and have no places.
-fn read_parts(mut rt: Rt, mut r: Reader) -> Vec<u64> needs { std.Unsafe } fails { Refused } {
+fn read_parts(mut rt: Rt, mut r: Reader) -> Vec<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let around = (r.quasi, r.in_vector, r.is_quoted)
     r.quasi = 0
     r.in_vector = true
@@ -345,7 +549,7 @@ fn read_parts(mut rt: Rt, mut r: Reader) -> Vec<u64> needs { std.Unsafe } fails 
 }
 
 /// CLHS 2.4.8.11. What follows at `from` is data, in a template too.
-@inline(never) fn read_complex(mut rt: Rt, mut r: Reader, from: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+@inline(never) fn read_complex(mut rt: Rt, mut r: Reader, from: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let start = r.at
     let around = (r.quasi, r.in_vector, r.is_quoted, r.is_test)
     r.at = from
@@ -408,7 +612,7 @@ fn wrap(mut rt: Rt, head: str, x: u64) -> u64 needs { std.Unsafe } fails { Refus
     list_of(rt, [h, x])?
 }
 
-fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let from = r.at - 1
     let around = r.list_at
     r.list_at = from
@@ -417,12 +621,30 @@ fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     let tail = rt.nil
     while true {
         skip_blank(mut rt, mut r)?
-        if r.at >= r.text.len() { fail ended(mut r, "inside a list", from) }
+        if r.at >= r.text.len() {
+            if ensure_more(mut rt, mut r)? { continue }
+            fail ended(mut r, "inside a list", from)
+        }
         let raw = r.text[r.at]
+        if r.macro_char(raw) == 35 && r.at + 1 == r.text.len() { let _ = ensure_more(mut rt, mut r)? }
+        raw = r.text[r.at]
         let c = r.macro_char(raw)
         if c == 41 { r.at += 1; break }
+        if c == 35 || c == 1 {
+            match try_dispatch_override(mut rt, mut r, raw)? {
+                .Skipped => continue
+                .Value(x) => {
+                    r.items.push(x)
+                    continue
+                }
+                .None => {}
+            }
+        }
         let next = r.at + 1
-        if raw == 46 && next == r.text.len() { fail ended(mut r, "inside a list", from) }
+        if raw == 46 && next == r.text.len() {
+            if !ensure_more(mut rt, mut r)? { fail ended(mut r, "inside a list", from) }
+            next = r.at + 1
+        }
         if raw == 46 && next < r.text.len() && r.is_delim(r.text[next]) {
             if r.items.len() == first { fail wrong_at(mut r, "nothing before the dot") }
             r.at += 1
@@ -433,6 +655,14 @@ fn read_list(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
             tail = read_datum(mut rt, mut r)?
             if is_noting && is_symbol(tail) { rt.after_dots.push(tail) }
             skip_blank(mut rt, mut r)?
+            while r.at < r.text.len() && (r.macro_char(r.text[r.at]) == 35 || r.macro_char(r.text[r.at]) == 1) {
+                match try_dispatch_override(mut rt, mut r, r.text[r.at])? {
+                    .Skipped => { skip_blank(mut rt, mut r)? }
+                    .Value(_) => { fail wrong_at(mut r, "only one datum can stand after the dot") }
+                    .None => break
+                }
+            }
+            if r.at >= r.text.len() { let _ = ensure_more(mut rt, mut r)? }
             if r.at >= r.text.len() { fail ended(mut r, "inside a list", from) }
             if r.text[r.at] != 41 {
                 // What arterial lacks is refused here too.
@@ -495,6 +725,54 @@ fn inverse_case(text: [u8], token: bool) -> ReadCase {
     if upper { .Downcase } else if lower { .Upcase } else { .Preserve }
 }
 
+fn read_token_rt(mut rt: Rt, mut r: Reader) -> Token needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let t = Token { text: std.bytes.Bytes.new() }
+    let mode = if r.internal && r.at < r.text.len() && r.text[r.at] == 37 { ReadCase.Preserve }
+        else if r.read_case == ReadCase.Invert { inverse_case(r.text[r.at..r.text.len()], true) }
+        else { r.read_case }
+    let is_first = true
+    let multiple = false // inside |...|
+    while true {
+        if r.at >= r.text.len() {
+            if !ensure_more(mut rt, mut r)? { break }
+        }
+        if !multiple && r.is_delim(r.text[r.at]) { break }
+        let c = r.text[r.at]
+        if r.is_esc_multi(c) {
+            multiple = !multiple
+            t.escaped = true
+        } else if r.is_esc1(c) {
+            r.at += 1
+            t.escaped = true
+            let _ = t.text.push_scalar(next_code_rt(mut rt, mut r, "inside a name, after \\")?)
+            is_first = false
+            continue
+        } else if multiple {
+            let _ = t.text.push_scalar(next_code_rt(mut rt, mut r, "inside |...|")?)
+            is_first = false
+            continue
+        } else if c == 58 {
+            if t.colons == 0 {
+                t.leading_colon = is_first
+                t.prefix = t.text.to_str() ?? "?"
+                t.text = std.bytes.Bytes.new()
+                t.escaped = false
+            } else if r.at != t.colon_end { t.apart = true }
+            t.colons += 1
+            t.colon_end = r.at + 1
+        } else {
+            let p = plain_character(mut r)?
+            t.text.push_byte(if mode == ReadCase.Upcase && p >= 97 && p <= 122 { p - 32 }
+                else if mode == ReadCase.Downcase && p >= 65 && p <= 90 { p + 32 } else { p })
+        }
+        is_first = false
+        r.at += 1
+    }
+    // It may go on, and half of a name must not become a symbol.
+    if multiple || r.may_grow && r.at >= r.text.len() { let from = r.token_at; fail ended(mut r, if multiple { "inside |...|" } else { "inside a name" }, from) }
+    t
+}
+
 fn read_token(mut r: Reader) -> Token fails { Refused } {
     let t = Token { text: std.bytes.Bytes.new() }
     let mode = if r.internal && r.at < r.text.len() && r.text[r.at] == 37 { ReadCase.Preserve }
@@ -551,6 +829,11 @@ fn plain_character(mut r: Reader) -> u8 fails { Refused } {
     c
 }
 
+fn next_code_rt(mut rt: Rt, mut r: Reader, inside: str) -> u32 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if r.at >= r.text.len() { let _ = ensure_more(mut rt, mut r)? }
+    next_code(mut r, inside)?
+}
+
 /// Takes one character, of one to four bytes. The text of a program is always valid UTF-8.
 fn next_code(mut r: Reader, inside: str) -> u32 fails { Refused } {
     if r.at >= r.text.len() { let from = r.token_at; fail ended(mut r, inside, from) }
@@ -567,14 +850,14 @@ fn next_code(mut r: Reader, inside: str) -> u32 fails { Refused } {
 }
 
 /// CLHS 2.4.5. The reader is at the opening quote.
-fn read_string(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+fn read_string(mut rt: Rt, mut r: Reader) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let quote = r.text[r.at].to_u32()
     r.at += 1
     let codes: Vec<u32> = []
     while true {
-        let c = next_code(mut r, "inside a string")?
+        let c = next_code_rt(mut rt, mut r, "inside a string")?
         if c == quote { break }
-        codes.push(if c < 128 && r.is_esc1(c.to_u8()) { next_code(mut r, "inside a string")? } else { c })
+        codes.push(if c < 128 && r.is_esc1(c.to_u8()) { next_code_rt(mut rt, mut r, "inside a string")? } else { c })
     }
     new_string(mut rt, codes)?
 }
@@ -648,14 +931,13 @@ fn named_character(name: str) -> Option<u32> {
     if is_character_code(code) { .Some(code.to_u32()) } else { .None }
 }
 
-fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let raw_c = r.text[r.at]
     let raw_syn = r.syn(raw_c)
     if raw_syn == 117 || raw_syn == 118 { fail refuse_at(r, "SET-MACRO-CHARACTER callback inside compound form is not supported") }
     let c = r.macro_char(raw_c)
     r.token_at = r.at
     if c == 34 { return read_string(mut rt, mut r)? }
-    if c == 35 || c == 1 { check_dispatch_override(mut r, raw_c)? }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 92 { return read_character(mut r)? }
     if c == 35 && r.at + 1 < r.text.len() && r.text[r.at + 1] == 58 { return read_uninterned(mut rt, mut r)? }
     // CLHS 2.4.8.20 to 2.4.8.22.
@@ -690,7 +972,7 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
         fail wrong_token(mut r, "no reader macro starts with this dispatch character and sub-character", "", "")
     }
     let is_internal = r.internal && raw_c == 37
-    let t = read_token(mut r)?
+    let t = read_token_rt(mut rt, mut r)?
     let text = t.text.to_str() ?? fail refuse_at(r, "bad symbol")
     if t.colons > 0 { return read_prefixed(mut rt, mut r, t, text)? }
     if is_internal { return internal(mut rt, text)? }
@@ -725,16 +1007,19 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
 
 /// `#.` (CLHS 2.4.8.6). A value that is known without running any code is found here: that of a variable, a literal and (QUOTE object).
 /// Any other form waits until the whole object has been read, as nothing can run while the reader works: see read_structure.blood.
-@inline(never) fn read_evaluated(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+@inline(never) fn read_evaluated(mut rt: Rt, mut r: Reader) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if !r.internal && rt.settings.len() > 0 && is_false(rt, READ_EVAL) { fail wrong_at(mut r, "#. while *READ-EVAL* is false") }
     let from = r.at
     r.at += 2
     // The form is ordinary code, wherever it stands: a comma directly inside it is an error, and its names are no keywords.
-    let (quasi, is_test, is_quoted) = (r.quasi, r.is_test, r.is_quoted)
+    let (quasi, is_test, is_quoted, had_marks) = (r.quasi, r.is_test, r.is_quoted, r.has_marks)
     r.quasi = 0
     r.is_quoted = true
     r.is_test = false
+    if is_test { r.has_marks = false }
     let x = read_datum(mut rt, mut r)?
+    let x_has_marks = is_test && r.has_marks
+    if is_test { r.has_marks = had_marks }
     r.quasi = quasi
     r.is_test = is_test
     r.is_quoted = is_quoted
@@ -743,7 +1028,12 @@ fn read_atom(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refu
     // that the program gets the error of the evaluation and not one of the reader.
     let is_unset = is_symbol(x) && load(value_cell_of(x)) == rt.undefined && !lacks_variable(x)
     if is_cons(x) && (car(x) != rt.quote || !is_pair(rt, x)) || is_symbol(x) && x != rt.nil && r.has_marks || is_unset {
-        if is_test || quasi > 1 { r.at = from; fail refuse_at(r, "#. before a form other than a variable with a value, a literal or a quoted object is not supported ${if is_test { "after #+ and #-" } else { "in a backquote inside another one" }}") }
+        if is_test {
+            let evaluated = call_read_eval(mut rt, mut r, x, x_has_marks)?
+            r.token_at = NOWHERE
+            return evaluated
+        }
+        if quasi > 1 { r.at = from; fail refuse_at(r, "#. before a form other than a variable with a value, a literal or a quoted object is not supported in a backquote inside another one") }
         let arguments = cons(rt, x, rt.nil)?
         let mark = mark_user_call(mut rt, mut r, standard_symbol(mut rt, "EVAL")?, arguments)?
         if quasi == 0 { return mark }
@@ -785,13 +1075,14 @@ fn radix_at(r: Reader) -> Option<(u64, u64)> {
 }
 
 /// What is no number of this radix is an error, although the standard leaves it undefined.
-fn read_rational(mut rt: Rt, mut r: Reader, radix: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+fn read_rational(mut rt: Rt, mut r: Reader, radix: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if radix < 2 || radix > 36 { fail wrong_token(mut r, "a radix must be from 2 to 36", "", "") }
+    if r.at >= r.text.len() { let _ = ensure_more(mut rt, mut r)? }
     if r.at >= r.text.len() { let from = r.token_at; fail ended(mut r, "after #", from) }
     let mode = r.read_case
     r.read_case = .Upcase
     defer { r.read_case = mode }
-    let t = read_token(mut r)?
+    let t = read_token_rt(mut rt, mut r)?
     // The standard leaves these undefined, and SBCL reads them.
     if !t.escaped && t.colons == 0 && (t.text.len() == 0 || is_decimal(t.text)) { fail refuse_at(r, "a space after the radix, or a dot after the digits, is not supported") }
     match if t.escaped || t.colons > 0 { Numeric.None } else { rational_syntax(t.text, radix) } {
@@ -853,9 +1144,9 @@ fn read_prefixed(mut rt: Rt, mut r: Reader, t: Token, text: str) -> u64 needs { 
 }
 
 /// The reader is at `#:`. Each time it is a new symbol, of no package.
-fn read_uninterned(mut rt: Rt, mut r: Reader) -> u64 needs { std.Unsafe } fails { Refused } {
+fn read_uninterned(mut rt: Rt, mut r: Reader) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     r.at += 2
-    let t = read_token(mut r)?
+    let t = read_token_rt(mut rt, mut r)?
     let text = t.text.to_str() ?? fail refuse_at(r, "bad symbol")
     if t.colons > 0 || !t.escaped && numeric_syntax(t.text) == Numeric.Integer { fail wrong_token(mut r, "#: needs the name of a symbol", "", "") }
     if !t.escaped && (text == "" || numeric_syntax(t.text) != Numeric.None || is_only_dots(text) && text != ".") { fail refuse_at(r, "#: before this name is not supported") }
