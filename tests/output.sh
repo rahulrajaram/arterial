@@ -71,10 +71,17 @@ for order in "--print-values --diagnostics d.json" "--diagnostics d.json --print
 done
 run nothing.lisp; check "no such file" 2 '' 'arterial: cannot read nothing.lisp\n'
 
-# Output that cannot be written ends the program at once.
+# What goes to a closed output is lost without an error. Its number stays taken, so that no file opened later gets the text.
 echo '(princ "a") (princ "b" *error-output*)' >w.lisp
+: >out; timeout 20 "$program" w.lisp >&- 2>err; code=$?; check "closed output" 0 '' b
+echo '(tagbody again (go again))' >n.lisp
+"$program" n.lisp <&- >&- 2>&- & pid=$!
+taken() { local n; for n in 0 1 2; do [ "$(readlink /proc/$pid/fd/$n)" = /dev/null ] || return 1; done; }
+for ((i = 0; i < 200; i++)); do ! taken || break; sleep 0.05; done
+count=$((count + 1)); taken || { bad=$((bad + 1)); echo "FAIL closed input and outputs: $(ls -l /proc/$pid/fd)"; }
+kill -KILL $pid; wait $pid 2>/dev/null
+# Output that cannot be written ends the program at once.
 none='arterial: the output cannot be written\n'
-: >out; timeout 20 "$program" w.lisp >&- 2>err; code=$?; check "closed output" 2 '' "$none"
 if [ -e /dev/full ]; then
   timeout 20 "$program" w.lisp >/dev/full 2>err; code=$?; check "full output" 2 '' "$none"
   echo '1 2' >v.lisp

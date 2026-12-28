@@ -16,6 +16,9 @@ top-level form, by `finish-output` and `force-output`, for each line on a termin
 - if a signal comes just while the program itself writes the buffer: then what is not yet written is lost, rather than some of it written twice;
 - if arterial itself breaks (`blood trap`) while it makes the text of a number, a name or a string.
 
+If standard output is closed when the program starts (`>&-`), what it writes there goes nowhere ✓, without an error: Blood gives a closed standard input or output `/dev/null`, so that no file opened later takes its number.
+Output that fails for another reason, such as a full disk, ends the program with exit status 2.
+
 ## Sizes
 
 | Limit | Beyond it | Why, and a way round |
@@ -93,7 +96,7 @@ None is known at this revision. Where the standard leaves a choice, see [KNOWN-D
 ## Missing
 
 - **Platform:** Linux on x86-64 only.
-- **Blood** is pre-alpha itself. arterial needs exactly version 0.0.22; another one may not build it.
+- **Blood** is pre-alpha itself. arterial needs exactly version 0.0.24; another one may not build it.
 - **Language:** most programs written for other Lisps need something that is still missing. We ran 200 everyday forms on 2026-12-25: 67 work, 133 are refused, and
   none gave a wrong answer. The next section lists what is missing. `spec/symbols.tsv` says for each of the 978 names of the standard what works.
 

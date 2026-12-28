@@ -46,7 +46,7 @@ run build-stress compile stress build arterial_stress.main -o "$out/stress/arter
 run stores tests/stores.py
 # Optimized, the unit tests need a third of the time, with the same traps. Blood then runs one after the other, so there are several of it.
 mapfile -t files < <(grep -lrE '^test "' --include='*.blood' src pkg | sort)
-# When a source file is added, Blood 0.0.22 tests without its cache from then on, so each list of files has its own databases.
+# When a source file is added, Blood 0.0.24 tests without its cache from then on, so each list of files has its own databases.
 list=$(find src pkg -name '*.blood' | LC_ALL=C sort | cksum | cut -d' ' -f1)
 parts=8
 for ((i = 0; i < parts; i++)); do
