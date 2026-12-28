@@ -468,9 +468,11 @@ static void art_ffi_zero_ret(void *ret, uint32_t ret_code) {
 
 static void art_ffi_closure_handler(ffi_cif *cif, void *ret, void **args, void *user_data) {
     (void)cif;
+    int saved_errno = errno;
     ArtFfiCallback *cb = (ArtFfiCallback *)user_data;
     if (!cb || !cb->in_use) {
         if (cb) art_ffi_zero_ret(ret, cb->ret_code);
+        errno = saved_errno;
         return;
     }
     if (t_cb_depth == 0 || t_cb_state_stack[t_cb_depth - 1] == 0) {
@@ -478,6 +480,7 @@ static void art_ffi_closure_handler(ffi_cif *cif, void *ret, void **args, void *
         // or outside an active Arterial foreign-call. Never touch r13!
         atomic_fetch_add_explicit(&g_unregistered_refusals, 1, memory_order_relaxed);
         art_ffi_zero_ret(ret, cb->ret_code);
+        errno = saved_errno;
         return;
     }
     int32_t rc = arterial_ffi_callback_dispatch(
@@ -488,6 +491,7 @@ static void art_ffi_closure_handler(ffi_cif *cif, void *ret, void **args, void *
     if (rc != 0) {
         art_ffi_zero_ret(ret, cb->ret_code);
     }
+    errno = saved_errno;
 }
 
 int32_t arterial_ffi_cb_create(uint64_t lisp_fn, uint32_t ret_type,
@@ -603,13 +607,21 @@ int32_t arterial_ffi_cb_free(uint64_t code_ptr) {
 }
 
 uint64_t arterial_ffi_cb_len(void) {
-    return g_cb_len;
+    pthread_mutex_lock(&g_cb_mutex);
+    uint64_t n = g_cb_len;
+    pthread_mutex_unlock(&g_cb_mutex);
+    return n;
 }
 
 uint64_t arterial_ffi_cb_get_fn(uint64_t idx) {
-    if (idx >= g_cb_len) return 0;
-    ArtFfiCallback *cb = g_callbacks[idx];
-    return (cb && cb->in_use) ? cb->lisp_fn : 0;
+    pthread_mutex_lock(&g_cb_mutex);
+    uint64_t fn = 0;
+    if (idx < g_cb_len) {
+        ArtFfiCallback *cb = g_callbacks[idx];
+        if (cb && cb->in_use) fn = cb->lisp_fn;
+    }
+    pthread_mutex_unlock(&g_cb_mutex);
+    return fn;
 }
 
 void arterial_ffi_cb_set_fn(uint64_t idx, uint64_t lisp_fn) {
@@ -621,19 +633,27 @@ void arterial_ffi_cb_set_fn(uint64_t idx, uint64_t lisp_fn) {
 }
 
 uint32_t arterial_ffi_cb_ret_code(uint64_t idx) {
-    if (idx >= g_cb_len || !g_callbacks[idx]) return ART_FFI_VOID;
-    return g_callbacks[idx]->ret_code;
+    pthread_mutex_lock(&g_cb_mutex);
+    uint32_t code = (idx < g_cb_len && g_callbacks[idx]) ? g_callbacks[idx]->ret_code : ART_FFI_VOID;
+    pthread_mutex_unlock(&g_cb_mutex);
+    return code;
 }
 
 uint32_t arterial_ffi_cb_n_args(uint64_t idx) {
-    if (idx >= g_cb_len || !g_callbacks[idx]) return 0;
-    return g_callbacks[idx]->n_args;
+    pthread_mutex_lock(&g_cb_mutex);
+    uint32_t n = (idx < g_cb_len && g_callbacks[idx]) ? g_callbacks[idx]->n_args : 0;
+    pthread_mutex_unlock(&g_cb_mutex);
+    return n;
 }
 
 uint32_t arterial_ffi_cb_arg_code(uint64_t idx, uint32_t arg_idx) {
-    if (idx >= g_cb_len || !g_callbacks[idx]) return ART_FFI_VOID;
-    if (arg_idx >= g_callbacks[idx]->n_args) return ART_FFI_VOID;
-    return g_callbacks[idx]->arg_codes[arg_idx];
+    pthread_mutex_lock(&g_cb_mutex);
+    uint32_t code = ART_FFI_VOID;
+    if (idx < g_cb_len && g_callbacks[idx] && arg_idx < g_callbacks[idx]->n_args) {
+        code = g_callbacks[idx]->arg_codes[arg_idx];
+    }
+    pthread_mutex_unlock(&g_cb_mutex);
+    return code;
 }
 
 uint64_t arterial_ffi_cb_read_arg(uint64_t args_ptr, uint32_t arg_idx, uint32_t type_code) {

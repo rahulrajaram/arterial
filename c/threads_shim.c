@@ -292,6 +292,7 @@ struct ArterialShared {
     // Compiled stub addresses (copied into each worker ctx).
     uint64_t enter_at;
     uint64_t enter_closure_at;
+    uint64_t enter_callback_at;
     uint64_t resume_at;
     uint64_t unwind_at;
     uint64_t go_on_at;
@@ -686,6 +687,7 @@ uint64_t arterial_shared_get_field(uint64_t sp, uint64_t which) {
         case 37: return s->net_error_kw;
         case 38: return s->timeout_kw;
         case 39: return s->symbol_free_head;
+        case 42: return s->enter_callback_at;
         default: return 0;
     }
 }
@@ -713,6 +715,7 @@ void arterial_shared_set_field(uint64_t sp, uint64_t which, uint64_t val) {
         case 37: s->net_error_kw = val; break;
         case 38: s->timeout_kw = val; break;
         case 39: s->symbol_free_head = val; break;
+        case 42: s->enter_callback_at = val; break;
         default: break;
     }
 }

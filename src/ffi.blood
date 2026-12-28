@@ -493,7 +493,13 @@ fn ffi_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             store(state_buf + 21 * 8, rt.collections)
             store(state_buf + 22 * 8, rt.bytes_copied)
             store(state_buf + 23 * 8, rt.allocated)
-            store(state_buf + 24 * 8, if !rt.is_worker { internal(mut rt, "%foreign-pointer")? } else { 0 })
+            let ptr_tag: u64 = try {
+                internal(mut rt, "%foreign-pointer")?
+            } catch {
+                Refused { .. } => 0
+            }
+            store(state_buf + 24 * 8, ptr_tag)
+            store(state_buf + 25 * 8, if rt.is_worker { 1 } else { 0 })
             Sys.ffi_cb_call_enter(state_buf)
             ffi_enter_blocked(rt)
             let rc = Sys.ffi_call(fn_ptr, ret_code, atypes_buf, n_args.to_u32(), avals_buf, retbuf, errbuf, FFI_ERR_LEN)
@@ -602,8 +608,12 @@ fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 
     let outer_rbp = load(state_buf + 7 * 8)
     let outer_top = load(state_buf + 8 * 8)
 
+    let saved_held_len: u64 = 0
+    let saved_seg_n: u64 = 0
     if mt {
         Sys.gc_leave_blocked(tp)
+        saved_held_len = Sys.thread_get_field(tp, 9)
+        saved_seg_n = Sys.thread_get_field(tp, 14)
     }
 
     // Save outer context fields that the outer %ffi-call frame depends on.
@@ -660,7 +670,7 @@ fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 
         shared_sym_count_addr: Sys.shared_field_addr(shared, 15)
         shared_sym_free_addr: Sys.shared_field_addr(shared, 39)
         shared_const_addr: Sys.shared_field_addr(shared, 16)
-        is_worker: mt
+        is_worker: load(state_buf + 25 * 8) != 0
         enter_at: Sys.shared_get_field(shared, 22)
         enter_closure_at: Sys.shared_get_field(shared, 35)
         enter_callback_at: enter_cb_at
@@ -669,6 +679,21 @@ fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 
         go_on_at: Sys.shared_get_field(shared, 25)
         stop_at: Sys.shared_get_field(shared, 26)
         begin_at: Sys.shared_get_field(shared, 27)
+    }
+    if mt {
+        let held_base = Sys.thread_get_field(tp, 8)
+        if held_base != 0 {
+            for i in 0..saved_held_len {
+                cb_rt.held.push(load(held_base + i * 8))
+            }
+        }
+        let seg_base = Sys.thread_get_field(tp, 15)
+        if seg_base != 0 {
+            for i in 0..saved_seg_n {
+                let at = seg_base + i * 24
+                cb_rt.extra_segments.push(Segment { rsp: load(at), rbp: load(at + 8), top: load(at + 16) })
+            }
+        }
     }
     cb_rt.extra_segments.push(Segment { rsp: outer_rsp, rbp: outer_rbp, top: outer_top })
     for _ in 0..16 { cb_rt.made.push(Made {}) }
@@ -680,6 +705,13 @@ fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 
     let n_args = Sys.ffi_cb_n_args(cb_idx)
     let ret_code = Sys.ffi_cb_ret_code(cb_idx)
     let ptr_tag = load(state_buf + 24 * 8)
+    if ptr_tag == 0 {
+        ptr_tag = try {
+            internal(mut cb_rt, "%foreign-pointer")?
+        } catch {
+            Refused { .. } => 0
+        }
+    }
     let args_buf = ctx + PAGE + FFI_CB_ARGS_OFF
     store(args_buf, n_args.to_u64())
 
@@ -689,7 +721,12 @@ fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 
         let bits = Sys.ffi_cb_read_arg(args_ptr, i, acode)
         let boxed: Outcome = try {
             if acode == FFI_TYPE_POINTER {
-                ffi_make_ptr_with_tag(mut cb_rt, ptr_tag, bits)?
+                if ptr_tag == 0 {
+                    failed = true
+                    .Value(cb_rt.nil)
+                } else {
+                    ffi_make_ptr_with_tag(mut cb_rt, ptr_tag, bits)?
+                }
             } else {
                 ffi_encode_value(mut cb_rt, acode, bits)?
             }
@@ -801,7 +838,25 @@ fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 
     store(ctx + CTX_CHAIN, saved_chain)
 
     if mt {
-        sync_thread_roots(cb_rt)
+        // Sync forwarded outer held roots and restore outer segment list before re-entering BLOCKED.
+        let held_base = Sys.thread_get_field(tp, 8)
+        if held_base != 0 {
+            for i in 0..saved_held_len {
+                store(held_base + i * 8, cb_rt.held[i])
+            }
+            Sys.thread_set_field(tp, 9, saved_held_len)
+        }
+        let seg_base = Sys.thread_get_field(tp, 15)
+        if seg_base != 0 {
+            for i in 0..saved_seg_n {
+                let s = cb_rt.extra_segments[i]
+                let at = seg_base + i * 24
+                store(at, s.rsp)
+                store(at + 8, s.rbp)
+                store(at + 16, s.top)
+            }
+            Sys.thread_set_field(tp, 14, saved_seg_n)
+        }
         Sys.gc_enter_blocked(tp, 1)
     }
     rc

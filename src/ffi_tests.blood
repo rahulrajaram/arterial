@@ -255,3 +255,58 @@ test "ffi callback errors on bad args and freeing unknown pointer" {
         }
     }
 }
+
+test "ffi qsort callback fired from spawned worker thread with GC" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((qsort-fn (arterial:foreign-symbol "qsort"))
+       (n 8)
+       (vals (list 42 -7 19 0 100 -100 5 1))
+       (cb-count 0)
+       (lk (arterial:make-lock "cb-lock"))
+       (cmp (arterial:make-foreign-callback
+              (lambda (a b)
+                (arterial:with-lock-held (lk)
+                  (setq cb-count (+ cb-count 1)))
+                (when (= cb-count 3)
+                  (arterial:gc))
+                (let ((x (arterial:foreign-ref a :int32 0))
+                      (y (arterial:foreign-ref b :int32 0))
+                      (tmp (list cb-count 'worker-alive)))
+                  (declare (ignore tmp))
+                  (cond ((< x y) -1)
+                        ((> x y) 1)
+                        (t 0))))
+              :int :pointer :pointer))
+       (buf (arterial:foreign-alloc (* n 4))))
+  (let ((i 0))
+    (dolist (v vals)
+      (setf (arterial:foreign-ref buf :int32 (* i 4)) v)
+      (setq i (+ i 1))))
+  ;; Warm lazy FFI functions on main thread before spawning worker.
+  (arterial:foreign-ref buf :int32 0)
+  (arterial:foreign-call qsort-fn :void :pointer buf :uint64 0 :uint64 4 :pointer cmp)
+  (arterial:gc)
+  (let ((w (arterial:make-thread
+             (lambda ()
+               (arterial:foreign-call qsort-fn :void :pointer buf :uint64 n :uint64 4 :pointer cmp)
+               :sorted)
+             :name "ffi-cb-worker")))
+    (arterial:gc)
+    (let ((status (arterial:join-thread w))
+          (sorted nil))
+      (dotimes (j n)
+        (push (arterial:foreign-ref buf :int32 (* j 4)) sorted))
+      (arterial:free-foreign-callback cmp)
+      (arterial:foreign-free buf)
+      (list status (reverse sorted) (> cb-count 0)))))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(:SORTED (-100 -7 0 1 5 19 42 100) T)"
+            }
+        }
+    }
+}
