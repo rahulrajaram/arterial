@@ -42,7 +42,7 @@ FAMILIES = {
     'outputs': (r'STANDARD_INPUT|STANDARD_OUTPUT|ERROR_OUTPUT|TERMINAL', lambda n, _: n in (0, 1, 2, 3)),
     'first words of an image': (r'IMAGE_(?!END$)\w+', lambda n, all: n <= all['IMAGE_RECORDS']),
     'first words of a definition in an image': (r'READY_\w+', lambda n, all: n <= all['READY_START']),
-    'names in an image': (r'NAME_(STANDARD|INTERNAL|VARIABLE|KEYWORD|ARTERIAL|ASDF|UIOP|GRAY)', below(8)),
+    'names in an image': (r'NAME_(STANDARD|INTERNAL|VARIABLE|KEYWORD|ARTERIAL|ASDF|UIOP|GRAY|MOP)', below(9)),
     'places in an image': (r'PLACE_(SYMBOL|CONSTANT|UNIT)', below(16)),
     'reasons to stop': (r'WANTS_\w+', below(256)),
 }

@@ -1,0 +1,159 @@
+/// Unit tests for the built-in MOP compatibility package (package 10).
+namespace arterial
+
+fn mop_last_line(program: str) -> str needs { Sys, execmem.Sys, std.Unsafe } {
+    let out = result_of(program)
+    let lines = out.split("\n")
+    if lines.len() >= 2 && lines[lines.len() - 1] == "" { lines[lines.len() - 2].clone() } else { out }
+}
+
+test "MOP package exports, CL re-exports, protection, and isolation" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        assert result_of("(list (package-name (find-package \"MOP\")) (find-symbol \"CLASS-SLOTS\" \"COMMON-LISP\") (find-symbol \"SLOT-DEFINITION-NAME\" \"COMMON-LISP\") (eq 'mop:class-name 'cl:class-name) (eq 'mop:class-of 'cl:class-of) (eq 'mop:compute-applicable-methods 'cl:compute-applicable-methods) (eq 'mop:method-qualifiers 'cl:method-qualifiers))") == "(\"MOP\" NIL NIL T T T T)\n"
+        assert result_of("(let ((syms nil)) (do-external-symbols (s \"MOP\") (push (symbol-name s) syms)) (length syms))") == "24\n"
+        assert result_of("(every (lambda (n) (eq (nth-value 1 (find-symbol n \"MOP\")) :external)) '(\"CLASS-DIRECT-SLOTS\" \"CLASS-DIRECT-SUBCLASSES\" \"CLASS-DIRECT-SUPERCLASSES\" \"CLASS-FINALIZED-P\" \"CLASS-NAME\" \"CLASS-OF\" \"CLASS-PRECEDENCE-LIST\" \"CLASS-SLOTS\" \"COMPUTE-APPLICABLE-METHODS\" \"COMPUTE-SLOTS\" \"ENSURE-FINALIZED\" \"FINALIZE-INHERITANCE\" \"GENERIC-FUNCTION-LAMBDA-LIST\" \"GENERIC-FUNCTION-METHODS\" \"METHOD-QUALIFIERS\" \"METHOD-SPECIALIZERS\" \"SLOT-DEFINITION-ALLOCATION\" \"SLOT-DEFINITION-INITARGS\" \"SLOT-DEFINITION-INITFORM\" \"SLOT-DEFINITION-INITFUNCTION\" \"SLOT-DEFINITION-NAME\" \"SLOT-DEFINITION-READERS\" \"SLOT-DEFINITION-TYPE\" \"SLOT-DEFINITION-WRITERS\"))") == "T\n"
+        assert result_of("(rename-package \"MOP\" \"MOP2\")") == "refused: another name for the package MOP is not supported"
+        assert result_of("(delete-package \"MOP\")") == "refused: DELETE-PACKAGE of MOP is not supported"
+        assert result_of("(defpackage \"MOP\" (:use \"CL\"))") == "refused: DEFPACKAGE of MOP, which is a standard package or the nickname of one that exists"
+        assert result_of("(list (fboundp 'mop:class-slots) (fboundp 'mop:finalize-inheritance) (fboundp 'mop:slot-definition-name) (fboundp 'mop:generic-function-lambda-list))") == "(T T T T)\n"
+    } }
+}
+
+test "MOP class hierarchy, precedence list, direct superclasses and subclasses" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(defclass base () ())
+(defclass left (base) ())
+(defclass right (base) ())
+(defclass leaf (left right) ())
+(list
+  (mapcar #'class-name (mop:class-direct-superclasses (find-class 'leaf)))
+  (mapcar #'class-name (mop:class-direct-superclasses (find-class 'base)))
+  (mop:class-direct-superclasses (find-class t))
+  (let ((subs (mapcar #'class-name (mop:class-direct-subclasses (find-class 'base)))))
+    (and (member 'left subs) (member 'right subs) (= (length subs) 2)))
+  (mapcar #'class-name (mop:class-precedence-list (find-class 'leaf)))
+  (mapcar #'class-name (mop:class-precedence-list (find-class 'integer)))
+  (let ((sup (mop:class-direct-superclasses (find-class 'leaf))))
+    (setf (car sup) nil)
+    (mapcar #'class-name (mop:class-direct-superclasses (find-class 'leaf))))
+  (handler-case (mop:class-precedence-list 42) (type-error () :t)))
+"#
+        assert mop_last_line(prog) == "((LEFT RIGHT) (STANDARD-OBJECT) NIL T (LEAF LEFT RIGHT BASE STANDARD-OBJECT T) (INTEGER RATIONAL REAL NUMBER T) (LEFT RIGHT) :T)"
+    } }
+}
+
+test "MOP class-finalized-p, finalize-inheritance, and ensure-finalized" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(defclass pending-child (pending-parent) ((y :initform 2)))
+(let ((before (mop:class-finalized-p (find-class 'pending-child)))
+      (ensure-nil (eq (mop:ensure-finalized (find-class 'pending-child) nil) (find-class 'pending-child)))
+      (still-unfinalized (mop:class-finalized-p (find-class 'pending-child)))
+      (cpl-err (handler-case (mop:class-precedence-list (find-class 'pending-child)) (error () :err)))
+      (slots-err (handler-case (mop:class-slots (find-class 'pending-child)) (error () :err)))
+      (fin-err (handler-case (mop:finalize-inheritance (find-class 'pending-child)) (error () :err)))
+      (ens-err (handler-case (mop:ensure-finalized (find-class 'pending-child) t) (error () :err))))
+  (eval '(defclass pending-parent () ((x :initform 1))))
+  (let* ((cls (find-class 'pending-child))
+         (after (mop:class-finalized-p cls))
+         (fin-ret (eq (mop:finalize-inheritance cls) cls))
+         (ens-ret (eq (mop:ensure-finalized cls) cls))
+         (slot-names (mapcar #'mop:slot-definition-name (mop:class-slots cls)))
+         (builtin-fin (mop:class-finalized-p (find-class 'string))))
+    (list before ensure-nil still-unfinalized cpl-err slots-err fin-err ens-err after fin-ret ens-ret slot-names builtin-fin)))
+"#
+        assert mop_last_line(prog) == "(NIL T NIL :ERR :ERR :ERR :ERR T T T (X Y) T)"
+    } }
+}
+
+test "MOP direct and effective slots with single and multiple inheritance and slot-definition accessors" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(defclass a ()
+  ((x :initarg :x :initform 10 :type real :reader a-x)
+   (shared :allocation :class :initform :from-a :accessor a-shared)))
+(defclass b ()
+  ((x :initarg :alt-x :initform 20 :type integer :writer set-b-x)
+   (y :initarg :y :type string :accessor b-y)))
+(defclass c (a b)
+  ((z :initform (+ 1 2) :accessor c-z)))
+(flet ((slot-info (s)
+         (list (mop:slot-definition-name s)
+               (mop:slot-definition-initargs s)
+               (mop:slot-definition-type s)
+               (mop:slot-definition-allocation s)
+               (mop:slot-definition-initform s)
+               (and (mop:slot-definition-initfunction s)
+                    (funcall (mop:slot-definition-initfunction s)))
+               (mop:slot-definition-readers s)
+               (mop:slot-definition-writers s))))
+  (let* ((c (find-class 'c))
+         (a (find-class 'a))
+         (b (find-class 'b))
+         (eff (mop:class-slots c))
+         (comp (mop:compute-slots c))
+         (dir-a (mop:class-direct-slots a))
+         (dir-b (mop:class-direct-slots b))
+         (eff-x (find 'x eff :key #'mop:slot-definition-name))
+         (eff-s (find 'shared eff :key #'mop:slot-definition-name))
+         (eff-y (find 'y eff :key #'mop:slot-definition-name))
+         (eff-z (find 'z eff :key #'mop:slot-definition-name)))
+    (list
+      (equal (mapcar #'mop:slot-definition-name eff)
+             (mapcar #'mop:slot-definition-name comp))
+      (mapcar #'slot-info dir-a)
+      (mapcar #'slot-info dir-b)
+      (list (mop:slot-definition-name eff-x)
+            (let ((ia (mop:slot-definition-initargs eff-x)))
+              (and (member :x ia) (member :alt-x ia) (= (length ia) 2)))
+            (mop:slot-definition-type eff-x)
+            (mop:slot-definition-allocation eff-x)
+            (mop:slot-definition-initform eff-x)
+            (funcall (mop:slot-definition-initfunction eff-x)))
+      (list (mop:slot-definition-name eff-s)
+            (mop:slot-definition-allocation eff-s)
+            (mop:slot-definition-initform eff-s)
+            (funcall (mop:slot-definition-initfunction eff-s)))
+      (list (mop:slot-definition-name eff-y)
+            (mop:slot-definition-type eff-y)
+            (mop:slot-definition-initform eff-y)
+            (mop:slot-definition-initfunction eff-y))
+      (list (mop:slot-definition-name eff-z)
+            (mop:slot-definition-initform eff-z)
+            (funcall (mop:slot-definition-initfunction eff-z)))
+      (mop:class-direct-slots (find-class 'integer))
+      (handler-case (mop:slot-definition-name 42) (type-error () :t)))))
+"#
+        assert mop_last_line(prog) == "(T ((X (:X) REAL :INSTANCE 10 10 (A-X) NIL) (SHARED NIL T :CLASS :FROM-A :FROM-A (A-SHARED) ((SETF A-SHARED)))) ((X (:ALT-X) INTEGER :INSTANCE 20 20 NIL (SET-B-X)) (Y (:Y) STRING :INSTANCE NIL NIL (B-Y) ((SETF B-Y)))) (X T (AND REAL INTEGER) :INSTANCE 10 10) (SHARED :CLASS :FROM-A :FROM-A) (Y STRING NIL NIL) (Z (+ 1 2) 3) NIL :T)"
+    } }
+}
+
+test "MOP generic-function and method introspection" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(defgeneric gf1 (x y &optional z))
+(defmethod gf1 ((x integer) (y string) &optional z) (list x y z))
+(defmethod gf1 :before ((x real) (y t) &optional z) (declare (ignore x y z)))
+(defmethod implicit-gf ((a number)) a)
+(let* ((ms (mop:generic-function-methods #'gf1))
+       (app (mop:compute-applicable-methods #'gf1 (list 1 "hi")))
+       (m0 (car app))
+       (m1 (cadr app)))
+  (list
+    (mop:generic-function-lambda-list #'gf1)
+    (length (mop:generic-function-lambda-list #'implicit-gf))
+    (mop:generic-function-lambda-list #'class-name)
+    (length ms)
+    (length app)
+    (mop:method-qualifiers m0)
+    (mapcar #'class-name (mop:method-specializers m0))
+    (mop:method-qualifiers m1)
+    (mapcar #'class-name (mop:method-specializers m1))
+    (handler-case (mop:generic-function-lambda-list #'car) (type-error () :t))
+    (handler-case (mop:generic-function-methods #'car) (type-error () :t))
+    (handler-case (mop:method-specializers 99) (type-error () :t))))
+"#
+        assert mop_last_line(prog) == "((X Y &OPTIONAL Z) 1 (CLASS) 2 2 NIL (INTEGER STRING) (:BEFORE) (REAL T) :T :T :T)"
+    } }
+}
