@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1333] = [
+const LIBRARY: [Definition; 1337] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -3351,6 +3351,98 @@ const LIBRARY: [Definition; 1333] = [
                     (%pathname-match-field (pathname-name pathname) (pathname-name wildcard))
                     (%pathname-match-field (pathname-type pathname) (pathname-type wildcard))
                     (%pathname-match-field (pathname-version pathname) (pathname-version wildcard))))))))"# },
+    Definition { name: "%translate-path-case", text: r#"(defun %translate-path-case (value source-logical target-logical)
+  (cond ((not (%textp value)) value)
+        ((and target-logical (not source-logical)) (string-upcase value))
+        ((and (not target-logical) source-logical) (%pathname-part value :common))
+        (t value)))"# },
+    Definition { name: "%match-dir-step", text: r#"(defun %match-dir-step (sp fp si fi)
+  (let ((sn (length sp)) (fn (length fp)))
+    (cond ((= fi fn) (values (= si sn) nil))
+          ((eq (aref fp fi) :wild-inferiors)
+           (let ((k si) (found nil) (caps nil))
+             (tagbody try
+               (multiple-value-bind (ok rest) (%match-dir-step sp fp k (1+ fi))
+                 (if ok
+                     (let ((taken nil) (m k))
+                       (tagbody collect
+                         (when (> m si)
+                           (setq m (1- m))
+                           (push (aref sp m) taken)
+                           (go collect)))
+                       (setq found t caps (cons (cons :multi taken) rest)))
+                     (when (< k sn)
+                       (setq k (1+ k))
+                       (go try)))))
+             (values found caps)))
+          ((>= si sn) (values nil nil))
+          ((eq (aref fp fi) :wild)
+           (multiple-value-bind (ok rest) (%match-dir-step sp fp (1+ si) (1+ fi))
+             (if ok (values t (cons (cons :single (aref sp si)) rest)) (values nil nil))))
+          ((equal (aref sp si) (aref fp fi)) (%match-dir-step sp fp (1+ si) (1+ fi)))
+          (t (values nil nil)))))"# },
+    Definition { name: "%translate-pathname-directory", text: r#"(defun %translate-pathname-directory (source-dir from-dir to-dir source-logical target-logical)
+  (cond ((null to-dir)
+         (and source-dir
+              (cons (car source-dir)
+                    (mapcar (lambda (d) (%translate-path-case d source-logical target-logical)) (cdr source-dir)))))
+        ((null from-dir)
+         (if source-dir
+             (cons (car source-dir)
+                   (mapcar (lambda (d) (%translate-path-case d source-logical target-logical)) (cdr source-dir)))
+             to-dir))
+        ((not (some (lambda (d) (%memq d '(:wild :wild-inferiors))) (cdr to-dir)))
+         (cons (if (eq (car to-dir) :absolute) :absolute (if (consp source-dir) (car source-dir) (car to-dir)))
+               (cdr to-dir)))
+        (t (let* ((sp (coerce (if (consp source-dir) (cdr source-dir) nil) 'vector))
+                  (fp (coerce (if (consp from-dir) (cdr from-dir) nil) 'vector))
+                  (captures (nth-value 1 (%match-dir-step sp fp 0 0)))
+                  (head (if (eq (car to-dir) :absolute) :absolute (if (consp source-dir) (car source-dir) (car to-dir))))
+                  (out (list head)))
+             (dolist (part (cdr to-dir))
+               (cond ((eq part :wild)
+                      (let ((cap (car captures)))
+                        (setq captures (cdr captures))
+                        (unless cap
+                          (error "Wildcard mismatch in TRANSLATE-PATHNAME: ~S ~S" from-dir to-dir))
+                        (when (eq (car cap) :multi)
+                          (error ":WILD-INFERIORS is not paired in from and to patterns: ~S ~S" from-dir to-dir))
+                        (push (%translate-path-case (cdr cap) source-logical target-logical) out)))
+                     ((eq part :wild-inferiors)
+                      (let ((cap (car captures)))
+                        (setq captures (cdr captures))
+                        (when (and cap (eq (car cap) :single))
+                          (error ":WILD-INFERIORS is not paired in from and to patterns: ~S ~S" from-dir to-dir))
+                        (when cap
+                          (dolist (d (cdr cap))
+                            (push (%translate-path-case d source-logical target-logical) out)))))
+                     (t (push part out))))
+             (let ((result (%reverse out)))
+               (if (equal result '(:relative)) nil result))))))"# },
+    Definition { name: "TRANSLATE-PATHNAME", text: r#"(defun translate-pathname (source from-wildcard to-wildcard &key)
+  (let ((src (pathname source))
+        (from (pathname from-wildcard))
+        (to (pathname to-wildcard)))
+    (unless (pathname-match-p src from)
+      (error "Pathname ~S does not match ~S in TRANSLATE-PATHNAME" src from))
+    (let* ((src-logical (typep src 'logical-pathname))
+           (to-logical (typep to 'logical-pathname))
+           (dir (%translate-pathname-directory (pathname-directory src) (pathname-directory from) (pathname-directory to) src-logical to-logical))
+           (to-name (pathname-name to))
+           (name (if (or (null to-name) (eq to-name :wild))
+                     (%translate-path-case (pathname-name src) src-logical to-logical)
+                     to-name))
+           (to-type (pathname-type to))
+           (type (if (or (null to-type) (eq to-type :wild))
+                     (%translate-path-case (pathname-type src) src-logical to-logical)
+                     to-type))
+           (to-version (pathname-version to))
+           (version (if (or (null to-version) (eq to-version :wild))
+                        (pathname-version src)
+                        to-version)))
+      (if to-logical
+          (%make-structure logical-pathname dir name type version (pathname-host to))
+          (%make-structure pathname dir name type version)))))"# },
     Definition { name: "READTABLEP", text: r#"(defun readtablep (object) (%structure-p object readtable))"# },
     Definition { name: "COPY-PPRINT-DISPATCH", text: r#"(defun copy-pprint-dispatch (&optional (table *print-pprint-dispatch*))
   (let ((entries (cond ((null table) nil)
