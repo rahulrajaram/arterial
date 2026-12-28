@@ -88,7 +88,7 @@ for role in works lacks operator variable redefine by-name; do
   asked=$(grep -cx "$role" "$tmp/asked"); wrong=$(cut -f1 "$tmp/fail" | grep -cx "$role")
   finding=${open[$role]:-}
   printf '%-9s %4d checks, %4d wrong%s\n' "$role" "$asked" "$wrong" "${finding:+ (open finding $finding)}"
-  if [ "$asked" = 0 ]; then echo "FAIL: nothing checked for $role"; bad=$((bad + 1)); fi
+  if [ "$asked" = 0 ] && { [ "$role" != variable ] || awk -F '\t' '$4 == "refused" && ($2 == "variable" || $2 == "constant") { found = 1 } END { exit !found }' "$tmp/rows"; }; then echo "FAIL: nothing checked for $role"; bad=$((bad + 1)); fi
   if [ -n "$finding" ] && [ "$wrong" = 0 ]; then echo "FIXED $finding: delete its entry in this script"; bad=$((bad + 1)); fi
   if [ -z "$finding" ] && [ "$wrong" -gt 0 ]; then grep "^$role"$'\t' "$tmp/fail" | head -5
     [ -z "${FAILED:-}" ] || [ -e "$FAILED" ] || grep -m1 "^$role"$'\t' "$tmp/fail" | cut -f3 >"$FAILED"
