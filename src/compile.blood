@@ -421,13 +421,40 @@ fn unless_fixnum(mut f: Fn, way: Slow) {
     f.a.jump_if(.NotEqual, way.entry)
 }
 
-/// Pops the left operand into rdx, and goes the way returned unless both are fixnums.
-@inline(never) fn integer_pair(mut f: Fn, t: Tree, args: List, calculation: Calculation) -> Slow {
-    pop_left(mut f)
+/// Whether child `i` is a fixnum literal.
+fn is_fixnum_literal(t: Tree, args: List, i: u64) -> bool {
+    if t.nodes[t.children[args.at + i]].node is .Literal(v) { return is_fixnum(v) }
+    false
+}
+
+/// The untagged divisor if child `i` is a fixnum literal in `[1, 2^30]`, otherwise 0.
+fn positive_small_fixnum(t: Tree, args: List, i: u64) -> i64 {
+    if t.nodes[t.children[args.at + i]].node is .Literal(v) {
+        if is_fixnum(v) {
+            let signed = v.to_i64()
+            if signed > 0 && signed <= (1i64 << 31) { return signed / 2 }
+        }
+    }
+    0
+}
+
+/// Whether child `i` can be evaluated into rax without touching rdx, the stack, GC, or traps.
+fn is_reg_safe_leaf(t: Tree, args: List, i: u64) -> bool {
+    match t.nodes[t.children[args.at + i]].node {
+        .Nil | .Literal(_) | .Constant(_) | .Variable(_) => true
+        _ => false
+    }
+}
+
+/// Given the left operand in rdx and the right in rax, goes the way returned unless both are fixnums.
+/// Skips tag tests for operands statically known to be fixnum literals.
+@inline(never) fn integer_pair_regs(mut f: Fn, t: Tree, args: List, calculation: Calculation) -> Slow {
     let way = slow_way(mut f, t, args, 0, calculation, .Two)
-    unless_fixnum(mut f, way)
-    f.a.test8_imm(.Rdx, 1)
-    f.a.jump_if(.NotEqual, way.entry)
+    if !is_fixnum_literal(t, args, 1) { unless_fixnum(mut f, way) }
+    if !is_fixnum_literal(t, args, 0) {
+        f.a.test8_imm(.Rdx, 1)
+        f.a.jump_if(.NotEqual, way.entry)
+    }
     way
 }
 
@@ -672,9 +699,9 @@ fn emit_structure(mut f: Fn, type_: u64, n: u64) {
     f.a.bind(done)
 }
 
-/// Leaves the number in rax there if comparing the one on the stack with it gives `keeps`, and that one otherwise.
+/// Leaves the number in rax there if comparing rdx with it gives `keeps`, and rdx otherwise.
 @inline(never) fn emit_better(mut f: Fn, t: Tree, args: List, keeps: x64.Cond) {
-    let way = integer_pair(mut f, t, args, if keeps == x64.Cond.LessEqual { .Maximum } else { .Minimum })
+    let way = integer_pair_regs(mut f, t, args, if keeps == x64.Cond.LessEqual { .Maximum } else { .Minimum })
     f.a.alu(.Cmp, .Rdx, .Rax)
     f.a.jump_if(keeps, way.back)
     f.a.mov(.Rax, .Rdx)
@@ -682,7 +709,7 @@ fn emit_structure(mut f: Fn, type_: u64, n: u64) {
 }
 
 /// Loads a symbol, a fixnum or a character.
-fn emit_literal(mut f: Fn, v: u64) { if is_symbol(v) { emit_symbol(mut f, .Rax, v) } else { let _ = f.a.mov_imm64(.Rax, v) } }
+fn emit_literal(mut f: Fn, v: u64) { if is_symbol(v) { emit_symbol(mut f, .Rax, v) } else { f.a.mov_imm(.Rax, v) } }
 
 /// Loads a symbol. Chunk 0 symbols use a RIP-relative displacement (position-independent for images);
 /// symbols in overflow arena chunks use a full 64-bit immediate.
@@ -1248,6 +1275,19 @@ fn gen_pair(mut f: Fn, t: Tree, args: List) fails { Refused } {
     gen_child(mut f, t, args, 1)?
 }
 
+/// Leaves the first of two values in rdx and the second in rax.
+/// Avoids a stack push/pop when the second operand is a simple leaf.
+fn gen_pair_regs(mut f: Fn, t: Tree, args: List) fails { Refused } {
+    if is_reg_safe_leaf(t, args, 1) {
+        gen_child(mut f, t, args, 0)?
+        f.a.mov(.Rdx, .Rax)
+        gen_child(mut f, t, args, 1)?
+        return
+    }
+    gen_pair(mut f, t, args)?
+    pop_left(mut f)
+}
+
 /// Jumps to `otherwise` when the value of `n` is NIL, without materialising a boolean.
 fn gen_test(mut f: Fn, t: Tree, n: u64, otherwise: x64.Label) fails { Refused } {
     if t.nodes[n].node is .Test { predicate, args } {
@@ -1315,22 +1355,20 @@ fn is_no_big(t: Tree, args: List, i: u64) -> bool {
 @inline(never) fn gen_flags(mut f: Fn, t: Tree, predicate: Predicate, args: List) -> x64.Cond fails { Refused } {
     match predicate {
         .Compare(c) => {
-            gen_pair(mut f, t, args)?
-            let way = integer_pair(mut f, t, args, if c == x64.Cond.Equal { .Equality } else { .Order })
+            gen_pair_regs(mut f, t, args)?
+            let way = integer_pair_regs(mut f, t, args, if c == x64.Cond.Equal { .Equality } else { .Order })
             f.a.alu(.Cmp, .Rdx, .Rax)
             f.a.bind(way.back)
             c
         }
         .Eq => {
-            gen_pair(mut f, t, args)?
-            pop_left(mut f)
+            gen_pair_regs(mut f, t, args)?
             f.a.alu(.Cmp, .Rdx, .Rax)
             .Equal
         }
         .Null => { gen_child(mut f, t, args, 0)?; compare_nil(mut f); .Equal }
         .Eql => {
-            gen_pair(mut f, t, args)?
-            pop_left(mut f)
+            gen_pair_regs(mut f, t, args)?
             f.a.alu(.Cmp, .Rdx, .Rax)
             // Only two integers that are no fixnums, two doubles or two ratios can be EQL without being EQ.
             if !is_no_big(t, args, 0) && !is_no_big(t, args, 1) { let way = slow_way(mut f, t, args, 0, .Same, .Two); compare_numbers_inline(mut f, way) }
@@ -1921,13 +1959,11 @@ fn emit_pop_list(mut f: Fn) {
         }
         // The library has checked the symbol.
         .SetValue => {
-            gen_pair(mut f, t, args)?
-            pop_left(mut f)
+            gen_pair_regs(mut f, t, args)?
             emit_store_sym_cell(mut f, .Rdx, .Rax, .Rcx, .Rsi)
         }
         .BindTls => {
-            gen_pair(mut f, t, args)?
-            pop_left(mut f)
+            gen_pair_regs(mut f, t, args)?
             f.a.mov(.Rcx, .Rdx)
             let has_tls = f.a.new_label()
             f.a.load(.Rdx, x64.at(.Rcx, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
@@ -1991,8 +2027,8 @@ fn emit_pop_list(mut f: Fn) {
         .Arithmetic(a) => {
             if args.len > 2 { gen_sum(mut f, t, a, args)?; return }
             if args.len == 2 {
-                gen_pair(mut f, t, args)?
-                let way = integer_pair(mut f, t, args, a.calculation())
+                gen_pair_regs(mut f, t, args)?
+                let way = integer_pair_regs(mut f, t, args, a.calculation())
                 emit_arithmetic(mut f, a, way)
                 f.a.bind(way.back)
                 return
@@ -2015,16 +2051,15 @@ fn emit_pop_list(mut f: Fn) {
             f.a.jump_if(.Overflow, way.overflow)
             f.a.bind(way.back)
         }
-        .Remainder | .Modulo | .Quotient => { gen_pair(mut f, t, args)?; emit_division(mut f, t, args, operation) }
+        .Remainder | .Modulo | .Quotient => { gen_pair_regs(mut f, t, args)?; emit_division(mut f, t, args, operation) }
         .Bits(op) => {
-            gen_pair(mut f, t, args)?
-            let way = integer_pair(mut f, t, args, .Bits(op))
+            gen_pair_regs(mut f, t, args)?
+            let way = integer_pair_regs(mut f, t, args, .Bits(op))
             f.a.alu(op, .Rax, .Rdx)
             f.a.bind(way.back)
         }
         .Cons => {
-            gen_pair(mut f, t, args)?
-            pop_left(mut f)
+            gen_pair_regs(mut f, t, args)?
             emit_cons(mut f)
         }
         .List => {
@@ -2045,8 +2080,8 @@ fn emit_pop_list(mut f: Fn) {
                 emit_cons(mut f)
             }
         }
-        .Maximum => { gen_pair(mut f, t, args)?; emit_better(mut f, t, args, .LessEqual) }
-        .Minimum => { gen_pair(mut f, t, args)?; emit_better(mut f, t, args, .GreaterEqual) }
+        .Maximum => { gen_pair_regs(mut f, t, args)?; emit_better(mut f, t, args, .LessEqual) }
+        .Minimum => { gen_pair_regs(mut f, t, args)?; emit_better(mut f, t, args, .GreaterEqual) }
         .CharCode => { gen_child(mut f, t, args, 0)?; emit_character_code(mut f, t, args) }
         .CodeChar => { gen_child(mut f, t, args, 0)?; emit_code_character(mut f, t, args) }
         .SetCar | .SetCdr => { gen_pair(mut f, t, args)?; emit_store(mut f, if operation is .SetCar { 0 } else { 8 }) }
@@ -2128,7 +2163,7 @@ fn emit_pop_list(mut f: Fn) {
             f.a.bind(done)
         }
         .FilledCell(cell) => { gen_child(mut f, t, args, 0)?; f.a.load(.Rax, object_cell(.Rax, cell.to_u64())) }
-        .SetFilled(cell) => { gen_pair(mut f, t, args)?; pop_left(mut f); emit_set(mut f, object_cell(.Rdx, cell.to_u64()), .Rax) }
+        .SetFilled(cell) => { gen_pair_regs(mut f, t, args)?; emit_set(mut f, object_cell(.Rdx, cell.to_u64()), .Rax) }
         .Last => { gen_child(mut f, t, args, 0)?; emit_last(mut f) }
         .Conses => { gen_child(mut f, t, args, 0)?; emit_conses(mut f) }
         .Steps => { gen_pair(mut f, t, args)?; emit_list_steps(mut f) }
@@ -2559,11 +2594,65 @@ fn steps_of(operation: Operator) -> Vec<i64> {
     f.a.bind(done)
 }
 
-/// rax = the pushed value divided by rax: the remainder, the modulus or the quotient without its fraction.
+/// rax = rdx divided by rax: the remainder, the modulus or the quotient without its fraction.
 @inline(never) fn emit_division(mut f: Fn, t: Tree, args: List, wanted: Operator) {
-    let way = integer_pair(mut f, t, args, match wanted { .Quotient => .Quotient, .Modulo => .Modulo, _ => .Remainder })
-    f.a.test(.Rax, .Rax)
-    f.a.jump_if(.Equal, way.entry)
+    let way = integer_pair_regs(mut f, t, args, match wanted { .Quotient => .Quotient, .Modulo => .Modulo, _ => .Remainder })
+    let d = positive_small_fixnum(t, args, 1)
+    if d == 1 {
+        if wanted is .Quotient { f.a.mov(.Rax, .Rdx) } else { f.a.mov_imm(.Rax, 0) }
+        f.a.bind(way.back)
+        return
+    }
+    if d > 1 && (d & (d - 1)) == 0 && !(wanted is .Quotient) {
+        let mask = (d - 1) * 2
+        if wanted is .Modulo {
+            f.a.mov(.Rax, .Rdx)
+            f.a.alu_imm(.And, .Rax, mask)
+        } else {
+            // Branchless signed remainder mod 2^k on tagged fixnum: (abs(x) & mask) with original sign.
+            // For SMALLEST_FIXNUM (-2^63 tagged), low k bits are 0 so the result is exact 0.
+            f.a.mov(.Rax, .Rdx)
+            f.a.mov(.Rcx, .Rdx)
+            f.a.shift(.RightSigned, .Rcx, 63)
+            f.a.alu(.Xor, .Rax, .Rcx)
+            f.a.alu(.Sub, .Rax, .Rcx)
+            f.a.alu_imm(.And, .Rax, mask)
+            f.a.alu(.Xor, .Rax, .Rcx)
+            f.a.alu(.Sub, .Rax, .Rcx)
+        }
+        f.a.bind(way.back)
+        return
+    }
+    if d == 3 {
+        // Exact signed division by 3 via magic multiplier M = (2^64 + 2) / 3.
+        f.a.mov(.Rax, .Rdx)
+        f.a.shift(.RightSigned, .Rax, 1)
+        f.a.mov(.Rsi, .Rax)
+        let _ = f.a.mov_imm64(.Rcx, 0x5555_5555_5555_5556)
+        f.a.unary(.MulSigned, .Rcx)
+        f.a.mov(.Rcx, .Rsi)
+        f.a.shift(.RightSigned, .Rcx, 63)
+        f.a.alu(.Sub, .Rdx, .Rcx)
+        if wanted is .Quotient {
+            f.a.lea(.Rax, x64.at_index(.Rdx, .Rdx, .One, 0))
+            f.a.bind(way.back)
+            return
+        }
+        f.a.lea(.Rcx, x64.at_index(.Rdx, .Rdx, .Two, 0))
+        f.a.alu(.Sub, .Rsi, .Rcx)
+        if wanted is .Modulo {
+            f.a.lea(.Rcx, x64.at(.Rsi, 3))
+            f.a.test(.Rsi, .Rsi)
+            f.a.move_if(.Negative, .Rsi, .Rcx)
+        }
+        f.a.lea(.Rax, x64.at_index(.Rsi, .Rsi, .One, 0))
+        f.a.bind(way.back)
+        return
+    }
+    if d == 0 {
+        f.a.test(.Rax, .Rax)
+        f.a.jump_if(.Equal, way.entry)
+    }
     // Untagged operands fit in 63 bits, so idiv cannot overflow.
     f.a.mov(.Rcx, .Rax)
     f.a.shift(.RightSigned, .Rcx, 1)
