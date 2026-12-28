@@ -39,7 +39,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('object','write_bytes','.*','characters'),
  ('requests','.*',r'out .*|w\.at','characters of a string being made'),
  ('requests','answer','at','bytes for the system, outside the heap'),
- ('input','has_input','.*','bytes for the system, outside the heap'),
+ ('input','poll_fd','.*','bytes for the system, outside the heap'),
  ('files','put_cstr|file_write_request|file_write_byte_request|homedir_request|clock_usec_request','.*','bytes for the system, outside the heap'),
  ('output','put_byte|has_room_to_write','.*','bytes for the system, outside the heap'),
  ('signals','signal_stub',r'x64\.at\(\.R8, CTX_WAITING.*','the context'),

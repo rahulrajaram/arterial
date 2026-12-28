@@ -40,10 +40,10 @@ const ARTERIAL_PACKAGE: u64 = 5
 const MAX_PACKAGES: u64 = 4096
 
 /// Exported symbols of the ARTERIAL extension package, sorted for `is_among`.
-const ARTERIAL_NAMES: [str; 13] = [
+const ARTERIAL_NAMES: [str; 15] = [
     "ACTUAL-COUNT", "ASSERT-VALUE-COUNT", "AVAILABLE-RESTARTS", "CALL-LIMIT-EXCEEDED", "CALLS-REMAINING",
-    "CONDITION-DESCRIPTION", "EXPECTED-COUNT", "READ-ONE-FROM-STRING", "RESTART-DESCRIPTION", "TRAILING-INPUT",
-    "VALUE-COUNT-ERROR", "WITH-CALL-LIMIT", "WITH-DIAGNOSTIC-TAG",
+    "CONDITION-DESCRIPTION", "EXPECTED-COUNT", "READ-LINE-WITH-TIMEOUT", "READ-ONE-FROM-STRING", "RESTART-DESCRIPTION",
+    "TRAILING-INPUT", "VALUE-COUNT-ERROR", "WAIT-READABLE", "WITH-CALL-LIMIT", "WITH-DIAGNOSTIC-TAG",
 ]
 
 fn first_packages() -> [Package; 5] {
@@ -60,7 +60,7 @@ fn first_packages() -> [Package; 5] {
 fn arterial_mark(name: str) -> u64 {
     match name {
         "WITH-DIAGNOSTIC-TAG" | "WITH-CALL-LIMIT" => LIBRARY_MACRO
-        "CONDITION-DESCRIPTION" | "RESTART-DESCRIPTION" | "AVAILABLE-RESTARTS" | "CALLS-REMAINING" => LIBRARY_FUNCTION
+        "CONDITION-DESCRIPTION" | "RESTART-DESCRIPTION" | "AVAILABLE-RESTARTS" | "CALLS-REMAINING" | "WAIT-READABLE" | "READ-LINE-WITH-TIMEOUT" => LIBRARY_FUNCTION
         _ => library_mark(name)
     }
 }
@@ -136,6 +136,134 @@ fn arterial_symbol_text(rt: Rt, s: u64) -> Option<str> needs { std.Unsafe } {
          (unwind-protect
              (progn ,@body)
            (%pop-call-limit ,%token))))))"#)
+        "WAIT-READABLE" => .Some(r#"(defun arterial:wait-readable (stream timeout-ms)
+  (unless (or (null timeout-ms) (and (integerp timeout-ms) (>= timeout-ms 0)))
+    (error 'type-error :datum timeout-ms :expected-type '(or null (integer 0))))
+  (let ((deadline (and timeout-ms (+ (%clock-usec 0) (* timeout-ms 1000)))))
+    (labels ((rem-ms (first)
+               (cond ((null deadline) -1)
+                     (t (let ((rem (- deadline (%clock-usec 0))))
+                          (cond ((> rem 0) (min 2147483647 (truncate (+ rem 999) 1000)))
+                                (first 0)
+                                (t nil))))))
+             (ready-p (s first)
+               (setq s (%source-of s))
+               (let ((state (%slot s stream 0)))
+                 (cond ((or (eq state 0) (eq state 3))
+                        (let ((con (%console)))
+                          (if (svref con 1) (error 'stream-error :stream s))
+                          (if (< (svref con 3) (svref con 4))
+                              t
+                              (let ((ms (rem-ms first)))
+                                (and ms (let ((r (%poll-fd 0 ms)))
+                                          (cond ((< r 0) (error 'stream-error :stream s))
+                                                ((> r 0) t)
+                                                (t nil))))))))
+                       ((not (simple-vector-p state)) (%wrong-type s 42 0))
+                       ((svref state 1) (error 'stream-error :stream s))
+                       ((eq (svref state 0) :string) t)
+                       ((and (eq (svref state 0) 'file-stream) (not (eq (svref state 8) :output)))
+                        (if (< (svref state 3) (svref state 4))
+                            t
+                            (let ((ms (rem-ms first)))
+                              (and ms (let ((r (%poll-fd (svref state 7) ms)))
+                                        (cond ((< r 0) (error 'stream-error :stream s))
+                                              ((> r 0) t)
+                                              (t nil)))))))
+                       ((eq (svref state 0) 'synonym-stream)
+                        (ready-p (symbol-value (svref state 2)) first))
+                       ((eq (svref state 0) 'two-way-stream)
+                        (ready-p (svref state 2) first))
+                       ((eq (svref state 0) 'echo-stream)
+                        (ready-p (svref state 2) first))
+                       ((eq (svref state 0) 'concatenated-stream)
+                        (let ((streams (svref state 2)))
+                          (tagbody next
+                            (if (null streams) (return-from ready-p t))
+                            (let* ((head (car streams))
+                                   (hs (%slot (%source-of head) stream 0)))
+                              (cond ((and (simple-vector-p hs) (not (svref hs 1)) (eq (svref hs 0) :string)
+                                          (= (svref hs 3) (svref hs 4)) (cdr streams))
+                                     (setq streams (cdr streams))
+                                     (go next))
+                                    (t (return-from ready-p (ready-p head first))))))))
+                       (t (%wrong-type s 42 0))))))
+      (ready-p stream t))))"#)
+        "READ-LINE-WITH-TIMEOUT" => .Some(r#"(defun arterial:read-line-with-timeout (stream timeout-ms &optional (eof-error-p t) eof-value)
+  (unless (or (null timeout-ms) (and (integerp timeout-ms) (>= timeout-ms 0)))
+    (error 'type-error :datum timeout-ms :expected-type '(or null (integer 0))))
+  (let ((deadline (and timeout-ms (+ (%clock-usec 0) (* timeout-ms 1000))))
+        (before nil)
+        (first t))
+    (labels ((rem-ms ()
+               (cond ((null deadline) -1)
+                     (t (let ((rem (- deadline (%clock-usec 0))))
+                          (cond ((> rem 0) (min 2147483647 (truncate (+ rem 999) 1000)))
+                                (first 0)
+                                (t nil))))))
+             (resolve (s)
+               (setq s (%source-of s))
+               (let ((state (%slot s stream 0)))
+                 (cond ((or (eq state 0) (eq state 3))
+                        (let ((con (%console)))
+                          (if (svref con 1) (error 'stream-error :stream s))
+                          (values con nil nil nil)))
+                       ((not (simple-vector-p state)) (%wrong-type s 42 0))
+                       ((svref state 1) (error 'stream-error :stream s))
+                       ((or (eq (svref state 0) :string)
+                            (and (eq (svref state 0) 'file-stream) (not (eq (svref state 8) :output))))
+                        (values state nil nil nil))
+                       ((eq (svref state 0) 'synonym-stream)
+                        (resolve (symbol-value (svref state 2))))
+                       ((eq (svref state 0) 'two-way-stream)
+                        (resolve (svref state 2)))
+                       ((eq (svref state 0) 'echo-stream)
+                        (multiple-value-bind (reader echoes follows owner) (resolve (svref state 2))
+                          (values reader (append echoes (list state)) follows owner)))
+                       ((eq (svref state 0) 'concatenated-stream)
+                        (let ((streams (svref state 2)))
+                          (tagbody next
+                            (if (null streams) (return-from resolve (values (vector :string nil "" 0 0 nil 0) nil nil nil)))
+                            (multiple-value-bind (reader echoes follows owner) (resolve (car streams))
+                              (when (or (< (svref reader 3) (svref reader 4)) (%can-grow reader))
+                                (return-from resolve (values reader echoes (or follows (consp (cdr streams))) (or owner state))))
+                              (setq streams (cdr streams))
+                              (setf (svref state 2) streams)
+                              (go next)))))
+                       (t (%wrong-type s 42 0))))))
+      (tagbody start
+        (multiple-value-bind (state echoes follows owner) (resolve stream)
+          (let ((text nil) (from 0) (end 0) (at 0) (read 0))
+            (tagbody more
+              (setq text (svref state 2))
+              (setq from (svref state 3))
+              (setq end (svref state 4))
+              (setq at (+ from read))
+              (tagbody again
+                (when (and (< at end) (not (eq (char text at) #\Newline)))
+                  (setq at (+ at 1))
+                  (go again)))
+              (setq read (- at from))
+              (when (and (= at end) (%can-grow state))
+                (let ((fd (if (eq (svref state 0) :console) 0 (svref state 7)))
+                      (ms (rem-ms)))
+                  (setq first nil)
+                  (unless ms (return-from arterial:read-line-with-timeout (values nil :timeout)))
+                  (let ((ready (%poll-fd fd ms)))
+                    (cond ((< ready 0) (error 'stream-error :stream (%source-of stream)))
+                          ((= ready 0) (return-from arterial:read-line-with-timeout (values nil :timeout)))
+                          ((%more-input state) (go more))
+                          (owner (setf (svref owner 2) (cdr (svref owner 2)))))))))
+            (when (and (= from end) (null before))
+              (return-from arterial:read-line-with-timeout
+                (values (%at-end stream eof-error-p eof-value) :eof)))
+            (%advance state (if (< at end) (+ at 1) at) echoes)
+            (setq text (%part text from at))
+            (when (and (= at end) follows)
+              (setq before (cons text before))
+              (go start))
+            (return-from arterial:read-line-with-timeout
+              (values (if before (%join (cons text before)) text) t))))))))"#)
         _ => .None
     }
 }

@@ -5,6 +5,10 @@ const STANDARD_INPUT: u64 = 0
 /// The stream that reads from standard input and writes to standard output: *TERMINAL-IO*.
 const TERMINAL: u64 = 3
 const POLL_IN: u64 = 1
+const POLL_ERR: u64 = 8
+const POLL_HUP: u64 = 16
+const POLL_NVAL: u64 = 32
+const CLOCK_MONOTONIC: i32 = 1
 
 /// (%get-input WHAT COUNT). For 0 it waits for the next text and returns it, NIL at the end, or T if standard input cannot be read. For 1 it says whether
 /// that would not have to wait, and for 2 whether standard input is a terminal.
@@ -62,9 +66,58 @@ fn whole_characters(bytes: [u8]) -> u64 {
     n
 }
 
+/// Monotonic timestamp in microseconds (uses flushed scratch at `rt.ctx + PAGE`).
+fn monotonic_usec(rt: Rt) -> i64 needs { Sys, std.Unsafe } {
+    let tp = rt.ctx + PAGE
+    let _ = Sys.clock_gettime(CLOCK_MONOTONIC, tp)
+    (load(tp) * 1000000 + load(tp + 8) / 1000).to_i64()
+}
+
+/// Polls a single file descriptor for readability, EOF, or read error.
+/// Waits at most `milliseconds` (`-1` means indefinitely), retrying on `EINTR` with the remaining deadline.
+/// Returns `1` if ready/EOF/error-on-read, `0` on timeout, or `-1` on invalid fd / poll error.
+fn poll_fd(rt: Rt, fd: i32, milliseconds: i32) -> i32 needs { Sys, std.Unsafe } {
+    if fd < 0 { return -1 }
+    let deadline: i64 = if milliseconds > 0 { monotonic_usec(rt) + milliseconds.to_i64() * 1000 } else { 0 }
+    let request = rt.ctx + PAGE + OUTPUT_BUFFER
+    let fd_bits = fd.to_u32().to_u64() | POLL_IN << 32
+    let wait_ms = milliseconds
+    while true {
+        store(request, fd_bits)
+        let ready = try { Sys.poll(request, 1, wait_ms)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    if milliseconds == 0 { return 0 }
+                    if milliseconds < 0 { continue }
+                    let rem = deadline - monotonic_usec(rt)
+                    if rem <= 0 { return 0 }
+                    wait_ms = ((rem + 999) / 1000).to_i32()
+                    continue
+                }
+                return -1
+            }
+        }
+        if ready == 0 { return 0 }
+        let revents = (load(request) >> 48) & 0xffff
+        if (revents & POLL_NVAL) != 0 { return -1 }
+        if (revents & (POLL_IN | POLL_HUP | POLL_ERR)) != 0 { return 1 }
+        if milliseconds == 0 { return 0 }
+        if milliseconds < 0 { continue }
+        let rem = deadline - monotonic_usec(rt)
+        if rem <= 0 { return 0 }
+        wait_ms = ((rem + 999) / 1000).to_i32()
+    }
+    0
+}
+
+/// (%poll-fd FD MILLISECONDS) -> 1 if ready/EOF/error, 0 on timeout, or -1 on poll error / invalid fd.
+fn poll_fd_request(rt: Rt) -> Outcome needs { Sys, std.Unsafe } {
+    let fd = (argument(rt, 2, 0).to_i64() / 2).to_i32()
+    let ms = (argument(rt, 2, 1).to_i64() / 2).to_i32()
+    .Value((poll_fd(rt, fd, ms).to_i64() * 2).to_u64())
+}
+
 /// Whether reading would not have to wait: there is text, or the end. Waits for that at most so many `milliseconds`; -1 is for ever.
 fn has_input(rt: Rt, milliseconds: i32) -> bool needs { Sys, std.Unsafe } {
-    let request = rt.ctx + PAGE + OUTPUT_BUFFER
-    store(request, STANDARD_INPUT | POLL_IN << 32)
-    try { Sys.poll(request, 1, milliseconds)? > 0 } catch { std.os.Errno { code } => milliseconds < 0 && code == std.os.EINTR }
+    poll_fd(rt, STANDARD_INPUT.to_i32(), milliseconds) > 0
 }
