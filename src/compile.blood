@@ -518,6 +518,15 @@ fn emit_leaf_clock_usec(mut f: Fn, answered: x64.Label) {
     f.a.jump_if(.AboveEqual, answered)
 }
 
+/// Calls the leaf-helper stub for `(%recase string how)` for short ASCII simple strings.
+/// Jumps to `answered` with the new string in `rax` on hit (`CF=0`), or falls through to `CTX_ASK` on `CF=1`.
+fn emit_leaf_recase(mut f: Fn, answered: x64.Label) {
+    f.a.load(.Rdx, slot(f.depth - 1))
+    f.a.load(.Rax, slot(f.depth))
+    f.a.call_mem(field(CTX_LEAF_RECASE))
+    f.a.jump_if(.AboveEqual, answered)
+}
+
 /// The code of all these ways. Behind the call stand the calculation, as `Pushed` says, how many arguments it has, in two
 /// bytes, and the number of each. The code goes on behind those.
 @inline(never) fn emit_slow_ways(mut f: Fn) {
@@ -558,6 +567,12 @@ fn emit_leaf_clock_usec(mut f: Fn, answered: x64.Label) {
             }
         } else if way.operands is .Two && way.calculation is .Bits(.And) {
             f.a.call_mem(field(CTX_LEAF_BIGNUM_AND))
+            f.a.jump_if(.AboveEqual, way.back)
+        } else if way.operands is .Two && way.calculation is .Add {
+            f.a.call_mem(field(CTX_LEAF_BIGNUM_ADD))
+            f.a.jump_if(.AboveEqual, way.back)
+        } else if way.operands is .Two && way.calculation is .Multiply {
+            f.a.call_mem(field(CTX_LEAF_BIGNUM_MUL))
             f.a.jump_if(.AboveEqual, way.back)
         }
         f.a.bind(slow_call)
@@ -1485,12 +1500,15 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
     let saved_depth = f.pinned_depth
     let saved_depth2 = f.pinned_depth2
     let index = block - t.functions[f.function].blocks.from
+    let saved_block_label = f.blocks[index]
+    f.blocks[index] = f.a.new_label()
     f.blocks_all[index] = wants_all
     f.blocks_bound[index] = f.bound.len()
     let exit = t.blocks[block].exit
     if exit != NO_EXIT { gen_with_exit(mut f, t, exit, body, wants_all)? } else { gen_as_tail(mut f, t, body, wants_all, tail)? }
     spill_pinned_depths(mut f, saved_depth, saved_depth2)
     f.a.bind(f.blocks[index])
+    f.blocks[index] = saved_block_label
     reload_pinned_depths(mut f, saved_depth, saved_depth2)
     reset_depth(mut f, depth)
 }
@@ -2467,6 +2485,11 @@ fn pin_scan_op_safe(op: Operator) -> bool {
             if t.blocks[block].exit != NO_EXIT { s.ok = false; return }
             pin_scan_node(mut s, t, body)
         }
+        .Tagbody { all, home } => {
+            let tb = t.tagbodies[home]
+            if tb.exit != NO_EXIT || tb.tags.from != tb.tags.to { s.ok = false; return }
+            pin_scan_list(mut s, t, all)
+        }
         .Leave { value, .. } => pin_scan_node(mut s, t, value)
         .Test { args, .. } => pin_scan_list(mut s, t, args)
         .Operation { operation, args } => {
@@ -2983,6 +3006,7 @@ fn emit_tagbody_body(mut f: Fn, t: Tree, all: List, depth: u64) fails { Refused 
             if request is .Divide && args.len == 2 { emit_float_divide(mut f, answered) }
             if request is .CallsRemaining && args.len == 0 { emit_leaf_calls_remaining(mut f, answered) }
             if request is .ClockUsec && args.len == 1 { emit_leaf_clock_usec(mut f, answered) }
+            if request is .Recase && args.len == 2 { emit_leaf_recase(mut f, answered) }
             if request is .MakeVector && args.len == 2 { emit_make_vector_fast(mut f, answered) }
             if request is .MakeString && args.len == 2 { emit_make_string_fast(mut f, answered) }
             f.a.mov_imm(.Rax, request.number())
@@ -3875,6 +3899,7 @@ fn steps_of(operation: Operator) -> Vec<i64> {
         f.a.push(.Rax)
         f.depth += 1
         emit_call_limit_check(mut f)
+        emit_safepoint(mut f)
         f.depth -= 1
         f.a.pop(.Rax)
         emit_literal_to(mut f, .Rdx, item_val)
