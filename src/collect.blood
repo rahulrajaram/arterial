@@ -11,6 +11,10 @@ namespace arterial
 /// single-threaded churn uses a 1 MiB L2-hot floor to reuse resident pages and cut cold 4 KiB faults.
 const COLLECT_AFTER: u64 = 8388608
 const ST_COLLECT_AFTER: u64 = 1048576
+/// Per-active-thread nursery allowance in multi-threaded STW mode (3 MiB), capped at `MT_COLLECT_CAP`.
+const MT_NURSERY_PER_THREAD: u64 = 3145728
+/// Upper bound on thread-scaled MT collection interval (16 MiB) to stay L3-hot and avoid page-fault spikes.
+const MT_COLLECT_CAP: u64 = 16777216
 /// In stress mode, live data beyond this is collected at intervals of 1/64 of its size, not at every allocation.
 const STRESS_EVERY: u64 = 65536
 
@@ -150,11 +154,20 @@ fn forward_fixed_roots(mut c: Copier, start: u64, end: u64) needs { std.Unsafe }
             let name_h = load(at + sym_size)
             let s = at + TAG_SYMBOL
             if !is_collectible_symbol(s) {
-                for i in 1..SYMBOL_VALUES + 1 { forward_cell(mut c, at + i * 8) }
+                forward_cell(mut c, at + 8)
+                forward_cell(mut c, at + 16)
+                forward_cell(mut c, at + 24)
+                forward_cell(mut c, at + 32)
+                forward_cell(mut c, at + 40)
             }
             at += sym_size + object_size(name_h)
         } else {
-            for i in 1..header_values(h) + 1 { forward_cell(mut c, at + i * 8) }
+            let n = header_values(h)
+            let i: u64 = 1
+            while i <= n {
+                forward_cell(mut c, at + i * 8)
+                i += 1
+            }
             at += object_size(h)
         }
     }
@@ -260,51 +273,70 @@ fn sweep_all_symbols(sp: u64, start: u64, end: u64) -> (u64, u64) needs { Sys, s
 /// Whether `v` is the address of a cons or of an object with a header. Symbols never move.
 @inline(always) fn is_movable(v: u64) -> bool { v & 15 == TAG_CONS || v & 15 == TAG_FUNCTION || v & 15 == TAG_OBJECT }
 
-/// Where `v` is after the collection, copying its object if this is the first time it is met.
-fn forward(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
-    if v & 1 == 0 { return v }
-    if is_symbol(v) {
-        mark_symbol(mut c, v)
-        return v
+/// Cold path for copying large objects (`size >= RAW_MEMCPY_BYTES`), deferring non-pointer payload copies.
+fn forward_large(mut c: Copier, at: u64, to: u64, first: u64, size: u64, tag: u64) -> u64 needs { std.Unsafe } {
+    let kind = header_kind(first)
+    let vals = header_values(first)
+    if vals == 0 && (kind == KIND_STRING || kind == KIND_INTEGER) {
+        c.raw_copies.push(RawCopy { dst: to + 8, src: at + 8, len: size - 8 })
+    } else if vals == 1 && kind == KIND_RAW {
+        // Copy RAW_LENGTH (tagged fixnum) immediately so scan_to_space sees a valid header cell.
+        store(to + RAW_LENGTH, load(at + RAW_LENGTH))
+        c.raw_copies.push(RawCopy { dst: to + RAW_DATA, src: at + RAW_DATA, len: size - RAW_DATA })
+    } else {
+        let words = size / 8
+        let i: u64 = 1
+        while i < words {
+            store(to + i * 8, load(at + i * 8))
+            i += 1
+        }
     }
-    if !is_movable(v) { return v }
-    let at = v - (v & 15)
-    if at < c.from || at >= c.from_end {
-        mark_los_if_member(c, v)
-        return v
-    }
+    c.free = to + size
+    store(at, to + TAG_FORWARDED)
+    to + tag
+}
+
+/// Fast path for a movable value already known to lie in `[c.from, c.from_end)`.
+@inline(always) fn forward_from(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
+    let tag = v & 15
+    let at = v - tag
     let first = load(at)
-    if first & 15 == TAG_FORWARDED { return first - TAG_FORWARDED + (v & 15) }
+    if first & 15 == TAG_FORWARDED { return first - TAG_FORWARDED + tag }
     let to = c.free
     store(to, first)
     if is_header(first) {
         let size = object_size(first)
         if size >= RAW_MEMCPY_BYTES {
-            let kind = header_kind(first)
-            let vals = header_values(first)
-            if vals == 0 && (kind == KIND_STRING || kind == KIND_INTEGER) {
-                c.raw_copies.push(RawCopy { dst: to + 8, src: at + 8, len: size - 8 })
-                c.free += size
-                store(at, to + TAG_FORWARDED)
-                return to + (v & 15)
-            }
-            if vals == 1 && kind == KIND_RAW {
-                // Copy RAW_LENGTH (tagged fixnum) immediately so scan_to_space sees a valid header cell.
-                store(to + RAW_LENGTH, load(at + RAW_LENGTH))
-                c.raw_copies.push(RawCopy { dst: to + RAW_DATA, src: at + RAW_DATA, len: size - RAW_DATA })
-                c.free += size
-                store(at, to + TAG_FORWARDED)
-                return to + (v & 15)
-            }
+            return forward_large(mut c, at, to, first, size, tag)
         }
-        for i in 1..size / 8 { store(to + i * 8, load(at + i * 8)) }
-        c.free += size
+        let words = size / 8
+        let i: u64 = 1
+        while i < words {
+            store(to + i * 8, load(at + i * 8))
+            i += 1
+        }
+        c.free = to + size
     } else {
         store(to + 8, load(at + 8))
-        c.free += 16
+        c.free = to + 16
     }
     store(at, to + TAG_FORWARDED)
-    to + (v & 15)
+    to + tag
+}
+
+/// Where `v` is after the collection, copying its object if this is the first time it is met.
+fn forward(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
+    if v & 1 == 0 { return v }
+    if v >= c.from && v < c.from_end {
+        if is_movable(v) { return forward_from(mut c, v) }
+        return v
+    }
+    if is_symbol(v) {
+        mark_symbol(mut c, v)
+    } else if c.los_count > 0 {
+        mark_los_if_member(c, v)
+    }
+    v
 }
 
 /// Leaves a cell alone when nothing in it can move, such as a symbol's name: most cells are such, and writing
@@ -312,10 +344,12 @@ fn forward(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
 @inline(always) fn forward_cell(mut c: Copier, at: u64) needs { std.Unsafe } {
     let v = load(at)
     if v & 1 == 0 { return }
-    if is_symbol(v) {
+    if v >= c.from && v < c.from_end {
+        if is_movable(v) {
+            store(at, forward_from(mut c, v))
+        }
+    } else if is_symbol(v) {
         mark_symbol(mut c, v)
-    } else if v >= c.from && v < c.from_end && is_movable(v) {
-        store(at, forward(mut c, v))
     } else if c.los_count > 0 {
         mark_los_if_member(c, v)
     }
@@ -437,13 +471,7 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
         rt.symbol_free_head = Sys.shared_get_field(rt.shared, 39)
     }
     let sym_end = rt.symbol_space + rt.symbol_bytes_used
-    clear_symbol_marks(rt.symbol_space, sym_end)
     let sym_chunk_n = if rt.shared != 0 { Sys.sym_chunk_count(rt.shared) } else { 0 }
-    for i in 0..sym_chunk_n {
-        let base = Sys.sym_chunk_get(rt.shared, i, 0)
-        let used = Sys.sym_chunk_get(rt.shared, i, 1)
-        clear_symbol_marks(base, base + used)
-    }
     let c = Copier { from: rt.heap, from_end: used_end, free: to, symbol_space: rt.symbol_space, symbol_end: sym_end, sym_chunks_addr: rt.shared_sym_chunks_addr, sym_chunks_len_addr: rt.shared_sym_chunks_len_addr }
     init_copier_los(mut c, rt.shared)
     let reclaim_code = !is_mt(rt) && !waiting && rt.nesting == 0 && rt.compiling == 0 && !rt.noted.is_on && rt.units.any(|u| u.group != 0 && !u.is_library)
@@ -703,6 +731,18 @@ fn st_interval_for(stress: bool, live: u64, from_used: u64, space_bytes: u64) ->
 
 fn interval_for(stress: bool, live: u64, from_used: u64, space_bytes: u64) -> u64 {
     interval_with_floor(COLLECT_AFTER, stress, live, from_used, space_bytes)
+}
+
+/// Multi-threaded collection interval: scales the nursery floor gently with active
+/// (non-blocked, non-exited) threads up to `min(MT_COLLECT_CAP, space_bytes / 16)`
+/// so 4-8 mutator threads do not trigger STW GC every ~1 ms while keeping single-threaded
+/// and 1-worker runs at the L3-hot 8 MiB `COLLECT_AFTER` baseline.
+fn mt_interval_for(stress: bool, live: u64, from_used: u64, space_bytes: u64, active_threads: u64) -> u64 {
+    let base = interval_for(stress, live, from_used, space_bytes)
+    if stress || active_threads <= 1 { return base }
+    let cap = std.num.min(MT_COLLECT_CAP, space_bytes / 16)
+    let scaled = std.num.min(cap, active_threads * MT_NURSERY_PER_THREAD)
+    std.num.max(base, scaled)
 }
 
 /// Where to copy to. In stress mode that is always memory that has never held an object, so that
