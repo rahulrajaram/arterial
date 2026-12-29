@@ -10,12 +10,18 @@ const MAX_WORDS: u64 = 16384
 fn too_large() -> Refused { refuse("an integer can have at most ${MAX_WORDS * 64 - 1} bits and a sign") }
 
 /// The integer with these words, in shortest form. Nothing is collected: the caller has made room.
-fn integer_of(mut rt: Rt, words: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
-    assert bignum.is_shortest(words)
-    if words.len() == 1 && fits_fixnum(words[0]) { return words[0] << 1 }
-    if words.len() > MAX_WORDS { fail too_large() }
-    let at = alloc_object(mut rt, KIND_INTEGER, 0, words.len() * 8)?
-    for i in 0..words.len() { store(at + 8 + i * 8, words[i]) }
+@inline(always) fn integer_of(mut rt: Rt, words: [u64]) -> u64 needs { std.Unsafe } fails { Refused } {
+    let n = words.len()
+    assert n == 1 || (n > 1 && words[n - 1] != sign_word(words[n - 2]))
+    if n == 1 && fits_fixnum(words[0]) { return words[0] << 1 }
+    if n > MAX_WORDS { fail too_large() }
+    let h = header(KIND_INTEGER, 0, n * 8)
+    let size = object_size(h)
+    let at = alloc(rt, size)?
+    store(at, h)
+    if n % 2 == 0 { store(at + size - 8, 0) }
+    for i in 0..n { store(at + 8 + i * 8, words[i]) }
+    count_made(mut rt, KIND_INTEGER, size)
     at + TAG_OBJECT
 }
 
@@ -112,6 +118,167 @@ fn division_datum(mut rt: Rt, n: u64) -> u64 needs { Sys, std.Unsafe } fails { R
     }
     out[most] = a_above + b_above + (if carry { 1u64 } else { 0u64 })
     shorten_slice(out, most + 1)
+}
+
+@inline(always) @overflow(wrap) fn small_add_bb(a_base_in: u64, an_in: u64, b_base_in: u64, bn_in: u64, mut out: [u64]) -> u64 needs { std.Unsafe } {
+    let a_base = a_base_in
+    let an = an_in
+    let b_base = b_base_in
+    let bn = bn_in
+    if an < bn {
+        let tb = a_base; a_base = b_base; b_base = tb
+        let tn = an; an = bn; bn = tn
+    }
+    let a_above = sign_word(load(a_base + (an - 1) * 8))
+    let b_above = sign_word(load(b_base + (bn - 1) * 8))
+    let carry = false
+    for i in 0..bn {
+        let (s, c) = load(a_base + i * 8).carrying_add(load(b_base + i * 8), carry)
+        out[i] = s
+        carry = c
+    }
+    if b_above == 0 {
+        let i = bn
+        while i < an && carry {
+            let (s, c) = load(a_base + i * 8).carrying_add(0, true)
+            out[i] = s
+            carry = c
+            i += 1
+        }
+        while i < an {
+            out[i] = load(a_base + i * 8)
+            i += 1
+        }
+        out[an] = a_above + (if carry { 1u64 } else { 0u64 })
+    } else {
+        for i in bn..an {
+            let (s, c) = load(a_base + i * 8).carrying_add(b_above, carry)
+            out[i] = s
+            carry = c
+        }
+        out[an] = a_above + b_above + (if carry { 1u64 } else { 0u64 })
+    }
+    shorten_slice(out, an + 1)
+}
+
+@inline(always) @overflow(wrap) fn small_add_bf(a_base: u64, an: u64, fw: u64, mut out: [u64]) -> u64 needs { std.Unsafe } {
+    let a_above = sign_word(load(a_base + (an - 1) * 8))
+    let b_above = sign_word(fw)
+    let (s0, c0) = load(a_base).carrying_add(fw, false)
+    out[0] = s0
+    let carry = c0
+    if b_above == 0 {
+        let i: u64 = 1
+        while i < an && carry {
+            let (s, c) = load(a_base + i * 8).carrying_add(0, true)
+            out[i] = s
+            carry = c
+            i += 1
+        }
+        while i < an {
+            out[i] = load(a_base + i * 8)
+            i += 1
+        }
+        out[an] = a_above + (if carry { 1u64 } else { 0u64 })
+    } else {
+        for i in 1..an {
+            let (s, c) = load(a_base + i * 8).carrying_add(b_above, carry)
+            out[i] = s
+            carry = c
+        }
+        out[an] = a_above + b_above + (if carry { 1u64 } else { 0u64 })
+    }
+    shorten_slice(out, an + 1)
+}
+
+@inline(always) fn small_sub_base(mut out: [u64], at: u64, b_base: u64, bn: u64) needs { std.Unsafe } {
+    let borrow = false
+    for i in 0..bn {
+        let bw = load(b_base + i * 8)
+        let (s, c) = out[at + i].borrowing_sub(bw, borrow)
+        out[at + i] = s
+        borrow = c
+    }
+}
+
+@inline(always) fn small_mul_bb(a_base_in: u64, an_in: u64, b_base_in: u64, bn_in: u64, mut out: [u64]) -> u64 needs { std.Unsafe } {
+    let a_base = a_base_in
+    let an = an_in
+    let b_base = b_base_in
+    let bn = bn_in
+    if bn < an {
+        let tb = a_base; a_base = b_base; b_base = tb
+        let tn = an; an = bn; bn = tn
+    }
+    let w0 = load(a_base)
+    if w0 == 0 {
+        for j in 0..bn + 1 { out[j] = 0 }
+    } else {
+        let carry: u64 = 0
+        for j in 0..bn {
+            let p = std.u64.mul_wide(w0, load(b_base + j * 8))
+            let (lo, c) = p.lo.carrying_add(carry, false)
+            out[j] = lo
+            carry = p.hi + (if c { 1u64 } else { 0u64 })
+        }
+        out[bn] = carry
+    }
+    for i in 1..an {
+        let w = load(a_base + i * 8)
+        if w == 0 {
+            out[i + bn] = 0
+            continue
+        }
+        let carry: u64 = 0
+        for j in 0..bn {
+            let (lo, hi) = mul_add_carry(w, load(b_base + j * 8), out[i + j], carry)
+            out[i + j] = lo
+            carry = hi
+        }
+        out[i + bn] = carry
+    }
+    if load(a_base + (an - 1) * 8) >> 63 == 1 { small_sub_base(mut out, an, b_base, bn) }
+    if load(b_base + (bn - 1) * 8) >> 63 == 1 { small_sub_base(mut out, bn, a_base, an) }
+    shorten_slice(out, an + bn)
+}
+
+@inline(always) fn small_and_bb(a_base: u64, an: u64, b_base: u64, bn: u64, mut out: [u64]) -> (u64, u64) needs { std.Unsafe } {
+    let a_above = sign_word(load(a_base + (an - 1) * 8))
+    let b_above = sign_word(load(b_base + (bn - 1) * 8))
+    let both = std.num.min(an, bn)
+    let n = std.num.max(an, bn)
+    let same_a = true
+    let same_b = true
+    for i in 0..both {
+        let x = load(a_base + i * 8)
+        let y = load(b_base + i * 8)
+        let r = x & y
+        if r != x { same_a = false }
+        if r != y { same_b = false }
+        out[i] = r
+    }
+    if a_above == 0 && b_above == 0 {
+        if same_a && an <= bn { return (0, 1) }
+        if same_b && bn <= an { return (0, 2) }
+        return (shorten_slice(out, both), 0)
+    }
+    for i in both..an {
+        let x = load(a_base + i * 8)
+        let r = x & b_above
+        if r != x { same_a = false }
+        if r != b_above { same_b = false }
+        out[i] = r
+    }
+    for i in both..bn {
+        let y = load(b_base + i * 8)
+        let r = a_above & y
+        if r != a_above { same_a = false }
+        if r != y { same_b = false }
+        out[i] = r
+    }
+    if same_a { return (0, 1) }
+    if same_b { return (0, 2) }
+    (shorten_slice(out, n), 0)
 }
 
 @inline(always) fn small_sub_from(mut out: [u64], at: u64, b: u64, bn: u64) needs { std.Unsafe } {
@@ -379,10 +546,19 @@ fn calculated(mut rt: Rt, c: Calculation, n: u64, numbers: u64) -> Outcome needs
                     if second == 0 { return .Value(first) }
                 }
             }
-            let room = std.num.max(word_len(first), word_len(second))
+            let a_fix = is_fixnum(first)
+            let b_fix = is_fixnum(second)
+            let an = if a_fix { 1 } else { header_bytes(load(first - TAG_OBJECT)) / 8 }
+            let bn = if b_fix { 1 } else { header_bytes(load(second - TAG_OBJECT)) / 8 }
+            let room = std.num.max(an, bn)
             if room <= 16 {
                 let out: [u64; 16] = [0; 16]
-                let (used, reuse) = small_logic_ints(op, first, second, mut out)
+                let (used, reuse) = if op is .And && !a_fix && !b_fix {
+                    let (u, tag) = small_and_bb(first - TAG_OBJECT + 8, an, second - TAG_OBJECT + 8, bn, mut out)
+                    (u, if tag == 1 { first } else if tag == 2 { second } else { 0 })
+                } else {
+                    small_logic_ints(op, first, second, mut out)
+                }
                 if used == 0 { return .Value(reuse) }
                 return new_integer_short(mut rt, out[0..used])?
             }
@@ -424,15 +600,29 @@ fn calculated(mut rt: Rt, c: Calculation, n: u64, numbers: u64) -> Outcome needs
                     }
                     _ => {}
                 }
-                let an = word_len(first)
-                let bn = word_len(second)
+                let a_fix = is_fixnum(first)
+                let b_fix = is_fixnum(second)
+                let an = if a_fix { 1 } else { header_bytes(load(first - TAG_OBJECT)) / 8 }
+                let bn = if b_fix { 1 } else { header_bytes(load(second - TAG_OBJECT)) / 8 }
                 let room = if c is .Multiply { an + bn } else { std.num.max(an, bn) + 1 }
                 if room <= 16 {
                     let out: [u64; 16] = [0; 16]
                     let used = match c {
-                        .Multiply => small_mul_ints(first, second, mut out)
+                        .Multiply => if !a_fix && !b_fix {
+                            small_mul_bb(first - TAG_OBJECT + 8, an, second - TAG_OBJECT + 8, bn, mut out)
+                        } else {
+                            small_mul_ints(first, second, mut out)
+                        }
                         .Subtract => small_add_ints(first, second, 0xffff_ffff_ffff_ffff, mut out)
-                        _ => small_add_ints(first, second, 0, mut out)
+                        _ => if !a_fix && !b_fix {
+                            small_add_bb(first - TAG_OBJECT + 8, an, second - TAG_OBJECT + 8, bn, mut out)
+                        } else if !a_fix {
+                            small_add_bf(first - TAG_OBJECT + 8, an, (second.to_i64() >> 1).to_u64(), mut out)
+                        } else if !b_fix {
+                            small_add_bf(second - TAG_OBJECT + 8, bn, (first.to_i64() >> 1).to_u64(), mut out)
+                        } else {
+                            small_add_ints(first, second, 0, mut out)
+                        }
                     }
                     return new_integer_short(mut rt, out[0..used])?
                 }
@@ -475,6 +665,7 @@ fn new_integer(mut rt: Rt, words: [u64]) -> Outcome needs { Sys, std.Unsafe } fa
 fn shifted(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     let first = argument(rt, 2, 0)
     let count = argument(rt, 2, 1).to_i64() / 2
+    if count == 0 { return .Value(first) }
     let an = word_len(first)
     if count >= 0 {
         let bits = count.to_u64()
@@ -508,18 +699,26 @@ fn shifted(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
         return .Value(ext << 1)
     }
     let n = an - whole
+    if is_fixnum(first) {
+        let w = (first.to_i64() >> 1).to_u64()
+        let out_w = if part == 0 { w } else { w >> part | sign_word(w) << 1 << (63 - part) }
+        return .Value(out_w << 1)
+    }
     if n <= 16 {
         let out: [u64; 16] = [0; 16]
-        let ext = sign_word(word_at(first, an - 1))
+        let a_base = first - TAG_OBJECT + 8
+        let ext = sign_word(load(a_base + (an - 1) * 8))
         if part == 0 {
-            for i in 0..n { out[i] = word_at(first, whole + i) }
+            for i in 0..n { out[i] = load(a_base + (whole + i) * 8) }
         } else {
             let rshift = 63 - part
-            for i in 0..n {
-                let lo = word_at(first, whole + i)
-                let hi = if i + 1 < n { word_at(first, whole + i + 1) } else { ext }
+            let lo = load(a_base + whole * 8)
+            for i in 0..n - 1 {
+                let hi = load(a_base + (whole + i + 1) * 8)
                 out[i] = lo >> part | hi << 1 << rshift
+                lo = hi
             }
+            out[n - 1] = lo >> part | ext << 1 << rshift
         }
         let used = shorten_slice(out, n)
         return new_integer_short(mut rt, out[0..used])?
