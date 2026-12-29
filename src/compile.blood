@@ -73,7 +73,7 @@ const LAST_ERROR: u64 = ERR_END - 1
 const ERR_END: u64 = code_for(.End)
 const ERR_READER: u64 = code_for(.Reader)
 fn exit_cell(error: u64) -> u64 {
-    assert error > 0 && error <= NEAR_EXITS + FAR_EXITS
+    assert error > 0 && error <= NEAR_EXITS + FAR_EXITS - FLOAT_STUB_SLOTS
     if error <= NEAR_EXITS { CTX_EXITS + (error - 1) * 8 } else { CTX_MORE_EXITS + (error - NEAR_EXITS - 1) * 8 }
 }
 /// Not an error: Lisp code has stopped until there is room.
@@ -458,191 +458,19 @@ fn is_reg_safe_leaf(t: Tree, args: List, i: u64) -> bool {
     way
 }
 
-/// Checks if `r` is a tagged double-float object. Clobbers `rsi`.
-fn emit_is_double(mut f: Fn, r: x64.Reg, nope: x64.Label) {
-    f.a.mov32(.Rsi, r)
-    f.a.alu32_imm(.And, .Rsi, 15)
-    f.a.alu32_imm(.Cmp, .Rsi, TAG_OBJECT.to_i64())
-    f.a.jump_if(.NotEqual, nope)
-    f.a.load32(.Rsi, x64.at(r, 0 - TAG_OBJECT.to_i64()))
-    f.a.alu32_imm(.Cmp, .Rsi, DOUBLE_SHAPE.to_i64())
-    f.a.jump_if(.NotEqual, nope)
-}
-
-/// Checks if `r` is a tagged immediate single-float. Clobbers `rsi`.
-fn emit_is_single(mut f: Fn, r: x64.Reg, nope: x64.Label) {
-    f.a.mov32(.Rsi, r)
-    f.a.alu32_imm(.And, .Rsi, 255)
-    f.a.alu32_imm(.Cmp, .Rsi, SINGLE_FLOAT.to_i64())
-    f.a.jump_if(.NotEqual, nope)
-}
-
-/// Checks `xmm0` is finite (else jumps to `slow` before reserving heap room, so `rt.collect_at` is never
-/// left bumped on overflow), ensures 16 bytes of heap room (retrying at `retry` after GC), stores the
-/// `KIND_NUMBER` double header + `xmm0`, and returns the tagged object in `rax`.
-/// `retry` must be bound immediately before loading/computing `xmm0` from GC-safe `rdx` and `rax`.
-fn emit_finish_double(mut f: Fn, retry: x64.Label, slow: x64.Label) {
-    f.a.movq_from_xmm(.Rsi, .Xmm0)
-    f.a.alu(.Add, .Rsi, .Rsi)
-    f.a.shift(.Right, .Rsi, 53)
-    f.a.alu32_imm(.Cmp, .Rsi, 2047)
-    f.a.jump_if(.Equal, slow)
-    let room = Room { full: f.a.new_label(), retry: retry, bytes: 16 }
-    f.rooms.push(room)
-    f.a.lea(.Rcx, x64.at(ALLOC, 16))
-    f.a.alu_load(.Cmp, .Rcx, field(CTX_HEAP_LIMIT))
-    f.a.jump_if(.Above, room.full)
-    let _ = f.a.mov_imm64(.Rsi, header(KIND_NUMBER, 0, 8))
-    f.a.store(x64.at(ALLOC, 0), .Rsi)
-    f.a.movsd_store(x64.at(ALLOC, 8), .Xmm0)
-    emit_made(mut f, TAG_OBJECT)
-}
-
-/// Packs finite `xmm0` as an immediate `SINGLE_FLOAT` in `rax`, or jumps to `slow` on overflow/NaN.
-fn emit_pack_single_xmm0(mut f: Fn, slow: x64.Label) {
-    f.a.movd_from_xmm(.Rsi, .Xmm0)
-    f.a.alu32(.Add, .Rsi, .Rsi)
-    f.a.shift(.Right, .Rsi, 24)
-    f.a.alu32_imm(.Cmp, .Rsi, 255)
-    f.a.jump_if(.Equal, slow)
-    f.a.movd_from_xmm(.Rax, .Xmm0)
-    f.a.shift(.Left, .Rax, 32)
-    f.a.alu_imm(.Or, .Rax, SINGLE_FLOAT.to_i64())
-}
-
-/// Inline SSE2 binary float arithmetic on `rdx` (left) and `rax` (right).
-/// Handles `(double, double)`, `(single, single)`, `(double, fixnum)`, and `(fixnum, double)`.
-/// Jumps to `done` with the result in `rax`, or to `slow` leaving `rdx`/`rax` untouched on
-/// non-matching types, division by `±0.0`, or overflow/NaN.
-@inline(never) fn emit_float_op_body(mut f: Fn, op: x64.FloatOp, done: x64.Label, slow: x64.Label) {
-    let not_double_rax = f.a.new_label()
-    let not_double_rdx = f.a.new_label()
-    let not_single_rax = f.a.new_label()
-    let retry_dd = f.a.new_label()
-    let retry_fd = f.a.new_label()
-    let retry_df = f.a.new_label()
-    let payload = 8 - TAG_OBJECT.to_i64()
-
-    // Case 1: rax is double-float
-    emit_is_double(mut f, .Rax, not_double_rax)
-    if op is .Div {
-        f.a.load(.Rsi, x64.at(.Rax, payload))
-        f.a.alu(.Add, .Rsi, .Rsi)
-        f.a.jump_if(.Equal, slow)
-    }
-    emit_is_double(mut f, .Rdx, not_double_rdx)
-    // (double, double)
-    f.a.bind(retry_dd)
-    record(mut f)
-    f.a.movsd_load(.Xmm0, x64.at(.Rdx, payload))
-    f.a.float_sd_load(op, .Xmm0, x64.at(.Rax, payload))
-    emit_finish_double(mut f, retry_dd, slow)
-    f.a.jump(done)
-
-    // (fixnum, double)
-    f.a.bind(not_double_rdx)
-    f.a.test8_imm(.Rdx, 1)
-    f.a.jump_if(.NotEqual, slow)
-    f.a.bind(retry_fd)
-    record(mut f)
-    f.a.mov(.Rsi, .Rdx)
-    f.a.shift(.RightSigned, .Rsi, 1)
-    f.a.cvtsi2sd(.Xmm0, .Rsi)
-    f.a.float_sd_load(op, .Xmm0, x64.at(.Rax, payload))
-    emit_finish_double(mut f, retry_fd, slow)
-    f.a.jump(done)
-
-    // Case 2: rax is single-float
-    f.a.bind(not_double_rax)
-    emit_is_single(mut f, .Rax, not_single_rax)
-    emit_is_single(mut f, .Rdx, slow)
-    if op is .Div {
-        f.a.mov(.Rsi, .Rax)
-        f.a.shift(.Right, .Rsi, 32)
-        f.a.alu32(.Add, .Rsi, .Rsi)
-        f.a.jump_if(.Equal, slow)
-    }
-    f.a.mov(.Rsi, .Rdx)
-    f.a.shift(.Right, .Rsi, 32)
-    f.a.movd_to_xmm(.Xmm0, .Rsi)
-    f.a.mov(.Rsi, .Rax)
-    f.a.shift(.Right, .Rsi, 32)
-    f.a.movd_to_xmm(.Xmm1, .Rsi)
-    f.a.float_ss(op, .Xmm0, .Xmm1)
-    emit_pack_single_xmm0(mut f, slow)
-    f.a.jump(done)
-
-    // Case 3: (double, fixnum)
-    f.a.bind(not_single_rax)
-    f.a.test8_imm(.Rax, 1)
-    f.a.jump_if(.NotEqual, slow)
-    if op is .Div {
-        f.a.test(.Rax, .Rax)
-        f.a.jump_if(.Equal, slow)
-    }
-    emit_is_double(mut f, .Rdx, slow)
-    f.a.bind(retry_df)
-    record(mut f)
-    f.a.movsd_load(.Xmm0, x64.at(.Rdx, payload))
-    f.a.mov(.Rsi, .Rax)
-    f.a.shift(.RightSigned, .Rsi, 1)
-    f.a.cvtsi2sd(.Xmm1, .Rsi)
-    f.a.float_sd(op, .Xmm0, .Xmm1)
-    emit_finish_double(mut f, retry_df, slow)
-    f.a.jump(done)
-}
-
-/// Inline SSE2 comparison on same-type floats in `rdx` (left) and `rax` (right).
-/// Sets signed flags matching `cmp rdx, rax` (`-1`, `0`, or `+1` via `sub esi, edi`) and jumps to `done`.
-/// Falls through to `slow` for mixed types (CLHS 12.1.4.1 requires exact integer/float comparison).
-@inline(never) fn emit_float_compare_body(mut f: Fn, done: x64.Label, slow: x64.Label) {
-    let not_double = f.a.new_label()
-    let payload = 8 - TAG_OBJECT.to_i64()
-
-    emit_is_double(mut f, .Rax, not_double)
-    emit_is_double(mut f, .Rdx, slow)
-    f.a.movsd_load(.Xmm0, x64.at(.Rdx, payload))
-    f.a.alu32(.Xor, .Rsi, .Rsi)
-    f.a.alu32(.Xor, .Rdi, .Rdi)
-    f.a.ucomisd_load(.Xmm0, x64.at(.Rax, payload))
-    f.a.set_if(.Above, .Rsi)
-    f.a.set_if(.Below, .Rdi)
-    f.a.alu32(.Sub, .Rsi, .Rdi)
-    f.a.jump(done)
-
-    f.a.bind(not_double)
-    emit_is_single(mut f, .Rax, slow)
-    emit_is_single(mut f, .Rdx, slow)
-    f.a.mov(.Rsi, .Rdx)
-    f.a.shift(.Right, .Rsi, 32)
-    f.a.movd_to_xmm(.Xmm0, .Rsi)
-    f.a.mov(.Rsi, .Rax)
-    f.a.shift(.Right, .Rsi, 32)
-    f.a.movd_to_xmm(.Xmm1, .Rsi)
-    f.a.alu32(.Xor, .Rsi, .Rsi)
-    f.a.alu32(.Xor, .Rdi, .Rdi)
-    f.a.ucomiss(.Xmm0, .Xmm1)
-    f.a.set_if(.Above, .Rsi)
-    f.a.set_if(.Below, .Rdi)
-    f.a.alu32(.Sub, .Rsi, .Rdi)
-    f.a.jump(done)
-}
-
-/// Inline SSE2 fast path for `(%divide x y)` when both arguments are pushed at `slot(f.depth - 1)` and `slot(f.depth)`.
-/// On success jumps to `answered` with result in `rax`. Otherwise falls through to `CTX_ASK` with stack untouched.
-@inline(never) fn emit_float_divide(mut f: Fn, answered: x64.Label) {
-    let slow = f.a.new_label()
+/// Calls the shared out-of-line SSE2 divide stub for `(%divide x y)` when both arguments are pushed
+/// at `slot(f.depth - 1)` and `slot(f.depth)`. Jumps to `answered` with result in `rax` on hit,
+/// or falls through to `CTX_ASK` with stack untouched on fallback.
+fn emit_float_divide(mut f: Fn, answered: x64.Label) {
     f.a.load(.Rdx, slot(f.depth - 1))
     f.a.load(.Rax, slot(f.depth))
-    emit_float_op_body(mut f, .Div, answered, slow)
-    f.a.bind(slow)
+    f.a.call_mem(field(CTX_FLOAT_DIV))
+    f.a.jump_if(.AboveEqual, answered)
 }
 
 /// The code of all these ways. Behind the call stand the calculation, as `Pushed` says, how many arguments it has, in two
 /// bytes, and the number of each. The code goes on behind those.
 @inline(never) fn emit_slow_ways(mut f: Fn) {
-    let saved_place = f.place
-    let saved_ready = f.ready
     for i in 0..f.slow.len() {
         let way = f.slow[i]
         let has_float = way.operands is .Two && way.calculation is .Add | .Subtract | .Multiply | .Equality | .Order
@@ -661,13 +489,20 @@ fn emit_pack_single_xmm0(mut f: Fn, slow: x64.Label) {
         }
         f.a.bind(way.entry)
         if has_float {
-            f.place = way.place
-            f.ready = way.ready
-            match way.calculation {
-                .Add => emit_float_op_body(mut f, .Add, way.back, slow_call)
-                .Subtract => emit_float_op_body(mut f, .Sub, way.back, slow_call)
-                .Multiply => emit_float_op_body(mut f, .Mul, way.back, slow_call)
-                _ => emit_float_compare_body(mut f, way.back, slow_call)
+            let stub_slot = match way.calculation {
+                .Add => CTX_FLOAT_ADD
+                .Subtract => CTX_FLOAT_SUB
+                .Multiply => CTX_FLOAT_MUL
+                _ => CTX_FLOAT_CMP
+            }
+            f.a.call_mem(field(stub_slot))
+            if way.calculation is .Order | .Equality {
+                f.a.alu32_imm(.Cmp, .Rsi, 2)
+                f.a.jump_if(.Equal, slow_call)
+                f.a.alu32_imm(.Cmp, .Rsi, 0)
+                f.a.jump(way.back)
+            } else {
+                f.a.jump_if(.AboveEqual, way.back)
             }
         }
         f.a.bind(slow_call)
@@ -685,8 +520,6 @@ fn emit_pack_single_xmm0(mut f: Fn, slow: x64.Label) {
         if way.calculation is .Order | .Same | .Equality { f.a.alu_imm(.Cmp, .Rax, 0) }
         f.a.jump(way.back)
     }
-    f.place = saved_place
-    f.ready = saved_ready
 }
 
 /// Sets the flags so that Equal means rax has this tag. Clobbers rcx.

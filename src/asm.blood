@@ -721,3 +721,175 @@ fn bind_slow_stub() -> Vec<u8> {
     a.ret()
     a.finish()
 }
+
+/// Checks if `r` is a tagged double-float object. Clobbers `rsi`.
+fn emit_stub_is_double(mut a: x64.Asm, r: x64.Reg, nope: x64.Label) {
+    a.mov32(.Rsi, r)
+    a.alu32_imm(.And, .Rsi, 15)
+    a.alu32_imm(.Cmp, .Rsi, TAG_OBJECT.to_i64())
+    a.jump_if(.NotEqual, nope)
+    a.load32(.Rsi, x64.at(r, 0 - TAG_OBJECT.to_i64()))
+    a.alu32_imm(.Cmp, .Rsi, DOUBLE_SHAPE.to_i64())
+    a.jump_if(.NotEqual, nope)
+}
+
+/// Checks if `r` is a tagged immediate single-float. Clobbers `rsi`.
+fn emit_stub_is_single(mut a: x64.Asm, r: x64.Reg, nope: x64.Label) {
+    a.mov32(.Rsi, r)
+    a.alu32_imm(.And, .Rsi, 255)
+    a.alu32_imm(.Cmp, .Rsi, SINGLE_FLOAT.to_i64())
+    a.jump_if(.NotEqual, nope)
+}
+
+/// Finishes a boxed double-float result from `xmm0`.
+/// If `xmm0` is non-finite or heap/TLAB room (< 16 bytes, or `CTX_HEAP_LIMIT == 0`) is unavailable,
+/// jumps to `slow` leaving `rdx`, `rax`, and `r12` untouched so the caller falls back to `CTX_CALCULATE`/`CTX_ASK`.
+fn emit_stub_finish_double(mut a: x64.Asm, slow: x64.Label) {
+    a.movq_from_xmm(.Rsi, .Xmm0)
+    a.alu(.Add, .Rsi, .Rsi)
+    a.shift(.Right, .Rsi, 53)
+    a.alu32_imm(.Cmp, .Rsi, 2047)
+    a.jump_if(.Equal, slow)
+    a.lea(.Rcx, x64.at(ALLOC, 16))
+    a.alu_load(.Cmp, .Rcx, field(CTX_HEAP_LIMIT))
+    a.jump_if(.Above, slow)
+    let _ = a.mov_imm64(.Rsi, header(KIND_NUMBER, 0, 8))
+    a.store(x64.at(ALLOC, 0), .Rsi)
+    a.movsd_store(x64.at(ALLOC, 8), .Xmm0)
+    a.lea(.Rax, x64.at(ALLOC, TAG_OBJECT.to_i64()))
+    a.mov(ALLOC, .Rcx)
+    a.raw([0xf8u8]) // clc
+    a.ret()
+}
+
+/// Packs finite `xmm0` as an immediate `SINGLE_FLOAT` in `rax`, or jumps to `slow` on overflow/NaN.
+fn emit_stub_pack_single(mut a: x64.Asm, slow: x64.Label) {
+    a.movd_from_xmm(.Rsi, .Xmm0)
+    a.alu32(.Add, .Rsi, .Rsi)
+    a.shift(.Right, .Rsi, 24)
+    a.alu32_imm(.Cmp, .Rsi, 255)
+    a.jump_if(.Equal, slow)
+    a.movd_from_xmm(.Rax, .Xmm0)
+    a.shift(.Left, .Rax, 32)
+    a.alu_imm(.Or, .Rax, SINGLE_FLOAT.to_i64())
+    a.raw([0xf8u8]) // clc
+    a.ret()
+}
+
+/// Shared out-of-line SSE2 binary float arithmetic stub on `rdx` (left) and `rax` (right).
+/// Handles `(double, double)`, `(single, single)`, `(double, fixnum)`, and `(fixnum, double)`.
+/// Returns `CF=0` with result in `rax` on success, or `CF=1` with `rdx`/`rax`/`r12` untouched on fallback.
+fn float_arith_stub(op: x64.FloatOp) -> Vec<u8> {
+    let a = x64.Asm.new()
+    let not_double_rax = a.new_label()
+    let not_double_rdx = a.new_label()
+    let not_single_rax = a.new_label()
+    let slow = a.new_label()
+    let payload = 8 - TAG_OBJECT.to_i64()
+
+    // Case 1: rax is double-float
+    emit_stub_is_double(mut a, .Rax, not_double_rax)
+    if op is .Div {
+        a.load(.Rsi, x64.at(.Rax, payload))
+        a.alu(.Add, .Rsi, .Rsi)
+        a.jump_if(.Equal, slow)
+    }
+    emit_stub_is_double(mut a, .Rdx, not_double_rdx)
+    // (double, double)
+    a.movsd_load(.Xmm0, x64.at(.Rdx, payload))
+    a.float_sd_load(op, .Xmm0, x64.at(.Rax, payload))
+    emit_stub_finish_double(mut a, slow)
+
+    // (fixnum, double)
+    a.bind(not_double_rdx)
+    a.test8_imm(.Rdx, 1)
+    a.jump_if(.NotEqual, slow)
+    a.mov(.Rsi, .Rdx)
+    a.shift(.RightSigned, .Rsi, 1)
+    a.cvtsi2sd(.Xmm0, .Rsi)
+    a.float_sd_load(op, .Xmm0, x64.at(.Rax, payload))
+    emit_stub_finish_double(mut a, slow)
+
+    // Case 2: rax is single-float
+    a.bind(not_double_rax)
+    emit_stub_is_single(mut a, .Rax, not_single_rax)
+    emit_stub_is_single(mut a, .Rdx, slow)
+    if op is .Div {
+        a.mov(.Rsi, .Rax)
+        a.shift(.Right, .Rsi, 32)
+        a.alu32(.Add, .Rsi, .Rsi)
+        a.jump_if(.Equal, slow)
+    }
+    a.mov(.Rsi, .Rdx)
+    a.shift(.Right, .Rsi, 32)
+    a.movd_to_xmm(.Xmm0, .Rsi)
+    a.mov(.Rsi, .Rax)
+    a.shift(.Right, .Rsi, 32)
+    a.movd_to_xmm(.Xmm1, .Rsi)
+    a.float_ss(op, .Xmm0, .Xmm1)
+    emit_stub_pack_single(mut a, slow)
+
+    // Case 3: (double, fixnum)
+    a.bind(not_single_rax)
+    a.test8_imm(.Rax, 1)
+    a.jump_if(.NotEqual, slow)
+    if op is .Div {
+        a.test(.Rax, .Rax)
+        a.jump_if(.Equal, slow)
+    }
+    emit_stub_is_double(mut a, .Rdx, slow)
+    a.movsd_load(.Xmm0, x64.at(.Rdx, payload))
+    a.mov(.Rsi, .Rax)
+    a.shift(.RightSigned, .Rsi, 1)
+    a.cvtsi2sd(.Xmm1, .Rsi)
+    a.float_sd(op, .Xmm0, .Xmm1)
+    emit_stub_finish_double(mut a, slow)
+
+    a.bind(slow)
+    a.raw([0xf9u8]) // stc
+    a.ret()
+    a.finish()
+}
+
+/// Shared out-of-line SSE2 comparison stub on same-type floats in `rdx` (left) and `rax` (right).
+/// Returns `esi = -1`, `0`, or `+1` on match, or `esi = 2` leaving `rdx`/`rax` untouched on fallback
+/// (mixed types fall back to the host for exact integer/float comparison per CLHS 12.1.4.1).
+fn float_cmp_stub() -> Vec<u8> {
+    let a = x64.Asm.new()
+    let not_double = a.new_label()
+    let slow = a.new_label()
+    let payload = 8 - TAG_OBJECT.to_i64()
+
+    emit_stub_is_double(mut a, .Rax, not_double)
+    emit_stub_is_double(mut a, .Rdx, slow)
+    a.movsd_load(.Xmm0, x64.at(.Rdx, payload))
+    a.alu32(.Xor, .Rsi, .Rsi)
+    a.alu32(.Xor, .Rdi, .Rdi)
+    a.ucomisd_load(.Xmm0, x64.at(.Rax, payload))
+    a.set_if(.Above, .Rsi)
+    a.set_if(.Below, .Rdi)
+    a.alu32(.Sub, .Rsi, .Rdi)
+    a.ret()
+
+    a.bind(not_double)
+    emit_stub_is_single(mut a, .Rax, slow)
+    emit_stub_is_single(mut a, .Rdx, slow)
+    a.mov(.Rsi, .Rdx)
+    a.shift(.Right, .Rsi, 32)
+    a.movd_to_xmm(.Xmm0, .Rsi)
+    a.mov(.Rsi, .Rax)
+    a.shift(.Right, .Rsi, 32)
+    a.movd_to_xmm(.Xmm1, .Rsi)
+    a.alu32(.Xor, .Rsi, .Rsi)
+    a.alu32(.Xor, .Rdi, .Rdi)
+    a.ucomiss(.Xmm0, .Xmm1)
+    a.set_if(.Above, .Rsi)
+    a.set_if(.Below, .Rdi)
+    a.alu32(.Sub, .Rsi, .Rdi)
+    a.ret()
+
+    a.bind(slow)
+    a.mov_imm(.Rsi, 2)
+    a.ret()
+    a.finish()
+}
