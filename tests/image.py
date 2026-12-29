@@ -28,7 +28,7 @@ def programs():
 def results(program,name):
     out=name+'.out'
     if os.path.exists(out): os.remove(out)
-    try: r=sp.run([program,'--print-values','--diagnostics',out,name],capture_output=True,timeout=120)
+    try: r=sp.run([program,'--print-values','--diagnostics',out,name],stdin=sp.DEVNULL,capture_output=True,timeout=120)
     except sp.TimeoutExpired: return 'no end'
     return r.returncode,r.stdout,r.stderr,open(out,'rb').read() if os.path.exists(out) else b''
 
