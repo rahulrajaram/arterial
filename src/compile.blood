@@ -211,6 +211,7 @@ struct Fn {
     trace_sym: u64 = 0
     svuc_epoch_sym: u64 = 0
     sv_stub: u64 = 0
+    default_svuc_read_entry: u64 = 0
     gf_mono_r: u64 = 0
     gf_hash_r: u64 = 0
     reader_gfs: Vec<(u64, u64, u64)> = []
@@ -440,6 +441,7 @@ fn emit_sv_cache_stubs(mut f: Fn) {
             let amop_skip_fill = f.a.new_label()
             let amop_call = f.a.new_label()
             f.a.bind(site.amop)
+            f.a.load(.R8, x64.at(.Rcx, 16))
             f.a.alu_load(.Cmp, .R8, field(CTX_T))
             f.a.jump_if(.NotEqual, site.slow)
             f.a.load(.R10, x64.at(.Rcx, 8)) // class = layout[0]
@@ -553,6 +555,57 @@ fn emit_sv_cache_stubs(mut f: Fn) {
             f.sv_caches[i].amop_e_off = amop_e_off
             f.sv_caches[i].amop_fill_id_off = amop_fill_id_off
             f.sv_caches[i].amop_fill_e_off = amop_fill_e_off
+            if f.default_svuc_read_entry != 0 && f.unbound_sym != 0 {
+                // Inline `default_svuc_read_stub` when `payload` matches it: skips pushing 3 args,
+                // calling the stub, and re-checking `object`/`slotd` instance headers. Falls back to
+                // `amop_call_fn` for class slots, unbound values, or custom SVUC effective methods.
+                let amop_call_fn = f.a.new_label()
+                let _ = f.a.mov_imm64(.R11, f.default_svuc_read_entry)
+                f.a.alu_load(.Cmp, .R11, x64.at(.Rdx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64()))
+                f.a.jump_if(.NotEqual, amop_call_fn)
+                // r8 = mop::%sd-loc-idx sym (payload capture 1), r11 = loc_idx.
+                f.a.load(.R8, x64.at(.Rdx, (FUNCTION_CAPTURES + 8).to_i64() - TAG_FUNCTION.to_i64()))
+                emit_load_sym_cell(mut f, .R8, .R11, .Rcx)
+                f.a.test8_imm(.R11, 1)
+                f.a.jump_if(.NotEqual, amop_call_fn)
+                // loc = slotd.storage[loc_idx >> 1]; object and slotd are already verified instances.
+                f.a.load(.R8, x64.at(.R9, STRUCTURE_SLOTS.to_i64() + 8 - TAG_OBJECT.to_i64()))
+                f.a.lea(.R8, x64.at(.R8, 0 - TAG_OBJECT.to_i64()))
+                f.a.test8_imm(.R8, 15)
+                f.a.jump_if(.NotEqual, amop_call_fn)
+                f.a.load8(.Rcx, x64.at(.R8, 0))
+                f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_VECTOR << 4).to_i64())
+                f.a.jump_if(.NotEqual, amop_call_fn)
+                f.a.load(.Rcx, x64.at(.R8, 0))
+                f.a.shift(.Right, .Rcx, 7)
+                f.a.alu_imm(.And, .Rcx, (MAX_FIELD * 2 - 2).to_i64())
+                f.a.alu(.Cmp, .R11, .Rcx)
+                f.a.jump_if(.AboveEqual, amop_call_fn)
+                f.a.load(.R11, x64.at_index(.R8, .R11, .Four, 8))
+                f.a.test8_imm(.R11, 1)
+                f.a.jump_if(.NotEqual, amop_call_fn)
+                // val = object.storage[loc >> 1].
+                f.a.load(.R8, x64.at(.Rax, STRUCTURE_SLOTS.to_i64() + 8 - TAG_OBJECT.to_i64()))
+                f.a.lea(.R8, x64.at(.R8, 0 - TAG_OBJECT.to_i64()))
+                f.a.test8_imm(.R8, 15)
+                f.a.jump_if(.NotEqual, amop_call_fn)
+                f.a.load8(.Rcx, x64.at(.R8, 0))
+                f.a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_VECTOR << 4).to_i64())
+                f.a.jump_if(.NotEqual, amop_call_fn)
+                f.a.load(.Rcx, x64.at(.R8, 0))
+                f.a.shift(.Right, .Rcx, 7)
+                f.a.alu_imm(.And, .Rcx, (MAX_FIELD * 2 - 2).to_i64())
+                f.a.alu(.Cmp, .R11, .Rcx)
+                f.a.jump_if(.AboveEqual, amop_call_fn)
+                f.a.load(.R11, x64.at_index(.R8, .R11, .Four, 8))
+                emit_symbol(mut f, .Rcx, f.unbound_sym)
+                f.a.alu(.Cmp, .R11, .Rcx)
+                f.a.jump_if(.Equal, amop_call_fn)
+                f.a.mov(.Rax, .R11)
+                f.a.test(.Rax, .Rax)
+                f.a.jump(site.done)
+                f.a.bind(amop_call_fn)
+            }
             f.place = site.place
             f.ready = site.ready
             f.a.push(.R10) // class
@@ -2213,8 +2266,7 @@ fn emit_slot_read_cache_body(mut f: Fn, slot_sym: u64, gf_sym: u64, slow: x64.La
     f.a.alu_mem_imm(.Cmp, x64.at(.Rcx, 0), header(KIND_VECTOR, 5, 0).to_i64())
     f.a.jump_if(.NotEqual, slow)
     if use_amop {
-        f.a.load(.R8, x64.at(.Rcx, 16))
-        f.a.alu(.Cmp, .R8, NIL)
+        f.a.alu_store(.Cmp, x64.at(.Rcx, 16), NIL)
         f.a.jump_if(.NotEqual, amop)
     } else {
         f.a.alu_store(.Cmp, x64.at(.Rcx, 16), NIL)
@@ -2294,21 +2346,12 @@ fn emit_slot_read_cache_body(mut f: Fn, slot_sym: u64, gf_sym: u64, slow: x64.La
                 f.a.alu(.Cmp, .R9, .R11)
                 f.a.jump_if(.NotEqual, slow)
                 f.a.bind(entry_ok)
+                // `enter_pic` only installs `gf_mono_r` / `gf_hash_r` after verifying `FUNCTION_CAPTURES`
+                // (`state`) is a `KIND_VECTOR` of length >= 16, so checking `state[15] == found_slot`
+                // directly guards slot rebinding without re-checking `state`'s tag/header/length.
                 f.a.load(.R8, x64.at(.Rcx, FUNCTION_CAPTURES.to_i64() - TAG_FUNCTION.to_i64()))
-                f.a.lea(.R11, x64.at(.R8, 0 - TAG_OBJECT.to_i64()))
-                f.a.test8_imm(.R11, 15)
-                f.a.jump_if(.NotEqual, slow)
-                f.a.load(.R9, x64.at(.R11, 0))
-                f.a.mov32(.R10, .R9)
-                f.a.alu32_imm(.And, .R10, 255)
-                f.a.alu32_imm(.Cmp, .R10, (TAG_HEADER | KIND_VECTOR << 4).to_i64())
-                f.a.jump_if(.NotEqual, slow)
-                f.a.shift(.Right, .R9, 8)
-                f.a.alu_imm(.And, .R9, (MAX_FIELD - 1).to_i64())
-                f.a.alu_imm(.Cmp, .R9, 16)
-                f.a.jump_if(.Below, slow)
                 emit_symbol(mut f, .R10, found_slot)
-                f.a.alu_load(.Cmp, .R10, x64.at(.R11, 8 + 15 * 8))
+                f.a.alu_load(.Cmp, .R10, x64.at(.R8, 8 + 15 * 8 - TAG_OBJECT.to_i64()))
                 f.a.jump_if(.NotEqual, slow)
                 emit_symbol(mut f, .R8, f.trace_sym)
                 emit_load_sym_cell(mut f, .R8, .R9, .R11)
@@ -2348,6 +2391,30 @@ fn emit_slot_read_cache_body(mut f: Fn, slot_sym: u64, gf_sym: u64, slow: x64.La
 
 @inline(never) fn gen_call_value(mut f: Fn, t: Tree, function: u64, args: List, _tail: bool) fails { Refused } {
     let depth = f.depth
+    if t.nodes[function].node is .Variable(fv)
+        && t.variables[fv].special == 0
+        && !t.variables[fv].assigned
+        && !t.is_boxed(fv) {
+        let all_pure = true
+        for i in 0..args.len {
+            let arg_id = t.children[args.at + i]
+            let is_pure = match t.nodes[arg_id].node {
+                .Literal(_) => true
+                .Variable(av) => t.variables[av].special == 0 && !t.is_boxed(av)
+                _ => false
+            }
+            if !is_pure { all_pure = false; break }
+        }
+        if all_pure {
+            gen_pushed(mut f, t, args)?
+            emit_variable(mut f, t, .Rax, fv)
+            emit_designated(mut f, function_argument(t, f, function))
+            f.a.mov_imm(.Rcx, args.len)
+            emit_call(mut f)
+            f.depth = depth
+            return
+        }
+    }
     gen(mut f, t, function)?
     push_value(mut f)?
     gen_pushed(mut f, t, args)?
@@ -2916,6 +2983,28 @@ fn match_let_push(f: Fn, t: Tree, bindings: List, body: u64) -> Option<LetPush> 
                     _ => false
                 }
                 if is_pure { continue }
+            }
+        }
+        // Alias immutable, unboxed, non-special bindings straight to an existing immutable incoming
+        // parameter slot (`[rbp + 16..]`). Keeps full backtrace parameter display (`f.ready`) while
+        // eliminating redundant parameter copies in `defmethod` wrappers (`(let ((x %parameter-1) ...))`).
+        if t.variables[variable].owner == f.function
+            && t.variables[variable].function == NO_BODY
+            && !t.variables[variable].assigned
+            && t.variables[variable].special == 0
+            && !t.is_boxed(variable)
+            && t.nodes[init].node is .Variable(pv)
+            && t.variables[pv].owner == f.function
+            && !t.variables[pv].assigned
+            && t.variables[pv].special == 0
+            && !t.is_boxed(pv)
+            && pinned_reg_of(f, pv) is .None
+            && pinned_reg_of(f, variable) is .None {
+            let pv_at = f.variables[pv - t.functions[f.function].variables.from]
+            if pv_at > 0 {
+                set_slot(mut f, t, variable, pv_at)
+                if bindings.at == f.parameter_bindings && f.ready < f.parameters.len() && f.parameters[f.ready].holder is .Binding(b) && b == i { f.ready += 1 }
+                continue
             }
         }
         gen_child(mut f, t, bindings, i * 2 + 1)?
@@ -6127,10 +6216,8 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64, gro
             }
         }
     }
-    let sv_stub = if has_sv_call {
-        try { maybe_wrap_default_svuc(mut rt)? } catch { _ => () }
-        try { ensure_slot_value_stub(mut rt)? } catch { _ => 0 }
-    } else { 0 }
+    let default_svuc_read_entry = if has_sv_call { try { maybe_wrap_default_svuc(mut rt)? } catch { _ => 0 } } else { 0 }
+    let sv_stub = if has_sv_call { try { ensure_slot_value_stub(mut rt)? } catch { _ => 0 } } else { 0 }
     let gf_pair = if reader_gfs.len() > 0 { try { ensure_gf_kind1_stubs(mut rt)? } catch { _ => 0 } } else { 0 }
     let gf_mono_r = if gf_pair != 0 { load(gf_pair + 16) } else { 0 }
     let gf_hash_r = if gf_pair != 0 { load(gf_pair + 24) } else { 0 }
@@ -6138,7 +6225,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64, gro
     let trace_sym = if sv_stub != 0 || gf_pair != 0 { try { internal(mut rt, "%trace-active")? } catch { _ => 0 } } else { 0 }
     let svuc_epoch_sym = if sv_stub != 0 { try { internal(mut rt, "%svuc-epoch")? } catch { _ => 0 } } else { 0 }
     let cond_base = if !rt.is_worker && !rt.loading { rt.conditions } else { 0 }
-    let f = Fn { a: move a, entry: entry, loop_entry: loop_entry, can_tco: can_tco, function: n, place: t.functions[n].place, parameters: parameters.clone(), track_calls: rt.call_limit != 0, symbol_space: rt.symbol_space, handlers_sym: rt.handlers, cond_base: cond_base, is_loading: rt.loading, sv_sym: sv_sym, unbound_sym: unbound_sym, trace_sym: trace_sym, svuc_epoch_sym: svuc_epoch_sym, sv_stub: sv_stub, gf_mono_r: gf_mono_r, gf_hash_r: gf_hash_r, reader_gfs: reader_gfs }
+    let f = Fn { a: move a, entry: entry, loop_entry: loop_entry, can_tco: can_tco, function: n, place: t.functions[n].place, parameters: parameters.clone(), track_calls: rt.call_limit != 0, symbol_space: rt.symbol_space, handlers_sym: rt.handlers, cond_base: cond_base, is_loading: rt.loading, sv_sym: sv_sym, unbound_sym: unbound_sym, trace_sym: trace_sym, svuc_epoch_sym: svuc_epoch_sym, sv_stub: sv_stub, default_svuc_read_entry: default_svuc_read_entry, gf_mono_r: gf_mono_r, gf_hash_r: gf_hash_r, reader_gfs: reader_gfs }
     if parameters.any(|p| p.holder is .Binding(_)) && t.nodes[body].node is .Let { bindings, .. } { f.parameter_bindings = bindings.at }
     for _ in first..t.functions[n].variables.to { f.variables.push(0) }
     for _ in t.functions[n].blocks.from..t.functions[n].blocks.to { f.blocks.push(f.a.new_label()); f.blocks_all.push(false); f.blocks_bound.push(0) }
