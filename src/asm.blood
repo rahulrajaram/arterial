@@ -1151,3 +1151,109 @@ fn float_cmp_stub() -> Vec<u8> {
     a.ret()
     a.finish()
 }
+
+// Leaf-helper ABI stubs.
+//
+// Contract:
+// - Invoked via ordinary native `call [r13 + CTX_LEAF_*]` / `ret`.
+// - Arguments arrive in caller-saved registers (`rax`, `rdx`); result returns in `rax`.
+// - `CF=0` indicates success with a valid boxed Lisp value in `rax`.
+// - `CF=1` requests clean fallback to the full `.Ask` host dispatcher with no observable mutation
+//   and the Lisp stack, `r12` (`ALLOC`), and pinned registers untouched.
+// - Must be bounded, nonallocating, nonblocking, and non-reentrant: no GC, no callbacks,
+//   no unwinding, no retained Lisp pointers.
+// - Must preserve `r12`, `r13`, `r14`, `r15`, `rbx`, `rbp`, and `rsp`.
+//   Any helper invoking SysV C/native code aligns `rsp` to 16 bytes inside a local frame.
+
+/// Leaf helper for `(%calls-remaining)`.
+/// Reads `CTX_CALLS_LEFT`: returns `NIL` when unlimited (0), tagged non-negative fixnum `(raw - 1) << 1`
+/// when it fits in a fixnum (`< 2^62`), or `CF=1` to fall back to `.Ask(.CallsRemaining)` for bignum allocation.
+fn leaf_calls_remaining_stub() -> Vec<u8> {
+    let a = x64.Asm.new()
+    let limited = a.new_label()
+    let slow = a.new_label()
+
+    a.load(.Rax, field(CTX_CALLS_LEFT))
+    a.test(.Rax, .Rax)
+    a.jump_if(.NotEqual, limited)
+    a.mov(.Rax, NIL)
+    a.clear_carry()
+    a.ret()
+
+    a.bind(limited)
+    a.alu_imm(.Sub, .Rax, 1)
+    a.mov(.Rsi, .Rax)
+    a.shift(.Right, .Rsi, 62)
+    a.test(.Rsi, .Rsi)
+    a.jump_if(.NotEqual, slow)
+    a.shift(.Left, .Rax, 1)
+    a.clear_carry()
+    a.ret()
+
+    a.bind(slow)
+    a.set_carry()
+    a.ret()
+    a.finish()
+}
+
+/// Leaf helper for `(%clock-usec KIND)` using a 16-byte-aligned stack `timespec` and the resolved
+/// SysV `clock_gettime` (vDSO-backed on glibc). Expects tagged `KIND` in `rax`:
+/// `0` -> `CLOCK_MONOTONIC` (1), `2` -> `CLOCK_PROCESS_CPUTIME_ID` (2).
+/// If `clock_fn == 0`, `KIND` is not 0/1, or `clock_gettime` returns nonzero, falls back with `CF=1` to `.Ask(.ClockUsec)`.
+fn leaf_clock_usec_stub(clock_fn: u64) -> Vec<u8> {
+    let a = x64.Asm.new()
+    if clock_fn == 0 {
+        a.set_carry()
+        a.ret()
+        return a.finish()
+    }
+    let mono = a.new_label()
+    let do_call = a.new_label()
+    let slow = a.new_label()
+    let slow_restore = a.new_label()
+
+    a.test(.Rax, .Rax)
+    a.jump_if(.Equal, mono)
+    a.alu_imm(.Cmp, .Rax, 2)
+    a.jump_if(.NotEqual, slow)
+    a.mov_imm(.Rdi, 2) // CLOCK_PROCESS_CPUTIME_ID
+    a.jump(do_call)
+
+    a.bind(mono)
+    a.mov_imm(.Rdi, 1) // CLOCK_MONOTONIC
+
+    a.bind(do_call)
+    // Establish a 16-byte-aligned SysV frame for `struct timespec` (thread-safe, preserves caller rbp/rsp).
+    a.push(.Rbp)
+    a.mov(.Rbp, .Rsp)
+    a.alu_imm(.And, .Rsp, -16)
+    a.alu_imm(.Sub, .Rsp, 16)
+    a.mov(.Rsi, .Rsp)
+    a.mov_imm(.Rax, clock_fn)
+    a.call_reg(.Rax)
+    a.test32(.Rax, .Rax)
+    a.jump_if(.NotEqual, slow_restore)
+    a.load(.R9, x64.at(.Rsp, 0)) // tv_sec
+    a.mov_imm(.R8, 1000000)
+    a.imul(.R9, .R8)
+    a.load(.Rax, x64.at(.Rsp, 8)) // tv_nsec
+    a.alu32(.Xor, .Rdx, .Rdx)
+    a.mov_imm(.R8, 1000)
+    a.raw([0x49u8, 0xf7, 0xf0]) // div r8 -> rax = tv_nsec / 1000
+    a.alu(.Add, .Rax, .R9)
+    a.mov_imm(.Rcx, 0x1fff_ffff_ffff_ffff)
+    a.alu(.And, .Rax, .Rcx)
+    a.shift(.Left, .Rax, 1)
+    a.mov(.Rsp, .Rbp)
+    a.pop(.Rbp)
+    a.clear_carry()
+    a.ret()
+
+    a.bind(slow_restore)
+    a.mov(.Rsp, .Rbp)
+    a.pop(.Rbp)
+    a.bind(slow)
+    a.set_carry()
+    a.ret()
+    a.finish()
+}
