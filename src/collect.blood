@@ -36,6 +36,11 @@ const STRESS_EVERY: u64 = 65536
 /// Minimum object size (bytes, including 8-byte header) for deferred `memcpy` in `forward`.
 const RAW_MEMCPY_BYTES: u64 = 256
 
+/// Whether `first` describes a simple vector large enough (>= 64 words) for deferred single-pass copying.
+@inline(always) fn is_large_vector(first: u64) -> bool {
+    header_kind(first) == KIND_VECTOR && header_bytes(first) == 0 && header_values(first) >= 64
+}
+
 struct Copier {
     from: u64
     from_end: u64
@@ -46,6 +51,9 @@ struct Copier {
     sym_chunks_len_addr: u64 = 0
     sym_work: Vec<u64> = []
     raw_copies: Vec<RawCopy> = []
+    defer_vectors: bool = false
+    vec_copies: Vec<RawCopy> = []
+    vec_copy_idx: u64 = 0
     los_count: u64 = 0
     los_min: u64 = 0xffff_ffff_ffff_ffff
     los_max: u64 = 0
@@ -283,6 +291,9 @@ fn forward_large(mut c: Copier, at: u64, to: u64, first: u64, size: u64, tag: u6
         // Copy RAW_LENGTH (tagged fixnum) immediately so scan_to_space sees a valid header cell.
         store(to + RAW_LENGTH, load(at + RAW_LENGTH))
         c.raw_copies.push(RawCopy { dst: to + RAW_DATA, src: at + RAW_DATA, len: size - RAW_DATA })
+    } else if c.defer_vectors && is_large_vector(first) {
+        // ST GC defers large simple-vector payload copy until `copy_and_scan_large_vector`.
+        c.vec_copies.push(RawCopy { dst: to + 8, src: at + 8, len: size - 8 })
     } else {
         let words = size / 8
         let i: u64 = 1
@@ -409,6 +420,124 @@ fn mark_functions_in(rt: Rt, from: u64, to: u64, mut live_groups: Set<u64>, mut 
     }
 }
 
+/// Copies consecutive 8-word (64-byte) blocks of a `KIND_VECTOR` starting at word index `start`
+/// while every word in the block has bit 0 == 0 (fixnum). Returns the word index where it stopped.
+@inline(never) fn copy_fixnum_vector_run(src: u64, dst: u64, start: u64, vals: u64) -> u64 needs { std.Unsafe } {
+    let i = start
+    let p_src = src + i * 8
+    let p_dst = dst + i * 8
+    while i + 8 <= vals {
+        let w0 = load(p_src)
+        let w1 = load(p_src + 8)
+        let w2 = load(p_src + 16)
+        let w3 = load(p_src + 24)
+        let w4 = load(p_src + 32)
+        let w5 = load(p_src + 40)
+        let w6 = load(p_src + 48)
+        let w7 = load(p_src + 56)
+        if ((w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) & 1) != 0 {
+            return i
+        }
+        store(p_dst, w0)
+        store(p_dst + 8, w1)
+        store(p_dst + 16, w2)
+        store(p_dst + 24, w3)
+        store(p_dst + 32, w4)
+        store(p_dst + 40, w5)
+        store(p_dst + 48, w6)
+        store(p_dst + 56, w7)
+        p_src += 64
+        p_dst += 64
+        i += 8
+    }
+    i
+}
+
+/// Copies a deferred large `KIND_VECTOR` payload in a single cache-line-friendly pass (8 words = 64 bytes),
+/// forwarding odd-tagged cells inline so neither all-fixnum nor mixed vectors are read twice.
+fn copy_and_scan_large_vector(mut c: Copier, at: u64, vals: u64) needs { std.Unsafe } {
+    let rc = c.vec_copies[c.vec_copy_idx]
+    c.vec_copy_idx += 1
+    assert rc.dst == at + 8
+    let src = rc.src
+    let dst = rc.dst
+    let i: u64 = 0
+    while i + 8 <= vals {
+        i = copy_fixnum_vector_run(src, dst, i, vals)
+        if i + 8 <= vals {
+            let off = i * 8
+            for k in 0..8 {
+                let w = load(src + off + k * 8)
+                store(dst + off + k * 8, if (w & 1) != 0 { forward(mut c, w) } else { w })
+            }
+            i += 8
+        }
+    }
+    let words = rc.len / 8
+    while i < words {
+        let off = i * 8
+        let w = load(src + off)
+        store(dst + off, if i < vals && (w & 1) != 0 { forward(mut c, w) } else { w })
+        i += 1
+    }
+}
+
+/// Cheney scan for ST `collect()` that materializes deferred large `KIND_VECTOR` copies and
+/// forwards their non-fixnum elements in a single pass.
+fn scan_to_space_fast(
+    mut c: Copier,
+    scan_at: u64,
+    weak_header: u64,
+    weak_table_header: u64,
+    mut weak_ptrs: Vec<u64>,
+    mut weak_tables: Vec<u64>
+) -> u64 needs { std.Unsafe } {
+    let at = scan_at
+    while at < c.free {
+        let first = load(at)
+        if is_header(first) {
+            if first == weak_header { weak_ptrs.push(at) }
+            else if first == weak_table_header { weak_tables.push(at) }
+            let vals = header_values(first)
+            if c.defer_vectors && is_large_vector(first) {
+                copy_and_scan_large_vector(mut c, at, vals)
+            } else {
+                for i in 1..vals + 1 { forward_cell(mut c, at + i * 8) }
+            }
+            at += object_size(first)
+        } else {
+            forward_cell(mut c, at)
+            forward_cell(mut c, at + 8)
+            at += 16
+        }
+    }
+    at
+}
+
+/// Alternates draining marked uninterned symbols and running `scan_to_space_fast` until fixpoint.
+fn drain_scan_and_symbols_fast(
+    mut c: Copier,
+    scan_at: u64,
+    weak_header: u64,
+    weak_table_header: u64,
+    mut weak_ptrs: Vec<u64>,
+    mut weak_tables: Vec<u64>
+) -> u64 needs { std.Unsafe } {
+    let at = scan_at
+    while at < c.free || c.sym_work.len() > 0 {
+        while c.sym_work.len() > 0 {
+            let s = c.sym_work[c.sym_work.len() - 1]
+            c.sym_work.truncate(c.sym_work.len() - 1)
+            let sym_at = s - TAG_SYMBOL
+            for i in 1..SYMBOL_VALUES + 1 { forward_cell(mut c, sym_at + i * 8) }
+        }
+        if at < c.free {
+            at = scan_to_space_fast(mut c, at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+        }
+    }
+    at
+}
+
 /// Drains newly live compilation groups: forwards their exclusive constant slots, scans newly
 /// copied objects to Cheney fixpoint, and marks any newly discovered `KIND_FUNCTION` groups.
 fn drain_code_groups(
@@ -447,7 +576,7 @@ fn drain_code_groups(
             }
         }
         if s_at < c.free {
-            s_at = drain_scan_and_symbols(mut c, s_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+            s_at = drain_scan_and_symbols_fast(mut c, s_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
         }
         if c_at < c.free {
             mark_functions_in(rt, c_at, c.free, mut live_groups, mut live_queue)
@@ -472,7 +601,7 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     }
     let sym_end = rt.symbol_space + rt.symbol_bytes_used
     let sym_chunk_n = if rt.shared != 0 { Sys.sym_chunk_count(rt.shared) } else { 0 }
-    let c = Copier { from: rt.heap, from_end: used_end, free: to, symbol_space: rt.symbol_space, symbol_end: sym_end, sym_chunks_addr: rt.shared_sym_chunks_addr, sym_chunks_len_addr: rt.shared_sym_chunks_len_addr }
+    let c = Copier { from: rt.heap, from_end: used_end, free: to, symbol_space: rt.symbol_space, symbol_end: sym_end, sym_chunks_addr: rt.shared_sym_chunks_addr, sym_chunks_len_addr: rt.shared_sym_chunks_len_addr, defer_vectors: true }
     init_copier_los(mut c, rt.shared)
     let reclaim_code = !is_mt(rt) && !waiting && rt.nesting == 0 && rt.compiling == 0 && !rt.noted.is_on && rt.units.any(|u| u.group != 0 && !u.is_library)
     let slot_owner: Vec<u64> = []
@@ -553,7 +682,7 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     let weak_table_header = header(KIND_TABLE, TABLE_VALUES, 8)
     let weak_ptrs: Vec<u64> = []
     let weak_tables: Vec<u64> = []
-    let scan_at = drain_scan_and_symbols(mut c, to, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+    let scan_at = drain_scan_and_symbols_fast(mut c, to, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
     let live_groups: Set<u64> = Set.new()
     let live_queue: Vec<u64> = []
     let code_scan_at = to
@@ -586,6 +715,11 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
         scan_at = ns
         code_scan_at = nc
     }
+    // `update_weak_tables` uses `weak.blood:drain_scan_and_symbols`, which expects copied vectors to be populated.
+    assert c.vec_copy_idx == c.vec_copies.len()
+    c.vec_copies.clear()
+    c.vec_copy_idx = 0
+    c.defer_vectors = false
     update_weak_tables(rt, mut c, scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, rt.collections)
     if reclaim_code && code_scan_at < c.free {
         let _ = drain_code_groups(rt, mut c, c.free, code_scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, slot_owner, group_consts, group_reused, mut live_groups, mut live_queue)
