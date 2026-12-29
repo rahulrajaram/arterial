@@ -111,7 +111,22 @@ const MAX_PARAMETERS: u64 = 8191
 /// A per-call-site monomorphic cache stub for standard-class `(slot-value obj 'literal-slot)`
 /// (`gf_sym == 0`, with out-of-line AMOP `parts[19]` direct-call stub) or a 1-argument `:reader`
 /// generic function (`gf_sym != 0`).
-@derive(Copy) struct SvCacheSite { patch_off: u64, slot_sym: u64, gf_sym: u64, hit: x64.Label, fill: x64.Label, amop: x64.Label, slow: x64.Label, done: x64.Label, place: u64, ready: u64 }
+@derive(Copy) struct SvCacheSite {
+    patch_off: u64
+    slot_sym: u64
+    gf_sym: u64
+    hit: x64.Label
+    fill: x64.Label
+    amop: x64.Label
+    slow: x64.Label
+    done: x64.Label
+    place: u64
+    ready: u64
+    amop_id_off: u64 = 0
+    amop_e_off: u64 = 0
+    amop_fill_id_off: u64 = 0
+    amop_fill_e_off: u64 = 0
+}
 
 struct Fn {
     a: x64.Asm = x64.Asm.new()
@@ -412,10 +427,45 @@ fn emit_sv_cache_stubs(mut f: Fn) {
         if site.gf_sym == 0 && f.svuc_epoch_sym != 0 && f.trace_sym != 0 {
             // Out-of-line AMOP `parts[19]` direct call: skips the intermediate `slot_value_stub` frame
             // and redundant object/layout checks, calling `payload(class, object, slotd)` directly.
+            // A monomorphic `(layout_id, e)` cache skips the `class -> parts -> cache -> e` chase on hits;
+            // it is filled only when `CTX_MT == 0` so multi-threaded readers never observe a torn pair.
+            let amop_reload = f.a.new_label()
+            let amop_full = f.a.new_label()
+            let amop_skip_fill = f.a.new_label()
+            let amop_call = f.a.new_label()
             f.a.bind(site.amop)
             f.a.alu_load(.Cmp, .R8, field(CTX_T))
             f.a.jump_if(.NotEqual, site.slow)
             f.a.load(.R10, x64.at(.Rcx, 8)) // class = layout[0]
+            f.a.load(.R8, x64.at(.Rcx, 40)) // layout_id = layout[4]
+            f.a.test(.R8, .R8)
+            f.a.jump_if(.Equal, amop_full)
+            let amop_id_off = f.a.mov_imm64(.R11, 0)
+            f.a.alu_load(.Cmp, .R8, x64.at(.R11, 0))
+            f.a.jump_if(.NotEqual, amop_full)
+            let amop_e_off = f.a.mov_imm64(.R11, 0)
+            f.a.load(.R8, x64.at(.R11, 0))
+            f.a.lea(.R8, x64.at(.R8, 0 - TAG_OBJECT.to_i64())) // e - TAG_OBJECT
+            emit_symbol(mut f, .R9, f.svuc_epoch_sym)
+            emit_load_sym_cell(mut f, .R9, .R11, .Rcx)
+            f.a.alu_load(.Cmp, .R11, x64.at(.R8, 8)) // %svuc-epoch == e[0]
+            f.a.jump_if(.NotEqual, amop_reload)
+            emit_symbol(mut f, .R9, f.trace_sym)
+            emit_load_sym_cell(mut f, .R9, .R11, .Rcx)
+            f.a.alu(.Cmp, .R11, NIL) // %trace-active == NIL
+            f.a.jump_if(.NotEqual, site.slow)
+            f.a.load(.R9, x64.at(.R8, 24)) // slotd = e[2]
+            f.a.lea(.R11, x64.at(.R9, 0 - TAG_OBJECT.to_i64()))
+            f.a.load(.Rcx, x64.at(.R11, STRUCTURE_SLOTS.to_i64()))
+            f.a.alu_load(.Cmp, .Rcx, x64.at(.R8, 40)) // slotd.layout == e[4]
+            f.a.jump_if(.NotEqual, site.slow)
+            f.a.load(.Rdx, x64.at(.R8, 32)) // payload = e[3]
+            f.a.jump(amop_call)
+
+            f.a.bind(amop_reload)
+            f.a.load(.Rcx, x64.at(.Rdx, STRUCTURE_SLOTS.to_i64()))
+            f.a.lea(.Rcx, x64.at(.Rcx, 0 - TAG_OBJECT.to_i64()))
+            f.a.bind(amop_full)
             f.a.lea(.R8, x64.at(.R10, 0 - TAG_OBJECT.to_i64()))
             f.a.test8_imm(.R8, 15)
             f.a.jump_if(.NotEqual, site.slow)
@@ -471,11 +521,32 @@ fn emit_sv_cache_stubs(mut f: Fn) {
             f.a.load(.Rcx, x64.at(.R11, STRUCTURE_SLOTS.to_i64()))
             f.a.alu_load(.Cmp, .Rcx, x64.at(.R8, 40)) // slotd.layout == e[4]
             f.a.jump_if(.NotEqual, site.slow)
-            f.a.load(.Rdx, x64.at(.R8, 32)) // payload = e[3]
-            f.a.mov32(.R11, .Rdx)
-            f.a.alu32_imm(.And, .R11, 15)
-            f.a.alu32_imm(.Cmp, .R11, TAG_FUNCTION.to_i64())
+            f.a.load(.R11, x64.at(.R8, 32)) // payload = e[3]
+            f.a.mov32(.Rcx, .R11)
+            f.a.alu32_imm(.And, .Rcx, 15)
+            f.a.alu32_imm(.Cmp, .Rcx, TAG_FUNCTION.to_i64())
             f.a.jump_if(.NotEqual, site.slow)
+            // Populate monomorphic AMOP cache only in single-threaded mode (CTX_MT == 0).
+            f.a.alu_mem_imm(.Cmp, field(CTX_MT), 0)
+            f.a.jump_if(.NotEqual, amop_skip_fill)
+            f.a.load(.Rcx, x64.at(.Rdx, STRUCTURE_SLOTS.to_i64()))
+            f.a.load(.Rcx, x64.at(.Rcx, 40 - TAG_OBJECT.to_i64()))
+            f.a.test8_imm(.Rcx, 1)
+            f.a.jump_if(.NotEqual, amop_skip_fill)
+            f.a.test(.Rcx, .Rcx)
+            f.a.jump_if(.Equal, amop_skip_fill)
+            f.a.lea(.R8, x64.at(.R8, TAG_OBJECT.to_i64()))
+            let amop_fill_e_off = f.a.mov_imm64(.Rdx, 0)
+            emit_set(mut f, x64.at(.Rdx, 0), .R8)
+            let amop_fill_id_off = f.a.mov_imm64(.Rdx, 0)
+            emit_set(mut f, x64.at(.Rdx, 0), .Rcx)
+            f.a.bind(amop_skip_fill)
+            f.a.mov(.Rdx, .R11)
+            f.a.bind(amop_call)
+            f.sv_caches[i].amop_id_off = amop_id_off
+            f.sv_caches[i].amop_e_off = amop_e_off
+            f.sv_caches[i].amop_fill_id_off = amop_fill_id_off
+            f.sv_caches[i].amop_fill_e_off = amop_fill_e_off
             f.place = site.place
             f.ready = site.ready
             f.a.push(.R10) // class
@@ -5217,14 +5288,14 @@ fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
     let look = f.a.new_label()
     let next = f.a.new_label()
     f.a.bind(look)
-    f.a.load(.Rdi, x64.at_index(.Rax, .Rsi, .Eight, 0))
+    f.a.load32(.Rdi, x64.at_index(.Rax, .Rsi, .Four, 0))
     f.a.test(.Rdi, .Rdi)
     f.a.jump_if(.Equal, absent)
-    f.a.mov(.Rcx, .Rdi)
-    f.a.shift(.Right, .Rcx, 32)
-    f.a.alu32(.Cmp, .Rcx, .Rdx)
+    f.a.mov32(.Rcx, .Rdi)
+    f.a.alu32(.Xor, .Rcx, .Rdx)
+    f.a.shift(.Right, .Rcx, 24)
     f.a.jump_if(.NotEqual, next)
-    f.a.mov32(.Rdi, .Rdi)
+    f.a.alu32_imm(.And, .Rdi, 0x00ff_ffff)
     f.a.alu(.Add, .Rdi, .Rdi)
     f.a.alu_load(.Cmp, .R9, probed_cell(0))
     let found = f.a.new_label()
@@ -5377,13 +5448,14 @@ fn probed_cell(part: u64) -> x64.Mem { x64.at_index(.R10, .Rdi, .Eight, (STORE_E
     f.a.load(.Rcx, field(CTX_COLLECTIONS))
     f.a.store(object_cell(.R8, TABLE_INDEXED), .Rcx)
     f.a.bind(is_lasting)
-    // slotindex.slot(hash, entry)
-    f.a.shift(.Left, .Rdx, 32)
+    // slot32(hash, entry): (hash & 0xff00_0000) | (entry + 1)
+    f.a.shift(.Right, .Rdx, 24)
+    f.a.shift(.Left, .Rdx, 24)
     f.a.mov(.Rcx, .Rdi)
     f.a.shift(.Right, .Rcx, 1)
     f.a.alu_imm(.Add, .Rcx, 1)
     f.a.alu(.Or, .Rdx, .Rcx)
-    f.a.store(x64.at_index(.Rax, .Rsi, .Eight, 0), .Rdx)
+    f.a.store32(x64.at_index(.Rax, .Rsi, .Four, 0), .Rdx)
     f.a.alu_imm(.Add, .Rdi, 2)
     f.a.store(object_cell(.R8, TABLE_USED), .Rdi)
     f.a.alu_mem_imm(.Add, object_cell(.R8, TABLE_COUNT), 2)
@@ -5857,6 +5929,18 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64, gro
     for site in sv_caches {
         let slot_addr = add_constant(mut rt, 0)?
         for b in 0..8u64 { code[site.patch_off + b] = ((slot_addr >> (b * 8)) & 255).to_u8() }
+        if site.amop_id_off != 0 {
+            let amop_id_addr = add_constant(mut rt, 0)?
+            let amop_e_addr = add_constant(mut rt, 0)?
+            for b in 0..8u64 {
+                let id_b = ((amop_id_addr >> (b * 8)) & 255).to_u8()
+                let e_b = ((amop_e_addr >> (b * 8)) & 255).to_u8()
+                code[site.amop_id_off + b] = id_b
+                code[site.amop_fill_id_off + b] = id_b
+                code[site.amop_e_off + b] = e_b
+                code[site.amop_fill_e_off + b] = e_b
+            }
+        }
     }
     let entry = install_at(mut rt, origin, code)?
     assert entry == origin
