@@ -45,7 +45,7 @@
 (operator labels "5.3" supported (seq local-functions body))
 (operator let "5.3" supported (seq (list (* binding)) body))      ; a name bound twice: undefined, refused
 (operator let* "5.3" supported (seq (list (* binding)) body))     ; a name bound twice: allowed
-(operator load-time-value "3.8" refused (seq form (? (or t nil))))
+(operator load-time-value "3.8" supported (seq form (? (or t nil))))
 (operator locally "3.8" supported body)
 (operator macrolet "5.3" supported (seq (list (* (list (or own-symbol (refused symbol)) (list macro) documented-body))) body))
 (operator multiple-value-call "5.3" supported (seq form (* form)))
