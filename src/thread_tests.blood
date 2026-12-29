@@ -1282,3 +1282,50 @@ test "worker thread calls un-warmed readtable and reader functions" {
         }
     }
 }
+
+test "unjoined threads reclaim mmap blocks and recycle slots across GC while live exited handles keep results" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((lk (arterial:make-lock "unjoined-done"))
+       (cv (arterial:make-condition-variable :name "unjoined-cv"))
+       (done (vector 0))
+       (kept-th (arterial:make-thread
+                  (lambda ()
+                    (values (list 1 2 3) 42))
+                  :name "kept-exited")))
+  ;; Wait until kept-th finishes, then collect while holding only its handle.
+  (loop while (arterial:thread-alive-p kept-th) do (arterial:thread-yield))
+  (arterial:gc)
+  ;; Spawn 4500 unjoined threads (> ARTERIAL_MAX_THREADS=4096) in batches with GC.
+  (dotimes (batch 9)
+    (let ((target (* (1+ batch) 500)))
+      (dotimes (i 500)
+        (arterial:make-thread
+          (lambda ()
+            (let ((tmp (list 10 20 30)))
+              (declare (ignore tmp))
+              (arterial:with-lock-held (lk)
+                (setf (svref done 0) (1+ (svref done 0)))
+                (when (= (svref done 0) target)
+                  (arterial:condition-notify cv)))))
+          :name "unjoined"))
+      (arterial:with-lock-held (lk)
+        (loop while (< (svref done 0) target)
+              do (arterial:condition-wait cv lk)))
+      (arterial:gc)))
+  (list (svref done 0)
+        (multiple-value-list (arterial:join-thread kept-th))))
+"#
+                let s = Session.with(code, Memory { bytes: 8388608 })?
+                let out: Vec<str> = []
+                while s.next()? is .Some(line) { out.push(line) }
+                assert out.len() == 1
+                assert out[0] == "(4500 ((1 2 3) 42))"
+                assert s.rt.shared != 0
+                assert Sys.shared_get_field(s.rt.shared, 36) >= 4501
+            }
+        }
+    }
+}

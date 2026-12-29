@@ -281,6 +281,51 @@ fn any_lock_id(v: u64) -> Option<u64> needs { std.Unsafe } {
     handle_id(v, THREAD_TAG_RECURSIVE_LOCK)
 }
 
+/// Retains result roots for exited threads whose handle is still alive, draining newly copied
+/// objects to a fixpoint. Remaining entries in `reapable` can be safely unlinked and freed.
+fn retain_reapable_threads(
+    mut c: Copier,
+    mut reapable: Vec<u64>,
+    scan_at: u64,
+    weak_header: u64,
+    weak_table_header: u64,
+    mut weak_ptrs: Vec<u64>,
+    mut weak_tables: Vec<u64>
+) -> u64 needs { Sys, std.Unsafe } {
+    let at = scan_at
+    let kept = true
+    while kept && reapable.len() > 0 {
+        kept = false
+        let i: u64 = 0
+        while i < reapable.len() {
+            let rtp = reapable[i]
+            let r_obj = Sys.thread_get_field(rtp, 5)
+            if is_weak_alive(c, r_obj) {
+                Sys.thread_set_field(rtp, 5, forwarded_or_same(c, r_obj))
+                Sys.thread_set_field(rtp, 3, forward(mut c, Sys.thread_get_field(rtp, 3)))
+                Sys.thread_set_field(rtp, 4, forward(mut c, Sys.thread_get_field(rtp, 4)))
+                Sys.thread_set_field(rtp, 18, forward(mut c, Sys.thread_get_field(rtp, 18)))
+                let r_count = Sys.thread_get_field(rtp, 19)
+                let r_base = Sys.thread_get_field(rtp, 20)
+                if r_base != 0 {
+                    let rn = std.num.min(r_count, MAX_VALUES)
+                    for j in 0..rn { forward_cell(mut c, r_base + j * 8) }
+                }
+                let last = reapable.len() - 1
+                reapable[i] = reapable[last]
+                reapable.truncate(last)
+                kept = true
+            } else {
+                i += 1
+            }
+        }
+        if kept {
+            at = drain_scan_and_symbols(mut c, at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+        }
+    }
+    at
+}
+
 /// Runs a real Stop-The-World copying GC across ALL registered live threads (main + workers).
 /// Safe to invoke from either the main thread or any spawned worker thread.
 fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsafe } {
@@ -336,6 +381,11 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
     let c = Copier { from: heap, from_end: used_end, free: to, symbol_space: symbol_space, symbol_end: sym_end, sym_chunks_addr: Sys.shared_field_addr(sp, 40), sym_chunks_len_addr: Sys.shared_field_addr(sp, 41) }
 
     // 1. Trace ALL registered threads (saved registers, stack frames, nested segments, held[], tls[], metadata roots).
+    // Exited non-main threads with a published handle and zero join waiters are treated weakly so
+    // unjoined threads whose handles were dropped (e.g. per-request server workers) are reclaimed
+    // along with their result roots and slot IDs.
+    let nil_v = Sys.shared_get_field(sp, 17)
+    let reapable: Vec<u64> = []
     let tp = Sys.threads_head(sp)
     while tp != 0 {
         let t_ctx = Sys.thread_get_field(tp, 0)
@@ -348,21 +398,29 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
         let t_state = Sys.thread_get_field(tp, 7)
         let t_held = Sys.thread_get_field(tp, 8)
         let t_held_len = Sys.thread_get_field(tp, 9)
+        let t_is_main = Sys.thread_get_field(tp, 13) != 0
         let t_seg_len = Sys.thread_get_field(tp, 14)
         let t_seg_base = Sys.thread_get_field(tp, 15)
+        let t_join_waiters = Sys.thread_get_field(tp, 21)
+        let t_finished = Sys.thread_get_field(tp, 22) != 0
 
-        // Forward entry_fn, result, results[], exit_condition, and thread_obj even if thread just exited.
-        Sys.thread_set_field(tp, 3, forward(mut c, t_entry))
-        Sys.thread_set_field(tp, 4, forward(mut c, t_result))
-        Sys.thread_set_field(tp, 5, forward(mut c, t_obj))
-        let t_cond = Sys.thread_get_field(tp, 18)
-        Sys.thread_set_field(tp, 18, forward(mut c, t_cond))
-        let t_rcount = Sys.thread_get_field(tp, 19)
-        let t_rbase = Sys.thread_get_field(tp, 20)
-        if t_rbase != 0 {
-            let rn = std.num.min(t_rcount, MAX_VALUES)
-            for i in 0..rn {
-                forward_cell(mut c, t_rbase + i * 8)
+        let can_reap = t_state == 3 && t_finished && !t_is_main && t_join_waiters == 0 && t_obj != nil_v && t_obj != 0
+        if can_reap {
+            reapable.push(tp)
+        } else {
+            // Forward entry_fn, result, results[], exit_condition, and thread_obj strongly.
+            Sys.thread_set_field(tp, 3, forward(mut c, t_entry))
+            Sys.thread_set_field(tp, 4, forward(mut c, t_result))
+            Sys.thread_set_field(tp, 5, forward(mut c, t_obj))
+            let t_cond = Sys.thread_get_field(tp, 18)
+            Sys.thread_set_field(tp, 18, forward(mut c, t_cond))
+            let t_rcount = Sys.thread_get_field(tp, 19)
+            let t_rbase = Sys.thread_get_field(tp, 20)
+            if t_rbase != 0 {
+                let rn = std.num.min(t_rcount, MAX_VALUES)
+                for i in 0..rn {
+                    forward_cell(mut c, t_rbase + i * 8)
+                }
             }
         }
 
@@ -419,8 +477,16 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
     let weak_tables: Vec<u64> = []
     let scan_at = drain_scan_and_symbols(mut c, to, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
 
+    // 3b. Retain results for exited threads whose handle is still strongly reachable.
+    scan_at = retain_reapable_threads(mut c, mut reapable, scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+
     // 4. Update weak hash tables (ephemeron fixed-point), weak pointers, and finalizers.
     update_weak_tables(rt, mut c, scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, collections_before)
+    // Re-check in case a live weak-table entry retained an exited thread handle.
+    let _ = retain_reapable_threads(mut c, mut reapable, c.free, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+    for rtp in reapable {
+        Sys.thread_reap_exited(sp, rtp)
+    }
     update_weak_pointers(rt, c, weak_ptrs)
     update_finalizers(rt, c)
 
