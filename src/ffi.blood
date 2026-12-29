@@ -66,6 +66,7 @@ fn ffi_mark(name: str) -> u64 {
         | "FOREIGN-REF" | "FOREIGN-CALL"
         | "FOREIGN-STRING-TO-LISP" | "LISP-STRING-TO-FOREIGN"
         | "FOREIGN-ERRNO" | "FOREIGN-POINTER-P"
+        | "FOREIGN-WRITE-BYTES" | "FOREIGN-READ-BYTES"
         | "MAKE-FOREIGN-CALLBACK" | "FREE-FOREIGN-CALLBACK" => LIBRARY_FUNCTION
         _ => 0
     }
@@ -578,6 +579,73 @@ fn ffi_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             if rc < 0 { return ffi_error(mut rt, "free-foreign-callback: unknown callback pointer")? }
             .Value(rt.nil)
         }
+        .FfiWriteBytes => {
+            let p = ffi_ptr_addr(argument(rt, 4, 0), rt.nil) ?? return ffi_error(mut rt, "foreign-write-bytes: first argument must be a foreign pointer")?
+            let vec = argument(rt, 4, 1)
+            if !is_row(vec) { return ffi_error(mut rt, "foreign-write-bytes: second argument must be a vector")? }
+            let len = row_length(vec)
+            let start_i = ffi_to_i64(argument(rt, 4, 2)) ?? return ffi_error(mut rt, "foreign-write-bytes: start must be a non-negative integer")?
+            if start_i < 0 { return ffi_error(mut rt, "foreign-write-bytes: start must be non-negative")? }
+            let start = start_i.to_u64()
+            let end_arg = argument(rt, 4, 3)
+            let stop: u64 = if end_arg == rt.nil { len } else {
+                let end_i = ffi_to_i64(end_arg) ?? return ffi_error(mut rt, "foreign-write-bytes: end must be a non-negative integer or NIL")?
+                if end_i < 0 { return ffi_error(mut rt, "foreign-write-bytes: end must be non-negative")? }
+                end_i.to_u64()
+            }
+            if start > stop || stop > len { return ffi_error(mut rt, "foreign-write-bytes: start/end out of bounds for vector")? }
+            let count = stop - start
+            if count == 0 { return .Value(0) }
+            if p == 0 { return ffi_error(mut rt, "foreign-write-bytes: cannot write to NULL pointer")? }
+            let vec_base = (if is_vector(vec) { vec } else { storage_of(vec) }) - TAG_OBJECT + 8
+            let vec_off = if is_vector(vec) { 0 } else { vector_offset(vec) }
+            let src = vec_base + (vec_off + start) * 8
+            // Validate all bytes before writing so an error leaves foreign memory untouched.
+            let i: u64 = 0
+            while i < count {
+                let el = load(src + i * 8)
+                if (el & 1) != 0 || el > 510 {
+                    return ffi_error(mut rt, "foreign-write-bytes: vector element must be an integer in 0..255")?
+                }
+                i += 1
+            }
+            i = 0
+            while i < count {
+                let el = load(src + i * 8)
+                std.ffi.MutPtr.from_raw<u8>(p + i).write((el >> 1).to_u8())
+                i += 1
+            }
+            .Value(count * 2)
+        }
+        .FfiReadBytes => {
+            let p = ffi_ptr_addr(argument(rt, 4, 0), rt.nil) ?? return ffi_error(mut rt, "foreign-read-bytes: first argument must be a foreign pointer")?
+            let vec = argument(rt, 4, 1)
+            if !is_row(vec) { return ffi_error(mut rt, "foreign-read-bytes: second argument must be a vector")? }
+            let len = row_length(vec)
+            let start_i = ffi_to_i64(argument(rt, 4, 2)) ?? return ffi_error(mut rt, "foreign-read-bytes: start must be a non-negative integer")?
+            if start_i < 0 { return ffi_error(mut rt, "foreign-read-bytes: start must be non-negative")? }
+            let start = start_i.to_u64()
+            let end_arg = argument(rt, 4, 3)
+            let stop: u64 = if end_arg == rt.nil { len } else {
+                let end_i = ffi_to_i64(end_arg) ?? return ffi_error(mut rt, "foreign-read-bytes: end must be a non-negative integer or NIL")?
+                if end_i < 0 { return ffi_error(mut rt, "foreign-read-bytes: end must be non-negative")? }
+                end_i.to_u64()
+            }
+            if start > stop || stop > len { return ffi_error(mut rt, "foreign-read-bytes: start/end out of bounds for vector")? }
+            let count = stop - start
+            if count == 0 { return .Value(0) }
+            if p == 0 { return ffi_error(mut rt, "foreign-read-bytes: cannot read from NULL pointer")? }
+            let vec_base = (if is_vector(vec) { vec } else { storage_of(vec) }) - TAG_OBJECT + 8
+            let vec_off = if is_vector(vec) { 0 } else { vector_offset(vec) }
+            let dst = vec_base + (vec_off + start) * 8
+            let i: u64 = 0
+            while i < count {
+                let b = std.ffi.MutPtr.from_raw<u8>(p + i).read().to_u64()
+                set_cell(dst + i * 8, b * 2)
+                i += 1
+            }
+            .Value(count * 2)
+        }
         _ => fail refuse("unknown foreign request")
     }
 }
@@ -928,6 +996,12 @@ fn ffi_symbol_text(name: str) -> Option<str> {
     (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
         "FREE-FOREIGN-CALLBACK" => .Some(r#"(defun arterial:free-foreign-callback (ptr)
   (let ((r (%ffi-free-callback ptr)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "FOREIGN-WRITE-BYTES" => .Some(r#"(defun arterial:foreign-write-bytes (ptr vector &optional (start 0) end)
+  (let ((r (%ffi-write-bytes ptr vector start end)))
+    (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
+        "FOREIGN-READ-BYTES" => .Some(r#"(defun arterial:foreign-read-bytes (ptr vector &optional (start 0) end)
+  (let ((r (%ffi-read-bytes ptr vector start end)))
     (if (and (consp r) (eq (car r) :ffi-error)) (error (cdr r)) r)))"#)
         _ => .None
     }

@@ -399,3 +399,136 @@ test "ffi qsort callbacks across 4 workers with concurrent STW GC" {
         }
     }
 }
+
+test "ffi bulk foreign-write-bytes and foreign-read-bytes round-trip, slices, zero-length, and errors" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(flet ((fails-p (fn)
+         (handler-case (progn (funcall fn) nil)
+           (error () t))))
+  (let* ((src (make-array 8 :element-type '(unsigned-byte 8)
+                          :initial-contents '(0 1 127 128 200 254 255 42)))
+         (dst (make-array 8 :element-type '(unsigned-byte 8) :initial-element 0))
+         (buf (arterial:foreign-alloc 16))
+         (nullp (arterial:make-foreign-pointer 0))
+         (empty (make-array 0 :element-type '(unsigned-byte 8)))
+         ;; Full round-trip
+         (w-full (arterial:foreign-write-bytes buf src))
+         (r-full (arterial:foreign-read-bytes buf dst))
+         ;; Verify each byte through scalar foreign-ref as an independent check
+         (mid-byte (arterial:foreign-ref buf :uint8 3))
+         (last-byte (arterial:foreign-ref buf :uint8 6))
+         ;; Slice [2, 6) -> foreign[0..4) -> dst[1..5)
+         (w-slice (arterial:foreign-write-bytes buf src 2 6))
+         (dst2 (make-array 6 :element-type '(unsigned-byte 8) :initial-element 99))
+         (r-slice (arterial:foreign-read-bytes buf dst2 1 5))
+         ;; Adjustable / fill-pointer vector and displaced vector
+         (adj (make-array 6 :element-type '(unsigned-byte 8)
+                          :initial-contents '(10 20 30 40 50 60)
+                          :fill-pointer 4 :adjustable t))
+         (w-adj (arterial:foreign-write-bytes buf adj 1 4))
+         (adj-out (make-array 5 :element-type '(unsigned-byte 8)
+                              :initial-contents '(0 0 0 0 0)
+                              :fill-pointer 4 :adjustable t))
+         (r-adj (arterial:foreign-read-bytes buf adj-out 1 4))
+         (disp (make-array 3 :element-type '(unsigned-byte 8)
+                           :displaced-to src :displaced-index-offset 2))
+         (w-disp (arterial:foreign-write-bytes buf disp))
+         (disp-out (make-array 3 :element-type '(unsigned-byte 8) :initial-element 0))
+         (r-disp (arterial:foreign-read-bytes buf disp-out))
+         ;; Zero-length with valid, null, and nil pointers
+         (z1 (arterial:foreign-write-bytes buf empty))
+         (z2 (arterial:foreign-read-bytes buf empty))
+         (z3 (arterial:foreign-write-bytes nullp empty))
+         (z4 (arterial:foreign-read-bytes nullp empty))
+         (z5 (arterial:foreign-write-bytes nil src 3 3))
+         (z6 (arterial:foreign-read-bytes nil dst 3 3))
+         ;; Atomicity: bad byte at index 2 must leave foreign bytes 0..1 untouched
+         (sentinel (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(11 22 33)))
+         (_s (arterial:foreign-write-bytes buf sentinel))
+         (bad-byte-err (fails-p (lambda () (arterial:foreign-write-bytes buf #(77 88 256)))))
+         (still-11 (arterial:foreign-ref buf :uint8 0))
+         (still-22 (arterial:foreign-ref buf :uint8 1))
+         ;; Error cases
+         (errs (list
+                 ;; Null pointer with count > 0
+                 (fails-p (lambda () (arterial:foreign-write-bytes nullp src)))
+                 (fails-p (lambda () (arterial:foreign-read-bytes nullp dst)))
+                 (fails-p (lambda () (arterial:foreign-write-bytes nil src)))
+                 (fails-p (lambda () (arterial:foreign-read-bytes nil dst)))
+                 ;; Invalid pointer tags
+                 (fails-p (lambda () (arterial:foreign-write-bytes 42 src)))
+                 (fails-p (lambda () (arterial:foreign-read-bytes "ptr" dst)))
+                 (fails-p (lambda () (arterial:foreign-write-bytes #(:fake 1234) src)))
+                 ;; Out-of-range / non-byte elements
+                 (fails-p (lambda () (arterial:foreign-write-bytes buf #(-1))))
+                 (fails-p (lambda () (arterial:foreign-write-bytes buf #(256))))
+                 (fails-p (lambda () (arterial:foreign-write-bytes buf #(1 2 "x"))))
+                 (fails-p (lambda () (arterial:foreign-write-bytes buf #(1 2 1.5))))
+                 ;; Bounds errors
+                 (fails-p (lambda () (arterial:foreign-write-bytes buf src 5 3)))
+                 (fails-p (lambda () (arterial:foreign-write-bytes buf src 0 9)))
+                 (fails-p (lambda () (arterial:foreign-write-bytes buf src -1 2)))
+                 (fails-p (lambda () (arterial:foreign-write-bytes buf src 0 -1)))
+                 (fails-p (lambda () (arterial:foreign-read-bytes buf dst 5 3)))
+                 (fails-p (lambda () (arterial:foreign-read-bytes buf dst 0 9)))
+                 (fails-p (lambda () (arterial:foreign-read-bytes buf dst -1 2)))
+                 (fails-p (lambda () (arterial:foreign-read-bytes buf dst 0 -1)))
+                 ;; Non-vector arguments
+                 (fails-p (lambda () (arterial:foreign-write-bytes buf '(1 2 3))))
+                 (fails-p (lambda () (arterial:foreign-read-bytes buf "abc")))
+                 ;; Out-of-bounds on fill-pointer vector (active length is 4, backing is 6)
+                 (fails-p (lambda () (arterial:foreign-write-bytes buf adj 0 5))))))
+    (declare (ignore _s))
+    (arterial:foreign-free buf)
+    (list
+      w-full r-full
+      (equalp src dst)
+      mid-byte last-byte
+      w-slice r-slice
+      (coerce dst2 'list)
+      w-adj r-adj (coerce adj-out 'list)
+      w-disp r-disp (coerce disp-out 'list)
+      (list z1 z2 z3 z4 z5 z6)
+      bad-byte-err still-11 still-22
+      (every #'identity errs))))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(8 8 T 128 255 4 4 (99 127 128 200 254 99) 3 3 (0 20 30 40) 3 3 (127 128 200) (0 0 0 0 0 0) T 11 22 T)"
+            }
+        }
+    }
+}
+
+test "ffi bulk 4KB round-trip and un-warmed worker thread" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(arterial:join-thread
+  (arterial:make-thread
+    (lambda ()
+      (let* ((n 4096)
+             (src (make-array n :element-type '(unsigned-byte 8) :initial-element 0))
+             (dst (make-array n :element-type '(unsigned-byte 8) :initial-element 0))
+             (buf (arterial:foreign-alloc n)))
+        (dotimes (i n)
+          (setf (aref src i) (mod (* i 73) 256)))
+        (unwind-protect
+             (progn
+               (arterial:foreign-write-bytes buf src)
+               (arterial:foreign-read-bytes buf dst)
+               (equalp src dst))
+          (arterial:foreign-free buf))))
+    :name "ffi-bulk-worker"))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "T"
+            }
+        }
+    }
+}
