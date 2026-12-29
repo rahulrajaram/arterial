@@ -11,6 +11,24 @@ const COLLECT_AFTER: u64 = 67108864
 /// In stress mode, live data beyond this is collected at intervals of 1/64 of its size, not at every allocation.
 const STRESS_EVERY: u64 = 65536
 
+/// Deferred bulk copy for large non-pointer objects (KIND_RAW, KIND_STRING, KIND_INTEGER).
+/// Flushed via C `memcpy` (`Sys.ffi_write_bytes`) while from-space is still valid, keeping
+/// `forward` free of the `Sys` effect so callers in `weak.blood`/`ffi.blood` remain unchanged.
+///
+/// Future GC design note (out of scope for this slice):
+/// - Non-moving large-object space (LOS) for `KIND_RAW` / `KIND_STRING` above e.g. 64 KiB
+///   eliminates the 150 MiB copy pause (currently ~22-30 ms with memcpy vs ~1.7 ms in SBCL).
+/// - Two-generation nursery (e.g. 4-16 MiB L3-hot eden reusing the same pages) avoids cold
+///   page faults and keeps young-churn throughput near SBCL without marching across 64-150 MiB.
+@derive(Copy) struct RawCopy {
+    dst: u64
+    src: u64
+    len: u64
+}
+
+/// Minimum object size (bytes, including 8-byte header) for deferred `memcpy` in `forward`.
+const RAW_MEMCPY_BYTES: u64 = 256
+
 struct Copier {
     from: u64
     from_end: u64
@@ -20,6 +38,16 @@ struct Copier {
     sym_chunks_addr: u64 = 0
     sym_chunks_len_addr: u64 = 0
     sym_work: Vec<u64> = []
+    raw_copies: Vec<RawCopy> = []
+}
+
+/// Executes all deferred non-pointer object payload copies via C `memcpy`.
+/// Must run before `enter_space` / `gc_end` invalidates or exposes from-space.
+fn flush_raw_copies(mut c: Copier) needs { Sys, std.Unsafe } {
+    for rc in c.raw_copies {
+        let _ = Sys.ffi_write_bytes(rc.dst, rc.src, rc.len)
+    }
+    c.raw_copies.clear()
 }
 
 /// Whether `s` (tagged symbol pointer) is an uninterned, unpinned symbol eligible for GC reclamation.
@@ -184,6 +212,7 @@ fn sweep_all_symbols(sp: u64, start: u64, end: u64) -> (u64, u64) needs { Sys, s
 
 /// Where `v` is after the collection, copying its object if this is the first time it is met.
 fn forward(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
+    if v & 1 == 0 { return v }
     if is_symbol(v) {
         mark_symbol(mut c, v)
         return v
@@ -197,6 +226,24 @@ fn forward(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
     store(to, first)
     if is_header(first) {
         let size = object_size(first)
+        if size >= RAW_MEMCPY_BYTES {
+            let kind = header_kind(first)
+            let vals = header_values(first)
+            if vals == 0 && (kind == KIND_STRING || kind == KIND_INTEGER) {
+                c.raw_copies.push(RawCopy { dst: to + 8, src: at + 8, len: size - 8 })
+                c.free += size
+                store(at, to + TAG_FORWARDED)
+                return to + (v & 15)
+            }
+            if vals == 1 && kind == KIND_RAW {
+                // Copy RAW_LENGTH (tagged fixnum) immediately so scan_to_space sees a valid header cell.
+                store(to + RAW_LENGTH, load(at + RAW_LENGTH))
+                c.raw_copies.push(RawCopy { dst: to + RAW_DATA, src: at + RAW_DATA, len: size - RAW_DATA })
+                c.free += size
+                store(at, to + TAG_FORWARDED)
+                return to + (v & 15)
+            }
+        }
         for i in 1..size / 8 { store(to + i * 8, load(at + i * 8)) }
         c.free += size
     } else {
@@ -211,6 +258,7 @@ fn forward(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
 /// them back takes time.
 @inline(always) fn forward_cell(mut c: Copier, at: u64) needs { std.Unsafe } {
     let v = load(at)
+    if v & 1 == 0 { return }
     if is_symbol(v) {
         mark_symbol(mut c, v)
     } else if v >= c.from && v < c.from_end && is_movable(v) {
@@ -458,6 +506,7 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     }
     update_weak_pointers(rt, c, weak_ptrs)
     update_finalizers(rt, c)
+    flush_raw_copies(mut c)
     let (new_free_head, reclaimed_syms) = sweep_all_symbols(rt.shared, rt.symbol_space, sym_end)
     rt.symbol_free_head = new_free_head
     rt.symbol_count -= reclaimed_syms

@@ -21,7 +21,9 @@
 #define ARTERIAL_MAX_TLS_SLOTS   4096ULL
 #define ARTERIAL_WORKER_STACK    (4ULL * 1024ULL * 1024ULL)
 #define ARTERIAL_STACK_MARGIN    65536ULL
-#define ARTERIAL_TLAB_SIZE       65536ULL
+#ifndef ARTERIAL_TLAB_SIZE
+#define ARTERIAL_TLAB_SIZE       524288ULL
+#endif
 #define ARTERIAL_HELD_CAP        1024ULL
 #define ARTERIAL_SEG_CAP         64ULL
 #define ARTERIAL_NAME_CAP        128ULL
@@ -238,8 +240,10 @@ struct ArterialShared {
     uint64_t space_bytes;
     uint64_t spare;
     uint64_t reserved_end;
-    _Atomic uint64_t bump;
-    uint64_t collect_at;
+    // Isolate bump on its own cache line so concurrent TLAB refills do not false-share
+    // read-mostly heap geometry (heap, heap_end, collect_at, stress).
+    _Alignas(64) _Atomic uint64_t bump;
+    _Alignas(64) uint64_t collect_at;
     uint64_t kept_end;
     uint64_t stress;
 
@@ -1609,10 +1613,15 @@ uint64_t arterial_tlab_refill(uint64_t sp, uint64_t tp, uint64_t needed, uint64_
             _Atomic uint64_t *hl = (_Atomic uint64_t *)(uintptr_t)(t->ctx + s->layout.ctx_heap_limit);
             ctx_write(t->ctx, s->layout.ctx_alloc, cur);
             ctx_write(t->ctx, s->layout.ctx_tlab_end, cur + actual);
-            atomic_store_explicit(hl, cur + actual, memory_order_seq_cst);
+            if (force) {
+                // Forced post-STW refill never checks safepoint_requested; release suffices.
+                atomic_store_explicit(hl, cur + actual, memory_order_release);
+                return cur;
+            }
             // Pair with safepoint_requested + mark_all_safepoints_locked (both seq_cst) so a
             // concurrent GC initiation cannot have its heap_limit=0 overwritten.
-            if (!force && atomic_load_explicit(&s->safepoint_requested, memory_order_seq_cst)) {
+            atomic_store_explicit(hl, cur + actual, memory_order_seq_cst);
+            if (atomic_load_explicit(&s->safepoint_requested, memory_order_seq_cst)) {
                 atomic_store_explicit(hl, 0ULL, memory_order_release);
                 return 0;
             }
