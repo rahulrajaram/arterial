@@ -1659,6 +1659,46 @@ uint64_t arterial_lock_new(uint64_t sp, uint64_t name_ptr, uint64_t name_len, ui
     return id;
 }
 
+// Overflow-safe deadline addition: never wraps tv_nsec or tv_sec, always leaves
+// 0 <= tv_nsec < 1_000_000_000 and saturates tv_sec on overflow.
+static void arterial_timespec_add_ns(struct timespec *ts, uint64_t timeout_ns) {
+    const uint64_t NS_PER_SEC = 1000000000ULL;
+    uint64_t add_sec = timeout_ns / NS_PER_SEC;
+    uint64_t add_nsec = timeout_ns % NS_PER_SEC;
+    uint64_t cur_nsec = (ts->tv_nsec >= 0 && (uint64_t)ts->tv_nsec < NS_PER_SEC)
+                            ? (uint64_t)ts->tv_nsec
+                            : 0ULL;
+    uint64_t total_nsec = cur_nsec + add_nsec;
+    if (total_nsec >= NS_PER_SEC) {
+        total_nsec -= NS_PER_SEC;
+        add_sec += 1ULL;
+    }
+    const uint64_t max_sec = (sizeof(time_t) >= 8) ? (uint64_t)INT64_MAX : (uint64_t)INT32_MAX;
+    if (ts->tv_sec >= 0) {
+        if (add_sec > max_sec - (uint64_t)ts->tv_sec) {
+            ts->tv_sec = (time_t)max_sec;
+            ts->tv_nsec = (long)(NS_PER_SEC - 1ULL);
+            return;
+        }
+        ts->tv_sec = (time_t)((uint64_t)ts->tv_sec + add_sec);
+    } else {
+        uint64_t neg_mag = (uint64_t)(-(ts->tv_sec + 1)) + 1ULL;
+        if (add_sec >= neg_mag) {
+            uint64_t pos = add_sec - neg_mag;
+            if (pos > max_sec) {
+                ts->tv_sec = (time_t)max_sec;
+                ts->tv_nsec = (long)(NS_PER_SEC - 1ULL);
+                return;
+            }
+            ts->tv_sec = (time_t)pos;
+        } else {
+            uint64_t rem = neg_mag - add_sec;
+            ts->tv_sec = (time_t)(-(time_t)(rem - 1ULL) - 1);
+        }
+    }
+    ts->tv_nsec = (long)total_nsec;
+}
+
 // Returns 1 if acquired, 0 if non-blocking and contended or timed out.
 // Encoding of `wait_p`: 0 = non-blocking trylock, 1 = infinite wait, >= 2 = timeout_ns = wait_p - 2.
 uint64_t arterial_lock_acquire(uint64_t sp, uint64_t tp, uint64_t lock_id, uint64_t wait_p) {
@@ -1686,9 +1726,7 @@ uint64_t arterial_lock_acquire(uint64_t sp, uint64_t tp, uint64_t lock_id, uint6
         uint64_t timeout_ns = wait_p - 2ULL;
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
-        uint64_t ns = (uint64_t)ts.tv_nsec + timeout_ns;
-        ts.tv_sec += (time_t)(ns / 1000000000ULL);
-        ts.tv_nsec = (long)(ns % 1000000000ULL);
+        arterial_timespec_add_ns(&ts, timeout_ns);
         rc = pthread_mutex_timedlock(&lk->mutex, &ts);
     }
     if (rc == 0) {
@@ -1775,9 +1813,7 @@ uint64_t arterial_cv_wait(uint64_t sp, uint64_t tp, uint64_t cv_id, uint64_t loc
     } else {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        uint64_t ns = (uint64_t)ts.tv_nsec + timeout_ns;
-        ts.tv_sec += (time_t)(ns / 1000000000ULL);
-        ts.tv_nsec = (long)(ns % 1000000000ULL);
+        arterial_timespec_add_ns(&ts, timeout_ns);
         rc = pthread_cond_timedwait(&cv->cond, &lk->mutex, &ts);
     }
 
