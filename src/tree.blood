@@ -754,9 +754,83 @@ fn not_a_function(rt: Rt, head: u64) -> Refused needs { Sys, std.Unsafe } {
 }
 
 @inline(never) fn read_lambda_call(mut rt: Rt, mut t: Tree, head: u64, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
-    let function = read_lambda(mut rt, mut t, head)?
+    let before = enter_form(mut rt, head)
+    let parts = elements(rt, cdr(head))?
+    if parts.len() == 0 { fail malformed("LAMBDA needs a lambda list") }
+    let lowered = lower_function(mut rt, parts[0], cdr(cdr(head)), 0)?
+    let key_from = lowered.required.len() + lowered.optional
+    let has_key = lowered.has_key
+    let allow_other = lowered.allow_other_keys
+    let key_names = lowered.keys.clone()
+    let function = read_function_body(mut rt, mut t, 0, lowered, NO_BODY)?
+    rt.place = before
+    let closure = t.add(.Closure(function))
+    if !rt.loading && has_key && args.len > key_from {
+        warn_lambda_keys(mut rt, mut t, key_from, allow_other, key_names, args)?
+    }
     let all = read_all(mut rt, mut t, args)?
-    t.add(.CallValue { function: function, args: all })
+    t.add(.CallValue { function: closure, args: all })
+}
+
+fn literal_symbol_arg(rt: Rt, x: u64) -> Option<u64> needs { std.Unsafe } {
+    if is_symbol(x) && flags(x) & KEYWORD != 0 { return .Some(x) }
+    if is_cons(x) && is_symbol(car(x)) && operator_name(rt, car(x)) == "QUOTE" && is_cons(cdr(x)) && cdr(cdr(x)) == rt.nil && is_symbol(car(cdr(x))) {
+        return .Some(car(cdr(x)))
+    }
+    .None
+}
+
+fn is_literal_nil(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
+    x == rt.nil || (is_cons(x) && is_symbol(car(x)) && operator_name(rt, car(x)) == "QUOTE" && is_cons(cdr(x)) && cdr(cdr(x)) == rt.nil && car(cdr(x)) == rt.nil)
+}
+
+fn warn_compile(mut rt: Rt, mut t: Tree, message: str) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let saved = rt.held.len()
+    defer { rt.held.truncate(saved) }
+    let codes: Vec<u32> = []
+    for c in message.chars() { codes.push(c.to_u64().to_u32()) }
+    let msg = new_string(mut rt, codes)?
+    rt.held.push(msg)
+    let helper = internal(mut rt, "%warn-invalid-keys")?
+    if is_library_function(helper) { compile_library(mut rt, helper)? }
+    let wrapper = function_of(helper)
+    let env = t.environment(mut rt)?
+    rt.held.push(env)
+    let call_form = cons(rt, helper, rt.held[saved])?
+    let _ = expand(mut rt, call_form, wrapper, rt.held[saved + 1], t.nesting, false)?
+}
+
+fn warn_lambda_keys(mut rt: Rt, mut t: Tree, from: u64, allow_other: bool, key_names: [u64], args: Parts) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let kw_count = args.len - from
+    if kw_count % 2 != 0 {
+        warn_compile(mut rt, mut t, "odd number of keyword arguments in call to LAMBDA")?
+        return
+    }
+    if allow_other { return }
+    let allow_sym = intern_keyword(mut rt, "ALLOW-OTHER-KEYS")?
+    let saw_allow = false
+    let bad: Vec<u64> = []
+    let i = from
+    while i < args.len {
+        let .Some(key) = literal_symbol_arg(rt, part(rt, args, i)) else { return }
+        let val = part(rt, args, i + 1)
+        if key == allow_sym {
+            if !saw_allow {
+                saw_allow = true
+                if !is_literal_nil(rt, val) { return }
+            }
+        } else {
+            let known = false
+            for k in key_names { if k == key { known = true; break } }
+            if !known { bad.push(key) }
+        }
+        i += 2
+    }
+    if bad.len() > 0 {
+        let b = std.bytes.Bytes.new()
+        push_value_shown(rt, bad[0], mut b)
+        warn_compile(mut rt, mut t, "unknown keyword argument ${one_line(b)} in call to LAMBDA")?
+    }
 }
 
 fn is_lambda(rt: Rt, x: u64) -> bool needs { std.Unsafe } {
