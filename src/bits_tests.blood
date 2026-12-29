@@ -122,9 +122,9 @@ test "a bit vector is a header, its length and what it is made of, and whole wor
             let at = v - TAG_OBJECT
             assert is_bits(v) && !is_vector(v) && !is_text(v) && is_array(v) && bits_length(v) == n && array_length(v) == n
             assert load(at) == header(KIND_RAW, 1, words * 8) && load(at + 8) == n * 32
-            check_bits(at)
+            check_raw(at)
             for i in 0..n { assert bit_of(v, i) == 0; set_bit(v, i); assert bit_of(v, i) == 1 && array_element(v, i) == 2 }
-            check_bits(at)
+            check_raw(at)
             for i in 0..words { assert load(at + 16 + i * 8) == (if i + 1 == words { last_mask(n) } else { 0xffff_ffff_ffff_ffff }) }
         }
         assert last_mask(64) == 0xffff_ffff_ffff_ffff && last_mask(1) == 1 && last_mask(3) == 7
@@ -162,5 +162,64 @@ test "packed growth and copying preserve the partial word and zero the rest" {
         assert result_of("(let ((v (make-array 0 :element-type 'bit :fill-pointer 0 :adjustable t))) (list (vector-push 1 v) (vector-push-extend 1 v) v))") == "(NIL 0 #*1)\n"
         assert result_of("(let* ((v (make-array 64 :element-type 'bit :initial-element 1 :fill-pointer t :adjustable t)) (alias v)) (list (vector-push-extend 0 v 3) (length alias) (bit alias 63) (bit alias 64) (bit alias 66) (vector-pop v) (length v)))") == "(64 65 1 0 0 0 64)\n"
         assert result_of("(let* ((v (make-array 71 :element-type 'bit :initial-element 1 :fill-pointer 65)) (w (copy-seq v)) (h (make-hash-table :test 'equal))) (setf (gethash v h) :ok) (list (gethash w h) (equal v w) (length w) (bit w 64) (vector-push 0 v) (bit v 65) (bit v 66)))") == "(:OK T 65 1 65 0 1)\n"
+    } }
+}
+
+test "an octet vector is a header, its length and sub-tag, and raw bytes with zero padding" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        for n in [0u64, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65] {
+            let Session { rt, .. } = Session.with("", Memory {}) catch { _ => { assert false; return } }
+            let v = alloc_octets(mut rt, n) catch { _ => 0 }
+            let at = v - TAG_OBJECT
+            assert is_octets(v) && !is_bits(v) && !is_vector(v) && !is_text(v) && is_array(v) && octets_length(v) == n && array_length(v) == n
+            assert load(at) == header(KIND_RAW, 1, n) && load(at + 8) == (n * 16 + RAW_OCTETS) * 2
+            check_raw(at)
+            for i in 0..n {
+                let b = ((i * 37 + 13) % 256).to_u8()
+                assert octet_of(v, i) == 0
+                set_octet(v, i, b)
+                assert octet_of(v, i) == b.to_u64() && array_element(v, i) == b.to_u64() * 2
+            }
+            check_raw(at)
+        }
+    } }
+}
+
+test "octet vectors obey CL array, sequence, type, equality, printing, and STRESS GC rules" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let cases = [
+            ("(let ((v (make-array 4 :element-type '(unsigned-byte 8) :initial-contents '(0 1 127 255)))) (list (array-element-type v) (simple-vector-p v) (vectorp v) (bit-vector-p v) (simple-bit-vector-p v) (typep v 'simple-array) (typep v '(and vector (not string) (not (vector t)))) (subtypep (array-element-type v) 'integer) (type-of v) (length v) (prin1-to-string v)))",
+             "((UNSIGNED-BYTE 8) NIL T NIL NIL T T T (SIMPLE-ARRAY (UNSIGNED-BYTE 8) (4)) 4 \"#(0 1 127 255)\")"),
+            ("(let ((v (make-array 3 :element-type '(unsigned-byte 8)))) (list (aref v 0) (aref v 1) (aref v 2) (setf (aref v 1) 255) (aref v 1) (elt v 1) (setf (elt v 2) 42) (coerce v 'list)))",
+             "(0 0 0 255 255 255 42 (0 255 42))"),
+            ("(let ((v (make-array 2 :element-type '(unsigned-byte 8) :initial-element 9))) (list (handler-case (progn (setf (aref v 0) -1) :ok) (type-error () :neg)) (handler-case (progn (setf (aref v 0) 256) :ok) (type-error () :big)) (handler-case (progn (setf (aref v 0) 'a) :ok) (type-error () :sym)) (handler-case (aref v 2) (type-error () :oob)) (aref v 0)))",
+             "(:NEG :BIG :SYM :OOB 9)"),
+            ("(list (handler-case (make-array 2 :element-type '(unsigned-byte 8) :initial-element 256) (type-error () :bad-ie)) (handler-case (make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(1 -1)) (type-error () :bad-ic)) (handler-case (make-sequence '(vector (unsigned-byte 8)) 2 :initial-element 300) (type-error () :bad-ms)))",
+             "(:BAD-IE :BAD-IC :BAD-MS)"),
+            ("(let ((a (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(1 0 1))) (b (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(1 0 1))) (h (make-hash-table :test 'equal)) (h2 (make-hash-table :test 'equalp))) (setf (gethash a h) :eq (gethash a h2) :ep) (list (equal a a) (equal a b) (equalp a b) (equalp a #(1 0 1)) (equalp a #*101) (gethash b h) (gethash b h2) (gethash #(1 0 1) h2) (gethash #*101 h2)))",
+             "(T NIL T T T NIL :EP :EP :EP)"),
+            ("(let* ((v (make-array 5 :element-type '(unsigned-byte 8) :initial-contents '(1 2 3 4 5) :fill-pointer 3 :adjustable t)) (w (copy-seq v))) (list (type-of v) (type-of w) (typep v 'simple-array) (typep w 'simple-array) (length v) (array-total-size v) (reverse v) (subseq v 1) (vector-push-extend 200 v) (vector-push-extend 250 v) (length v) (handler-case (vector-push-extend 256 v) (type-error () :bad)) (aref v 3) (aref v 4)))",
+             "((VECTOR (UNSIGNED-BYTE 8) 5) (SIMPLE-ARRAY (UNSIGNED-BYTE 8) (3)) NIL T 3 5 #(3 2 1) #(2 3) 3 4 5 :BAD 200 250)"),
+            ("(let* ((base (make-array 8 :element-type '(unsigned-byte 8) :initial-contents '(0 1 2 3 4 5 6 7))) (d (make-array 4 :element-type '(unsigned-byte 8) :displaced-to base :displaced-index-offset 3)) (g (make-array '(2 3) :element-type '(unsigned-byte 8) :initial-contents '((1 2 3) (4 5 6))))) (setf (aref d 1) 99) (list (aref base 4) (coerce d 'list) (array-element-type g) (type-of g) (aref g 1 2) (setf (aref g 0 1) 88) (aref g 0 1) (handler-case (make-array 2 :element-type 'bit :displaced-to base) (error () :mismatch))))",
+             "(99 (3 99 5 6) (UNSIGNED-BYTE 8) (SIMPLE-ARRAY (UNSIGNED-BYTE 8) (2 3)) 6 88 88 :MISMATCH)"),
+            ("(let ((a (make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(1 2) :adjustable t))) (adjust-array a 4 :element-type '(integer 0 255) :initial-element 7) (list (array-element-type a) (coerce a 'list)))",
+             "((UNSIGNED-BYTE 8) (1 2 7 7))"),
+            ("(list (coerce '(1 2 3) '(vector (unsigned-byte 8))) (array-element-type (concatenate '(vector (unsigned-byte 8)) '(1 2) #(3 4))) (array-element-type (map '(vector (unsigned-byte 8)) #'1+ '(1 2 3))) (array-element-type (merge '(vector (unsigned-byte 8)) '(1 3) '(2 4) #'<)) (array-element-type (make-sequence '(simple-array (unsigned-byte 8) (3)) 3 :initial-element 5)))",
+             "(#(1 2 3) (UNSIGNED-BYTE 8) (UNSIGNED-BYTE 8) (UNSIGNED-BYTE 8) (UNSIGNED-BYTE 8))"),
+            ("(let ((v (make-array 4 :element-type '(unsigned-byte 8) :initial-contents '(10 20 30 40)))) (list (let ((*print-length* 2)) (prin1-to-string v)) (let ((*print-array* nil)) (prin1-to-string v)) (let ((*print-level* 0)) (prin1-to-string v)) (prin1-to-string (cons 1 v))))",
+             "(\"#(10 20 ...)\" \"#<VECTOR :LENGTH 4>\" \"#\" \"(1 . #(10 20 30 40))\")"),
+            ("(let ((v (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(1 2 3)))) (list (eq v (the (vector (unsigned-byte 8)) v)) (eq v (the (simple-array (unsigned-byte 8)) v)) (eq v (the (array (unsigned-byte 8)) v)) (handler-case (the (vector (unsigned-byte 8)) #(1 2 3)) (type-error () :te))))",
+             "(T T T :TE)"),
+            ("(progn (defstruct (rgb (:type (vector (unsigned-byte 8)))) r g b) (let ((c (make-rgb :r 10 :g 20 :b 30))) (list (array-element-type c) (rgb-g c))))",
+             "((UNSIGNED-BYTE 8) 20)"),
+            ("(list (upgraded-array-element-type '(unsigned-byte 1)) (upgraded-array-element-type '(unsigned-byte 7)) (upgraded-array-element-type '(unsigned-byte 8)) (upgraded-array-element-type '(unsigned-byte 9)) (upgraded-array-element-type '(mod 256)) (upgraded-array-element-type '(mod 257)) (upgraded-array-element-type '(integer 0 255)) (upgraded-array-element-type '(integer -1 255)) (upgraded-array-element-type '(or bit (eql 2))) (subtypep '(simple-array (unsigned-byte 8) (4)) '(vector (unsigned-byte 8))))",
+             "(BIT (UNSIGNED-BYTE 8) (UNSIGNED-BYTE 8) T (UNSIGNED-BYTE 8) T (UNSIGNED-BYTE 8) T (UNSIGNED-BYTE 8) T)"),
+        ]
+        for (form, want) in cases {
+            assert "$form => ${result_of(form)}" == "$form => $want\n"
+        }
+        // Verify STRESS GC across allocation, growth, displacement, and copying.
+        let stress_form = "(let* ((a (make-array 33 :element-type '(unsigned-byte 8) :initial-element 17 :fill-pointer 19 :adjustable t)) (d (make-array 11 :element-type '(unsigned-byte 8) :displaced-to a :displaced-index-offset 3)) (c (copy-seq d))) (dotimes (i 20) (vector-push-extend (mod i 256) a)) (list (length a) (aref a 0) (aref a 38) (length c) (aref d 0)))"
+        assert result_with(stress_form, STRESS) == "(39 17 19 11 17)\n"
     } }
 }

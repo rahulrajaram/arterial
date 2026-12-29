@@ -1,16 +1,31 @@
-/// Bit vectors: an object with one value and raw bytes. The value is a fixnum, 16 times the number of elements plus what the elements are, so that the
-/// same layout can hold other raw elements later. Bit `i` is bit `i % 64` of word `i / 64` of the bytes, and the bits after the last one are 0, because
-/// comparing, hashing and the operations work word by word.
+/// Packed raw vectors: an object with one value and raw bytes. The value is a fixnum, 16 times the number of elements plus a sub-tag saying what the
+/// elements are (RAW_BITS or RAW_OCTETS). For bits, bit `i` is bit `i % 64` of word `i / 64`, and the bits after the last one are 0 so comparing,
+/// hashing and bit operations work word by word. For octets, element `i` is byte `i` and trailing padding bytes are 0.
 namespace arterial
 
 const RAW_LENGTH: u64 = 8
 const RAW_DATA: u64 = 16
-/// What the elements are: only bits so far. Generated code needs these numbers to be below 8.
+/// What the elements are. Generated code needs these numbers to be below 8.
 const RAW_BITS: u64 = 0
+const RAW_OCTETS: u64 = 1
 const MOST_BITS: u64 = (MAX_FIELD - 8) * 8
+const MOST_OCTETS: u64 = MAX_FIELD - 8
 
-fn is_bits(v: u64) -> bool needs { std.Unsafe } { has_kind(v, KIND_RAW) }
-fn bits_length(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_OBJECT + RAW_LENGTH) / 32 }
+fn raw_tag(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_OBJECT + RAW_LENGTH) / 2 & 15 }
+fn raw_length(v: u64) -> u64 needs { std.Unsafe } { load(v - TAG_OBJECT + RAW_LENGTH) / 32 }
+fn is_bits(v: u64) -> bool needs { std.Unsafe } { has_kind(v, KIND_RAW) && raw_tag(v) == RAW_BITS }
+fn is_octets(v: u64) -> bool needs { std.Unsafe } { has_kind(v, KIND_RAW) && raw_tag(v) == RAW_OCTETS }
+fn bits_length(v: u64) -> u64 needs { std.Unsafe } { raw_length(v) }
+fn octets_length(v: u64) -> u64 needs { std.Unsafe } { raw_length(v) }
+fn octets_start(v: u64) -> u64 { v - TAG_OBJECT + RAW_DATA }
+fn octet_of(v: u64, i: u64) -> u64 needs { std.Unsafe } {
+    assert i < octets_length(v)
+    std.ffi.MutPtr.from_raw<u8>(octets_start(v) + i).read().to_u64()
+}
+fn set_octet(v: u64, i: u64, b: u8) needs { std.Unsafe } {
+    assert i < octets_length(v)
+    std.ffi.MutPtr.from_raw<u8>(octets_start(v) + i).write(b)
+}
 /// The address of the word with this number.
 fn bits_word(v: u64, i: u64) -> u64 { v - TAG_OBJECT + RAW_DATA + i * 8 }
 fn bit_of(v: u64, i: u64) -> u64 needs { std.Unsafe } {
@@ -105,12 +120,68 @@ fn bits_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fai
     .Value(v)
 }
 
-/// Traps unless the sizes of the object at `at` agree and the bits after its last element are 0.
-fn check_bits(at: u64) needs { std.Unsafe } {
+/// A new octet vector, all 0, for which there is room.
+fn alloc_octets(mut rt: Rt, n: u64) -> u64 needs { std.Unsafe } fails { Refused } {
+    let at = alloc_object(mut rt, KIND_RAW, 1, n)?
+    store(at + RAW_LENGTH, (n * 16 + RAW_OCTETS) * 2)
+    at + TAG_OBJECT
+}
+
+fn too_many_octets() -> Refused { refuse("an octet vector can have at most $MOST_OCTETS elements") }
+
+/// (%make-octets N BYTE): N times this octet (0..255). (%octets-of LIST N): the N elements of LIST.
+///
+/// N is an integer that is not negative. Making room can move everything, so the arguments are read again after it.
+fn octets_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let from_list = r is .OctetsOf
+    let n = count_argument(rt, 2, if from_list { 1 } else { 0 })
+    if n > MOST_OCTETS { fail too_many_octets() }
+    // Checked first, so that no room is made for an error.
+    let given = argument(rt, 2, if from_list { 0 } else { 1 })
+    for i in 0..(if from_list { n } else { 1 }) {
+        let octet = if from_list { car(given) } else { given }
+        if (octet & 1) != 0 || octet > 510 { return type_error(mut rt, octet, AN_OCTET) }
+        if from_list { given = cdr(given) }
+    }
+    if !has_room(mut rt, object_size(header(KIND_RAW, 1, n))) { return heap_error(rt) }
+    let x = argument(rt, 2, if from_list { 0 } else { 1 })
+    let v = alloc_octets(mut rt, n)?
+    let dst = octets_start(v)
+    if from_list {
+        for i in 0..n {
+            std.ffi.MutPtr.from_raw<u8>(dst + i).write((car(x) >> 1).to_u8())
+            x = cdr(x)
+        }
+    } else if x != 0 {
+        let b = (x >> 1).to_u8()
+        let word = b.to_u64() * 0x0101_0101_0101_0101
+        let i: u64 = 0
+        while i + 8 <= n { store(dst + i, word); i += 8 }
+        while i < n { std.ffi.MutPtr.from_raw<u8>(dst + i).write(b); i += 1 }
+    }
+    .Value(v)
+}
+
+/// Traps unless the sizes and sub-tag of the raw object at `at` agree and trailing bits/bytes after its last element are 0.
+fn check_raw(at: u64) needs { std.Unsafe } {
     let h = load(at)
     let v = at + TAG_OBJECT
-    let n = bits_length(v)
-    assert header_values(h) == 1 && load(at + RAW_LENGTH) == (n * 16 + RAW_BITS) * 2 && header_bytes(h) == (n + 63) / 64 * 8
-    if n % 64 != 0 { assert load(bits_word(v, n / 64)) & ~last_mask(n) == 0 }
-    if header_bytes(h) % 16 != 0 { assert load(at + RAW_DATA + header_bytes(h)) == 0 }
+    assert header_values(h) == 1
+    let meta = load(at + RAW_LENGTH)
+    assert is_fixnum(meta)
+    let tag = meta / 2 & 15
+    let n = meta / 32
+    if tag == RAW_BITS {
+        assert meta == (n * 16 + RAW_BITS) * 2 && header_bytes(h) == (n + 63) / 64 * 8
+        if n % 64 != 0 { assert load(bits_word(v, n / 64)) & ~last_mask(n) == 0 }
+        if header_bytes(h) % 16 != 0 { assert load(at + RAW_DATA + header_bytes(h)) == 0 }
+    } else if tag == RAW_OCTETS {
+        assert meta == (n * 16 + RAW_OCTETS) * 2 && header_bytes(h) == n
+        let padded = object_size(h) - RAW_DATA
+        for i in n..padded {
+            assert std.ffi.MutPtr.from_raw<u8>(at + RAW_DATA + i).read() == 0
+        }
+    } else {
+        assert false
+    }
 }

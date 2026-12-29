@@ -26,6 +26,7 @@ FAMILIES = {
     'cells of a table': (r'TABLE_(TEST|COUNT|USED|INDEXED|STORE)', lambda n, all: cell(n, all) and n <= all['TABLE_VALUES'] * 8),
     'cells of a vector wrapper': (WRAPPER_FIELDS, lambda n, all: cell(n, all) and n <= all.get('WRAPPER_CELLS', 0) * 8),
     'cells of a bit vector': (r'RAW_(LENGTH|DATA)', lambda n, all: cell(n, all) and n <= 16),
+    'raw array sub-tags': (r'RAW_(BITS|OCTETS)', below(8)),
     'cells of a record': (r'RECORD_(KIND|FIRST|SECOND)', lambda n, all: cell(n, all) and n < all['RECORD_WORDS'] * 8),
     'kinds of records': (r'RECORD_(?!KIND$|FIRST$|SECOND$|WORDS$)\w+', lambda n, _: n % 2 == 0),
     'flags of a symbol': (r'STANDARD|STANDARD_VARIABLE|KEYWORD|INTERNAL|LIBRARY_(FUNCTION|MACRO)|CALLS_\w+|ASKS_BY_NAME|SPECIAL|CONSTANT|HAS_GRAMMAR|NAMES_A_FORM',

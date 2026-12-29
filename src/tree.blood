@@ -80,7 +80,7 @@ namespace arterial
 const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
 
 /// What leaves its answer in the processor's flags.
-@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Eql, Fixnump, Null, Consp, Atom, Integerp, Rationalp, Ratiop, Complexp, Numberp, Floatp, Doublep, Evenp, Oddp, SameCharacters, SameStrings, Symbolp, Stringp, NilStringp, Vectorp, Bitsp, Textp, Filledp, Packagep, Listp, Characterp, Keywordp, HashTablep, Functionp, Structure(u32), Exactly(u32), Boundp, Constantp, Lacking, Given(u32), KeysKnown(u32), KeysPaired(u32) }
+@derive(Copy) enum Predicate { Compare(x64.Cond), Eq, Eql, Fixnump, Null, Consp, Atom, Integerp, Rationalp, Ratiop, Complexp, Numberp, Floatp, Doublep, Evenp, Oddp, SameCharacters, SameStrings, Symbolp, Stringp, NilStringp, Vectorp, Bitsp, Octetsp, Textp, Filledp, Packagep, Listp, Characterp, Keywordp, HashTablep, Functionp, Structure(u32), Exactly(u32), Boundp, Constantp, Lacking, Given(u32), KeysKnown(u32), KeysPaired(u32) }
 
 @derive(Copy) enum Operator {
     Arithmetic(Arithmetic)
@@ -99,7 +99,7 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
     /// Of what is known to be a simple vector.
     VectorLength
     /// Of what is known to be a bit vector.
-    BitsLength
+    RawLength
     /// A cell of an adjustable vector. A store returns the value written.
     FilledCell(u32)
     SetFilled(u32)
@@ -637,14 +637,15 @@ fn is_notinline(rt: Rt, t: Tree, sym: u64) -> bool needs { std.Unsafe } {
         cur = cdr(cur)
     }
     if !found || is_notinline(rt, t, sym) { return 0 }
-    let expander_sym = internal(mut rt, "%expand-compiler-macro")?
-    if is_library_function(expander_sym) { compile_library(mut rt, expander_sym)? }
-    if is_undefined(rt, expander_sym) { return 0 }
     let saved = rt.held.len()
     rt.held.push(form)
+    let expander_sym = internal(mut rt, "%expand-compiler-macro")?
+    if is_library_function(expander_sym) { compile_library(mut rt, expander_sym)? }
+    if is_undefined(rt, expander_sym) { rt.held.truncate(saved); return 0 }
+    let cur_form = rt.held[saved]
     let was_inner = rt.is_inner
     rt.is_inner = true
-    let expansion = expand(mut rt, form, function_of(expander_sym), t.environment(mut rt)?, t.nesting, !t.is_outermost())?
+    let expansion = expand(mut rt, cur_form, function_of(expander_sym), t.environment(mut rt)?, t.nesting, !t.is_outermost())?
     rt.is_inner = was_inner
     let original = rt.held[saved]
     rt.held.truncate(saved)
@@ -657,15 +658,24 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     if local == 0 && is_symbol(head) && t.function_names.len() > 0 && find_name(t.function_names, head) is .Some(n) {
         return read_local_call(mut rt, mut t, n.number, cdr(x))?
     }
-    // Before anything holds the arguments, which are of no more use after the expansion.
+    // Hold x (and any local macro function) across macro_function/later_macro/environment, which can collect.
+    let saved_call = rt.held.len()
+    rt.held.push(x)
+    rt.held.push(local)
     let macro = if local != 0 { local } else if is_symbol(head) { macro_function(mut rt, head)? } else { 0 }
+    let cur_x = rt.held[saved_call]
     if macro != 0 {
         if local == 0 { note_use(mut rt, head, USE_MACRO) }
         // Not only the program is compiled while a macro is at work, but also what it calls of the library.
         let was_inner = rt.is_inner
         rt.is_inner = true
         let function = if local == 0 && flags(head) & STANDARD != 0 { later_macro(mut rt, symbol_name(head), macro)? } else { macro }
-        let expansion = expand(mut rt, x, function, t.environment(mut rt)?, t.nesting, !t.is_outermost())?
+        rt.held[saved_call + 1] = function
+        let env = t.environment(mut rt)?
+        let call_x = rt.held[saved_call]
+        let call_fn = rt.held[saved_call + 1]
+        rt.held.truncate(saved_call)
+        let expansion = expand(mut rt, call_x, call_fn, env, t.nesting, !t.is_outermost())?
         rt.is_inner = was_inner
         rt.place = made_by(rt, rt.place, head)
         let was_doubtful = rt.is_doubtful
@@ -677,19 +687,20 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
         rt.is_rewritten = was_rewritten
         return node
     }
-    let args = hold(mut rt, cdr(x))?
+    rt.held.truncate(saved_call)
+    let args = hold(mut rt, cdr(cur_x))?
     if !is_symbol(head) {
         if !is_lambda(rt, head) { fail not_a_function(rt, head) }
         return read_lambda_call(mut rt, mut t, head, args)?
     }
     let name = operator_name(rt, head)
-    if name == "LAMBDA" { return read_lambda(mut rt, mut t, x)? }
+    if name == "LAMBDA" { return read_lambda(mut rt, mut t, cur_x)? }
     if name == "FUNCALL" && args.len >= 1 {
         let f = part(rt, args, 0)
         if is_cons(f) && is_symbol(car(f)) && operator_name(rt, car(f)) == "FUNCTION" && is_cons(cdr(f)) && cdr(cdr(f)) == rt.nil {
             let target = car(cdr(f))
             if is_symbol(target) && t.macro_here(rt, target) == 0 && find_name(t.function_names, target) is .None {
-                let expansion = maybe_expand_compiler_macro(mut rt, mut t, x, target)?
+                let expansion = maybe_expand_compiler_macro(mut rt, mut t, cur_x, target)?
                 if expansion != 0 {
                     let was_rewritten = rt.is_rewritten
                     rt.is_rewritten = true
@@ -707,7 +718,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     }
     if name == "DECLARE" { fail malformed("DECLARE is not allowed here, but only where a body begins") }
     if flags(head) & STANDARD != 0 && is_undefined(rt, head) && !is_library_function(head) { fail refuse("$name is not supported here") }
-    let expansion = maybe_expand_compiler_macro(mut rt, mut t, x, head)?
+    let expansion = maybe_expand_compiler_macro(mut rt, mut t, cur_x, head)?
     if expansion != 0 {
         let was_rewritten = rt.is_rewritten
         rt.is_rewritten = true
@@ -1347,6 +1358,7 @@ fn predicate(name: str) -> Option<Predicate> {
     if name == "%textp" { return .Some(.Textp) }
     if name == "%nil-string-p" { return .Some(.NilStringp) }
     if name == "%bits-p" { return .Some(.Bitsp) }
+    if name == "%octets-p" { return .Some(.Octetsp) }
     if name == "%filled-p" { return .Some(.Filledp) }
     if name == "PACKAGEP" { return .Some(.Packagep) }
     if name == "%characterp" || name == "CHARACTERP" { return .Some(.Characterp) }
@@ -1449,11 +1461,13 @@ fn operator_of(name: str) -> Option<Operator> {
     if name == "%tls-close" { return .Some(.Ask(.TlsClose)) }
     if name == "%make-string" { return .Some(.Ask(.MakeString)) }
     if name == "%vector-length" { return .Some(.VectorLength) }
-    if name == "%bits-length" { return .Some(.BitsLength) }
+    if name == "%bits-length" || name == "%octets-length" { return .Some(.RawLength) }
     if name == "%make-bits" { return .Some(.Ask(.MakeBits)) }
     if name == "%bits-of" { return .Some(.Ask(.BitsOf)) }
     if name == "%equal-bits" { return .Some(.Ask(.EqualBits)) }
     if name == "%bit-operation" { return .Some(.Ask(.BitOperation)) }
+    if name == "%make-octets" { return .Some(.Ask(.MakeOctets)) }
+    if name == "%octets-of" { return .Some(.Ask(.OctetsOf)) }
     if name == "%make-vector" { return .Some(.Ask(.MakeVector)) }
     if name == "%vector-of" { return .Some(.Ask(.VectorOf)) }
     if name == "%argument-at" { return .Some(.ArgumentAt) }

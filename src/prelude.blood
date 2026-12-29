@@ -8,7 +8,7 @@ namespace arterial
 /// `text` is one DEFUN, or one DEFMACRO, of `name`.
 struct Definition { name: str, text: str }
 
-const LIBRARY: [Definition; 1396] = [
+const LIBRARY: [Definition; 1398] = [
     // Helpers for lambda lists: see lambda_list.blood. Calling the first is always a PROGRAM-ERROR.
     Definition { name: "%wrong-arguments", text: r#"(defun %wrong-arguments ())"# },
     Definition { name: "%required", text: r#"(defun %required (args) (if (consp args) (car args) (%wrong-arguments args)))"# },
@@ -230,11 +230,12 @@ const LIBRARY: [Definition; 1396] = [
     Definition { name: "RPLACD", text: r#"(defun rplacd (cons object) (setf (cdr cons) object) cons)"# },
     // %LAST, %CONSES and %STEPS are loops of a few instructions. What is no proper list goes the long way, where the errors are found.
     Definition { name: "LENGTH", text: r#"(defun length (x)
-  (cond ((stringp x) (%string-length x)) ((simple-vector-p x) (%vector-length x)) ((%filled-p x) (%filled x)) ((%bits-p x) (%bits-length x)) (t (let ((n (%conses x))) (when (< n 0) (setq n 0) (dolist (y x) (setq n (1+ n)))) n))))"# },
+  (cond ((stringp x) (%string-length x)) ((simple-vector-p x) (%vector-length x)) ((%filled-p x) (%filled x)) ((%bits-p x) (%bits-length x)) ((%octets-p x) (%octets-length x)) (t (let ((n (%conses x))) (when (< n 0) (setq n 0) (dolist (y x) (setq n (1+ n)))) n))))"# },
     Definition { name: "REVERSE", text: r#"(defun reverse (x)
   (cond ((%empty-string-p x) (if (zerop (length x)) (%make-string 0 nil) (%reverse-string x)))
         ((stringp x) (%reverse-string x)) ((%textp x) (%reverse-string (%copy-filled x)))
         ((bit-vector-p x) (%bits-of (%reverse (%elements x 0 nil)) (length x)))
+        ((%octet-vector-p x) (%octets-of (%reverse (%elements x 0 nil)) (length x)))
         ((vectorp x) (%vector-of (%reverse (%elements x 0 nil)) (length x))) (t (%reverse x))))"# },
     Definition { name: "%reverse", text: r#"(defun %reverse (list) (let ((out nil)) (dolist (x list out) (setq out (cons x out)))))"# },
     Definition { name: "%append2", text: r#"(defun %append2 (a b) (dolist (x (%reverse a) b) (setq b (cons x b))))"# },
@@ -5828,7 +5829,8 @@ const LIBRARY: [Definition; 1396] = [
                    ((eq type 'vector) 'vector)
                    ((and (consp type) (eq (car type) 'vector) (consp (cdr type)) (null (cdr (cdr type))))
                     (if (and (%find-option options :named) (not (subtypep 'symbol (car (cdr type))))) (return-from %structure-kind (list 'error "the elements of this :TYPE cannot be the name of a structure: ~S" (list 'quote type))))
-                    (case (%upgraded (car (cdr type))) (character 'string) (bit 'bit-vector) (t 'vector)))
+                    (let ((u (%upgraded (car (cdr type)))))
+                      (cond ((eq u 'character) 'string) ((eq u 'bit) 'bit-vector) ((equal u (%octet-type)) 'octet-vector) (t 'vector))))
                    (t (%refuse "this :TYPE of DEFSTRUCT is not supported:" type)))))))"# },
     // `layout` and the number `n` of slots are those of the included structure.
     Definition { name: "%structure-layout", text: r#"(defun %structure-layout (options name layout n names)
@@ -5851,7 +5853,10 @@ const LIBRARY: [Definition; 1396] = [
   (if (consp type)
       (let ((out nil))
         (dolist (x (cdr type)) (setq out (cons (if (integerp x) (nth x values) x) out)))
-        (cond ((eq (car type) 'string) `(%string-of (list ,@(%reverse out)))) ((eq (car type) 'bit-vector) `(%bits-of (list ,@(%reverse out)) ,(length out))) (t (cons (car type) (%reverse out)))))
+        (cond ((eq (car type) 'string) `(%string-of (list ,@(%reverse out))))
+              ((eq (car type) 'bit-vector) `(%bits-of (list ,@(%reverse out)) ,(length out)))
+              ((eq (car type) 'octet-vector) `(%octets-of (list ,@(%reverse out)) ,(length out)))
+              (t (cons (car type) (%reverse out)))))
       `(%make-structure ,type ,@values)))"# },
     Definition { name: "COPY-STRUCTURE", text: r#"(defun copy-structure (structure)
   (if (%is-object structure 'structure-object) (%copy-of-structure structure) (let ((%expected 'structure-object)) (%slot structure 0 0))))"# },
@@ -6153,6 +6158,7 @@ const LIBRARY: [Definition; 1396] = [
          (u (let ((k (catch '%work (%upgrade elem))))
               (cond ((eq k :work) :fallback)
                     ((eq k t) t)
+                    ((equal k (%octet-type)) 'octet)
                     (t :fallback))))
          (desc (vector ep u)))
     (setf (svref cell 0) desc)
@@ -6192,14 +6198,17 @@ const LIBRARY: [Definition; 1396] = [
                   (d (gensym))
                   (fast (cond ((eq kind 'simple-array) '(or (simple-vector-p %key) (and (%structure-p %key array) (eq (array-element-type %key) t))))
                               ((eq kind 'vector) '(or (simple-vector-p %key) (and (vectorp %key) (eq (array-element-type %key) t))))
-                              (t '(or (simple-vector-p %key) (and (arrayp %key) (eq (array-element-type %key) t)))))))
+                              (t '(or (simple-vector-p %key) (and (arrayp %key) (eq (array-element-type %key) t))))))
+                  (fast-o (cond ((eq kind 'simple-array) '(or (%octets-p %key) (and (%structure-p %key array) (%octets-p (%elements-of %key)))))
+                                ((eq kind 'vector) '(%octet-vector-p %key))
+                                (t '(or (%octet-vector-p %key) (and (%structure-p %key array) (%octets-p (%elements-of %key))))))))
              `(let* ((,cell (load-time-value (vector nil)))
                      (,d (svref ,cell 0)))
                 (when (or (null ,d) (not (eq (svref ,d 0) (or %types-epoch 0))))
                   (setq ,d (%the-refresh-arr ,cell ',elem)))
-                (if (if (eq (svref ,d 1) t)
-                        ,fast
-                        (typep %key ',target))
+                (if (cond ((eq (svref ,d 1) t) ,fast)
+                          ((eq (svref ,d 1) 'octet) ,fast-o)
+                          (t (typep %key ',target)))
                     nil
                     (%not-the %key ',type)))))
           (t
@@ -6262,7 +6271,7 @@ const LIBRARY: [Definition; 1396] = [
                ((eq type 'vector) '(vectorp %key))
                ((eq type 'simple-vector) '(simple-vector-p %key))
                ((eq type 'array) '(arrayp %key))
-               ((eq type 'simple-array) '(or (simple-string-p %key) (simple-vector-p %key) (%bits-p %key) (%structure-p %key array)))
+               ((eq type 'simple-array) '(or (simple-string-p %key) (simple-vector-p %key) (%bits-p %key) (%octets-p %key) (%structure-p %key array)))
                ((eq type 'simple-string) '(simple-string-p %key))
                ((eq type 'sequence) '(or (listp %key) (vectorp %key)))
                ((eq type 'bignum) '(and (integerp %key) (not (%fixnump %key))))
@@ -6427,7 +6436,7 @@ const LIBRARY: [Definition; 1396] = [
                ((eq type 'unsigned-byte) (and (integerp object) (<= 0 object)))
                ((eq type 'vector) (vectorp object))
                ((eq type 'array) (arrayp object))
-               ((eq type 'simple-array) (or (simple-string-p object) (simple-vector-p object) (%bits-p object) (%structure-p object array)))
+               ((eq type 'simple-array) (or (simple-string-p object) (simple-vector-p object) (%bits-p object) (%octets-p object) (%structure-p object array)))
                ((eq type 'simple-vector) (simple-vector-p object))
                ((eq type 'simple-string) (simple-string-p object))
                ((eq type 'sequence) (or (listp object) (vectorp object)))
@@ -6497,8 +6506,9 @@ const LIBRARY: [Definition; 1396] = [
   (if (or (null environment) (%structure-p environment environment)) nil (%wrong-type environment 31 0))
   (let ((element (catch '%work (%upgrade type t))))
     (if (eq element :work) (%refuse "upgrading this array element type takes too long:" type) element)))"# },
+    Definition { name: "%octet-type", text: r#"(defun %octet-type () '(unsigned-byte 8))"# },
     // CLHS 15.1.2.1: creation and type discrimination use the same storage classes.
-    // NIL is below both BIT and CHARACTER. A constructor can fall back to wider
+    // NIL is below BIT, (UNSIGNED-BYTE 8), and CHARACTER. A constructor can fall back to wider
     // storage when inclusion is unknown. A query must not claim a proof of it.
     Definition { name: "%upgrade", text: r#"(defun %upgrade (type &optional certain)
   (declare (ignore certain))
@@ -6510,12 +6520,12 @@ const LIBRARY: [Definition; 1396] = [
   (when (consp type)
     (let ((kind (car type)) (args (cdr type)))
       (when (and (eq kind 'unsigned-byte) (consp args) (null (cdr args)) (integerp (car args)) (>= (car args) 1))
-        (return-from %upgrade (if (= (car args) 1) 'bit t)))
+        (return-from %upgrade (cond ((= (car args) 1) 'bit) ((<= (car args) 8) (%octet-type)) (t t))))
       (when (and (eq kind 'signed-byte) (consp args) (null (cdr args)) (integerp (car args)) (>= (car args) 1))
         (return-from %upgrade t))
       (when (and (eq kind 'mod) (consp args) (null (cdr args)) (integerp (car args)) (>= (car args) 1))
-        (return-from %upgrade (if (<= (car args) 2) 'bit t)))))
-  (dolist (element '(nil bit character) t)
+        (return-from %upgrade (cond ((<= (car args) 2) 'bit) ((<= (car args) 256) (%octet-type)) (t t))))))
+  (dolist (element (list nil 'bit (%octet-type) 'character) t)
     (let ((outside (%can-hold (list type) (list element) nil nil (list 0))))
       (when (null outside) (return element))
       (when (eq outside :maybe) (return t)))))"# },
@@ -6683,15 +6693,15 @@ const LIBRARY: [Definition; 1396] = [
     Definition { name: "%standard-char", text: r#"(defun %standard-char (c) (let ((n (char-code c))) (or (= n 10) (<= 32 n 126))))"# },
     // Of what is free, that is taken which no other type can name: more dimensions, another size, not simple.
     Definition { name: "%arrays-hold", text: r#"(defun %arrays-hold (yes no)
-  (let ((simple nil) (dimensions '*) (elements '(t character bit nil)))
+  (let ((simple nil) (dimensions '*) (elements (list t 'character 'bit (%octet-type) nil)))
     (dolist (x yes)
       (if (second x) (setq simple t))
-      (unless (eq (third x) '*) (setq elements (if (%memq (third x) elements) (list (third x)) (return-from %arrays-hold nil))))
+      (unless (eq (third x) '*) (setq elements (if (%member-equal (third x) elements) (list (third x)) (return-from %arrays-hold nil))))
       (setq dimensions (cond ((eq (fourth x) '*) dimensions) ((eq dimensions '*) (fourth x)) (t (%same-dimensions dimensions (fourth x)))))
       (if (eq dimensions :none) (return-from %arrays-hold nil)))
     (dolist (element elements nil)
       (if (dolist (x no t)
-            (if (and (eq (car x) '%arrays) (or simple (not (second x))) (or (eq (third x) '*) (eq (third x) element)) (%dimensions-cover (fourth x) dimensions)) (return nil)))
+            (if (and (eq (car x) '%arrays) (or simple (not (second x))) (or (eq (third x) '*) (equal (third x) element)) (%dimensions-cover (fourth x) dimensions)) (return nil)))
           (return t)))))"# },
     Definition { name: "%same-dimensions", text: r#"(defun %same-dimensions (a b)
   (let ((out nil))
@@ -6835,8 +6845,8 @@ const LIBRARY: [Definition; 1396] = [
     (%symbols (if (second leaf) (if (keywordp object) t nil) (symbolp object)))
     (%characters (and (characterp object) (or (not (second leaf)) (%standard-char object))))
     (%conses (if (consp object) (%both (%is-in (car object) (second leaf)) (%is-in (cdr object) (third leaf))) nil))
-    (%arrays (and (arrayp object) (or (not (second leaf)) (stringp object) (simple-vector-p object) (%bits-p object) (%structure-p object array))
-                  (or (eq (third leaf) '*) (eq (third leaf) (array-element-type object)))
+    (%arrays (and (arrayp object) (or (not (second leaf)) (stringp object) (simple-vector-p object) (%bits-p object) (%octets-p object) (%structure-p object array))
+                  (or (eq (third leaf) '*) (equal (third leaf) (array-element-type object)))
                   (%dimensions-cover (fourth leaf) (if (%structure-p object array) (%slot object array 1) (list (%type-fact object nil))))))
     (%objects (if (%is-object object (second leaf)) t nil))
     (%functions (if (functionp object) :maybe nil))
@@ -6879,6 +6889,8 @@ const LIBRARY: [Definition; 1396] = [
         ((simple-vector-p object) 'simple-vector)
         ((%bits-p object) 'simple-bit-vector)
         ((bit-vector-p object) (list 'vector 'bit (array-total-size object)))
+        ((%octets-p object) (list 'simple-array (%octet-type) (list (%octets-length object))))
+        ((%octet-vector-p object) (list 'vector (%octet-type) (array-total-size object)))
         ((vectorp object) (list 'vector t (array-total-size object)))
         ((%structure-p object array) (list 'simple-array (array-element-type object) (array-dimensions object)))
         ((integerp object) 'integer)
@@ -10028,7 +10040,7 @@ const LIBRARY: [Definition; 1396] = [
   (unless (floatp prototype) (%wrong-type prototype 41 1))
   (if (and (floatp x) (not given)) x (%to-float x (%doublep prototype))))"# },
     Definition { name: "RATIONALP", text: r#"(defun rationalp (x) (rationalp x))"# },
-    Definition { name: "VECTORP", text: r#"(defun vectorp (x) (or (stringp x) (simple-vector-p x) (%filled-p x) (%bits-p x)))"# },
+    Definition { name: "VECTORP", text: r#"(defun vectorp (x) (or (stringp x) (simple-vector-p x) (%filled-p x) (%bits-p x) (%octets-p x)))"# },
     Definition { name: "FUNCTIONP", text: r#"(defun functionp (x) (functionp x))"# },
     // CLHS 12.2, FLOOR and the others: the quotient and what is left.
     Definition { name: "TRUNCATE", text: r#"(defun truncate (x &optional (y 1)) (values (%quotient x y) (rem x y)))"# },
@@ -10875,7 +10887,7 @@ const LIBRARY: [Definition; 1396] = [
     (if (%filled-p v) (or (%view-size v) (length (%storage v))) (length v))))"# },
     Definition { name: "ARRAY-ELEMENT-TYPE", text: r#"(defun array-element-type (array)
   (let ((storage (%elements-of array)))
-    (cond ((%nil-string-p storage) nil) ((%textp storage) 'character) ((%bits-p storage) 'bit) (t t))))"# },
+    (cond ((%nil-string-p storage) nil) ((%textp storage) 'character) ((%bits-p storage) 'bit) ((%octets-p storage) (%octet-type)) (t t))))"# },
     Definition { name: "%wrong-indices", text: r#"(defun %wrong-indices (array indices)
   (error "~A indices are given for an array with ~A dimension~:P" (length indices) (array-rank array)))"# },
     // The number of the element with these indices, the last of which changes first.
@@ -10933,7 +10945,7 @@ const LIBRARY: [Definition; 1396] = [
       (dolist (part parts at) (setq at (%fill-array elements at (cdr sizes) part))))))"# },
     // Each parent needs to retain only its own children's spans.
     Definition { name: "%make-view", text: r#"(defun %make-view (n kind target offset fill)
-  (unless (eq kind (array-element-type target)) (error "Displaced arrays must have the same element type"))
+  (unless (equal kind (array-element-type target)) (error "Displaced arrays must have the same element type"))
   (unless (and (integerp offset) (<= 0 offset)) (%wrong-type offset 19 0))
   (when (> (+ offset n) (array-total-size target)) (error "The displaced array would extend past its target"))
   (let* ((parent (%array-vector target)) (view (%new-filled parent fill target offset n)))
@@ -10963,6 +10975,7 @@ const LIBRARY: [Definition; 1396] = [
     (let ((elements (cond ((null kind) (%make-string n nil))
                           ((eq kind 'character) (%make-string n (if given element (code-char 0))))
                           ((eq kind 'bit) (%make-bits n (if given element 0)))
+                          ((equal kind (%octet-type)) (%make-octets n (if given element 0)))
                           (t (%make-vector n element)))))
       (if listed (%fill-array elements 0 sizes contents))
       (%make-structure array (if adjustable (%new-filled elements nil nil 0 nil) elements)
@@ -11195,7 +11208,7 @@ const LIBRARY: [Definition; 1396] = [
             (go next))))
       (tagbody next (when (and new (< start1 end1)) (%set-aref a start1 (car new)) (setq new (cdr new)) (setq start1 (1+ start1)) (go next))))
     a))"# },
-    Definition { name: "COPY-SEQ", text: r#"(defun copy-seq (s) (if (and (%filled-p s) (%bits-p (%elements-of s))) (%copy-filled s) (subseq s 0)))"# },
+    Definition { name: "COPY-SEQ", text: r#"(defun copy-seq (s) (if (and (%filled-p s) (or (%bits-p (%elements-of s)) (%octets-p (%elements-of s)))) (%copy-filled s) (subseq s 0)))"# },
     Definition { name: "%string-of", text: r#"(defun %string-of (list)
   (let ((s (%make-string (length list) #\Space))) (%fill-from s list 0)))"# },
     Definition { name: "COERCE", text: r#"(defun coerce (object type)
@@ -11266,11 +11279,12 @@ const LIBRARY: [Definition; 1396] = [
     Definition { name: "%upgraded", text: r#"(defun %upgraded (type &optional allow-empty)
   (cond ((eq type t) t)
         ((eq type 'character) type)
-        (t (let ((element (%upgrade type))) (if (or (and allow-empty (null element)) (%memq element '(t character bit))) element (%refuse "an array with this element type is not supported:" type))))))"# },
+        ((and (consp type) (eq (car type) 'unsigned-byte) (consp (cdr type)) (null (cdr (cdr type))) (eql (car (cdr type)) 8)) (%octet-type))
+        (t (let ((element (%upgrade type))) (if (or (and allow-empty (null element)) (%memq element '(t character bit)) (equal element (%octet-type))) element (%refuse "an array with this element type is not supported:" type))))))"# },
     Definition { name: "MAKE-ARRAY", text: r#"(defun make-array (dimensions &key (element-type t) (initial-element nil given) (initial-contents nil listed) adjustable fill-pointer displaced-to (displaced-index-offset 0 offset-given))
   (when (and offset-given (not displaced-to)) (error ":DISPLACED-INDEX-OFFSET needs a displacement target"))
   (when (and displaced-to (or given listed)) (error "A displaced array cannot have initial values"))
-  (let* ((n dimensions) (element (%upgraded element-type t)) (characters (eq element 'character)) (bits (eq element 'bit)))
+  (let* ((n dimensions) (element (%upgraded element-type t)) (characters (eq element 'character)) (bits (eq element 'bit)) (octets (equal element (%octet-type))))
     (when (listp n)
       (when (or (null n) (cdr n))
         (if (%improper n) (%wrong-type n 4 0))
@@ -11291,9 +11305,10 @@ const LIBRARY: [Definition; 1396] = [
     (%with-fill-pointer (cond (listed
            (let ((l (%elements initial-contents 0 nil)))
              (unless (= (length l) n) (error "~A elements are given for an array of ~A" (length l) n))
-             (cond ((null element) (%make-string 0 nil)) (characters (%string-of l)) (bits (%bits-of l n)) (t (%vector-of l n)))))
+             (cond ((null element) (%make-string 0 nil)) (characters (%string-of l)) (bits (%bits-of l n)) (octets (%octets-of l n)) (t (%vector-of l n)))))
           ((null element) (%make-string n nil))
           (bits (%make-bits n (if given initial-element 0)))
+          (octets (%make-octets n (if given initial-element 0)))
           (characters
            (unless (or (not given) (%characterp initial-element)) (%wrong-type initial-element 13 0))
            (%make-string n (if given initial-element (code-char 0))))
@@ -11343,7 +11358,7 @@ const LIBRARY: [Definition; 1396] = [
   (let* ((kind (array-element-type array)) (old (array-dimensions array))
          (new (if (integerp dimensions) (list dimensions) dimensions))
          (has-fill (array-has-fill-pointer-p array)) (same (adjustable-array-p array)))
-    (when (and typed (not (eq kind (%upgraded element-type t)))) (error "ADJUST-ARRAY cannot change the element type"))
+    (when (and typed (not (equal kind (%upgraded element-type t)))) (error "ADJUST-ARRAY cannot change the element type"))
     (unless (and (listp new) (not (%improper new))) (%wrong-type dimensions 4 0))
     (unless (= (length new) (length old)) (error "ADJUST-ARRAY cannot change the rank"))
     (when (and fill-pointer (not has-fill)) (error "The array has no fill pointer"))
@@ -11384,6 +11399,7 @@ const LIBRARY: [Definition; 1396] = [
     (when (= (%filled vector) size)
       (if (and (%textp vector) (not (%characterp new))) (%wrong-type new 13 0))
       (if (and (%bits-p (%elements-of vector)) (not (or (eql new 0) (eql new 1)))) (%wrong-type new 45 0))
+      (if (and (%octets-p (%elements-of vector)) (not (and (%fixnump new) (<= 0 new 255)))) (%wrong-type new 51 0))
       (%grow vector (if given extension (if (= size 0) 1 size)))))
   (%push-element new vector))"# },
     Definition { name: "VECTOR-POP", text: r#"(defun vector-pop (vector)
@@ -11403,6 +11419,7 @@ const LIBRARY: [Definition; 1396] = [
     // Bit vectors and grids share packed storage (bits.blood). Only simple bit vectors have the raw header themselves.
     Definition { name: "BIT-VECTOR-P", text: r#"(defun bit-vector-p (object) (or (%bits-p object) (and (%filled-p object) (%bits-p (%elements-of object)))))"# },
     Definition { name: "SIMPLE-BIT-VECTOR-P", text: r#"(defun simple-bit-vector-p (object) (%bits-p object))"# },
+    Definition { name: "%octet-vector-p", text: r#"(defun %octet-vector-p (object) (or (%octets-p object) (and (%filled-p object) (%octets-p (%elements-of object)))))"# },
     Definition { name: "%check-bits", text: r#"(defun %check-bits (array)
   (unless (or (bit-vector-p array) (and (%structure-p array array) (%bits-p (%elements-of array)))) (%wrong-type array 46 0)))"# },
     Definition { name: "%check-simple-bits", text: r#"(defun %check-simple-bits (array)
@@ -12043,7 +12060,7 @@ const LIBRARY: [Definition; 1396] = [
         (test (lambda (x) (funcall test item x)))
         (t (lambda (x) (eql item x)))))"# },
     // LIST as a sequence like S.
-    Definition { name: "%like", text: r#"(defun %like (s list) (cond ((listp s) list) ((%empty-string-p s) (if (null list) (%make-string 0 nil) (%refuse "cannot store elements in an array of element type NIL:" list))) ((%textp s) (%string-of list)) ((bit-vector-p s) (%bits-of list (length list))) (t (%vector-of list (length list)))))"# },
+    Definition { name: "%like", text: r#"(defun %like (s list) (cond ((listp s) list) ((%empty-string-p s) (if (null list) (%make-string 0 nil) (%refuse "cannot store elements in an array of element type NIL:" list))) ((%textp s) (%string-of list)) ((bit-vector-p s) (%bits-of list (length list))) ((%octet-vector-p s) (%octets-of list (length list))) (t (%vector-of list (length list)))))"# },
     // S without the elements for which F is true, at most COUNT of them, or with NEW in their place if REPLACE.
     // IS-NOT means the elements for which F is false.
     Definition { name: "%edit", text: r#"(defun %edit (f is-not s key from-end start end count replace new)
@@ -12269,7 +12286,7 @@ const LIBRARY: [Definition; 1396] = [
                    ((%vector-of-array known) (%sequence-kind name (%vector-of-array known)))
                    ((and more (eq head 'vector))
                     (values (let ((element (if (eq (car more) '*) t (%upgraded (car more) t))))
-                              (cond ((null element) '%nil-vector) ((eq element t) 'vector) ((eq element 'character) 'string) (t 'bit-vector)))
+                              (cond ((null element) '%nil-vector) ((eq element t) 'vector) ((eq element 'character) 'string) ((eq element 'bit) 'bit-vector) (t 'octet-vector)))
                             (%size-of (car (cdr more)) type)))
                    ((and more (eq head 'or))
                     (let ((first-kind nil) (sizes nil) (same t) (any-nil nil))
@@ -12307,6 +12324,7 @@ const LIBRARY: [Definition; 1396] = [
   (cond ((eq kind 'list) list)
         ((eq kind 'string) (%string-of list))
         ((eq kind 'bit-vector) (%bits-of list (length list)))
+        ((eq kind 'octet-vector) (%octets-of list (length list)))
         ((eq kind '%nil-vector) (if (null list) (make-array 0 :element-type nil) (let ((bad (car list))) (%wrong-type bad 49 0))))
         (t (%vector-of list (length list)))))"# },
     Definition { name: "MAKE-SEQUENCE", text: r#"(defun make-sequence (type size &key (initial-element nil given))
@@ -12316,6 +12334,7 @@ const LIBRARY: [Definition; 1396] = [
     (cond ((eq kind 'list) (make-list size :initial-element initial-element))
           ((eq kind 'string) (if given (make-string size :initial-element initial-element) (make-string size)))
           ((eq kind 'bit-vector) (%make-bits size (if given initial-element 0)))
+          ((eq kind 'octet-vector) (%make-octets size (if given initial-element 0)))
           ((eq kind '%nil-vector)
            (if given (make-array size :element-type nil :initial-element initial-element) (make-array size :element-type nil)))
           (given (make-array size :initial-element initial-element))

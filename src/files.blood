@@ -146,25 +146,30 @@ struct RowSlice {
     ptr: u64,
     start: u64,
     stop: u64,
+    is_octets: bool,
 }
 
-/// Resolves `(vec, start, end)` to a backing cell pointer for a simple, adjustable, or displaced value vector.
-/// Returns `None` if `vec` is not a value vector (`is_row`) or bounds are invalid.
+/// Resolves `(vec, start, end)` to a backing pointer for a simple, adjustable, or displaced octet or value vector.
+/// Returns `None` if `vec` is neither an octet vector nor a value vector, or if bounds are invalid.
 fn row_byte_slice(vec: u64, start_arg: u64, end_arg: u64) -> Option<RowSlice> needs { std.Unsafe } {
-    if !is_row(vec) || !is_fixnum(start_arg) || !is_fixnum(end_arg) { return .None }
+    if !is_fixnum(start_arg) || !is_fixnum(end_arg) { return .None }
     let start_i = start_arg.to_i64() / 2
     let end_i = end_arg.to_i64() / 2
     if start_i < 0 || end_i < start_i { return .None }
     let start = start_i.to_u64()
     let stop = end_i.to_u64()
-    if stop > row_length(vec) { return .None }
+    if is_octet_vector(vec) {
+        if stop > active_octets(vec) { return .None }
+        return .Some(RowSlice { ptr: octet_start(vec) + start, start, stop, is_octets: true })
+    }
+    if !is_row(vec) || stop > row_length(vec) { return .None }
     let vec_base = (if is_vector(vec) { vec } else { storage_of(vec) }) - TAG_OBJECT + 8
     let vec_off = if is_vector(vec) { 0 } else { vector_offset(vec) }
-    .Some(RowSlice { ptr: vec_base + (vec_off + start) * 8, start, stop })
+    .Some(RowSlice { ptr: vec_base + (vec_off + start) * 8, start, stop, is_octets: false })
 }
 
 /// (%file-read-bytes FD VECTOR START END) -> end index fixnum (START + bytes read) on success/EOF,
-/// NIL if VECTOR is not a value vector or bounds are invalid, or T on read error.
+/// NIL if VECTOR is not an octet or value vector or bounds are invalid, or T on read error.
 fn file_read_bytes_request(rt: Rt) -> Outcome needs { Sys, std.Unsafe } {
     let fd = (argument(rt, 4, 0).to_i64() / 2).to_i32()
     let slice = match row_byte_slice(argument(rt, 4, 1), argument(rt, 4, 2), argument(rt, 4, 3)) {
@@ -173,6 +178,20 @@ fn file_read_bytes_request(rt: Rt) -> Outcome needs { Sys, std.Unsafe } {
     }
     let count = slice.stop - slice.start
     if count == 0 { return .Value(slice.stop * 2) }
+    if slice.is_octets {
+        let total: u64 = 0
+        while total < count {
+            let got = try { Sys.read(fd, slice.ptr + total, count - total)? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    return .Value(rt.t)
+                }
+            }
+            if got <= 0 { break }
+            total += got.to_u64()
+        }
+        return .Value((slice.start + total) * 2)
+    }
     let buf = rt.ctx + PAGE
     let total: u64 = 0
     while total < count {
@@ -197,7 +216,7 @@ fn file_read_bytes_request(rt: Rt) -> Outcome needs { Sys, std.Unsafe } {
 }
 
 /// (%file-write-bytes FD VECTOR START END) -> END fixnum on success,
-/// NIL if VECTOR is not a value vector, bounds are invalid, or any element is outside 0..255, or T on write error.
+/// NIL if VECTOR is not an octet or value vector, bounds are invalid, or any element is outside 0..255, or T on write error.
 fn file_write_bytes_request(rt: Rt) -> Outcome needs { Sys, std.Unsafe } {
     let fd = (argument(rt, 4, 0).to_i64() / 2).to_i32()
     let slice = match row_byte_slice(argument(rt, 4, 1), argument(rt, 4, 2), argument(rt, 4, 3)) {
@@ -206,6 +225,20 @@ fn file_write_bytes_request(rt: Rt) -> Outcome needs { Sys, std.Unsafe } {
     }
     let count = slice.stop - slice.start
     if count == 0 { return .Value(slice.stop * 2) }
+    if slice.is_octets {
+        let written: u64 = 0
+        while written < count {
+            let now = try { Sys.write(fd, slice.ptr + written, count - written)? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    return .Value(rt.t)
+                }
+            }
+            if now <= 0 { return .Value(rt.t) }
+            written += now.to_u64()
+        }
+        return .Value(slice.stop * 2)
+    }
     // Validate all elements before writing so an invalid byte falls back to element-wise write-byte with nothing written yet.
     let i: u64 = 0
     while i < count {
