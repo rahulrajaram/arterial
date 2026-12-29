@@ -918,7 +918,7 @@ fn gen_as_tail(mut f: Fn, t: Tree, n: u64, all: bool, tail: bool) fails { Refuse
 fn hands_on(n: Node) -> bool {
     match n {
         .Sequence(_) | .If { .. } | .Cond(_) | .And(_) | .Or(_) | .Let { .. } | .Block { .. } | .Labels { .. } | .BindValues { .. } | .Checked { .. } => true
-        .Call { .. } | .CallValue { .. } | .Apply { .. } | .CallLocal { .. } | .Eval(_) | .Values(_) | .ValuesList(_) | .CallWithValues { .. } => true
+        .Call { .. } | .CallValue { .. } | .Apply { .. } | .CallLocal { .. } | .Eval(_) | .Values(_) | .ValuesList(_) | .CallWithValues { .. } | .GetHash { .. } => true
         .Rebind { .. } | .Leave { .. } | .Go(_) | .LeaveOut { .. } | .GoOut { .. } | .Throw { .. } | .Catch { .. } | .Protect { .. } => true
         _ => false
     }
@@ -941,7 +941,7 @@ enum NodeKind { Leaf, Call, Values, Other }
     match n {
         .Nil | .Literal(_) | .Constant(_) | .Variable(_) | .SymbolValue(_) | .Function(_) | .Closure(_) | .Go(_) | .Tag(_) => .Leaf
         .Call { .. } | .CallValue { .. } | .CallLocal { .. } | .Apply { .. } => .Call
-        .Eval(_) | .Values(_) | .ValuesList(_) | .ListOfValues(_) | .NthValue { .. } | .CallWithValues { .. } | .BindValues { .. } | .Checked { .. } => .Values
+        .Eval(_) | .Values(_) | .ValuesList(_) | .ListOfValues(_) | .NthValue { .. } | .CallWithValues { .. } | .BindValues { .. } | .Checked { .. } | .GetHash { .. } => .Values
         _ => .Other
     }
 }
@@ -1015,6 +1015,7 @@ fn parameter_number(t: Tree, f: Fn, v: u64) -> u64 {
         .CallWithValues { function, form } => gen_call_with_values(mut f, t, function, form)?
         .BindValues { variables, form, body } => gen_bind_values(mut f, t, variables, form, body, wants_all, tail)?
         .Checked { variable, form, check } => gen_checked(mut f, t, variable, form, check, wants_all)?
+        .GetHash { args, function } => gen_gethash(mut f, t, args, function, wants_all)?
         _ => assert false
     }
 }
@@ -2089,6 +2090,7 @@ fn emit_pop_list(mut f: Fn) {
         .MakeStructure(_) | .Slot(_) | .SetSlot(_) | .Argument(_) | .KeyPlace(_) | .ArgumentAt | .ArgumentsFrom(_) | .TableCell(_) | .Entry(_) | .StringLength | .BitsLength | .FilledCell(_) | .SetFilled(_) | .Last | .Conses | .Steps | .Char =>
             gen_object_operation(mut f, t, operation, args)?
         .Svref | .Aref | .SetSvref | .SetAref | .VectorLength => gen_array_operation(mut f, t, operation, args)?
+        .SetGetHash => gen_set_gethash(mut f, t, args)?
         .Ask(request) => {
             let depth = f.depth
             gen_pushed(mut f, t, args)?
@@ -2516,6 +2518,101 @@ fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
 
 /// The key, at 0, or the value, at 8, of the entry that `emit_probe` found.
 fn probed_cell(part: u64) -> x64.Mem { x64.at_index(.R10, .Rdi, .Eight, (STORE_ENTRIES + part).to_i64() - TAG_OBJECT.to_i64() - 16) }
+
+/// Inline GETHASH with 2 or 3 arguments. Preserves exact multiple values and delegates non-tables to the GETHASH function.
+@inline(never) fn gen_gethash(mut f: Fn, t: Tree, args: List, function: u64, wants_all: bool) fails { Refused } {
+    let depth = f.depth
+    gen_child(mut f, t, args, 0)?
+    push_value(mut f)?
+    gen_child(mut f, t, args, 1)?
+    push_value(mut f)?
+    if args.len == 3 {
+        gen_child(mut f, t, args, 2)?
+    } else {
+        emit_nil(mut f)
+    }
+    push_value(mut f)?
+    let slow = f.a.new_label()
+    let absent = f.a.new_label()
+    let not_table = f.a.new_label()
+    let found_val = f.a.new_label()
+    let absent_val = f.a.new_label()
+    let done = f.a.new_label()
+    emit_probe(mut f, slow, absent)
+    f.a.load(.Rax, probed_cell(8))
+    f.a.jump(found_val)
+    f.a.bind(slow)
+    f.a.load(.Rax, slot(depth + 2))
+    compare_kind(mut f, KIND_TABLE)
+    f.a.jump_if(.NotEqual, not_table)
+    let after_find = f.a.new_label()
+    f.a.mov_imm(.Rax, Request.FindEntry.number())
+    f.a.lea_label(.Rcx, after_find)
+    f.a.jump_mem(field(CTX_ASK))
+    f.a.bind(after_find)
+    record(mut f)
+    compare_nil(mut f)
+    f.a.jump_if(.Equal, absent)
+    f.a.load(.Rdx, slot(depth + 2))
+    f.a.load(.Rdx, x64.at(.Rdx, TABLE_STORE.to_i64() - TAG_OBJECT.to_i64()))
+    f.a.load(.Rax, x64.at_index(.Rdx, .Rax, .Eight, (STORE_ENTRIES + 8).to_i64() - TAG_OBJECT.to_i64()))
+    f.a.jump(found_val)
+    f.a.bind(not_table)
+    if args.len == 2 { f.a.lea(.Rsp, slot(depth + 2)) }
+    f.a.mov_imm(.Rcx, args.len)
+    emit_literal(mut f, function)
+    f.a.load(.Rbx, SYMBOL_FUNCTION_CELL)
+    emit_call(mut f)
+    f.a.jump(done)
+    f.a.bind(absent)
+    if args.len == 3 {
+        f.a.load(.Rax, slot(depth + 3))
+    } else {
+        emit_nil(mut f)
+    }
+    f.a.bind(absent_val)
+    if wants_all {
+        f.a.store(value_cell(0), .Rax)
+        f.a.mov(.Rdx, NIL)
+        f.a.store(value_cell(1), .Rdx)
+        f.a.mov_imm(.Rcx, 2)
+        f.a.set_carry()
+    }
+    f.a.jump(done)
+    f.a.bind(found_val)
+    if wants_all {
+        f.a.store(value_cell(0), .Rax)
+        f.a.load(.Rdx, field(CTX_T))
+        f.a.store(value_cell(1), .Rdx)
+        f.a.mov_imm(.Rcx, 2)
+        f.a.set_carry()
+    }
+    f.a.bind(done)
+    reset_depth(mut f, depth)
+}
+
+/// Inline %set-gethash (key table default value). Evaluates all 4 left-to-right; skips pushing pure literal/nil defaults.
+@inline(never) fn gen_set_gethash(mut f: Fn, t: Tree, args: List) fails { Refused } {
+    let depth = f.depth
+    gen_child(mut f, t, args, 0)?
+    push_value(mut f)?
+    gen_child(mut f, t, args, 1)?
+    push_value(mut f)?
+    let dflt = t.children[args.at + 2]
+    if !(t.nodes[dflt].node is .Nil || t.nodes[dflt].node is .Literal(_)) {
+        gen(mut f, t, dflt)?
+    }
+    gen_child(mut f, t, args, 3)?
+    push_value(mut f)?
+    let answered = f.a.new_label()
+    emit_put_entry(mut f, answered)
+    f.a.mov_imm(.Rax, Request.PutEntry.number())
+    f.a.lea_label(.Rcx, answered)
+    f.a.jump_mem(field(CTX_ASK))
+    f.a.bind(answered)
+    record(mut f)
+    reset_depth(mut f, depth)
+}
 
 /// Answers FindEntry in rax and goes to `answered`, or falls through if the host has to.
 @inline(never) fn emit_find_entry(mut f: Fn, answered: x64.Label) {

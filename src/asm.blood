@@ -172,6 +172,88 @@ fn resume_stub() -> Vec<u8> {
     a.finish()
 }
 
+/// Verifies that the argument at `[rsp + arg_off]` is a `STANDARD-OBJECT` whose layout flag is not `:OLD` (in `r8`).
+/// Stores its layout vector into `dst`. Clobbers `rax` and `rdx`.
+fn emit_check_std_layout(mut a: x64.Asm, arg_off: i64, dst: x64.Reg, miss: x64.Label) {
+    a.load(.Rax, x64.at(.Rsp, arg_off))
+    a.mov32(.Rdx, .Rax)
+    a.alu32_imm(.And, .Rdx, 15)
+    a.alu32_imm(.Cmp, .Rdx, TAG_OBJECT.to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load8(.Rdx, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+    a.alu32_imm(.Cmp, .Rdx, (TAG_HEADER | KIND_STRUCTURE << 4).to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load(.Rdx, x64.at(.Rax, STRUCTURE_TYPE.to_i64() - TAG_OBJECT.to_i64()))
+    a.alu_imm(.Cmp, .Rdx, (INSTANCE_TYPE * 2).to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load(dst, x64.at(.Rax, STRUCTURE_SLOTS.to_i64() - TAG_OBJECT.to_i64()))
+    a.alu_load(.Cmp, .R8, x64.at(dst, 16 - TAG_OBJECT.to_i64()))
+    a.jump_if(.Equal, miss)
+}
+
+/// Position-independent native PIC trampoline for generic functions.
+/// `kind`: 1 = arity 1 keyed (T), 2 = arity 2 keyed (T NIL), 3 = arity 3 keyed (T NIL T).
+/// On hit, tail-jumps directly to the matching method function; on miss, tail-jumps to the fallback closure in capture 4.
+/// Capture 1 holds the interned `:OLD` keyword so the stub contains zero absolute or RIP-relative addresses.
+fn gf_pic_stub(kind: u64) -> Vec<u8> {
+    let a = x64.Asm.new()
+    let miss = a.new_label()
+    let arity = kind
+    let stride: u64 = arity + 1
+    let need: u64 = 4 * stride
+    a.alu_imm(.Cmp, .Rcx, arity.to_i64())
+    a.jump_if(.NotEqual, miss)
+    // r9 = pic simple-vector (capture 1), r8 = :OLD keyword (capture 2)
+    a.load(.R9, x64.at(.Rbx, (FUNCTION_CAPTURES + 8).to_i64() - TAG_FUNCTION.to_i64()))
+    a.load(.R8, x64.at(.Rbx, (FUNCTION_CAPTURES + 16).to_i64() - TAG_FUNCTION.to_i64()))
+    a.mov32(.Rax, .R9)
+    a.alu32_imm(.And, .Rax, 15)
+    a.alu32_imm(.Cmp, .Rax, TAG_OBJECT.to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load(.Rdx, x64.at(.R9, 0 - TAG_OBJECT.to_i64()))
+    a.mov32(.Rax, .Rdx)
+    a.alu32_imm(.And, .Rax, 255)
+    a.alu32_imm(.Cmp, .Rax, (TAG_HEADER | KIND_VECTOR << 4).to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.shift(.Right, .Rdx, 8)
+    a.alu_imm(.And, .Rdx, (MAX_FIELD - 1).to_i64())
+    a.alu_imm(.Cmp, .Rdx, need.to_i64())
+    a.jump_if(.NotEqual, miss)
+    // Note: [rsp] holds the caller's return address; arguments sit at [rsp + 8] upward.
+    if kind == 1 {
+        emit_check_std_layout(mut a, 8, .Rsi, miss)
+    } else if kind == 2 {
+        emit_check_std_layout(mut a, 16, .Rsi, miss)
+    } else {
+        emit_check_std_layout(mut a, 24, .Rsi, miss)
+        emit_check_std_layout(mut a, 8, .Rdi, miss)
+    }
+    let pic_base: i64 = 8 - TAG_OBJECT.to_i64()
+    let stride_bytes: i64 = (stride * 8).to_i64()
+    for slot in 0..4 {
+        let off: i64 = pic_base + slot.to_i64() * stride_bytes
+        let next = a.new_label()
+        a.alu_load(.Cmp, .Rsi, x64.at(.R9, off))
+        a.jump_if(.NotEqual, next)
+        if kind == 3 {
+            a.alu_load(.Cmp, .Rdi, x64.at(.R9, off + 16))
+            a.jump_if(.NotEqual, next)
+        }
+        a.load(.Rdx, x64.at(.R9, off + (arity * 8).to_i64()))
+        a.mov32(.Rax, .Rdx)
+        a.alu32_imm(.And, .Rax, 15)
+        a.alu32_imm(.Cmp, .Rax, TAG_FUNCTION.to_i64())
+        a.jump_if(.NotEqual, miss)
+        a.mov(.Rbx, .Rdx)
+        a.jump_mem(x64.at(.Rbx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64()))
+        a.bind(next)
+    }
+    a.bind(miss)
+    a.load(.Rbx, x64.at(.Rbx, (FUNCTION_CAPTURES + 32).to_i64() - TAG_FUNCTION.to_i64()))
+    a.jump_mem(x64.at(.Rbx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64()))
+    a.finish()
+}
+
 /// Continues Lisp code that called a function without a definition, now that the one in CTX_SAVED_RAX is it.
 fn begin_stub() -> Vec<u8> {
     let a = x64.Asm.new()

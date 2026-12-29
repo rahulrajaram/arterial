@@ -50,7 +50,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('random','random_state','at.*','an object being made'),
  ('random','keep_generator','at.*','numbers, never addresses'),
  ('tables','.*',r'entries\.slot_at\(.*','the index of a table, which holds no values'),
- ('tables','index_entries|grow_index',r'index \+ slotindex\.free_slot\(.*','the index of a table, which holds no values'),
+ ('tables','index_entries|grow_index|table_request',r'index \+ (i \* 8|slotindex\.free_slot\(.*)','the index of a table, which holds no values'),
  ('tables','alloc_store',r'at \+ STORE_ENTRIES \+ i \* 8','a weak store being made'),
  ('tables','new_table',r'at - TAG_OBJECT \+ TABLE_WEAK','a weak table weakness tag being initialized'),
  ('compile','emit_put_entry',r'x64\.at_index\(\.Rax, \.Rsi, \.Eight, 0\)','the index of a table, which holds no values'),
