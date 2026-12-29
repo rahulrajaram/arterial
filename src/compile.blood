@@ -207,7 +207,7 @@ struct Fn {
     sv_stub: u64 = 0
     gf_mono_r: u64 = 0
     gf_hash_r: u64 = 0
-    reader_gfs: Vec<(u64, u64)> = []
+    reader_gfs: Vec<(u64, u64, u64)> = []
     sv_caches: Vec<SvCacheSite> = []
 }
 
@@ -2264,8 +2264,9 @@ fn emit_slot_read_cache_body(mut f: Fn, slot_sym: u64, gf_sym: u64, slow: x64.La
             }
         } else if args.len == 1 && f.gf_mono_r != 0 && f.gf_hash_r != 0 && f.trace_sym != 0 && f.reader_gfs.len() > 0 {
             let found_slot: u64 = 0
+            let found_gfn_const: u64 = 0
             for pair in f.reader_gfs {
-                if pair.0 == function { found_slot = pair.1; break }
+                if pair.0 == function { found_slot = pair.1; found_gfn_const = pair.2; break }
             }
             if found_slot != 0 {
                 gen_child(mut f, t, args, 0)?
@@ -2274,6 +2275,11 @@ fn emit_slot_read_cache_body(mut f: Fn, slot_sym: u64, gf_sym: u64, slow: x64.La
                 let entry_ok = f.a.new_label()
                 emit_symbol(mut f, .R10, function)
                 f.a.load(.Rcx, x64.at(.R10, SYMBOL_FUNCTION.to_i64() - TAG_SYMBOL.to_i64()))
+                // Guard GF identity against a GC-rooted constant so rebinding `function`
+                // to another warmed reader sharing the same slot name misses cleanly to `slow`.
+                let _ = f.a.mov_imm64(.R11, found_gfn_const)
+                f.a.alu_load(.Cmp, .Rcx, x64.at(.R11, 0))
+                f.a.jump_if(.NotEqual, slow)
                 f.a.load(.R9, x64.at(.Rcx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64()))
                 let _ = f.a.mov_imm64(.R11, f.gf_mono_r)
                 f.a.alu(.Cmp, .R9, .R11)
@@ -5739,7 +5745,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64, gro
     let a = x64.Asm.new()
     let entry = a.new_label()
     let loop_entry = a.new_label()
-    let reader_gfs: Vec<(u64, u64)> = []
+    let reader_gfs: Vec<(u64, u64, u64)> = []
     let has_sv_call = false
     let sv_sym = if !rt.loading && !rt.is_worker { try { standard_symbol(mut rt, "SLOT-VALUE")? } catch { _ => 0 } } else { 0 }
     if !rt.loading && !rt.is_worker {
@@ -5761,7 +5767,10 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64, gro
                                 let mc = load(sb + 10 * 8)
                                 if is_symbol(ssym) && ssym != rt.nil && custom_df == rt.nil && mc == rt.nil
                                     && (methods & 15) == TAG_CONS && load(methods - TAG_CONS + 8) == rt.nil {
-                                    if !reader_gfs.any(|p| p.0 == gsym) { reader_gfs.push((gsym, ssym)) }
+                                    if !reader_gfs.any(|p| p.0 == gsym) {
+                                        let gfn_const = add_constant(mut rt, gfn)?
+                                        reader_gfs.push((gsym, ssym, gfn_const))
+                                    }
                                 }
                             }
                         }
