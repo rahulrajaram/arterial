@@ -743,90 +743,111 @@ fn digits(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     .Value(new_string(mut rt, out)?)
 }
 
+/// Copies `length` UTF-32 characters from `s_base` to `out` in lower case while all remain ASCII.
+/// Returns the number of characters written (equal to `length` when all were ASCII).
+@inline(always) @overflow(wrap) fn recase_ascii_lower(s_base: u64, out: u64, length: u64) -> u64 needs { std.Unsafe } {
+    let done: u64 = 0
+    while done + 8 <= length {
+        let w0 = load(s_base + done * 4)
+        let w1 = load(s_base + done * 4 + 8)
+        let w2 = load(s_base + done * 4 + 16)
+        let w3 = load(s_base + done * 4 + 24)
+        if ((w0 | w1) | (w2 | w3)) & NOT_ASCII != 0 { break }
+        store(out + done * 4, lower_case_ascii(w0))
+        store(out + done * 4 + 8, lower_case_ascii(w1))
+        store(out + done * 4 + 16, lower_case_ascii(w2))
+        store(out + done * 4 + 24, lower_case_ascii(w3))
+        done += 8
+    }
+    if done == length { return done }
+    while done + 2 <= length {
+        let word = load(s_base + done * 4)
+        if word & NOT_ASCII != 0 { break }
+        store(out + done * 4, lower_case_ascii(word))
+        done += 2
+    }
+    if done + 1 == length {
+        let c = load(s_base + done * 4) & 0xffff_ffff
+        if c < 128 {
+            store(out + done * 4, if c >= 65 && c <= 90 { c + 32 } else { c })
+            return length
+        }
+    }
+    done
+}
+
+/// Copies `length` UTF-32 characters from `s_base` to `out` in upper case while all remain ASCII.
+/// Returns the number of characters written (equal to `length` when all were ASCII).
+@inline(always) @overflow(wrap) fn recase_ascii_upper(s_base: u64, out: u64, length: u64) -> u64 needs { std.Unsafe } {
+    let done: u64 = 0
+    while done + 8 <= length {
+        let w0 = load(s_base + done * 4)
+        let w1 = load(s_base + done * 4 + 8)
+        let w2 = load(s_base + done * 4 + 16)
+        let w3 = load(s_base + done * 4 + 24)
+        if ((w0 | w1) | (w2 | w3)) & NOT_ASCII != 0 { break }
+        store(out + done * 4, upper_case_ascii(w0))
+        store(out + done * 4 + 8, upper_case_ascii(w1))
+        store(out + done * 4 + 16, upper_case_ascii(w2))
+        store(out + done * 4 + 24, upper_case_ascii(w3))
+        done += 8
+    }
+    if done == length { return done }
+    while done + 2 <= length {
+        let word = load(s_base + done * 4)
+        if word & NOT_ASCII != 0 { break }
+        store(out + done * 4, upper_case_ascii(word))
+        done += 2
+    }
+    if done + 1 == length {
+        let c = load(s_base + done * 4) & 0xffff_ffff
+        if c < 128 {
+            store(out + done * 4, if c >= 97 && c <= 122 { c - 32 } else { c })
+            return length
+        }
+    }
+    done
+}
+
 /// (%recase STRING HOW), for ~( of FORMAT. HOW is 0 for lower case, 1 for words that begin with a capital, 2 for
 /// only the first letter as a capital, and 3 for upper case.
-fn recase(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+@overflow(wrap) fn recase(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     let how = argument(rt, 2, 1) / 2
     let first_s = argument(rt, 2, 0)
-    let length = string_length(first_s)
-    if is_nil_string(first_s) && length > 0 { fail refuse("cannot read elements of an array of element type NIL") }
+    let sh = load(first_s - TAG_OBJECT)
+    let is_nil_s = header_values(sh) == 1
+    let length = if is_nil_s { load(first_s - TAG_OBJECT + 8) / 2 } else { header_bytes(sh) / 4 }
+    if is_nil_s && length > 0 { fail refuse("cannot read elements of an array of element type NIL") }
     if length > MAX_STRING { fail refuse("a string can have at most $MAX_STRING characters") }
     let h = header(KIND_STRING, 0, length * 4)
     let size = object_size(h)
     let out: u64 = 0
+    let s = first_s
     if size < LOS_THRESHOLD {
         let at = ctx_get(rt, CTX_ALLOC)
         if at != 0 && at + size <= ctx_get(rt, CTX_HEAP_LIMIT) {
             ctx_set(rt, CTX_ALLOC, at + size)
             out = at + 8
-            store(out - 8 + size - 8, 0)
+            if length % 4 != 2 { store(out - 8 + size - 8, 0) }
             store(out - 8, h)
             count_made(mut rt, KIND_STRING, size)
         } else {
             if !has_room(mut rt, size) { return heap_error(rt) }
             out = alloc_string(mut rt, length)?
+            s = argument(rt, 2, 0)
         }
     } else {
         if !has_room_for_string_los(mut rt, length)? { return heap_error(rt) }
         out = los_alloc_string(mut rt, length)?
+        s = argument(rt, 2, 0)
     }
-    let s = argument(rt, 2, 0)
     let s_base = s - TAG_OBJECT + 8
     let done: u64 = 0
     if how == 0 {
-        // Unrolled ASCII fast path: 8 characters (4 qwords) per check, then 2 chars per qword.
-        while done + 8 <= length {
-            let w0 = load(s_base + done * 4)
-            let w1 = load(s_base + done * 4 + 8)
-            let w2 = load(s_base + done * 4 + 16)
-            let w3 = load(s_base + done * 4 + 24)
-            if ((w0 | w1) | (w2 | w3)) & NOT_ASCII != 0 { break }
-            store(out + done * 4, lower_case_ascii(w0))
-            store(out + done * 4 + 8, lower_case_ascii(w1))
-            store(out + done * 4 + 16, lower_case_ascii(w2))
-            store(out + done * 4 + 24, lower_case_ascii(w3))
-            done += 8
-        }
-        while done + 2 <= length {
-            let word = load(s_base + done * 4)
-            if word & NOT_ASCII != 0 { break }
-            store(out + done * 4, lower_case_ascii(word))
-            done += 2
-        }
-        if done + 1 == length {
-            let c = load(s_base + done * 4) & 0xffff_ffff
-            if c < 128 {
-                store(out + done * 4, if c >= 65 && c <= 90 { c + 32 } else { c })
-                return .Value(out - 8 + TAG_OBJECT)
-            }
-        }
+        done = recase_ascii_lower(s_base, out, length)
         if done == length { return .Value(out - 8 + TAG_OBJECT) }
     } else if how == 3 {
-        while done + 8 <= length {
-            let w0 = load(s_base + done * 4)
-            let w1 = load(s_base + done * 4 + 8)
-            let w2 = load(s_base + done * 4 + 16)
-            let w3 = load(s_base + done * 4 + 24)
-            if ((w0 | w1) | (w2 | w3)) & NOT_ASCII != 0 { break }
-            store(out + done * 4, upper_case_ascii(w0))
-            store(out + done * 4 + 8, upper_case_ascii(w1))
-            store(out + done * 4 + 16, upper_case_ascii(w2))
-            store(out + done * 4 + 24, upper_case_ascii(w3))
-            done += 8
-        }
-        while done + 2 <= length {
-            let word = load(s_base + done * 4)
-            if word & NOT_ASCII != 0 { break }
-            store(out + done * 4, upper_case_ascii(word))
-            done += 2
-        }
-        if done + 1 == length {
-            let c = load(s_base + done * 4) & 0xffff_ffff
-            if c < 128 {
-                store(out + done * 4, if c >= 97 && c <= 122 { c - 32 } else { c })
-                return .Value(out - 8 + TAG_OBJECT)
-            }
-        }
+        done = recase_ascii_upper(s_base, out, length)
         if done == length { return .Value(out - 8 + TAG_OBJECT) }
     }
     let w = Writer { at: out + (done / 2) * 8 }

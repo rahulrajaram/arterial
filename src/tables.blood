@@ -76,11 +76,23 @@ fn Store.slots(s: Store) -> u64 needs { std.Unsafe } {
 fn Store.key_at(s: Store, i: u64) -> u64 { s.at + STORE_ENTRIES + i * 16 }
 fn Store.value_at(s: Store, i: u64) -> u64 { s.at + STORE_ENTRIES + i * 16 + 8 }
 
-/// Where slot `i` of the index is.
-@inline fn Store.slot_at(s: Store, i: u64) -> u64 needs { std.Unsafe } {
+/// Where slot 0 of the index is.
+@inline fn Store.index_base(s: Store) -> u64 needs { std.Unsafe } {
     let h = load(s.at)
     let entries_bytes = if is_weak_store_header(h) { header_bytes(h) / 2 } else { header_values(h) * 8 }
-    s.at + 8 + entries_bytes + i * 8
+    s.at + 8 + entries_bytes
+}
+
+/// Where slot `i` of the index is.
+@inline fn Store.slot_at(s: Store, i: u64) -> u64 needs { std.Unsafe } {
+    s.index_base() + i * 8
+}
+
+/// Finds the first empty slot starting at `hash & mask`.
+@inline @overflow(wrap) fn probe_free_slot(index: u64, mask: u64, hash: u32) -> u64 needs { std.Unsafe } {
+    let at = hash.to_u64() & mask
+    while load(index + at * 8) != 0 { at = (at + 1) & mask }
+    at
 }
 
 /// The header of a store with this capacity.
@@ -271,32 +283,55 @@ fn is_indexed(rt: Rt, table: u64) -> bool needs { std.Unsafe } {
     indexed == rt.nil || indexed == rt.collections * 2
 }
 
-/// The number of the entry with this key. This allocates nothing in the heap.
-fn look_up(mut rt: Rt, table: u64, key: u64, depth: u64) -> Option<u64> needs { Sys, std.Unsafe } fails { Refused } {
+/// Result of probing a table for a key: either the matching entry index, or the hash and free slot index for insertion.
+@derive(Copy) struct ProbeResult { found: bool, entry: u64, hash: Hash, slot: u64 }
+
+/// Probes the table for `key`. This allocates nothing in the heap.
+@overflow(wrap) fn probe_table(mut rt: Rt, table: u64, key: u64, depth: u64) -> ProbeResult needs { Sys, std.Unsafe } fails { Refused } {
     if !is_indexed(rt, table) { index_entries(rt, table) }
     let by = test_of(table)
     let entries = store_of(table)
-    let search = slotindex.Search.new(short(hash_of(rt, by, key)))
-    while search.next(entries.slots(), { i => load(entries.slot_at(i)) }) is .Some(i) {
-        if is_same(mut rt, by, load(entries.key_at(i)), key, depth)? { return .Some(i) }
+    let index = entries.index_base()
+    let mask = entries.slots() - 1
+    let hash = hash_of(rt, by, key)
+    let h = short(hash)
+    let h_u64 = h.to_u64()
+    let at = h_u64 & mask
+    while true {
+        let word = load(index + at * 8)
+        if word == 0 { return ProbeResult { found: false, entry: 0, hash: hash, slot: at } }
+        if word >> 32 == h_u64 {
+            let entry = (word & 0xffff_ffff) - 1
+            if is_same(mut rt, by, load(entries.key_at(entry)), key, depth)? {
+                return ProbeResult { found: true, entry: entry, hash: hash, slot: at }
+            }
+        }
+        at = (at + 1) & mask
     }
-    .None
+    ProbeResult { found: false, entry: 0, hash: hash, slot: at }
+}
+
+/// The number of the entry with this key. This allocates nothing in the heap.
+fn look_up(mut rt: Rt, table: u64, key: u64, depth: u64) -> Option<u64> needs { Sys, std.Unsafe } fails { Refused } {
+    let res = probe_table(mut rt, table, key, depth)?
+    if res.found { .Some(res.entry) } else { .None }
 }
 
 fn short(h: Hash) -> u32 { (h.bits & 0xffff_ffff).to_u32() }
 
 /// Fills the index anew from the entries.
-fn index_entries(rt: Rt, table: u64) needs { Sys, std.Unsafe } {
+@overflow(wrap) fn index_entries(rt: Rt, table: u64) needs { Sys, std.Unsafe } {
     let entries = store_of(table)
     let slots = entries.slots()
-    let index = entries.slot_at(0)
+    let index = entries.index_base()
     for i in 0..slots { store(index + i * 8, 0) }
     set_table_cell(table, TABLE_INDEXED, rt.nil)
     let by = test_of(table)
+    let used = table_number(table, TABLE_USED)
     if by == Test.Eq || by == Test.Eql {
         // As below, with less to do for each: the slots are far apart, and so the processor can wait for several at once.
         let has_address = false
-        for i in 0..table_number(table, TABLE_USED) {
+        for i in 0..used {
             let key = load(entries.key_at(i))
             if key == rt.removed { continue }
             let hash = if by == Test.Eql && !is_lasting(key) && is_number_object(key) { hash_number(Hash { bits: 0, has_address: false }, key) } else { hash_word(Hash { bits: 0, has_address: false }, key) }
@@ -307,23 +342,39 @@ fn index_entries(rt: Rt, table: u64) needs { Sys, std.Unsafe } {
         if has_address { set_table_cell(table, TABLE_INDEXED, rt.collections * 2) }
         return
     }
-    for i in 0..table_number(table, TABLE_USED) { if load(entries.key_at(i)) != rt.removed { index_entry(rt, table, i) } }
+    let has_address = false
+    for i in 0..used {
+        let key = load(entries.key_at(i))
+        if key == rt.removed { continue }
+        let hash = hash_of(rt, by, key)
+        let h = short(hash)
+        store(index + slotindex.free_slot(slots, h, { i => load(index + i * 8) }) * 8, slotindex.slot(h, i))
+        if hash.has_address { has_address = true }
+    }
+    if has_address { set_table_cell(table, TABLE_INDEXED, rt.collections * 2) }
 }
 
 /// Fills the empty index of `to` from the good one of a smaller store with the same entries.
-fn grow_index(from: Store, to: Store) needs { std.Unsafe } {
+@overflow(wrap) fn grow_index(from: Store, to: Store) needs { std.Unsafe } {
+    let from_slots = from.slots()
+    let from_index = from.index_base()
     let slots = to.slots()
-    let index = to.slot_at(0)
-    for i in 0..from.slots() {
-        let word = load(from.slot_at(i))
-        if word != 0 { store(index + slotindex.free_slot(slots, (word >> 32).to_u32(), { i => load(index + i * 8) }) * 8, word) }
+    let index = to.index_base()
+    for i in 0..from_slots {
+        let word = load(from_index + i * 8)
+        if word != 0 {
+            let h = (word >> 32).to_u32()
+            store(index + slotindex.free_slot(slots, h, { i => load(index + i * 8) }) * 8, word)
+        }
     }
 }
 
-fn index_entry(rt: Rt, table: u64, i: u64) needs { Sys, std.Unsafe } {
+@overflow(wrap) fn index_entry(rt: Rt, table: u64, i: u64) needs { Sys, std.Unsafe } {
     let entries = store_of(table)
+    let index = entries.index_base()
+    let mask = entries.slots() - 1
     let h = hash_of(rt, test_of(table), load(entries.key_at(i)))
-    let slot = slotindex.free_slot(entries.slots(), short(h), { i => load(entries.slot_at(i)) })
+    let slot = probe_free_slot(index, mask, short(h))
     store(entries.slot_at(slot), slotindex.slot(short(h), i))
     if h.has_address { set_table_cell(table, TABLE_INDEXED, rt.collections * 2) }
 }
@@ -386,23 +437,27 @@ fn new_table(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } 
 }
 
 /// Gives the key this value. Only a new key can need room, and what is there already may be anywhere afterwards.
-fn put_entry(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+@overflow(wrap) fn put_entry(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     while true {
         let table = argument(rt, 3, 1)
+        let key = argument(rt, 3, 0)
+        let value = argument(rt, 3, 2)
+        let probe = probe_table(mut rt, table, key, 0)?
         let entries = store_of(table)
-        if look_up(mut rt, table, argument(rt, 3, 0), 0)? is .Some(i) {
-            set_cell(entries.value_at(i), argument(rt, 3, 2))
-            return .Value(argument(rt, 3, 2))
+        if probe.found {
+            set_cell(entries.value_at(probe.entry), value)
+            return .Value(value)
         }
         let used = table_number(table, TABLE_USED)
         let capacity = entries.capacity()
         if used < capacity {
-            set_cell(entries.key_at(used), argument(rt, 3, 0))
-            set_cell(entries.value_at(used), argument(rt, 3, 2))
+            set_cell(entries.key_at(used), key)
+            set_cell(entries.value_at(used), value)
             set_table_cell(table, TABLE_USED, used * 2 + 2)
             set_table_cell(table, TABLE_COUNT, table_cell(table, TABLE_COUNT) + 2)
-            index_entry(rt, table, used)
-            return .Value(argument(rt, 3, 2))
+            store(entries.slot_at(probe.slot), slotindex.slot(short(probe.hash), used))
+            if probe.hash.has_address { set_table_cell(table, TABLE_INDEXED, rt.collections * 2) }
+            return .Value(value)
         }
         if table_number(table, TABLE_COUNT) <= capacity / 4 * 3 {
             move_entries(rt, table, entries)
@@ -426,9 +481,17 @@ fn put_entry(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } 
 }
 
 /// Puts the entries that were not removed side by side into `to`, which may be the table's own store.
-fn move_entries(rt: Rt, table: u64, to: Store) needs { std.Unsafe } {
+@overflow(wrap) fn move_entries(rt: Rt, table: u64, to: Store) needs { std.Unsafe } {
     let from = store_of(table)
     let used = table_number(table, TABLE_USED)
+    if to.at != from.at && table_cell(table, TABLE_COUNT) == table_cell(table, TABLE_USED) {
+        let from_base = from.at + STORE_ENTRIES
+        let to_base = to.at + STORE_ENTRIES
+        for i in 0..used * 2 {
+            set_cell(to_base + i * 8, load(from_base + i * 8))
+        }
+        return
+    }
     let n: u64 = 0
     for i in 0..used {
         let key = load(from.key_at(i))
