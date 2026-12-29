@@ -449,11 +449,14 @@ fn emit_load_sym_cell_stub(mut a: x64.Asm, sym_reg: x64.Reg, dst_reg: x64.Reg, t
 ///   3: `%unbound` symbol
 ///   4: `NIL`
 ///   5: `T`
-/// Handles standard-class slot-0 reads and AMOP `parts[19]` cached reads (both default SVUC fast
+/// Handles standard-class slot 0..7 reads and AMOP `parts[19]` cached reads (both default SVUC fast
 /// reads and cached custom SVUC effective-method calls) without redundant checks or allocations.
 fn slot_value_stub() -> Vec<u8> {
     let a = x64.Asm.new()
     let miss = a.new_label()
+    let std_scan = a.new_label()
+    let std_scan_loop = a.new_label()
+    let std_read_place = a.new_label()
     let amop = a.new_label()
     let fast_read = a.new_label()
     let class_slot = a.new_label()
@@ -477,7 +480,8 @@ fn slot_value_stub() -> Vec<u8> {
     a.load(.Rdx, x64.at(.Rsi, vec_base + 8))
     a.alu_load(.Cmp, .Rdx, x64.at(.Rbx, cap_base + 32)) // NIL
     a.jump_if(.NotEqual, amop)
-    // Standard class fast path: check slot 0 name matches slot-name and place is a fixnum.
+    // Standard class fast path: check slot 0 first with no loop overhead, then fall out-of-line
+    // to a bounded scan over slots 1..7.
     a.load(.R8, x64.at(.Rsi, vec_base + 16)) // names = layout[2]
     a.mov32(.Rax, .R8)
     a.alu32_imm(.And, .Rax, 15)
@@ -485,13 +489,14 @@ fn slot_value_stub() -> Vec<u8> {
     a.jump_if(.NotEqual, miss)
     a.load(.R9, x64.at(.R8, 0 - TAG_CONS.to_i64()))
     a.alu_load(.Cmp, .R9, x64.at(.Rsp, 8))
-    a.jump_if(.NotEqual, miss)
+    a.jump_if(.NotEqual, std_scan)
     a.load(.R8, x64.at(.Rsi, vec_base + 24)) // places = layout[3]
     a.mov32(.Rax, .R8)
     a.alu32_imm(.And, .Rax, 15)
     a.alu32_imm(.Cmp, .Rax, TAG_CONS.to_i64())
     a.jump_if(.NotEqual, miss)
     a.load(.R9, x64.at(.R8, 0 - TAG_CONS.to_i64()))
+    a.bind(std_read_place)
     a.test8_imm(.R9, 1)
     a.jump_if(.NotEqual, miss)
     a.load(.R8, x64.at(.Rdi, storage_off))
@@ -501,10 +506,40 @@ fn slot_value_stub() -> Vec<u8> {
     a.load(.Rax, x64.at_index(.R8, .R9, .Four, vec_base))
     a.alu_load(.Cmp, .Rax, x64.at(.Rbx, cap_base + 24)) // %unbound
     a.jump_if(.Equal, miss)
-    a.mov_imm(.Rsi, 0)
-    a.mov_imm(.Rdi, 0)
+    a.alu32(.Xor, .Rsi, .Rsi)
+    a.alu32(.Xor, .Rdi, .Rdi)
     a.test(.Rax, .Rax) // clear CF (single return value)
     a.ret_pop(16)
+    // Out-of-line bounded scan for standard-class slots 1..7.
+    a.bind(std_scan)
+    a.load(.R10, x64.at(.Rsi, vec_base + 24)) // places = layout[3]
+    a.mov32(.Rax, .R10)
+    a.alu32_imm(.And, .Rax, 15)
+    a.alu32_imm(.Cmp, .Rax, TAG_CONS.to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load(.R11, x64.at(.Rsp, 8)) // slot-name
+    a.mov_imm(.Rcx, 7)
+    a.bind(std_scan_loop)
+    a.load(.R8, x64.at(.R8, 8 - TAG_CONS.to_i64())) // cdr(names)
+    a.mov32(.Rax, .R8)
+    a.alu32_imm(.And, .Rax, 15)
+    a.alu32_imm(.Cmp, .Rax, TAG_CONS.to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load(.R10, x64.at(.R10, 8 - TAG_CONS.to_i64())) // cdr(places)
+    a.mov32(.Rax, .R10)
+    a.alu32_imm(.And, .Rax, 15)
+    a.alu32_imm(.Cmp, .Rax, TAG_CONS.to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load(.R9, x64.at(.R8, 0 - TAG_CONS.to_i64()))
+    a.alu(.Cmp, .R9, .R11)
+    let std_scan_next = a.new_label()
+    a.jump_if(.NotEqual, std_scan_next)
+    a.load(.R9, x64.at(.R10, 0 - TAG_CONS.to_i64()))
+    a.jump(std_read_place)
+    a.bind(std_scan_next)
+    a.alu_imm(.Sub, .Rcx, 1)
+    a.jump_if(.NotEqual, std_scan_loop)
+    a.jump(miss)
     // AMOP path: flag must be T.
     a.bind(amop)
     a.alu_load(.Cmp, .Rdx, x64.at(.Rbx, cap_base + 40)) // T
@@ -560,8 +595,8 @@ fn slot_value_stub() -> Vec<u8> {
     a.push(.R8)
     a.mov(.Rbx, .Rdx)
     a.mov_imm(.Rcx, 3)
-    a.mov_imm(.Rsi, 0)
-    a.mov_imm(.Rdi, 0)
+    a.alu32(.Xor, .Rsi, .Rsi)
+    a.alu32(.Xor, .Rdi, .Rdi)
     a.call_mem(x64.at(.Rbx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64()))
     a.pop(.Rbp)
     a.ret_pop(16)
@@ -589,8 +624,8 @@ fn slot_value_stub() -> Vec<u8> {
     a.bind(check_unbound)
     a.alu_load(.Cmp, .Rax, x64.at(.Rbx, cap_base + 24)) // %unbound
     a.jump_if(.Equal, miss)
-    a.mov_imm(.Rsi, 0)
-    a.mov_imm(.Rdi, 0)
+    a.alu32(.Xor, .Rsi, .Rsi)
+    a.alu32(.Xor, .Rdi, .Rdi)
     a.test(.Rax, .Rax) // clear CF (single return value)
     a.ret_pop(16)
     // Fallback: clear scratch rsi/rdi (never leak stale heap pointers to GC), restore rcx = 2,
@@ -598,8 +633,8 @@ fn slot_value_stub() -> Vec<u8> {
     a.bind(miss)
     a.mov_imm(.Rcx, 2)
     a.bind(miss_raw)
-    a.mov_imm(.Rsi, 0)
-    a.mov_imm(.Rdi, 0)
+    a.alu32(.Xor, .Rsi, .Rsi)
+    a.alu32(.Xor, .Rdi, .Rdi)
     a.load(.Rbx, x64.at(.Rbx, cap_base))
     a.jump_mem(x64.at(.Rbx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64()))
     a.finish()
