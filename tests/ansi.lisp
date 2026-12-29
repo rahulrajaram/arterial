@@ -529,19 +529,27 @@ EXPECTED: the name and values of the test. Its text makes their symbols, which a
     (if (or (those :fail) (those :crashed)) 1 0)))
 
 ;;; Several processes, because one takes 20 s to write the programs alone. Each does every Nth test from start to end.
+(defun with-prerequisites (name form)
+  "Wraps a stateful suite test with the prerequisite it documents as having run before it."
+  (if (string= (princ-to-string name) "TYPES.9A")
+      (let ((setup (find-symbol "TYPES.9-BODY" :cl-test))
+            (failed (intern "PREREQUISITE-FAILED" :cl-test)))
+        `(let ((,failed (,setup))) (if ,failed (list :prerequisite-failed ,failed) ,form)))
+      form))
 (defun verdicts (entries)
   "Writes and runs the programs of ENTRIES, a list of (id . entry), and returns their (id verdict name line)."
   (progn
     (let* ((tests (loop for (id . entry) in entries
-                        collect (let* ((own (with-fitting-helpers (slot-of "FORM" entry) (needed (slot-of "FORM" entry))))
-                                       (definitions (append (packages-of (cons (slot-of "FORM" entry) own) (cons (slot-of "NAME" entry) (slot-of "VALS" entry)))
-                                                            (when (logical-translation-setup-needed-p (cons (slot-of "FORM" entry) own))
+                        collect (let* ((form (with-prerequisites (slot-of "NAME" entry) (slot-of "FORM" entry)))
+                                       (own (with-fitting-helpers form (needed form)))
+                                       (definitions (append (packages-of (cons form own) (cons (slot-of "NAME" entry) (slot-of "VALS" entry)))
+                                                            (when (logical-translation-setup-needed-p (cons form own))
                                                               (private-translation-setups (format nil "~a/~d.suite/" *work* id)))
                                                             own)))
                                   (when (scratch-made-p id)
                                     (close (open (format nil "~a/~d.scratch" *work* id) :direction :output :if-exists :supersede)))
                                   (list id (slot-of "NAME" entry) (intersection own *helper-forms*) (length definitions) (slot-of "VALS" entry)
-                                        (write-program id (one-value (slot-of "FORM" entry)) definitions)))))
+                                        (write-program id (one-value form) definitions)))))
            (results (run-programs *work*)))
       (loop for (id name helped definitions values unreadable) in tests
             collect (destructuring-bind (status lacks . output) (or (gethash id results) (error "no result for ~a" name))
