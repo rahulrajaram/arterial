@@ -2969,6 +2969,12 @@ fn emit_tagbody_body(mut f: Fn, t: Tree, all: List, depth: u64) fails { Refused 
         .Svref | .Aref | .SetSvref | .SetAref | .VectorLength => gen_array_operation(mut f, t, operation, args)?
         .SetGetHash => gen_set_gethash(mut f, t, args)?
         .Ask(request) => {
+            if request is .MakeVector && args.len == 2 {
+                if small_vector_length(t, args, 0) is .Some(n) {
+                    emit_make_vector_const(mut f, t, args, n)?
+                    return
+                }
+            }
             let depth = f.depth
             gen_pushed(mut f, t, args)?
             let answered = f.a.new_label()
@@ -2977,6 +2983,8 @@ fn emit_tagbody_body(mut f: Fn, t: Tree, all: List, depth: u64) fails { Refused 
             if request is .Divide && args.len == 2 { emit_float_divide(mut f, answered) }
             if request is .CallsRemaining && args.len == 0 { emit_leaf_calls_remaining(mut f, answered) }
             if request is .ClockUsec && args.len == 1 { emit_leaf_clock_usec(mut f, answered) }
+            if request is .MakeVector && args.len == 2 { emit_make_vector_fast(mut f, answered) }
+            if request is .MakeString && args.len == 2 { emit_make_string_fast(mut f, answered) }
             f.a.mov_imm(.Rax, request.number())
             f.a.lea_label(.Rcx, answered)
             f.a.jump_mem(field(CTX_ASK))
@@ -3284,13 +3292,138 @@ fn emit_vector_length(mut f: Fn, r: x64.Reg) {
     trap_child(mut f, t, args, 1, .AboveEqual, AN_INDEX, 0)
 }
 
+/// The untagged length if child `i` is a fixnum literal in `[0, 8]`.
+fn small_vector_length(t: Tree, args: List, i: u64) -> Option<u64> {
+    if t.nodes[t.children[args.at + i]].node is .Literal(v) {
+        if is_fixnum(v) {
+            let signed = v.to_i64()
+            if signed >= 0 && signed <= 16 { return .Some((signed / 2).to_u64()) }
+        }
+    }
+    .None
+}
+
+/// Bump-allocates a simple vector of constant length `0 <= n <= 8` initialized to child 1.
+/// Evaluates `init` before `emit_room` and keeps it in both `rax` and `rdx` so GC preserves it.
+@inline(never) fn emit_make_vector_const(mut f: Fn, t: Tree, args: List, n: u64) fails { Refused } {
+    gen_child(mut f, t, args, 1)?
+    f.a.mov(.Rdx, .Rax)
+    let h = header(KIND_VECTOR, n, 0)
+    emit_room(mut f, object_size(h))
+    f.a.store_imm(x64.at(ALLOC, 0), h.to_i64())
+    for i in 0..n {
+        f.a.store(x64.at(ALLOC, (8 + i * 8).to_i64()), .Rax)
+    }
+    if n % 2 == 0 {
+        f.a.store_imm(x64.at(ALLOC, (8 + n * 8).to_i64()), 0)
+    }
+    emit_made(mut f, TAG_OBJECT)
+}
+
+/// Inline fast path for `(%make-vector len init)` when `len` is a fixnum in `[0, 64]` and the heap has room.
+/// Falls through to `CTX_ASK` with stack untouched otherwise.
+@inline(never) fn emit_make_vector_fast(mut f: Fn, answered: x64.Label) {
+    let slow = f.a.new_label()
+    let fill = f.a.new_label()
+    let done_fill = f.a.new_label()
+    f.a.load(.Rax, slot(f.depth - 1))
+    f.a.test8_imm(.Rax, 1)
+    f.a.jump_if(.NotEqual, slow)
+    f.a.alu_imm(.Cmp, .Rax, 128)
+    f.a.jump_if(.Above, slow)
+    // `rax` is tagged `2 * len`, so `len * 8 = rax << 2`.
+    f.a.mov(.Rdx, .Rax)
+    f.a.shift(.Left, .Rdx, 2)
+    f.a.alu_imm(.Add, .Rdx, 23)
+    f.a.alu_imm(.And, .Rdx, -16)
+    f.a.lea(.Rcx, x64.at_index(ALLOC, .Rdx, .One, 0))
+    f.a.alu_load(.Cmp, .Rcx, field(CTX_HEAP_LIMIT))
+    f.a.jump_if(.Above, slow)
+    f.a.mov(.R8, .Rax)
+    f.a.shift(.Left, .R8, 7)
+    f.a.alu_imm(.Or, .R8, (TAG_HEADER | KIND_VECTOR << 4).to_i64())
+    f.a.store(x64.at(ALLOC, 0), .R8)
+    // Zero the trailing word (padding for even lengths, overwritten by the last element for odd lengths).
+    f.a.store_imm(x64.at(.Rcx, -8), 0)
+    f.a.test(.Rax, .Rax)
+    f.a.jump_if(.Equal, done_fill)
+    f.a.lea(.Rsi, x64.at(ALLOC, 8))
+    f.a.load(.Rdx, slot(f.depth))
+    f.a.bind(fill)
+    f.a.store(x64.at(.Rsi, 0), .Rdx)
+    f.a.alu_imm(.Add, .Rsi, 8)
+    f.a.alu_imm(.Sub, .Rax, 2)
+    f.a.jump_if(.NotEqual, fill)
+    f.a.bind(done_fill)
+    emit_made(mut f, TAG_OBJECT)
+    f.a.jump(answered)
+    f.a.bind(slow)
+}
+
+/// Inline fast path for `(%make-string len ch)` when `len` is a fixnum in `[0, 256]` (always below `LOS_THRESHOLD`),
+/// `ch` is a character (not NIL), and the heap has room. Falls through to `CTX_ASK` with stack untouched otherwise.
+@inline(never) fn emit_make_string_fast(mut f: Fn, answered: x64.Label) {
+    let slow = f.a.new_label()
+    let pair_loop = f.a.new_label()
+    let tail = f.a.new_label()
+    let done = f.a.new_label()
+    f.a.load(.Rax, slot(f.depth - 1))
+    f.a.test8_imm(.Rax, 1)
+    f.a.jump_if(.NotEqual, slow)
+    f.a.alu_imm(.Cmp, .Rax, 512)
+    f.a.jump_if(.Above, slow)
+    f.a.load(.Rsi, slot(f.depth))
+    f.a.mov32(.Rdx, .Rsi)
+    f.a.alu32_imm(.And, .Rdx, 255)
+    f.a.alu32_imm(.Cmp, .Rdx, CHARACTER.to_i64())
+    f.a.jump_if(.NotEqual, slow)
+    // `rax` is tagged `2 * len`, so `len * 4 = rax << 1`.
+    f.a.mov(.Rdx, .Rax)
+    f.a.shift(.Left, .Rdx, 1)
+    f.a.alu_imm(.Add, .Rdx, 23)
+    f.a.alu_imm(.And, .Rdx, -16)
+    f.a.lea(.Rcx, x64.at_index(ALLOC, .Rdx, .One, 0))
+    f.a.alu_load(.Cmp, .Rcx, field(CTX_HEAP_LIMIT))
+    f.a.jump_if(.Above, slow)
+    f.a.mov(.R8, .Rax)
+    f.a.shift(.Left, .R8, 37)
+    f.a.alu_imm(.Or, .R8, (TAG_HEADER | KIND_STRING << 4).to_i64())
+    f.a.store(x64.at(ALLOC, 0), .R8)
+    // Zero trailing word so padding after the last character is always 0.
+    f.a.store_imm(x64.at(.Rcx, -8), 0)
+    f.a.shift(.Right, .Rsi, 8)
+    f.a.mov(.R8, .Rsi)
+    f.a.shift(.Left, .R8, 32)
+    f.a.alu(.Or, .R8, .Rsi)
+    f.a.lea(.Rdi, x64.at(ALLOC, 8))
+    f.a.bind(pair_loop)
+    f.a.alu_imm(.Cmp, .Rax, 4)
+    f.a.jump_if(.Below, tail)
+    f.a.store(x64.at(.Rdi, 0), .R8)
+    f.a.alu_imm(.Add, .Rdi, 8)
+    f.a.alu_imm(.Sub, .Rax, 4)
+    f.a.jump(pair_loop)
+    f.a.bind(tail)
+    f.a.test(.Rax, .Rax)
+    f.a.jump_if(.Equal, done)
+    // Full 64-bit store leaves the upper 32 bits zero after an odd last character.
+    f.a.store(x64.at(.Rdi, 0), .Rsi)
+    f.a.bind(done)
+    emit_made(mut f, TAG_OBJECT)
+    f.a.jump(answered)
+    f.a.bind(slow)
+}
+
 /// Checks that rsi is an index into the string in rax, and leaves the string in rdx and the index in rax.
 /// Signals a TYPE-ERROR on in-bounds access to a string of element type NIL.
 fn emit_character_index(mut f: Fn, t: Tree, args: List, is_store: bool) {
     let normal = f.a.new_label()
     f.a.mov(.Rdx, .Rax)
     f.a.mov(.Rax, .Rsi)
-    f.a.load8(.R8, x64.at(.Rdx, 1 - TAG_OBJECT.to_i64()))
+    // Load the full 64-bit header once to avoid a narrow-load stall after inline string allocation.
+    f.a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
+    f.a.mov(.R8, .Rcx)
+    f.a.shift(.Right, .R8, 8)
     f.a.test8_imm(.R8, 1)
     f.a.jump_if(.Equal, normal)
     f.a.load(.Rcx, x64.at(.Rdx, 8 - TAG_OBJECT.to_i64()))
@@ -3307,7 +3440,6 @@ fn emit_character_index(mut f: Fn, t: Tree, args: List, is_store: bool) {
         f.a.jump(l)
     }
     f.a.bind(normal)
-    f.a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
     f.a.shift(.Right, .Rcx, 37)
     check_fixnum(mut f, t, args, 1, AN_INDEX)
     // Unsigned, so that a negative index is too large.
