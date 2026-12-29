@@ -22,6 +22,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('.*','.*',r'exit_target\(.*','the address of a record, no value'),
  ('.*','.*',r'x64\.at\(ALLOC.*','an object being made'),
  ('compile','emit_closure','cell','an object being made'),
+ ('compile','gen_handler_case_stack',r'x64\.at\(\.(Rsp|R10), .*','stack-allocated handler-case frame'),
  ('conditions','new_condition','.*','an object being made'),
  ('entries','new_environment','.*','an object being made'),
  ('entries','call_worker_reader_callback',r'args_buf( \+ (8|16))?','scratch buffer outside the heap for worker reader callback arguments'),

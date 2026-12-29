@@ -156,6 +156,8 @@ struct Fn {
     /// A single non-boxed, non-special local variable currently pinned in `r15`, and its canonical frame depth (`slot(pinned_depth)`).
     pinned_var: u64 = NO_BODY
     pinned_depth: u64 = 0
+    /// Symbol `%handlers`, used to stack-allocate `HANDLER-CASE` frames.
+    handlers_sym: u64 = 0
 }
 
 /// What a form has to undo at its end: the kind of its record, the symbol if that is a binding, and the depth after
@@ -887,11 +889,14 @@ fn record_word(depth: u64, word: u64) -> x64.Mem { x64.at(.Rbp, word.to_i64() - 
 
 /// Undoes what comes after the first `keep`, the newest first. The values of a form that has ended, and the carry
 /// flag, stay as they are. Clobbers rdx, rsi, r10 and r11.
-fn emit_unbind(mut f: Fn, keep: u64) {
+fn emit_unbind(mut f: Fn, keep: u64) { emit_unbind_raw(mut f, keep, true) }
+
+/// Same as `emit_unbind`, optionally skipping `pushfq`/`popfq` when CF is unused.
+fn emit_unbind_raw(mut f: Fn, keep: u64, preserve_cf: bool) {
     let i = f.bound.len()
     if i == keep { return }
     // Preserve CF across TLS shift/and instructions (CF signals multiple values).
-    f.a.raw([0x9cu8]) // pushfq
+    if preserve_cf { f.a.raw([0x9cu8]) } // pushfq
     while i > keep {
         i -= 1
         let b = f.bound[i]
@@ -914,7 +919,7 @@ fn emit_unbind(mut f: Fn, keep: u64) {
     }
     f.a.load(.Rdx, record_word(f.bound[keep].depth, 0))
     f.a.store(field(CTX_CHAIN), .Rdx)
-    f.a.raw([0x9du8]) // popfq
+    if preserve_cf { f.a.raw([0x9du8]) } // popfq
 }
 
 /// The same for what one PROGV has bound.
@@ -1136,7 +1141,297 @@ fn end_bindings(mut f: Fn, keep: u64) {
     f.bound.truncate(keep)
 }
 
+@derive(Copy) struct HandlerEntry {
+    ts: u64
+    test_node: u64
+    handler_fn: u64
+    tag: u64
+    place: u64
+}
+
+struct HandlerCasePlan {
+    cond_var: u64
+    exit_var: u64
+    home: u64
+    form: u64
+    entries: Vec<HandlerEntry>
+}
+
+/// Recognizes the exact expanded shape of `HANDLER-CASE` (without `:no-error`, which wraps this shape):
+/// `(block %case (let ((%condition nil)) (tagbody (return-from %case (let ((%handlers (cons (list (%list* ts test handler) ...) %handlers))) form)) tag place ...)))`
+/// so its box, exit object, handler closures, and cluster conses can live on the machine stack with zero heap allocation.
+fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCasePlan> {
+    if f.handlers_sym == 0 || t.blocks[block].exit != NO_EXIT { return .None }
+    let .Let { bindings: cond_binds, body: tb_node } = t.nodes[body].node else { return .None }
+    if cond_binds.len != 2 { return .None }
+    let cond_var = t.children[cond_binds.at]
+    let cond_init = t.children[cond_binds.at + 1]
+    if t.variables[cond_var].owner != f.function || t.variables[cond_var].special != 0 { return .None }
+    if !(t.nodes[cond_init].node is .Nil) { return .None }
+    let .Tagbody { all, home } = t.nodes[tb_node].node else { return .None }
+    let exit_var = t.tagbodies[home].exit
+    if exit_var == NO_EXIT || t.variables[exit_var].owner != f.function { return .None }
+    if all.len < 3 || all.len % 2 != 1 { return .None }
+    let .Leave { block: leave_blk, value: let_h_node } = t.nodes[t.children[all.at]].node else { return .None }
+    if leave_blk != block { return .None }
+    let .Let { bindings: h_binds, body: form_node } = t.nodes[let_h_node].node else { return .None }
+    if h_binds.len != 2 { return .None }
+    let h_var = t.children[h_binds.at]
+    if t.variables[h_var].special != f.handlers_sym { return .None }
+    let cons_node = t.children[h_binds.at + 1]
+    let .Operation { operation: cons_op, args: cons_args } = t.nodes[cons_node].node else { return .None }
+    if !(cons_op is .Cons) || cons_args.len != 2 { return .None }
+    let .SymbolValue(old_h_sym) = t.nodes[t.children[cons_args.at + 1]].node else { return .None }
+    if old_h_sym != f.handlers_sym { return .None }
+    let cluster_node = t.children[cons_args.at]
+    let .Operation { operation: list_op, args: entry_list } = t.nodes[cluster_node].node else { return .None }
+    if !(list_op is .List) || entry_list.len == 0 { return .None }
+    let k = entry_list.len
+    if all.len != 1 + k * 2 { return .None }
+    let first_var = t.functions[f.function].variables.from
+    let entries: Vec<HandlerEntry> = []
+    for i in 0..k {
+        let entry_node = t.children[entry_list.at + i]
+        let .Operation { operation: ls_op, args: ls_args } = t.nodes[entry_node].node else { return .None }
+        if !(ls_op is .ListStar) || ls_args.len != 3 { return .None }
+        let ts_node = t.children[ls_args.at]
+        let test_node = t.children[ls_args.at + 1]
+        let handler_node = t.children[ls_args.at + 2]
+        let .Closure(h_fn_idx) = t.nodes[handler_node].node else { return .None }
+        if t.functions[h_fn_idx].captures.len() == 0 { return .None }
+        for v in t.functions[h_fn_idx].captures {
+            if v != cond_var && v != exit_var && t.variables[v].owner == f.function && f.variables[v - first_var] == 0 {
+                return .None
+            }
+        }
+        let .Tag(tag) = t.nodes[t.children[all.at + 1 + i * 2]].node else { return .None }
+        let place = t.children[all.at + 2 + i * 2]
+        entries.push(HandlerEntry { ts: ts_node, test_node: test_node, handler_fn: h_fn_idx, tag: tag, place: place })
+    }
+    .Some(HandlerCasePlan { cond_var: cond_var, exit_var: exit_var, home: home, form: form_node, entries: move entries })
+}
+
+@inline(never) fn gen_handler_case_stack(mut f: Fn, t: Tree, block: u64, plan: HandlerCasePlan, wants_all: bool) fails { Refused } {
+    let depth = f.depth
+    let saved_depth = f.pinned_depth
+    let bound_before_exit = f.bound.len()
+    let index = block - t.functions[f.function].blocks.from
+    f.blocks_all[index] = wants_all
+    f.blocks_bound[index] = bound_before_exit
+    let k = plan.entries.len()
+
+    // Compute 16-byte aligned stack layout.
+    let cond_boxed = t.is_boxed(plan.cond_var)
+    let cursor: u64 = 0
+    let box_off: u64 = 0
+    if cond_boxed { box_off = cursor; cursor += 16 }
+    let exit_off = cursor
+    cursor += 16
+    let hfn_offs: Vec<u64> = []
+    let pair_offs: Vec<u64> = []
+    let entry_offs: Vec<u64> = []
+    let spine_offs: Vec<u64> = []
+    for i in 0..k {
+        let e = plan.entries[i]
+        let cap_len = t.functions[e.handler_fn].captures.len()
+        let h = header(KIND_FUNCTION, cap_len + 1, 0)
+        hfn_offs.push(cursor)
+        cursor += object_size(h)
+        pair_offs.push(cursor)
+        cursor += 16
+        entry_offs.push(cursor)
+        cursor += 16
+        spine_offs.push(cursor)
+        cursor += 16
+    }
+    let cluster_off = cursor
+    cursor += 16
+    let total_bytes = cursor
+    let reserve_bytes = total_bytes + 8
+    let reserve_words = reserve_bytes / 8
+    if f.depth + reserve_words + 2 + RECORD_WORDS * 2 > MAX_DEPTH {
+        fail refuse("a function needs too large a frame")
+    }
+
+    // Evaluate any non-constant takes-storage / test expressions BEFORE reserving the aligned buffer,
+    // so GC during their evaluation never observes partially initialized stack objects.
+    let ts_depths: Vec<u64> = []
+    let test_depths: Vec<u64> = []
+    for i in 0..k {
+        let e = plan.entries[i]
+        let ts_is_const = t.nodes[e.ts].node is .Nil || t.nodes[e.ts].node is .Literal(_)
+        if ts_is_const {
+            ts_depths.push(0)
+        } else {
+            gen(mut f, t, e.ts)?
+            push_value(mut f)?
+            ts_depths.push(f.depth)
+        }
+        let test_is_const = match t.nodes[e.test_node].node {
+            .Closure(fn_idx) => t.functions[fn_idx].captures.len() == 0
+            _ => false
+        }
+        if test_is_const {
+            test_depths.push(0)
+        } else {
+            gen(mut f, t, e.test_node)?
+            push_value(mut f)?
+            test_depths.push(f.depth)
+        }
+    }
+
+    // Reserve aligned buffer on the machine stack and zero both possible padding words.
+    f.a.alu_imm(.Sub, .Rsp, reserve_bytes.to_i64())
+    f.a.store_imm(x64.at(.Rsp, 0), 0)
+    f.a.store_imm(x64.at(.Rsp, total_bytes.to_i64()), 0)
+    f.depth += reserve_words
+    f.a.mov(.R10, .Rsp)
+    f.a.alu_imm(.Add, .R10, 15)
+    f.a.alu_imm(.And, .R10, -16)
+
+    // Initialize `%condition` slot (boxed on the stack if captured).
+    if cond_boxed {
+        f.a.store_imm(x64.at(.R10, box_off.to_i64()), header(KIND_BOX, 1, 0).to_i64())
+        f.a.store(x64.at(.R10, (box_off + BOX_VALUE).to_i64()), NIL)
+        f.a.lea(.Rax, x64.at(.R10, (box_off + TAG_OBJECT).to_i64()))
+    } else {
+        emit_nil(mut f)
+    }
+    push_value(mut f)?
+    set_slot(mut f, t, plan.cond_var, 0 - f.depth.to_i64() * 8)
+
+    // Initialize `exit` object on the stack and push `RECORD_EXIT`.
+    f.a.store_imm(x64.at(.R10, exit_off.to_i64()), header(KIND_EXIT, 1, 0).to_i64())
+    f.a.store_imm(x64.at(.R10, (exit_off + EXIT_TARGET).to_i64()), 0)
+    f.a.lea(.Rax, x64.at(.R10, (exit_off + TAG_OBJECT).to_i64()))
+    push_value(mut f)?
+    set_slot(mut f, t, plan.exit_var, 0 - f.depth.to_i64() * 8)
+
+    let landing = f.a.new_label()
+    f.a.lea_label(.Rdx, landing)
+    f.a.push(.Rdx)
+    f.a.push(.Rax)
+    emit_record(mut f, RECORD_EXIT)
+    f.bound.push(Bound { kind: RECORD_EXIT, symbol: 0, depth: f.depth })
+    emit_set(mut f, exit_target(.Rax), .Rsp)
+    let clause_depth = f.depth
+    let bound_after_exit = f.bound.len()
+    f.landings.push(Landing { label: landing, finish: landing, depth: clause_depth, wants_all: false, tags: t.tagbodies[plan.home].tags })
+
+    // Build handler closures, entry pairs, entries, and cluster spine directly in the aligned stack buffer.
+    for i in 0..k {
+        let e = plan.entries[i]
+        let h_off = hfn_offs[i]
+        let cap_len = t.functions[e.handler_fn].captures.len()
+        let h = header(KIND_FUNCTION, cap_len + 1, 0)
+        f.a.store_imm(x64.at(.R10, h_off.to_i64()), h.to_i64())
+        f.a.lea_absolute(.Rax, t.functions[e.handler_fn].entry)
+        f.a.store(x64.at(.R10, (h_off + FUNCTION_ENTRY).to_i64()), .Rax)
+        for j in 0..cap_len {
+            emit_variable(mut f, t, .Rdx, t.functions[e.handler_fn].captures[j])
+            f.a.store(x64.at(.R10, (h_off + FUNCTION_CAPTURES + j * 8).to_i64()), .Rdx)
+        }
+        if cap_len % 2 == 1 {
+            f.a.store_imm(x64.at(.R10, (h_off + FUNCTION_CAPTURES + cap_len * 8).to_i64()), 0)
+        }
+
+        let p_off = pair_offs[i]
+        if test_depths[i] == 0 {
+            let .Closure(test_fn_idx) = t.nodes[e.test_node].node else { assert false; return }
+            f.a.load_absolute(.Rax, t.functions[test_fn_idx].constant)
+        } else {
+            f.a.load(.Rax, slot(test_depths[i]))
+        }
+        f.a.store(x64.at(.R10, p_off.to_i64()), .Rax)
+        f.a.lea(.Rax, x64.at(.R10, (h_off + TAG_FUNCTION).to_i64()))
+        f.a.store(x64.at(.R10, (p_off + 8).to_i64()), .Rax)
+
+        let e_off = entry_offs[i]
+        if ts_depths[i] == 0 {
+            match t.nodes[e.ts].node {
+                .Nil => emit_nil(mut f)
+                .Literal(v) => emit_literal(mut f, v)
+                _ => assert false
+            }
+        } else {
+            f.a.load(.Rax, slot(ts_depths[i]))
+        }
+        f.a.store(x64.at(.R10, e_off.to_i64()), .Rax)
+        f.a.lea(.Rax, x64.at(.R10, (p_off + TAG_CONS).to_i64()))
+        f.a.store(x64.at(.R10, (e_off + 8).to_i64()), .Rax)
+
+        let s_off = spine_offs[i]
+        f.a.lea(.Rax, x64.at(.R10, (e_off + TAG_CONS).to_i64()))
+        f.a.store(x64.at(.R10, s_off.to_i64()), .Rax)
+        if i + 1 < k {
+            f.a.lea(.Rax, x64.at(.R10, (spine_offs[i + 1] + TAG_CONS).to_i64()))
+            f.a.store(x64.at(.R10, (s_off + 8).to_i64()), .Rax)
+        } else {
+            f.a.store(x64.at(.R10, (s_off + 8).to_i64()), NIL)
+        }
+    }
+
+    // Link cluster node to current `%handlers` and bind `%handlers` with a single TLS lookup.
+    emit_symbol(mut f, .Rcx, f.handlers_sym)
+    let has_tls = f.a.new_label()
+    f.a.load(.Rdx, x64.at(.Rcx, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+    f.a.shift(.Right, .Rdx, TLS_SHIFT.to_u8())
+    f.a.alu_imm(.And, .Rdx, 0xffff)
+    f.a.test(.Rdx, .Rdx)
+    f.a.jump_if(.NotEqual, has_tls)
+    f.a.push(.R10)
+    f.a.call_mem(field(CTX_BIND_SLOW))
+    f.a.pop(.R10)
+    f.a.test(.Rdx, .Rdx)
+    trap_if(mut f, .Equal, ERR_HEAP)
+    f.a.bind(has_tls)
+    f.a.load(.Rsi, field(CTX_TLS))
+    f.a.load(.R11, x64.at_index(.Rsi, .Rdx, .Eight, 0))
+    f.a.lea(.Rax, x64.at(.R10, (spine_offs[0] + TAG_CONS).to_i64()))
+    f.a.store(x64.at(.R10, cluster_off.to_i64()), .Rax)
+    f.a.mov(.Rax, .R11)
+    let old_ok = f.a.new_label()
+    f.a.alu_imm(.Cmp, .Rax, TAG_FORWARDED.to_i64())
+    f.a.jump_if(.NotEqual, old_ok)
+    f.a.load(.Rax, symbol_value(.Rcx))
+    f.a.bind(old_ok)
+    f.a.store(x64.at(.R10, (cluster_off + 8).to_i64()), .Rax)
+    f.a.lea(.Rax, x64.at(.R10, (cluster_off + TAG_CONS).to_i64()))
+    f.a.mov(.R10, .Rdx)
+    f.a.push(.R11)
+    f.a.push(.Rcx)
+    emit_record(mut f, RECORD_BIND)
+    f.bound.push(Bound { kind: RECORD_BIND, symbol: f.handlers_sym, depth: f.depth })
+    f.a.store(x64.at_index(.Rsi, .R10, .Eight, 0), .Rax)
+
+    // Protected form: on normal completion, unbind `%handlers` and `RECORD_EXIT` and jump to block end.
+    gen_as(mut f, t, plan.form, wants_all)?
+    emit_unbind_raw(mut f, bound_before_exit, wants_all)
+    if f.pinned_depth != 0 { f.a.store(slot(f.pinned_depth), .R15) }
+    f.a.jump(f.blocks[index])
+
+    // Handler clauses execute outside `%handlers` binding, with `RECORD_EXIT` still active until each `Leave`.
+    f.bound.truncate(bound_after_exit)
+    for i in 0..k {
+        let e = plan.entries[i]
+        let tag_idx = e.tag - f.first_tag
+        f.tags_bound[tag_idx] = bound_after_exit
+        f.tags_seen[tag_idx] = true
+        f.a.bind(f.tags[tag_idx])
+        reset_depth(mut f, clause_depth)
+        gen(mut f, t, e.place)?
+    }
+    f.bound.truncate(bound_before_exit)
+    f.a.bind(f.blocks[index])
+    if saved_depth != 0 { f.a.load(.R15, slot(saved_depth)) }
+    reset_depth(mut f, depth)
+}
+
 @inline(never) fn gen_block(mut f: Fn, t: Tree, block: u64, body: u64, wants_all: bool, tail: bool) fails { Refused } {
+    if match_handler_case(f, t, block, body) is .Some(plan) {
+        gen_handler_case_stack(mut f, t, block, plan, wants_all)?
+        return
+    }
     let depth = f.depth
     let saved_depth = f.pinned_depth
     let index = block - t.functions[f.function].blocks.from
@@ -3091,7 +3386,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64, gro
     let a = x64.Asm.new()
     let entry = a.new_label()
     let loop_entry = a.new_label()
-    let f = Fn { a: move a, entry: entry, loop_entry: loop_entry, can_tco: can_tco, function: n, place: t.functions[n].place, parameters: parameters.clone(), track_calls: rt.call_limit != 0, symbol_space: rt.symbol_space }
+    let f = Fn { a: move a, entry: entry, loop_entry: loop_entry, can_tco: can_tco, function: n, place: t.functions[n].place, parameters: parameters.clone(), track_calls: rt.call_limit != 0, symbol_space: rt.symbol_space, handlers_sym: rt.handlers }
     if parameters.any(|p| p.holder is .Binding(_)) && t.nodes[body].node is .Let { bindings, .. } { f.parameter_bindings = bindings.at }
     for _ in first..t.functions[n].variables.to { f.variables.push(0) }
     for _ in t.functions[n].blocks.from..t.functions[n].blocks.to { f.blocks.push(f.a.new_label()); f.blocks_all.push(false); f.blocks_bound.push(0) }
