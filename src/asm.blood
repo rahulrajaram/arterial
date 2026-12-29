@@ -254,6 +254,218 @@ fn gf_pic_stub(kind: u64) -> Vec<u8> {
     a.finish()
 }
 
+/// Checks that `reg` (not `rax`/`rcx`) is an `INSTANCE_TYPE` structure. Clobbers `rax`.
+fn emit_check_instance(mut a: x64.Asm, reg: x64.Reg, miss: x64.Label) {
+    a.mov32(.Rax, reg)
+    a.alu32_imm(.And, .Rax, 15)
+    a.alu32_imm(.Cmp, .Rax, TAG_OBJECT.to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load8(.Rax, x64.at(reg, 0 - TAG_OBJECT.to_i64()))
+    a.alu32_imm(.Cmp, .Rax, (TAG_HEADER | KIND_STRUCTURE << 4).to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load(.Rax, x64.at(reg, STRUCTURE_TYPE.to_i64() - TAG_OBJECT.to_i64()))
+    a.alu_imm(.Cmp, .Rax, (INSTANCE_TYPE * 2).to_i64())
+    a.jump_if(.NotEqual, miss)
+}
+
+/// Checks that `reg` (not `rax`/`len`) is a simple vector, leaving its length as a fixnum in `len`. Clobbers `rax`.
+fn emit_check_vec_len(mut a: x64.Asm, reg: x64.Reg, len: x64.Reg, miss: x64.Label) {
+    a.mov32(.Rax, reg)
+    a.alu32_imm(.And, .Rax, 15)
+    a.alu32_imm(.Cmp, .Rax, TAG_OBJECT.to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load(len, x64.at(reg, 0 - TAG_OBJECT.to_i64()))
+    a.mov32(.Rax, len)
+    a.alu32_imm(.And, .Rax, 255)
+    a.alu32_imm(.Cmp, .Rax, (TAG_HEADER | KIND_VECTOR << 4).to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.shift(.Right, len, 7)
+    a.alu_imm(.And, len, (MAX_FIELD * 2 - 2).to_i64())
+}
+
+/// Loads the raw value cell of `sym_reg` into `dst_reg`, checking the per-thread TLS table first.
+/// All three registers must be distinct.
+fn emit_load_sym_cell_stub(mut a: x64.Asm, sym_reg: x64.Reg, dst_reg: x64.Reg, tmp_reg: x64.Reg) {
+    let use_global = a.new_label()
+    let done = a.new_label()
+    a.load(tmp_reg, x64.at(sym_reg, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
+    a.shift(.Right, tmp_reg, TLS_SHIFT.to_u8())
+    a.alu_imm(.And, tmp_reg, 0xffff)
+    a.test(tmp_reg, tmp_reg)
+    a.jump_if(.Equal, use_global)
+    a.load(dst_reg, field(CTX_TLS))
+    a.load(dst_reg, x64.at_index(dst_reg, tmp_reg, .Eight, 0))
+    a.alu_imm(.Cmp, dst_reg, TAG_FORWARDED.to_i64())
+    a.jump_if(.NotEqual, done)
+    a.bind(use_global)
+    a.load(dst_reg, x64.at(sym_reg, SYMBOL_VALUE.to_i64() - TAG_SYMBOL.to_i64()))
+    a.bind(done)
+}
+
+/// Position-independent native fast path for `CL:SLOT-VALUE` (2 args).
+/// Captures:
+///   0: fallback Lisp `SLOT-VALUE` function
+///   1: `%svuc-epoch` symbol
+///   2: `%trace-active` symbol
+///   3: `%unbound` symbol
+///   4: `NIL`
+///   5: `T`
+/// Handles standard-class slot-0 reads and AMOP `parts[19]` cached reads (both default SVUC fast
+/// reads and cached custom SVUC effective-method calls) without redundant checks or allocations.
+fn slot_value_stub() -> Vec<u8> {
+    let a = x64.Asm.new()
+    let miss = a.new_label()
+    let amop = a.new_label()
+    let fast_read = a.new_label()
+    let class_slot = a.new_label()
+    let check_unbound = a.new_label()
+    let miss_raw = a.new_label()
+    let cap_base: i64 = FUNCTION_CAPTURES.to_i64() - TAG_FUNCTION.to_i64()
+    let vec_base: i64 = 8 - TAG_OBJECT.to_i64()
+    let layout_off: i64 = STRUCTURE_SLOTS.to_i64() - TAG_OBJECT.to_i64()
+    let storage_off: i64 = STRUCTURE_SLOTS.to_i64() + 8 - TAG_OBJECT.to_i64()
+    // Must be called with exactly 2 arguments: [rsp+16] = object, [rsp+8] = slot-name.
+    a.alu_imm(.Cmp, .Rcx, 2)
+    a.jump_if(.NotEqual, miss_raw)
+    a.load(.Rdi, x64.at(.Rsp, 16))
+    emit_check_instance(mut a, .Rdi, miss)
+    // rsi = layout vector (len >= 4).
+    a.load(.Rsi, x64.at(.Rdi, layout_off))
+    emit_check_vec_len(mut a, .Rsi, .Rcx, miss)
+    a.alu_imm(.Cmp, .Rcx, 8)
+    a.jump_if(.Below, miss)
+    // rdx = flag = layout[1].
+    a.load(.Rdx, x64.at(.Rsi, vec_base + 8))
+    a.alu_load(.Cmp, .Rdx, x64.at(.Rbx, cap_base + 32)) // NIL
+    a.jump_if(.NotEqual, amop)
+    // Standard class fast path: check slot 0 name matches slot-name and place is a fixnum.
+    a.load(.R8, x64.at(.Rsi, vec_base + 16)) // names = layout[2]
+    a.mov32(.Rax, .R8)
+    a.alu32_imm(.And, .Rax, 15)
+    a.alu32_imm(.Cmp, .Rax, TAG_CONS.to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load(.R9, x64.at(.R8, 0 - TAG_CONS.to_i64()))
+    a.alu_load(.Cmp, .R9, x64.at(.Rsp, 8))
+    a.jump_if(.NotEqual, miss)
+    a.load(.R8, x64.at(.Rsi, vec_base + 24)) // places = layout[3]
+    a.mov32(.Rax, .R8)
+    a.alu32_imm(.And, .Rax, 15)
+    a.alu32_imm(.Cmp, .Rax, TAG_CONS.to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load(.R9, x64.at(.R8, 0 - TAG_CONS.to_i64()))
+    a.test8_imm(.R9, 1)
+    a.jump_if(.NotEqual, miss)
+    a.load(.R8, x64.at(.Rdi, storage_off))
+    emit_check_vec_len(mut a, .R8, .Rcx, miss)
+    a.alu(.Cmp, .R9, .Rcx)
+    a.jump_if(.AboveEqual, miss)
+    a.load(.Rax, x64.at_index(.R8, .R9, .Four, vec_base))
+    a.alu_load(.Cmp, .Rax, x64.at(.Rbx, cap_base + 24)) // %unbound
+    a.jump_if(.Equal, miss)
+    a.mov_imm(.Rsi, 0)
+    a.mov_imm(.Rdi, 0)
+    a.test(.Rax, .Rax) // clear CF (single return value)
+    a.ret_pop(16)
+    // AMOP path: flag must be T.
+    a.bind(amop)
+    a.alu_load(.Cmp, .Rdx, x64.at(.Rbx, cap_base + 40)) // T
+    a.jump_if(.NotEqual, miss)
+    a.load(.R10, x64.at(.Rsi, vec_base)) // class = layout[0]
+    emit_check_instance(mut a, .R10, miss)
+    a.load(.R9, x64.at(.R10, storage_off)) // parts = class.slots
+    emit_check_vec_len(mut a, .R9, .Rcx, miss)
+    a.alu_imm(.Cmp, .Rcx, 38) // length > 19 (fixnum 38)
+    a.jump_if(.BelowEqual, miss)
+    a.load(.R9, x64.at(.R9, vec_base + 19 * 8)) // cache = parts[19]
+    a.mov32(.Rax, .R9)
+    a.alu32_imm(.And, .Rax, 15)
+    a.alu32_imm(.Cmp, .Rax, TAG_CONS.to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load(.R9, x64.at(.R9, 0 - TAG_CONS.to_i64())) // e = car(cache)
+    emit_check_vec_len(mut a, .R9, .Rcx, miss)
+    a.alu_imm(.Cmp, .Rcx, 10) // length == 5 (fixnum 10)
+    a.jump_if(.NotEqual, miss)
+    // Check slot-name matches e[1].
+    a.load(.Rax, x64.at(.R9, vec_base + 8))
+    a.alu_load(.Cmp, .Rax, x64.at(.Rsp, 8))
+    a.jump_if(.NotEqual, miss)
+    // Check %svuc-epoch matches e[0].
+    a.load(.R11, x64.at(.Rbx, cap_base + 8))
+    emit_load_sym_cell_stub(mut a, .R11, .Rdx, .Rcx)
+    a.alu_load(.Cmp, .Rdx, x64.at(.R9, vec_base))
+    a.jump_if(.NotEqual, miss)
+    // Check %trace-active is NIL.
+    a.load(.R11, x64.at(.Rbx, cap_base + 16))
+    emit_load_sym_cell_stub(mut a, .R11, .Rdx, .Rcx)
+    a.alu_load(.Cmp, .Rdx, x64.at(.Rbx, cap_base + 32))
+    a.jump_if(.NotEqual, miss)
+    // Check slotd (e[2]) is an instance whose layout matches slay (e[4]).
+    a.load(.R8, x64.at(.R9, vec_base + 16))
+    emit_check_instance(mut a, .R8, miss)
+    a.load(.Rax, x64.at(.R8, layout_off))
+    a.alu_load(.Cmp, .Rax, x64.at(.R9, vec_base + 32))
+    a.jump_if(.NotEqual, miss)
+    // Dispatch on payload = e[3]: fixnum (loc-idx for default SVUC) or function (cached EM).
+    a.load(.Rdx, x64.at(.R9, vec_base + 24))
+    a.test8_imm(.Rdx, 1)
+    a.jump_if(.Equal, fast_read)
+    a.mov32(.Rax, .Rdx)
+    a.alu32_imm(.And, .Rax, 15)
+    a.alu32_imm(.Cmp, .Rax, TAG_FUNCTION.to_i64())
+    a.jump_if(.NotEqual, miss)
+    // Call cached EM(class, object, slotd) in a GC-safe frame (callee pops 3 args, CF preserved).
+    a.push(.Rbp)
+    a.mov(.Rbp, .Rsp)
+    a.push(.R10)
+    a.push(.Rdi)
+    a.push(.R8)
+    a.mov(.Rbx, .Rdx)
+    a.mov_imm(.Rcx, 3)
+    a.mov_imm(.Rsi, 0)
+    a.mov_imm(.Rdi, 0)
+    a.call_mem(x64.at(.Rbx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64()))
+    a.pop(.Rbp)
+    a.ret_pop(16)
+    // Default SVUC fast read: loc = slotd.storage[payload >> 1].
+    a.bind(fast_read)
+    a.load(.R11, x64.at(.R8, storage_off))
+    emit_check_vec_len(mut a, .R11, .Rcx, miss)
+    a.alu(.Cmp, .Rdx, .Rcx)
+    a.jump_if(.AboveEqual, miss)
+    a.load(.R11, x64.at_index(.R11, .Rdx, .Four, vec_base))
+    a.test8_imm(.R11, 1)
+    a.jump_if(.NotEqual, class_slot)
+    a.load(.R10, x64.at(.Rdi, storage_off))
+    emit_check_vec_len(mut a, .R10, .Rcx, miss)
+    a.alu(.Cmp, .R11, .Rcx)
+    a.jump_if(.AboveEqual, miss)
+    a.load(.Rax, x64.at_index(.R10, .R11, .Four, vec_base))
+    a.jump(check_unbound)
+    a.bind(class_slot)
+    a.mov32(.Rax, .R11)
+    a.alu32_imm(.And, .Rax, 15)
+    a.alu32_imm(.Cmp, .Rax, TAG_CONS.to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.load(.Rax, x64.at(.R11, 0 - TAG_CONS.to_i64()))
+    a.bind(check_unbound)
+    a.alu_load(.Cmp, .Rax, x64.at(.Rbx, cap_base + 24)) // %unbound
+    a.jump_if(.Equal, miss)
+    a.mov_imm(.Rsi, 0)
+    a.mov_imm(.Rdi, 0)
+    a.test(.Rax, .Rax) // clear CF (single return value)
+    a.ret_pop(16)
+    // Fallback: clear scratch rsi/rdi (never leak stale heap pointers to GC), restore rcx = 2,
+    // and tail-jump to original Lisp SLOT-VALUE in capture 0.
+    a.bind(miss)
+    a.mov_imm(.Rcx, 2)
+    a.bind(miss_raw)
+    a.mov_imm(.Rsi, 0)
+    a.mov_imm(.Rdi, 0)
+    a.load(.Rbx, x64.at(.Rbx, cap_base))
+    a.jump_mem(x64.at(.Rbx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64()))
+    a.finish()
+}
+
 /// Continues Lisp code that called a function without a definition, now that the one in CTX_SAVED_RAX is it.
 fn begin_stub() -> Vec<u8> {
     let a = x64.Asm.new()

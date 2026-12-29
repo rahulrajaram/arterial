@@ -174,6 +174,45 @@ fn enter_pic(mut rt: Rt, generic: u64, fallback: u64, kind: u64) -> u64 needs { 
     generic
 }
 
+/// Wraps `CL:SLOT-VALUE` with the position-independent native fast path `slot_value_stub`,
+/// preserving the original Lisp `SLOT-VALUE` function in capture 0 for misses/slow cases.
+fn install_slot_value(mut rt: Rt) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if rt.is_worker { return rt.nil }
+    let stub = rt.sv_stub
+    if stub == 0 {
+        let code = slot_value_stub()
+        let aligned = (code.len() + 15) / 16 * 16
+        let bump_next = rt.code.next()
+        let origin = (bump_next + 15) / 16 * 16
+        let entry = install_at(mut rt, origin, code)?
+        insert_unit(mut rt, Unit { is_inner: false, group: 0, name: 0, code: entry, code_end: entry + aligned, constants: rt.constants, constants_end: rt.constants, table: rt.table.len(), table_end: rt.table.len(), uses: rt.uses.len(), uses_end: rt.uses.len(), place: 0, is_library: true })
+        rt.sv_stub = entry
+        stub = entry
+    }
+    let sv_sym = standard_symbol(mut rt, "SLOT-VALUE")?
+    let epoch_sym = internal(mut rt, "%svuc-epoch")?
+    let trace_sym = internal(mut rt, "%trace-active")?
+    let unbound_sym = internal(mut rt, "%unbound")?
+    if is_undefined(rt, sv_sym) { return rt.nil }
+    if !has_room(mut rt, 64) { return rt.nil }
+    let orig = function_of(sv_sym)
+    if !is_function(orig) || load(orig - TAG_FUNCTION + FUNCTION_ENTRY) == stub {
+        give_back_room(mut rt)
+        return if is_function(orig) { rt.t } else { rt.nil }
+    }
+    let wrapper = alloc_object(mut rt, KIND_FUNCTION, GENERIC_CAPTURES + 1, 0)?
+    set_cell(wrapper + FUNCTION_ENTRY, stub)
+    set_cell(wrapper + FUNCTION_CAPTURES, orig)
+    set_cell(wrapper + FUNCTION_CAPTURES + 8, epoch_sym)
+    set_cell(wrapper + FUNCTION_CAPTURES + 16, trace_sym)
+    set_cell(wrapper + FUNCTION_CAPTURES + 24, unbound_sym)
+    set_cell(wrapper + FUNCTION_CAPTURES + 32, rt.nil)
+    set_cell(wrapper + FUNCTION_CAPTURES + 40, rt.t)
+    give_back_room(mut rt)
+    set_function(sv_sym, wrapper + TAG_FUNCTION)
+    rt.t
+}
+
 fn is_generic(function: u64) -> bool needs { std.Unsafe } { is_function(function) && load(function - TAG_FUNCTION) == GENERIC }
 fn generic_state(function: u64) -> u64 needs { std.Unsafe } { load(function - TAG_FUNCTION + FUNCTION_CAPTURES) }
 
