@@ -3,8 +3,7 @@
 A Common Lisp compiler written in [Blood](https://github.com/anomalyco/blood). The goals are a
 near-instant edit loop and answers that are never silently wrong.
 
-It is at an early stage: a reader, macros, and a one-pass native x86-64 compiler for a small
-subset of the language. Anything outside that subset is refused with a message. If we know of an exception, where
+A native x86-64 reader, macro expander, and compiler covering most of ANSI Common Lisp (plus CLOS/AMOP, files, streams, Gray streams, ASDF/FASLs, threads, FFI callbacks, and TCP/UDP/TLS). Anything outside what is supported is refused with a message. If we know of an exception, where
 arterial gives a wrong answer without a message, it is listed under
 [Known wrong answers](LIMITS.md#known-wrong-answers) in LIMITS.md.
 
@@ -33,7 +32,7 @@ more instructions, and collecting garbage takes about three times as long: Blood
 file it also prints the value or the error of each form on a line of its own; all tests use that. An error ends only
 its own form. Reports of errors go to standard error in both cases.
 The exit status is 0 if all is well, 1 if any form ended in an error, 2 for bad usage, an unreadable file or output that
-cannot be written, and 3 if the program needs something arterial does not support. That stops the program, and counts even after errors.
+cannot be written, 3 if the program needs something arterial does not support (stops the program, and counts even after errors), and 4 if `--max-calls N` is exceeded.
 
 ## What works
 
@@ -54,7 +53,7 @@ cannot be written, and 3 if the program needs something arterial does not suppor
   in macros; `&environment` too), and live redefinition.
 - Type, arity, undefined-name and division errors, plus heap and stack exhaustion.
 - An error or a refusal is reported on standard error with its file, line and column, the source line, the calls that led to it and their arguments.
-  `--diagnostics OUT` also writes it to a file as JSON, and `arterial --explain CODE` says what a code means. See `spec/reports.md`.
+  `--diagnostics OUT` also writes it to a file as JSONL (with `--diagnostics-restarts` adding active restarts for unhandled errors, and `arterial:with-diagnostic-tag` attaching a tag), `--max-calls N` enforces a compiled-call / loop-edge budget (exit 4), and `arterial --explain CODE` says what a code means. See [spec/reports.md](spec/reports.md).
 - Physical pathnames use Unix-style directory separators and the final non-leading dot for the file type.
   `#P"src/main.lisp"`, `pathname`, `parse-namestring`, `make-pathname` and physical `merge-pathnames` work on names
   without opening files. `*default-pathname-defaults*` starts as an empty pathname and can be dynamically bound for
@@ -66,17 +65,15 @@ cannot be written, and 3 if the program needs something arterial does not suppor
   `(setf (logical-pathname-translations "HOST") ...)`. Registered logical pathnames use semicolon directory
   separators, uppercase components, and positive numeric or `:NEWEST` versions. Registered translations are
   normalized and applied by `translate-logical-pathname`, including chained logical targets when their hosts are
-  registered. A whole-component `*` wildcard in a logical name or type is supported; partial wildcard words and
-  wildcard directory components in translation targets are refused. Physical inputs are returned unchanged.
-  Filesystem operations, logical inputs to `merge-pathnames`, and logical inputs to
-  `enough-namestring` remain refused. `pathname-match-p` compares logical pathnames only when both use the same
-  registered host. `make-pathname` accepts a registered logical `:host`, inherits logical host and components from
-  logical `:defaults`, and inherits the logical host when `*default-pathname-defaults*` is dynamically bound (other
-  dynamic-default components are not inherited). An explicit host overrides a logical default host and keeps its
-  components. A slash inside a logical namestring signals `parse-error`. `make-pathname` without `:defaults` supplies no
-  path components. Local physical host and device components are `nil`. Common case exchanges all-uppercase and
-  all-lowercase components and preserves mixed case.
-- A copying garbage collector. Up to 1 GiB can be live, and a program can use up to 500,000 symbols.
+  registered. A whole-component `*` wildcard (and single-`*` partial wildcard words, `?`, and `[...]` character classes)
+  is supported; physical and logical `merge-pathnames` and `enough-namestring` work (logical file streams remain unsupported).
+  `pathname-match-p` compares logical pathnames only when both use the same registered host. `make-pathname` accepts a
+  registered logical `:host`, inherits logical host and components from logical `:defaults`, and inherits the logical host
+  when `*default-pathname-defaults*` is dynamically bound (other dynamic-default components are not inherited). An explicit
+  host overrides a logical default host and keeps its components. A slash inside a logical namestring signals `parse-error`.
+  `make-pathname` without `:defaults` supplies no path components. Local physical host and device components are `nil`.
+  Common case exchanges all-uppercase and all-lowercase components and preserves mixed case.
+- A copying garbage collector. Up to 1 GiB can be live. Live symbols grow dynamically into non-moving mmap chunks beyond the initial 256 MiB table (1,200,000+ live symbols tested; unreachable uninterned symbols are reclaimed by GC).
 - Standard names that are missing are refused by name. Forms may nest 1,000 deep.
 - Packages: all functions and macros of the standard's chapter 11, names with `:` and `::`, and `*package*`.
 - `defstruct` with the options `:constructor`, `:copier`, `:predicate` and `:conc-name`; a slot takes only what its `:type` allows. `typecase` and `etypecase`.
@@ -84,9 +81,9 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - `eval`, with exits, handlers and all values through it. Macro functions can do anything other functions can.
 - `compile` of a lambda expression, or of a name with or without a new definition, also for a macro. `macro-function`, also with `setf`.
 - `read-from-string`, for the syntax that a file can have. A mistake in the text is a `reader-error` or an `end-of-file`.
-- `#+` and `#-` with `*features*`, which holds `:arterial`, `:common-lisp`, `:x86-64`, `:linux` and `:unix` at first. It has no `:ansi-cl`, as much of
-  the standard is missing. Comments in `#|...|#`, which nest. Integers in other bases: `#b`, `#o`, `#x` and `#36r`.
-- `fboundp`, `fmakunbound`, and `symbol-function` and `fdefinition`, also with `setf`; not for macros, special operators and names like `(setf car)`.
+- `#+` and `#-` with `*features*`, which holds `:arterial`, `:common-lisp`, `:x86-64`, `:linux`, `:unix`, `:asdf`, `:asdf2`, `:asdf3`, `:asdf3.1`, `:asdf3.2` and `:asdf3.3` at first. It has no `:ansi-cl`, as parts of
+  the standard are still missing or partial. Comments in `#|...|#`, which nest. Integers in other bases: `#b`, `#o`, `#x` and `#36r`.
+- `fboundp`, `fmakunbound`, and `symbol-function` and `fdefinition`, also with `setf`, including standard `(setf ...)` functions such as `(setf car)` and mutable structure accessors; not for macros or special operators.
 - functions as values: `function` or `#'`, `lambda`, `funcall`, `apply`, and closures; `flet` and `labels`;
   `return-from` and `go` out of closures, `catch`, `throw` and `unwind-protect`. Cleanups also run after an error that ends a top-level form
 - Special variables: `defvar`, `defparameter`, `defconstant`, `progv`, `symbol-value`, `set`, `boundp`, `makunbound`; `declaim`, `proclaim`,
@@ -96,8 +93,11 @@ cannot be written, and 3 if the program needs something arterial does not suppor
 - Hash tables, conditions (`define-condition`, `handler-case`, `handler-bind`, `restart-case`), `setf`,
   `push`, `pop`, `incf` and the like of variables, conses, slots, `getf` and `gethash`, `format`, `intern`, `eval-when`, and `loop`.
 
-Not yet: CLOS, input, files, `load`,
-threads and compiled files. `spec/symbols.tsv` lists every standard name.
+- CLOS/AMOP: `defclass` (including live redefinition and custom metaclasses), `defgeneric`/`defmethod`, `define-method-combination`, `eql` specializers, and core `mop:` protocols.
+- Files, streams, Gray streams (`gray:stream-file-position`, `read`, binary buffered/bulk I/O), `load`, `require`, `compile-file`/FASLs, and ASDF/UIOP.
+- Shared-memory OS threads with stop-the-world GC safepoints, locks, recursive locks, condition variables, and thread-local dynamic bindings (via the `ARTERIAL` package).
+- FFI with callbacks, TCP/UDP/TLS networking, and specialized `(unsigned-byte 8)` vectors (`RAW_OCTETS`).
+- Ecosystem & conformance (Dec 2026, `c21-final`): 961/978 standard symbols supported (17 partial, 0 refused; 995/1,012 roles supported, 16 partial, 1 refused), 21,942/21,953 ANSI tests passing (11 failing, 0 refused/crashed/unrunnable), 71/71 CL corpus libraries loadable with overlays (50/50 baseline + 21/21 additional), and 11 passing real CL library test suites (`cl-ppcre`, `cl-sqlite`, `cl-str`, `cl-yacc`, `com.inuoe.jzon`, `esrap`, `flexi-streams`, `fset`, `lparallel`, `parse-number`, `split-sequence`). `spec/symbols.tsv` lists every standard name.
 
 ## Test
 
@@ -130,7 +130,7 @@ SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 
 
 ## Forms to avoid in Blood code
 
-Blood 0.0.22 accepts these, in every kind of build, but the result is not what the code says. `blood check` is silent.
+Blood 0.0.22 accepted these (and we still avoid them on Blood 0.0.24), in every kind of build, without `blood check` warning.
 
 | Don't write | What happens | Write | Upstream |
 | --- | --- | --- | --- |
