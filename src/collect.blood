@@ -7,9 +7,10 @@
 namespace arterial
 
 /// Collect after allocating this much, or twice what was live, whichever is more.
-/// Kept L3-hot (8 MiB) so short-lived allocation churn reuses resident pages
-/// instead of faulting across 64 MiB per semispace.
+/// Multi-threaded STW GC keeps an 8 MiB floor to avoid excessive cross-thread pauses;
+/// single-threaded churn uses a 1 MiB L2-hot floor to reuse resident pages and cut cold 4 KiB faults.
 const COLLECT_AFTER: u64 = 8388608
+const ST_COLLECT_AFTER: u64 = 1048576
 /// In stress mode, live data beyond this is collected at intervals of 1/64 of its size, not at every allocation.
 const STRESS_EVERY: u64 = 65536
 
@@ -662,7 +663,7 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     let fits = needed <= free && free >= rt.space_bytes / 20
     // When it does not fit, the form is abandoned and the next one starts with a collection.
     rt.kept_end = c.free
-    rt.collect_at = if fits { c.free + std.num.min(free, std.num.max(needed, interval_for(rt.stress, live, from_used, rt.space_bytes))) } else { c.free }
+    rt.collect_at = if fits { c.free + std.num.min(free, std.num.max(needed, st_interval_for(rt.stress, live, from_used, rt.space_bytes))) } else { c.free }
     if rt.shared != 0 {
         Sys.shared_set_field(rt.shared, 0, rt.heap)
         Sys.shared_set_field(rt.shared, 1, rt.heap_end)
@@ -684,16 +685,24 @@ fn interval(rt: Rt, live: u64) -> u64 {
     interval_for(rt.stress, live, 0, rt.space_bytes)
 }
 
-fn interval_for(stress: bool, live: u64, from_used: u64, space_bytes: u64) -> u64 {
+fn interval_with_floor(floor: u64, stress: bool, live: u64, from_used: u64, space_bytes: u64) -> u64 {
     if !stress {
         // High-survival heaps (>50% retained) expand 4x while live <= space_bytes / 8
         // so growing working sets avoid repeated full copies without jumping into the
         // tail reserve (space_bytes / 20) where near-full builds fail `fits`.
-        // Low-survival churn stays at max(COLLECT_AFTER, 2*live) on L3-hot 8 MiB pages.
+        // Low-survival churn stays at max(floor, 2*live) on cache-hot pages.
         let mult: u64 = if from_used > 0 && live > from_used / 2 && live <= space_bytes / 8 { 4 } else { 2 }
-        return std.num.max(COLLECT_AFTER, live * mult)
+        return std.num.max(floor, live * mult)
     }
     if live > STRESS_EVERY { live / 1024 * 16 } else { 0 }
+}
+
+fn st_interval_for(stress: bool, live: u64, from_used: u64, space_bytes: u64) -> u64 {
+    interval_with_floor(ST_COLLECT_AFTER, stress, live, from_used, space_bytes)
+}
+
+fn interval_for(stress: bool, live: u64, from_used: u64, space_bytes: u64) -> u64 {
+    interval_with_floor(COLLECT_AFTER, stress, live, from_used, space_bytes)
 }
 
 /// Where to copy to. In stress mode that is always memory that has never held an object, so that

@@ -1460,8 +1460,15 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     if name == "FORMAT" && n == 5 && !t.is_library && part(rt, args, 0) == rt.nil {
         let sym = standard_symbol(mut rt, "FORMAT")?
         if !is_notinline(rt, t, sym) {
+            if read_inline_format_5(mut rt, mut t, args)? is .Some(node) { return .Some(node) }
             let call = helper(mut rt, "%format-to-string-3", [part(rt, args, 1), part(rt, args, 2), part(rt, args, 3), part(rt, args, 4)])?
             return .Some(read_form(mut rt, mut t, call)?)
+        }
+    }
+    if name == "ASH" && n == 2 && !t.is_library {
+        let sym = standard_symbol(mut rt, "ASH")?
+        if !is_notinline(rt, t, sym) {
+            return .Some(read_inline_ash(mut rt, mut t, args)?)
         }
     }
     // With other than two arguments, these are functions of the library.
@@ -1556,6 +1563,201 @@ fn fold_member_eq_const(mut rt: Rt, list_val: u64, orig_addr: u64, item_val: u64
 
     let body = t.add(.If { condition: is_simple, then: fast_node, otherwise: fb_node })
     t.add(.Let { bindings: t.pair(s_var, x_node), body: body })
+}
+
+/// Fast path for 2-argument `(ash x count)` with literal fixnum `count`: checks `(integerp x)`
+/// and calls `%shift` directly (avoiding the Lisp `ASH` call and redundant `count` checks).
+@inline(never) fn read_inline_ash(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let x_node = read_part(mut rt, mut t, args, 0)?
+    let c_node = read_part(mut rt, mut t, args, 1)?
+    let x_var = t.new_variable()
+    t.variables[x_var].is_needed = true
+    let is_int_x = t.add(.Test { predicate: .Integerp, args: t.one(t.add(.Variable(x_var))) })
+    let wt_start = t.waiting.len()
+    t.waiting.push(t.add(.Variable(x_var)))
+    t.waiting.push(t.add(.Literal(4)))
+    t.waiting.push(t.add(.Literal(0)))
+    let err_x = t.add(.Operation { operation: .Ask(.WrongType), args: t.take(wt_start) })
+    match t.nodes[c_node].node {
+        .Literal(c_val) => {
+            if is_fixnum(c_val) {
+                let shift_op = t.add(.Operation { operation: .Ask(.Shift), args: t.pair(t.add(.Variable(x_var)), t.add(.Literal(c_val))) })
+                let body = t.add(.If { condition: is_int_x, then: shift_op, otherwise: err_x })
+                return t.add(.Let { bindings: t.pair(x_var, x_node), body: body })
+            }
+        }
+        _ => {}
+    }
+    let c_var = t.new_variable()
+    t.variables[c_var].is_needed = true
+    let is_int_c = t.add(.Test { predicate: .Integerp, args: t.one(t.add(.Variable(c_var))) })
+    let wt_c_start = t.waiting.len()
+    t.waiting.push(t.add(.Variable(c_var)))
+    t.waiting.push(t.add(.Literal(4)))
+    t.waiting.push(t.add(.Literal(0)))
+    let err_c = t.add(.Operation { operation: .Ask(.WrongType), args: t.take(wt_c_start) })
+    let is_fix_c = t.add(.Test { predicate: .Fixnump, args: t.one(t.add(.Variable(c_var))) })
+    let is_neg_c = t.add(.Test { predicate: .Compare(.Less), args: t.pair(t.add(.Variable(c_var)), t.add(.Literal(0))) })
+    let clamped = t.add(.If { condition: is_neg_c, then: t.add(.Literal(0x8000_0000_0000_0000)), otherwise: t.add(.Literal(0x7fff_ffff_ffff_fffe)) })
+    let eff_c = t.add(.If { condition: is_fix_c, then: t.add(.Variable(c_var)), otherwise: clamped })
+    let shift_op = t.add(.Operation { operation: .Ask(.Shift), args: t.pair(t.add(.Variable(x_var)), eff_c) })
+    let check_c = t.add(.If { condition: is_int_c, then: shift_op, otherwise: err_c })
+    let check_x = t.add(.If { condition: is_int_x, then: check_c, otherwise: err_x })
+    let b_start = t.waiting.len()
+    t.waiting.push(x_var)
+    t.waiting.push(x_node)
+    t.waiting.push(c_var)
+    t.waiting.push(c_node)
+    t.add(.Let { bindings: t.take(b_start), body: check_x })
+}
+
+/// Parses one directive starting at `pos` (pointing at `~`) for `read_inline_format_5`.
+/// Supports `~A`/`~a` (0), `~S`/`~s` (1), `~D`/`~d` (2), and `~<w>D`/`~<w>d` (`256 + w`, `1 <= w <= 1000`).
+/// Returns `(ok, tagged_op, next_pos)`.
+fn parse_format_spec_5(codes: Vec<u32>, pos: u64) -> (bool, u64, u64) {
+    let n = codes.len()
+    if pos + 1 >= n || codes[pos] != 126 { return (false, 0, pos) }
+    let j = pos + 1
+    let width: u64 = 0
+    let has_w = false
+    while j < n && codes[j] >= 48 && codes[j] <= 57 {
+        width = width * 10 + (codes[j] - 48).to_u64()
+        if width > 1000 { return (false, 0, pos) }
+        has_w = true
+        j += 1
+    }
+    if j >= n { return (false, 0, pos) }
+    let ch = codes[j]
+    if !has_w {
+        if ch == 65 || ch == 97 { return (true, 0, j + 1) } // ~A / ~a -> 0
+        if ch == 83 || ch == 115 { return (true, 2, j + 1) } // ~S / ~s -> 1 (tagged 2)
+        if ch == 68 || ch == 100 { return (true, 4, j + 1) } // ~D / ~d -> 2 (tagged 4)
+        return (false, 0, pos)
+    }
+    if ch == 68 || ch == 100 {
+        let op = if width == 0 { 2 } else { 256 + width }
+        return (true, op * 2, j + 1)
+    }
+    (false, 0, pos)
+}
+
+/// Compile-time fast path for `(format nil "<spec0><sep1><spec2><sep3><spec4>" a0 a1 a2)` with a literal
+/// simple ASCII control string. Pre-compiles the 5-op vector once and calls `%format-5-fast` directly,
+/// falling back to `%format-run-5` (to populate the shared `kw-cache`) and `%format-run-fast` on any miss.
+@inline(never) fn read_inline_format_5(mut rt: Rt, mut t: Tree, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let ctrl = part(rt, args, 1)
+    if !is_simple_non_nil_string(ctrl) { return .None }
+    let len = header_bytes(load(ctrl - TAG_OBJECT)) / 4
+    if len < 5 || len > 256 { return .None }
+    let codes: Vec<u32> = []
+    let base = ctrl - TAG_OBJECT + 8
+    for i in 0..len {
+        let c = format_load_u32(base + i * 4)
+        if c >= 128 { return .None }
+        codes.push(c)
+    }
+    let (ok0, op0, p1) = parse_format_spec_5(codes, 0)
+    if !ok0 { return .None }
+    let s1_start = p1
+    while p1 < len && codes[p1] != 126 { p1 += 1 }
+    if p1 == s1_start || p1 >= len { return .None }
+    let s1_end = p1
+    let (ok2, op2, p3) = parse_format_spec_5(codes, p1)
+    if !ok2 { return .None }
+    let s3_start = p3
+    while p3 < len && codes[p3] != 126 { p3 += 1 }
+    if p3 == s3_start || p3 >= len { return .None }
+    let s3_end = p3
+    let (ok4, op4, pend) = parse_format_spec_5(codes, p3)
+    if !ok4 || pend != len { return .None }
+
+    // Allocate immutable 5-op vector and per-callsite 5-slot kw-cache vector in GC-rooted constants.
+    let s1_len = s1_end - s1_start
+    let s3_len = s3_end - s3_start
+    let need_s1 = !(s1_len == 1 && codes[s1_start] == 32)
+    let need_s3 = !(s3_len == 1 && codes[s3_start] == 32)
+    let bytes_need: u64 = object_size(header(KIND_VECTOR, 5, 0)) * 2
+        + (if need_s1 { object_size(header(KIND_STRING, 0, s1_len * 4)) } else { 0 })
+        + (if need_s3 { object_size(header(KIND_STRING, 0, s3_len * 4)) } else { 0 })
+    if !has_room(mut rt, bytes_need) { return .None }
+    let ctrl_c = add_constant(mut rt, ctrl)?
+    let sep1_val: u64 = if need_s1 {
+        let part_s1: Vec<u32> = []
+        for i in s1_start..s1_end { part_s1.push(codes[i]) }
+        new_string(mut rt, part_s1)?
+    } else { 16 }
+    let sep1_c = add_constant(mut rt, sep1_val)?
+    let sep3_val: u64 = if need_s3 {
+        let part_s3: Vec<u32> = []
+        for i in s3_start..s3_end { part_s3.push(codes[i]) }
+        new_string(mut rt, part_s3)?
+    } else { 16 }
+    let sep3_c = add_constant(mut rt, sep3_val)?
+    let ops_at = alloc_object(mut rt, KIND_VECTOR, 5, 0)?
+    store(ops_at + 8, op0)
+    store(ops_at + 16, load(sep1_c))
+    store(ops_at + 24, op2)
+    store(ops_at + 32, load(sep3_c))
+    store(ops_at + 40, op4)
+    let ops_c = add_constant(mut rt, ops_at + TAG_OBJECT)?
+    let kw_at = alloc_object(mut rt, KIND_VECTOR, 5, 0)?
+    for i in 0..4u64 { store(kw_at + 8 + i * 8, rt.nil) }
+    store(kw_at + 40, 0)
+    let kw_c = add_constant(mut rt, kw_at + TAG_OBJECT)?
+
+    let run5_sym = internal(mut rt, "%format-run-5")?
+    if is_library_function(run5_sym) { compile_library(mut rt, run5_sym)? }
+    note_use(mut rt, run5_sym, USE_FUNCTION)
+    let fast_sym = internal(mut rt, "%format-run-fast")?
+    if is_library_function(fast_sym) { compile_library(mut rt, fast_sym)? }
+    note_use(mut rt, fast_sym, USE_FUNCTION)
+
+    let a0_node = read_part(mut rt, mut t, args, 2)?
+    let a1_node = read_part(mut rt, mut t, args, 3)?
+    let a2_node = read_part(mut rt, mut t, args, 4)?
+    let a0_v = t.new_variable(); t.variables[a0_v].is_needed = true
+    let a1_v = t.new_variable(); t.variables[a1_v].is_needed = true
+    let a2_v = t.new_variable(); t.variables[a2_v].is_needed = true
+    let f_v = t.new_variable(); t.variables[f_v].is_needed = true
+    let g_v = t.new_variable(); t.variables[g_v].is_needed = true
+
+    // Fallback 2: (%format-run-fast ops ctrl nil a0 a1 a2)
+    let fb2_start = t.waiting.len()
+    t.waiting.push(t.add(.Constant(ops_c)))
+    t.waiting.push(t.add(.Constant(ctrl_c)))
+    t.waiting.push(t.add(.Nil))
+    t.waiting.push(t.add(.Variable(a0_v)))
+    t.waiting.push(t.add(.Variable(a1_v)))
+    t.waiting.push(t.add(.Variable(a2_v)))
+    let fb2_call = t.add(.Call { function: fast_sym, args: t.take(fb2_start) })
+
+    // Fallback 1: (%format-run-5 ops a0 a1 a2 kw-cache)
+    let fb1_start = t.waiting.len()
+    t.waiting.push(t.add(.Constant(ops_c)))
+    t.waiting.push(t.add(.Variable(a0_v)))
+    t.waiting.push(t.add(.Variable(a1_v)))
+    t.waiting.push(t.add(.Variable(a2_v)))
+    t.waiting.push(t.add(.Constant(kw_c)))
+    let fb1_call = t.add(.Call { function: run5_sym, args: t.take(fb1_start) })
+    let fb1_body = t.add(.If { condition: t.add(.Variable(g_v)), then: t.add(.Variable(g_v)), otherwise: fb2_call })
+    let fb1_let = t.add(.Let { bindings: t.pair(g_v, fb1_call), body: fb1_body })
+
+    // Fast path: (%format-5-fast ops a0 a1 a2 kw-cache)
+    let fp_start = t.waiting.len()
+    t.waiting.push(t.add(.Constant(ops_c)))
+    t.waiting.push(t.add(.Variable(a0_v)))
+    t.waiting.push(t.add(.Variable(a1_v)))
+    t.waiting.push(t.add(.Variable(a2_v)))
+    t.waiting.push(t.add(.Constant(kw_c)))
+    let fp_call = t.add(.Operation { operation: .Ask(.FormatFive), args: t.take(fp_start) })
+    let fp_body = t.add(.If { condition: t.add(.Variable(f_v)), then: t.add(.Variable(f_v)), otherwise: fb1_let })
+    let fp_let = t.add(.Let { bindings: t.pair(f_v, fp_call), body: fp_body })
+
+    let b_start = t.waiting.len()
+    t.waiting.push(a0_v); t.waiting.push(a0_node)
+    t.waiting.push(a1_v); t.waiting.push(a1_node)
+    t.waiting.push(a2_v); t.waiting.push(a2_node)
+    .Some(t.add(.Let { bindings: t.take(b_start), body: fp_let }))
 }
 
 /// How the number is compared with 0.
@@ -1786,6 +1988,7 @@ fn operator_of(name: str) -> Option<Operator> {
                     if name == "%forget-function" { return .Some(.Ask(.ForgetFunction)) }
                     if name == "%find-status" { return .Some(.Ask(.FindStatus)) }
                     if name == "%find-package" { return .Some(.Ask(.FindPackage)) }
+                    if name == "%format-5-fast" { return .Some(.Ask(.FormatFive)) }
                     .None
                 }
                 103 => { // 'g'
