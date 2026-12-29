@@ -437,16 +437,13 @@ fn gf_slot_reader_stub(is_mono: bool) -> Vec<u8> {
         a.alu_imm(.And, .Rdx, (MAX_FIELD - 1).to_i64())
         a.alu_imm(.Cmp, .Rdx, 4)
         a.jump_if(.Below, miss)
-        // r9 = mask (info[2] >> 1), require mask <= 63 and len == 4 + (mask + 1) * 2.
+        // r9 = tagged mask (info[2] = mask * 2), require mask <= 63 (r9 <= 126) and len == 4 + (mask + 1) * 2 = r9 + 6.
         a.load(.R9, x64.at(.R11, vec_base + 16))
         a.test8_imm(.R9, 1)
         a.jump_if(.NotEqual, miss)
-        a.shift(.Right, .R9, 1)
-        a.alu_imm(.Cmp, .R9, 63)
+        a.alu_imm(.Cmp, .R9, 126)
         a.jump_if(.Above, miss)
-        a.lea(.Rax, x64.at(.R9, 1))
-        a.shift(.Left, .Rax, 1)
-        a.alu_imm(.Add, .Rax, 4)
+        a.lea(.Rax, x64.at(.R9, 6))
         a.alu(.Cmp, .Rdx, .Rax)
         a.jump_if(.NotEqual, miss)
     }
@@ -475,40 +472,35 @@ fn gf_slot_reader_stub(is_mono: bool) -> Vec<u8> {
         let probe_loop = a.new_label()
         let hit = a.new_label()
         a.mov(.R8, .R10)
-        a.shift(.Right, .R8, 1)
         a.alu(.And, .R8, .R9)
         a.mov_imm(.Rcx, 4)
         a.bind(probe_loop)
-        a.mov(.Rax, .R8)
-        a.shift(.Left, .Rax, 4)
-        a.alu(.Add, .Rax, .R11)
-        a.load(.Rdx, x64.at(.Rax, vec_base + 32))
+        a.load(.Rdx, x64.at_index(.R11, .R8, .Eight, vec_base + 32))
         a.alu(.Cmp, .Rdx, .R10)
         a.jump_if(.Equal, hit)
         a.alu_load(.Cmp, .Rdx, x64.at(.Rbx, cap_base + 40))
         a.jump_if(.Equal, miss)
-        a.alu_imm(.Add, .R8, 1)
+        a.alu_imm(.Add, .R8, 2)
         a.alu(.And, .R8, .R9)
         a.alu_imm(.Sub, .Rcx, 1)
         a.jump_if(.NotEqual, probe_loop)
         a.jump(miss)
         a.bind(hit)
-        a.load(.R8, x64.at(.Rax, vec_base + 40))
+        a.load(.R8, x64.at_index(.R11, .R8, .Eight, vec_base + 40))
     }
     // Check %trace-active (info[0]) is NIL (capture 5).
     a.load(.R10, x64.at(.R11, vec_base))
     emit_load_sym_cell_stub(mut a, .R10, .Rdx, .Rcx)
     a.alu_load(.Cmp, .Rdx, x64.at(.Rbx, cap_base + 40))
     a.jump_if(.NotEqual, miss)
-    // rdx = cached_place (tagged fixnum), read receiver.storage[rdx >> 1].
-    a.mov(.Rdx, .R8)
-    a.test8_imm(.Rdx, 1)
+    // r8 = cached_place (tagged fixnum), read receiver.storage[r8 >> 1].
+    a.test8_imm(.R8, 1)
     a.jump_if(.NotEqual, miss)
-    a.load(.R8, x64.at(.Rdi, storage_off))
-    emit_check_vec_len(mut a, .R8, .Rcx, miss)
-    a.alu(.Cmp, .Rdx, .Rcx)
+    a.load(.Rdx, x64.at(.Rdi, storage_off))
+    emit_check_vec_len(mut a, .Rdx, .Rcx, miss)
+    a.alu(.Cmp, .R8, .Rcx)
     a.jump_if(.AboveEqual, miss)
-    a.load(.Rax, x64.at_index(.R8, .Rdx, .Four, vec_base))
+    a.load(.Rax, x64.at_index(.Rdx, .R8, .Four, vec_base))
     a.alu_load(.Cmp, .Rax, x64.at(.R11, vec_base + 8))
     a.jump_if(.Equal, miss)
     a.alu32(.Xor, .Rsi, .Rsi)
@@ -559,7 +551,6 @@ fn emit_load_sym_cell_stub(mut a: x64.Asm, sym_reg: x64.Reg, dst_reg: x64.Reg, t
     a.load(tmp_reg, x64.at(sym_reg, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
     a.shift(.Right, tmp_reg, TLS_SHIFT.to_u8())
     a.alu_imm(.And, tmp_reg, 0xffff)
-    a.test(tmp_reg, tmp_reg)
     a.jump_if(.Equal, use_global)
     a.load(dst_reg, field(CTX_TLS))
     a.load(dst_reg, x64.at_index(dst_reg, tmp_reg, .Eight, 0))
@@ -1408,6 +1399,108 @@ fn leaf_bignum_and_alloc_stub() -> Vec<u8> {
     a.jump_if(.Below, and_loop)
 
     // rcx equals n = min(an, bn) in 1..=16.
+    emit_stub_finish_bignum(mut a, slow_restore, 144)
+
+    a.bind(slow_restore)
+    a.alu_imm(.Add, .Rsp, 128)
+    a.pop(.Rax)
+    a.pop(.Rdx)
+    a.bind(slow)
+    a.set_carry()
+    a.ret()
+    a.finish()
+}
+
+/// Allocating leaf helper for `(%shift x count)` on a non-negative bignum `x` (`1 <= an <= 16`)
+/// and a negative fixnum shift count `count < 0`.
+/// Expects `x` in `rdx` and tagged `count` in `rax`.
+/// Computes shifted limbs on the stack, shortens redundant sign limbs, demotes single-limb results
+/// that fit in a fixnum, returns `0` immediately when `whole >= an`, or inline bump-allocates a
+/// `KIND_INTEGER` via `r12` + `CTX_HEAP_LIMIT`.
+/// Returns result in `rax` with `CF=0` on hit, or preserves `rax`, `rdx`, `r12`, `rsp` and returns `CF=1`.
+fn leaf_bignum_ash_right_stub() -> Vec<u8> {
+    let a = x64.Asm.new()
+    let slow = a.new_label()
+    let slow_restore = a.new_label()
+    let do_shift = a.new_label()
+    let shift_loop = a.new_label()
+    let shift_tail = a.new_label()
+
+    // Require count to be a negative fixnum.
+    a.test8_imm(.Rax, 1)
+    a.jump_if(.NotEqual, slow)
+    a.test(.Rax, .Rax)
+    a.jump_if(.NotNegative, slow)
+
+    // Require x to have tag == TAG_OBJECT and header lower 36 bits == TAG_HEADER | (KIND_INTEGER << 4).
+    a.lea(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
+    a.test8_imm(.Rcx, 15)
+    a.jump_if(.NotEqual, slow)
+    a.load(.Rcx, x64.at(.Rcx, 0))
+    a.mov(.Rsi, .Rcx)
+    a.shift(.Left, .Rsi, 28)
+    a.shift(.Right, .Rsi, 28)
+    a.alu_imm(.Cmp, .Rsi, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    a.jump_if(.NotEqual, slow)
+
+    // r8 = an (limb count); require 1 <= an <= 16.
+    a.mov(.R8, .Rcx)
+    a.shift(.Right, .R8, 39)
+    a.test(.R8, .R8)
+    a.jump_if(.Equal, slow)
+    a.alu_imm(.Cmp, .R8, 16)
+    a.jump_if(.Above, slow)
+
+    // Require x non-negative (top limb sign bit == 0).
+    a.load(.Rcx, x64.at_index(.Rdx, .R8, .Eight, 0 - TAG_OBJECT.to_i64()))
+    a.test(.Rcx, .Rcx)
+    a.jump_if(.Negative, slow)
+
+    // bits = -count (1..=2^62, overflow-free for 63-bit signed fixnums).
+    a.mov(.R9, .Rax)
+    a.shift(.RightSigned, .R9, 1)
+    a.unary(.Neg, .R9)
+    a.mov(.R10, .R9)
+    a.shift(.Right, .R10, 6) // whole = bits / 64
+    a.alu(.Cmp, .R10, .R8)
+    a.jump_if(.Below, do_shift)
+
+    // whole >= an on a non-negative bignum always shifts to 0 with no allocation.
+    a.alu32(.Xor, .Rax, .Rax)
+    a.clear_carry()
+    a.ret()
+
+    a.bind(do_shift)
+    // r11 = n = an - whole (1..=16), r8 = &x[whole], rcx = part = bits & 63 (0..=63).
+    a.mov(.R11, .R8)
+    a.alu(.Sub, .R11, .R10)
+    a.lea(.R8, x64.at_index(.Rdx, .R10, .Eight, 8 - TAG_OBJECT.to_i64()))
+    a.mov(.Rcx, .R9)
+    a.alu32_imm(.And, .Rcx, 63)
+
+    // Save caller rax/rdx and allocate 16-qword (128-byte) result buffer on stack.
+    a.push(.Rdx)
+    a.push(.Rax)
+    a.alu_imm(.Sub, .Rsp, 128)
+
+    // Shift limbs right by cl using shrd (when cl == 0, both shrd and shr are no-ops).
+    a.load(.Rax, x64.at(.R8, 0))
+    a.alu32(.Xor, .Rsi, .Rsi)
+    a.lea(.Rdi, x64.at(.R11, -1))
+    a.bind(shift_loop)
+    a.alu(.Cmp, .Rsi, .Rdi)
+    a.jump_if(.Equal, shift_tail)
+    a.load(.Rdx, x64.at_index(.R8, .Rsi, .Eight, 8))
+    a.raw([0x48u8, 0x0f, 0xad, 0xd0]) // shrd rax, rdx, cl
+    a.store(x64.at_index(.Rsp, .Rsi, .Eight, 0), .Rax)
+    a.mov(.Rax, .Rdx)
+    a.alu32_imm(.Add, .Rsi, 1)
+    a.jump(shift_loop)
+
+    a.bind(shift_tail)
+    a.shift_by_cl(.Right, .Rax)
+    a.store(x64.at_index(.Rsp, .Rsi, .Eight, 0), .Rax)
+    a.mov(.Rcx, .R11) // candidate limb count = n in 1..=16
     emit_stub_finish_bignum(mut a, slow_restore, 144)
 
     a.bind(slow_restore)

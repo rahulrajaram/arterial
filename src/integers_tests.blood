@@ -342,3 +342,79 @@ test "leaf_bignum_and_alloc_stub handles positive bignums, demotion, and safe fa
         ctx_set(rt, CTX_LEAF_BIGNUM_AND, saved_and)
     } }
 }
+
+test "leaf_bignum_ash_right_stub handles positive bignums, demotion, and safe fallback" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let rt = Rt.new(Memory { bytes: 1048576 }) catch { _ => { assert false; return } }
+        ctx_set(rt, CTX_HEAP_LIMIT, rt.collect_at)
+
+        let p_mid = mk_test_big(mut rt, [0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210, 0x0f0f_0f0f_0f0f_0f0f, 0x1234_5678_9abc_def0])
+        let p_hi_bit = mk_test_big(mut rt, [0x8000_0000_0000_0000u64, 0]) // 2^63 (2 limbs)
+        let p_2p64 = mk_test_big(mut rt, [0u64, 1]) // 2^64 (2 limbs)
+        let p_2p64_m1 = mk_test_big(mut rt, [0xffff_ffff_ffff_ffffu64, 0]) // 2^64 - 1 (2 limbs)
+        let p_edge63 = mk_test_big(mut rt, [0x7fff_ffff_ffff_ffffu64]) // 2^63 - 1 (1 limb, non-fixnum)
+        let p_zero_hi = mk_test_big(mut rt, [0xfeed_face_cafe_babeu64, 0, 0, 0x0000_0001_0000_0000])
+        let p_big16 = mk_test_big(mut rt, [0xaa55u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0x7fff_ffff_ffff_fffe])
+        let p_neg = mk_test_big(mut rt, [0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_fffe])
+        let p_big17 = mk_test_big(mut rt, [1u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+
+        // Cases: (x, negative shift amount k) verified against bignum.shift_right.
+        let cases: [(u64, i64); 24] = [
+            (p_mid, -1), (p_mid, -7), (p_mid, -31), (p_mid, -32), (p_mid, -33), (p_mid, -63),
+            (p_mid, -64), (p_mid, -96), (p_mid, -128), (p_mid, -193), (p_mid, -255), (p_mid, -256),
+            (p_2p64, -1), (p_2p64, -2), (p_2p64, -3), (p_2p64, -64),
+            (p_2p64_m1, -1), (p_2p64_m1, -2), (p_hi_bit, -1), (p_edge63, -1),
+            (p_zero_hi, -32), (p_zero_hi, -192), (p_big16, -32), (p_big16, -1000)
+        ]
+        for (x, k) in cases {
+            let bits = (0 - k).to_u64()
+            let xa = words_of(x)
+            let want_w = zeros(bignum.shift_right_room(xa.len(), bits))
+            want_w.truncate(bignum.shift_right(xa, bits, mut want_w))
+            let want = integer_of(mut rt, want_w) catch { _ => 0 }
+            let tagged_k = (k << 1).to_u64()
+            let before = ctx_get(rt, CTX_ALLOC)
+            for i in 0..20u64 { store(before + i * 8, 0xffff_ffff_ffff_ffff) }
+            let (cf, got, _, _, clob) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_ASH_RIGHT, x, tagged_k)
+            assert cf == 0 && clob == 0
+            if !is_fixnum(want) { check_integer(got - TAG_OBJECT) }
+            assert if is_fixnum(want) { got == want } else { is_same_integer(got, want) }
+        }
+
+        // Exact demotion boundary checks: 2^62 stays 1-limb bignum, 2^62 - 1 demotes to fixnum.
+        let (cf_62, got_62, _, _, clob_62) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_ASH_RIGHT, p_2p64, ((-2i64) << 1).to_u64())
+        assert cf_62 == 0 && clob_62 == 0 && !is_fixnum(got_62)
+        let (cf_62m1, got_62m1, _, _, clob_62m1) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_ASH_RIGHT, p_2p64_m1, ((-2i64) << 1).to_u64())
+        assert cf_62m1 == 0 && clob_62m1 == 0 && is_fixnum(got_62m1) && got_62m1 == ((1u64 << 62) - 1) << 1
+
+        // Smallest fixnum shift (-2^62) shifts any <= 16-limb positive bignum to 0 without overflowing neg.
+        let min_fix_k: u64 = 0x8000_0000_0000_0000
+        let before_min = ctx_get(rt, CTX_ALLOC)
+        let (cf_min, got_min, _, after_min, clob_min) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_ASH_RIGHT, p_big16, min_fix_k)
+        assert cf_min == 0 && clob_min == 0 && got_min == 0 && after_min == before_min
+
+        // Fallback: zero shift, positive shift, non-fixnum shift, fixnum x, negative x, >16 limbs, non-integer x.
+        let before_fb = ctx_get(rt, CTX_ALLOC)
+        let neg32 = ((-32i64) << 1).to_u64()
+        let fallbacks: [(u64, u64); 9] = [
+            (p_mid, 0), (p_mid, 2), (p_mid, 64), (p_mid, p_edge63), (p_mid, rt.nil),
+            (14, neg32), (p_neg, neg32), (p_big17, neg32), (rt.nil, neg32)
+        ]
+        for (x, k) in fallbacks {
+            let (cf, rax, rdx, after, clob) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_ASH_RIGHT, x, k)
+            assert cf == 1 && clob == 0 && rax == k && rdx == x && after == before_fb
+        }
+
+        // OOM fallback preserves rax/rdx/ALLOC when result requires allocation.
+        ctx_set(rt, CTX_HEAP_LIMIT, ctx_get(rt, CTX_ALLOC))
+        let before_oom = ctx_get(rt, CTX_ALLOC)
+        let (cf_o, rax_o, rdx_o, after_o, clob_o) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_ASH_RIGHT, p_mid, neg32)
+        assert cf_o == 1 && clob_o == 0 && rax_o == neg32 && rdx_o == p_mid && after_o == before_oom
+
+        // Fixnum-demoted and whole>=an results still succeed at OOM (no allocation needed).
+        let (cf_d, got_d, _, after_d, clob_d) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_ASH_RIGHT, p_2p64, ((-3i64) << 1).to_u64())
+        assert cf_d == 0 && clob_d == 0 && is_fixnum(got_d) && got_d == (1u64 << 61) << 1 && after_d == before_oom
+        let (cf_z, got_z, _, after_z, clob_z) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_ASH_RIGHT, p_mid, ((-1000i64) << 1).to_u64())
+        assert cf_z == 0 && clob_z == 0 && got_z == 0 && after_z == before_oom
+    } }
+}
