@@ -1257,3 +1257,133 @@ fn leaf_clock_usec_stub(clock_fn: u64) -> Vec<u8> {
     a.ret()
     a.finish()
 }
+
+/// Leaf helper for binary `(logand a b)` on non-negative bignums (`1 <= an, bn <= 16`).
+/// Expects left operand `a` in `rdx` and right operand `b` in `rax`.
+/// If `an <= bn` and `(a[i] & b[i]) == a[i]` for all `i < an`, returns `rax = a, CF=0`.
+/// Symmetrically if `bn <= an` and `(a[i] & b[i]) == b[i]` for all `i < bn`, returns `rax = b, CF=0`.
+/// Otherwise preserves `rax` and `rdx` and returns `CF=1` to fall back to `CTX_CALCULATE`.
+fn leaf_bignum_and_stub() -> Vec<u8> {
+    let a = x64.Asm.new()
+    let slow = a.new_label()
+    let check_b_short = a.new_label()
+    let check_eq = a.new_label()
+    let loop_a = a.new_label()
+    let loop_b = a.new_label()
+    let loop_eq = a.new_label()
+    let skip_a = a.new_label()
+    let skip_b = a.new_label()
+    let ret_a = a.new_label()
+    let ret_b = a.new_label()
+
+    // Check rax and rdx both have tag == TAG_OBJECT.
+    a.mov32(.Rcx, .Rax)
+    a.alu32_imm(.And, .Rcx, 15)
+    a.alu32_imm(.Cmp, .Rcx, TAG_OBJECT.to_i64())
+    a.jump_if(.NotEqual, slow)
+
+    a.mov32(.Rcx, .Rdx)
+    a.alu32_imm(.And, .Rcx, 15)
+    a.alu32_imm(.Cmp, .Rcx, TAG_OBJECT.to_i64())
+    a.jump_if(.NotEqual, slow)
+
+    // Check both headers have kind == KIND_INTEGER.
+    a.load8(.Rcx, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+    a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    a.jump_if(.NotEqual, slow)
+
+    a.load8(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
+    a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    a.jump_if(.NotEqual, slow)
+
+    // Load limb counts an (rdx -> r8) and bn (rax -> r9); require 1 <= an, bn <= 16.
+    a.load(.R8, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
+    a.shift(.Right, .R8, 39)
+    a.test(.R8, .R8)
+    a.jump_if(.Equal, slow)
+    a.alu_imm(.Cmp, .R8, 16)
+    a.jump_if(.Above, slow)
+
+    a.load(.R9, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+    a.shift(.Right, .R9, 39)
+    a.test(.R9, .R9)
+    a.jump_if(.Equal, slow)
+    a.alu_imm(.Cmp, .R9, 16)
+    a.jump_if(.Above, slow)
+
+    // Require both operands non-negative (top limb sign bit == 0).
+    a.load(.Rcx, x64.at_index(.Rdx, .R8, .Eight, 0 - TAG_OBJECT.to_i64()))
+    a.test(.Rcx, .Rcx)
+    a.jump_if(.Negative, slow)
+
+    a.load(.Rcx, x64.at_index(.Rax, .R9, .Eight, 0 - TAG_OBJECT.to_i64()))
+    a.test(.Rcx, .Rcx)
+    a.jump_if(.Negative, slow)
+
+    // Dispatch on an vs bn.
+    a.alu(.Cmp, .R8, .R9)
+    a.jump_if(.Above, check_b_short)
+    a.jump_if(.Equal, check_eq)
+
+    // an < bn: can only equal a if (a[i] & b[i]) == a[i] for all i in 0..an.
+    a.mov(.Rcx, .R8)
+    a.bind(loop_a)
+    a.load(.Rsi, x64.at_index(.Rdx, .Rcx, .Eight, 0 - TAG_OBJECT.to_i64()))
+    a.load(.Rdi, x64.at_index(.Rax, .Rcx, .Eight, 0 - TAG_OBJECT.to_i64()))
+    a.alu(.And, .Rdi, .Rsi)
+    a.alu(.Cmp, .Rdi, .Rsi)
+    a.jump_if(.NotEqual, slow)
+    a.alu32_imm(.Sub, .Rcx, 1)
+    a.jump_if(.NotEqual, loop_a)
+    a.jump(ret_a)
+
+    // bn < an: can only equal b if (a[i] & b[i]) == b[i] for all i in 0..bn.
+    a.bind(check_b_short)
+    a.mov(.Rcx, .R9)
+    a.bind(loop_b)
+    a.load(.Rsi, x64.at_index(.Rax, .Rcx, .Eight, 0 - TAG_OBJECT.to_i64()))
+    a.load(.Rdi, x64.at_index(.Rdx, .Rcx, .Eight, 0 - TAG_OBJECT.to_i64()))
+    a.alu(.And, .Rdi, .Rsi)
+    a.alu(.Cmp, .Rdi, .Rsi)
+    a.jump_if(.NotEqual, slow)
+    a.alu32_imm(.Sub, .Rcx, 1)
+    a.jump_if(.NotEqual, loop_b)
+    a.jump(ret_b)
+
+    // an == bn: track same_a in r8 and same_b in r9 (both start nonzero).
+    a.bind(check_eq)
+    a.mov(.Rcx, .R8)
+    a.bind(loop_eq)
+    a.load(.Rsi, x64.at_index(.Rdx, .Rcx, .Eight, 0 - TAG_OBJECT.to_i64()))
+    a.load(.Rdi, x64.at_index(.Rax, .Rcx, .Eight, 0 - TAG_OBJECT.to_i64()))
+    a.mov(.R10, .Rsi)
+    a.alu(.And, .R10, .Rdi)
+    a.alu(.Cmp, .R10, .Rsi)
+    a.jump_if(.Equal, skip_a)
+    a.alu32(.Xor, .R8, .R8)
+    a.bind(skip_a)
+    a.alu(.Cmp, .R10, .Rdi)
+    a.jump_if(.Equal, skip_b)
+    a.alu32(.Xor, .R9, .R9)
+    a.bind(skip_b)
+    a.mov32(.R11, .R8)
+    a.alu32(.Or, .R11, .R9)
+    a.jump_if(.Equal, slow)
+    a.alu32_imm(.Sub, .Rcx, 1)
+    a.jump_if(.NotEqual, loop_eq)
+    a.test32(.R8, .R8)
+    a.jump_if(.NotEqual, ret_a)
+    a.test32(.R9, .R9)
+    a.jump_if(.NotEqual, ret_b)
+
+    a.bind(slow)
+    a.set_carry()
+    a.ret()
+
+    a.bind(ret_a)
+    a.mov(.Rax, .Rdx)
+    a.bind(ret_b)
+    a.clear_carry()
+    a.ret()
+    a.finish()
+}

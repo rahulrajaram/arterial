@@ -59,6 +59,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('compile','emit_call_limit_check',r'.*CTX_CALLS_LEFT.*','the context'),
  ('asm','call_check_stub',r'.*CTX_CALLS_LEFT.*','the context'),
  ('integers','integer_of','at.*','an object being made'),
+ ('integers','new_integer_short','at.*','an object being made'),
  ('vectors','new_vector|vector_from','at.*','an object being made'),
  ('bits','alloc_bits|alloc_octets','at.*','an object being made'),
  ('bits','bits_request',r'bits_word.*|v_at \+ RAW_LENGTH','bits, which are no value'),
