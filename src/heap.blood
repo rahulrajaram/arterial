@@ -56,7 +56,7 @@ pub extern service Sys {
     fn tls_handle_get(handle: u64) -> u64 = "art_tls_handle_get";
     fn tls_handle_take(handle: u64) -> u64 = "art_tls_handle_take";
     fn shared_new(heap: u64, heap_end: u64, space_bytes: u64, spare: u64, reserved_end: u64, collect_at: u64, kept_end: u64, stress: u64, symbol_space: u64) -> u64 = "arterial_shared_new";
-    fn shared_set_layout_a(sp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64, k: u64) = "arterial_shared_set_layout_a";
+    fn shared_set_layout_a(sp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64, k: u64, l: u64) = "arterial_shared_set_layout_a";
     fn shared_set_layout_b(sp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64) = "arterial_shared_set_layout_b";
     fn shared_set_layout_c(sp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64) = "arterial_shared_set_layout_c";
     fn shared_set_stubs(sp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64) = "arterial_shared_set_stubs";
@@ -219,11 +219,11 @@ const STACK_MARGIN: u64 = 65536
 @derive(Copy, Eq) enum Cell {
     Rsp, Error, Datum, StackLimit, HeapLimit, Alloc, Nil, T, Exits, SavedRsp, SavedRbp, Needed, Undefined, Count, Raise, StackTop, Resume, SavedRax,
     SavedRdx, SavedRsi, SavedRdi, Ask, Calculate, Request, RoomSized, Chain, MoreExits, Undo, Length, Throw, Unwind, Collections, Values, Waiting, Handlers,
-    CallLimit, CallsLeft, CallCheck, Tls, TlsNext, Safepoint, SafepointStub, BindSlow, Shared, Thread
+    CallLimit, CallsLeft, CallCheck, Tls, TlsNext, Safepoint, SafepointStub, BindSlow, Shared, Thread, Mt, TlabEnd
 }
 /// How many words a cell has.
 struct Place { cell: Cell, words: u64 = 1 }
-const CELLS: [Place; 45] = [
+const CELLS: [Place; 47] = [
     // Generated code uses these the most, down to `Exits`: a distance below 128 makes its instructions shorter.
     Place { cell: .Rsp }
     Place { cell: .Error }
@@ -270,6 +270,8 @@ const CELLS: [Place; 45] = [
     Place { cell: .BindSlow }
     Place { cell: .Shared }
     Place { cell: .Thread }
+    Place { cell: .Mt }
+    Place { cell: .TlabEnd }
 ]
 fn cell(c: Cell) -> u64 {
     let at: u64 = 0
@@ -363,6 +365,10 @@ const CTX_BIND_SLOW: u64 = cell(.BindSlow)
 const CTX_SHARED: u64 = cell(.Shared)
 /// Pointer to this thread's `ArterialThread` struct.
 const CTX_THREAD: u64 = cell(.Thread)
+/// Non-zero once the runtime has transitioned to multi-threaded TLAB mode.
+const CTX_MT: u64 = cell(.Mt)
+/// Exclusive TLAB end for host-side `alloc()`, never zeroed by `mark_all_safepoints_locked`.
+const CTX_TLAB_END: u64 = cell(.TlabEnd)
 
 // The constants that belong to no definition: the macro function being called, its form and environment, and the object that `Rt.failing` is about.
 const CALLED_MACRO: u64 = 0
@@ -717,6 +723,8 @@ struct Rt {
     shared_const_addr: u64 = 0
     is_worker: bool = false
     notes_epoch: u64 = 0
+    /// Cached `CL:CLASS` symbol so `is_class` never indexes `rt.packages` on workers.
+    class_sym: u64 = 0
 }
 
 @inline fn ctx_get(rt: Rt, off: u64) -> u64 needs { std.Unsafe } { load(rt.ctx + off) }
@@ -875,7 +883,7 @@ fn Rt.new(memory: Memory) -> Rt needs { Sys, execmem.Sys, std.Unsafe } fails { R
     rt.declare = standard_symbol(mut rt, "DECLARE")?
     let sp = Sys.shared_new(rt.heap, rt.heap_end, rt.space_bytes, rt.spare, rt.reserved_end, rt.collect_at, rt.kept_end, if rt.stress { 1 } else { 0 }, rt.symbol_space)
     if sp == 0 { fail Refused { what: "cannot initialize shared thread state" } }
-    Sys.shared_set_layout_a(sp, CTX_ALLOC, CTX_HEAP_LIMIT, CTX_STACK_LIMIT, CTX_STACK_TOP, CTX_NIL, CTX_T, CTX_UNDEFINED, CTX_COLLECTIONS, CTX_TLS, CTX_TLS_NEXT, CTX_SAFEPOINT)
+    Sys.shared_set_layout_a(sp, CTX_ALLOC, CTX_HEAP_LIMIT, CTX_STACK_LIMIT, CTX_STACK_TOP, CTX_NIL, CTX_T, CTX_UNDEFINED, CTX_COLLECTIONS, CTX_TLS, CTX_TLS_NEXT, CTX_SAFEPOINT, CTX_TLAB_END)
     Sys.shared_set_layout_b(sp, CTX_SAFEPOINT_STUB, CTX_BIND_SLOW, CTX_SHARED, CTX_THREAD, CTX_RAISE, CTX_ROOM, CTX_ROOM_SIZED, CTX_ASK, CTX_CALCULATE, CTX_CALL_CHECK)
     Sys.shared_set_layout_c(sp, CTX_UNWIND, CTX_THROW, CTX_UNDO, CTX_EXITS, CTX_MORE_EXITS, PAGE, PARENTS, MAX_STRUCTURES, NEAR_EXITS, FAR_EXITS)
     Sys.shared_set_stubs(sp, rt.enter_at, rt.resume_at, rt.unwind_at, rt.go_on_at, rt.stop_at, rt.begin_at, rt.expand_at, rt.finalize_at, safepoint_at, bind_slow_at)
@@ -941,7 +949,8 @@ const NO_ROOM: str = "heap exhausted while reading"
 
 @inline(always) fn alloc(rt: Rt, bytes: u64) -> u64 needs { std.Unsafe } fails { Refused } {
     let at = ctx_get(rt, CTX_ALLOC)
-    if at == 0 || at + bytes > rt.heap_end { fail Refused { what: NO_ROOM.clone() } }
+    let limit = if rt.is_worker || ctx_get(rt, CTX_MT) != 0 { ctx_get(rt, CTX_TLAB_END) } else { rt.heap_end }
+    if at == 0 || at + bytes > limit { fail Refused { what: NO_ROOM.clone() } }
     ctx_set(rt, CTX_ALLOC, at + bytes)
     at
 }

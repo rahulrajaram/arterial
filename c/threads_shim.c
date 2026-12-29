@@ -199,6 +199,7 @@ typedef struct ArterialThread {
 typedef struct CtxLayout {
     uint64_t ctx_alloc;
     uint64_t ctx_heap_limit;
+    uint64_t ctx_tlab_end;
     uint64_t ctx_stack_limit;
     uint64_t ctx_stack_top;
     uint64_t ctx_nil;
@@ -457,6 +458,7 @@ static void reset_all_tlabs_locked(ArterialShared *s, uint64_t epoch) {
         if (st == ARTERIAL_STATE_EXITED) continue;
         ctx_write(t->ctx, s->layout.ctx_alloc, 0);
         ctx_write(t->ctx, s->layout.ctx_heap_limit, 0);
+        ctx_write(t->ctx, s->layout.ctx_tlab_end, 0);
         ctx_write(t->ctx, s->layout.ctx_collections, epoch * 2ULL);
         _Atomic uint64_t *sp = (_Atomic uint64_t *)(uintptr_t)(t->ctx + s->layout.ctx_safepoint);
         atomic_store_explicit(sp, 0ULL, memory_order_release);
@@ -537,10 +539,11 @@ void arterial_shared_set_layout_a(uint64_t sp, uint64_t ctx_alloc, uint64_t ctx_
                                   uint64_t ctx_stack_limit, uint64_t ctx_stack_top,
                                   uint64_t ctx_nil, uint64_t ctx_t, uint64_t ctx_undefined,
                                   uint64_t ctx_collections, uint64_t ctx_tls,
-                                  uint64_t ctx_tls_next, uint64_t ctx_safepoint) {
+                                  uint64_t ctx_tls_next, uint64_t ctx_safepoint, uint64_t ctx_tlab_end) {
     ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
     s->layout.ctx_alloc = ctx_alloc;
     s->layout.ctx_heap_limit = ctx_heap_limit;
+    s->layout.ctx_tlab_end = ctx_tlab_end;
     s->layout.ctx_stack_limit = ctx_stack_limit;
     s->layout.ctx_stack_top = ctx_stack_top;
     s->layout.ctx_nil = ctx_nil;
@@ -972,6 +975,7 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
     uint64_t mctx = s->main_ctx;
     ctx_write(ctx, s->layout.ctx_alloc, 0);
     ctx_write(ctx, s->layout.ctx_heap_limit, 0);
+    ctx_write(ctx, s->layout.ctx_tlab_end, 0);
     ctx_write(ctx, s->layout.ctx_stack_limit, stack_base + ARTERIAL_STACK_MARGIN);
     ctx_write(ctx, s->layout.ctx_stack_top, stack_end);
     ctx_write(ctx, s->layout.ctx_nil, s->nil);
@@ -1571,7 +1575,7 @@ uint64_t arterial_tlab_refill(uint64_t sp, uint64_t tp, uint64_t needed, uint64_
     }
 
     uint64_t grant = needed;
-    if (!force && s->stress == 0 && grant < ARTERIAL_TLAB_SIZE) {
+    if (s->stress == 0 && grant < ARTERIAL_TLAB_SIZE) {
         grant = ARTERIAL_TLAB_SIZE;
     }
     // Round up to 16-byte boundary.
@@ -1600,6 +1604,7 @@ uint64_t arterial_tlab_refill(uint64_t sp, uint64_t tp, uint64_t needed, uint64_
                                                   memory_order_acq_rel, memory_order_relaxed)) {
             ctx_write(t->ctx, s->layout.ctx_alloc, cur);
             ctx_write(t->ctx, s->layout.ctx_heap_limit, cur + actual);
+            ctx_write(t->ctx, s->layout.ctx_tlab_end, cur + actual);
             return cur;
         }
     }
