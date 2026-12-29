@@ -1329,3 +1329,34 @@ test "unjoined threads reclaim mmap blocks and recycle slots across GC while liv
         }
     }
 }
+
+test "MT combined semispace and LOS budget enforces space_bytes across threads" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let limit: u64 = 2097152
+                let s = Session.with("", Memory { bytes: limit })?
+                assert eval_str(mut s, "(defvar *mt-los-lk* (arterial:make-lock \"los-budget-lk\"))") == "*MT-LOS-LK*"
+                assert eval_str(mut s, "(defvar *mt-los-kept* nil)") == "*MT-LOS-KEPT*"
+                assert eval_str(mut s, "(defvar *mt-los-th* nil)") == "*MT-LOS-TH*"
+                let spawn = "(dotimes (i 4) (push (arterial:make-thread (lambda () (let ((v (make-array 655360 :element-type '(unsigned-byte 8) :initial-element 3))) (arterial:with-lock-held (*mt-los-lk*) (push v *mt-los-kept*)))) :name \"los-worker\") *mt-los-th*))"
+                assert eval_str(mut s, spawn) == "NIL"
+                // Wait for all 4 workers to finish (at least one must fail with ERR_HEAP).
+                assert eval_str(mut s, "(dolist (th *mt-los-th*) (loop while (arterial:thread-alive-p th) do (arterial:thread-yield)))") == "NIL"
+                assert eval_str(mut s, "(arterial:gc)") == "NIL"
+                assert s.rt.shared != 0
+                let heap = Sys.shared_get_field(s.rt.shared, 0)
+                let bump = Sys.shared_get_field(s.rt.shared, 5)
+                let used = if bump > heap { bump - heap } else { 0 }
+                let los = los_bytes_used(s.rt.shared)
+                assert used + los <= limit
+                assert s.rt.heap_end <= heap + limit - los
+                let kept_s = eval_str(mut s, "(length *mt-los-kept*)")
+                assert kept_s == "1" || kept_s == "2" || kept_s == "3"
+                assert eval_str(mut s, "(progn (setq *mt-los-kept* nil *mt-los-th* nil) (arterial:gc))") == "NIL"
+                assert los_bytes_used(s.rt.shared) == 0
+                assert s.rt.heap_end == Sys.shared_get_field(s.rt.shared, 0) + limit
+            }
+        }
+    }
+}

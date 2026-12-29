@@ -582,3 +582,34 @@ test "interleaved live and dead compiled units reuse dead middle constant slots"
         assert eval_str(mut s, "(tmp 42)") == "42"
     } }
 }
+
+test "combined semispace and LOS budget enforces space_bytes across allocations and GC" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let limit: u64 = 2097152
+        let s = Session.with("", Memory { bytes: limit, stress: false }) catch { _ => { assert false; return } }
+        // Allocate a 1.5 MiB LOS octet vector; remaining semispace budget must shrink below 600 KiB.
+        assert eval_str(mut s, "(defvar *big* (make-array 1572864 :element-type '(unsigned-byte 8) :initial-element 7))") == "*BIG*"
+        let los1 = los_bytes_used(s.rt.shared)
+        assert los1 >= 1572864
+        assert s.rt.heap_end <= s.rt.heap + limit - los1
+        // GC must keep deducting live LOS bytes from semispace free space and heap_end.
+        assert collect(mut s.rt, false, 0)
+        let los2 = los_bytes_used(s.rt.shared)
+        assert los2 >= 1572864
+        assert s.rt.heap_end <= s.rt.heap + limit - los2
+        // A 640 KiB cons list (40000 conses) must fail with HEAP-EXHAUSTED instead of overflowing space_bytes.
+        assert eval_str(mut s, "(let ((l nil)) (dotimes (i 40000 l) (setq l (cons i l))))") == "ERROR HEAP-EXHAUSTED"
+        // A second 1 MiB LOS vector while *big* is live must also fail with HEAP-EXHAUSTED.
+        assert eval_str(mut s, "(make-array 1048576 :element-type '(unsigned-byte 8))") == "ERROR HEAP-EXHAUSTED"
+        // Releasing *big* and collecting restores the full semispace budget.
+        assert eval_str(mut s, "(progn (setq *big* nil) (arterial:gc))") == "NIL"
+        assert los_bytes_used(s.rt.shared) == 0
+        assert s.rt.heap_end == s.rt.heap + limit
+        assert eval_str(mut s, "(length (make-array 1048576 :element-type '(unsigned-byte 8)))") == "1048576"
+        // Small-then-LOS: retain ~1.2 MiB of conses (75000 conses) and verify a 1 MiB LOS vector is refused.
+        assert eval_str(mut s, "(defvar *small* (let ((l nil)) (dotimes (i 75000 l) (setq l (cons i l)))))") == "*SMALL*"
+        assert eval_str(mut s, "(make-array 1048576 :element-type '(unsigned-byte 8))") == "ERROR HEAP-EXHAUSTED"
+        assert (ctx_get(s.rt, CTX_ALLOC) - s.rt.heap) + los_bytes_used(s.rt.shared) <= limit
+        assert eval_str(mut s, "(length *small*)") == "75000"
+    } }
+}

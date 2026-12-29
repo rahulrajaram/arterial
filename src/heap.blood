@@ -474,6 +474,8 @@ struct Rt {
     collect_at: u64
     /// The end of what the last collection kept.
     kept_end: u64
+    /// Unlinked bytes reserved by `has_room_for_los_bytes` for this thread's pending `los_alloc_raw` call.
+    los_reserved: u64 = 0
     /// How many running calls into Lisp code have a caller that holds values. Collecting must wait for them.
     holding: u64 = 0
     /// Values that the host still needs while Lisp code may run: the rest of each top-level PROGN, and the
@@ -1049,6 +1051,11 @@ fn alloc_string(mut rt: Rt, length: u64) -> u64 needs { std.Unsafe } fails { Ref
     at + 8
 }
 
+/// Live and reserved bytes currently accounted to the nonmoving Large-Object Space.
+@inline fn los_bytes_used(sp: u64) -> u64 needs { Sys } {
+    if sp == 0 { 0 } else { Sys.shared_get_field(sp, 44) }
+}
+
 /// Allocates a pointer-free `KIND_RAW` or `KIND_STRING` object directly in the nonmoving Large-Object Space.
 /// Anonymous `mmap` pages are already zero-initialized by the OS, so no memset is needed.
 /// Returns the untagged object start address (`base + LOS_HEADER_SIZE`).
@@ -1056,7 +1063,18 @@ fn los_alloc_raw(mut rt: Rt, h: u64, size: u64) -> u64 needs { Sys, std.Unsafe }
     assert rt.shared != 0
     let map_len = (LOS_HEADER_SIZE + size + PAGE - 1) / PAGE * PAGE
     let base = Sys.map(0, map_len, PROT_READ_WRITE, 0x4022, -1, 0) // MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
-    if base == std.u64.MAX { fail Refused { what: "mmap failed for large object" } }
+    if base == std.u64.MAX {
+        if rt.los_reserved > 0 {
+            let mt = is_mt(rt)
+            if mt { Sys.meta_lock(rt.shared) }
+            let cur = Sys.shared_get_field(rt.shared, 44)
+            let release = std.num.min(cur, rt.los_reserved)
+            Sys.shared_set_field(rt.shared, 44, cur - release)
+            if mt { Sys.meta_unlock(rt.shared) }
+            rt.los_reserved = 0
+        }
+        fail Refused { what: "mmap failed for large object" }
+    }
     store(base + LOS_MAP_LEN, map_len)
     store(base + LOS_OBJ_SIZE, size)
     store(base + LOS_MARK, 0)
@@ -1066,7 +1084,12 @@ fn los_alloc_raw(mut rt: Rt, h: u64, size: u64) -> u64 needs { Sys, std.Unsafe }
     let head = Sys.shared_get_field(rt.shared, 43)
     store(base + LOS_NEXT, head)
     Sys.shared_set_field(rt.shared, 43, base)
-    Sys.shared_set_field(rt.shared, 44, Sys.shared_get_field(rt.shared, 44) + size)
+    if rt.los_reserved != size {
+        let cur_bytes = Sys.shared_get_field(rt.shared, 44)
+        let base_bytes = if cur_bytes >= rt.los_reserved { cur_bytes - rt.los_reserved } else { 0 }
+        Sys.shared_set_field(rt.shared, 44, base_bytes + size)
+    }
+    rt.los_reserved = 0
     Sys.shared_set_field(rt.shared, 45, Sys.shared_get_field(rt.shared, 45) + 1)
     if mt { Sys.meta_unlock(rt.shared) }
     let obj_at = base + LOS_HEADER_SIZE
@@ -1108,26 +1131,80 @@ fn los_should_collect(rt: Rt) -> bool needs { Sys } {
 
 /// Reserves room for a potentially-LOS allocation of `bytes`.
 /// For LOS objects (`bytes >= LOS_THRESHOLD`), skips semispace reservation while enforcing `rt.space_bytes`
-/// across semispace + LOS combined and triggering GC on pressure or stress mode.
+/// across semispace (shared `bump` in MT mode) + live/reserved LOS bytes combined, lowering the semispace
+/// ceiling immediately and triggering GC on pressure or stress mode.
 fn has_room_for_los_bytes(mut rt: Rt, bytes: u64) -> bool needs { Sys, std.Unsafe } {
-    if bytes >= LOS_THRESHOLD && rt.shared != 0 {
-        let heap_used = ctx_get(rt, CTX_ALLOC) - rt.heap
-        let los_used = Sys.shared_get_field(rt.shared, 44)
-        let over = heap_used + los_used + bytes > rt.space_bytes
-        if over || (rt.holding == 0 && los_should_collect(rt)) {
-            if rt.holding == 0 {
-                if is_mt(rt) {
+    if bytes < LOS_THRESHOLD || rt.shared == 0 {
+        return has_room(mut rt, bytes)
+    }
+    let sp = rt.shared
+    let mt = is_mt(rt)
+    let collected = false
+    if rt.holding == 0 && los_should_collect(rt) {
+        collected = true
+        if mt {
+            let _ = stw_collect(mut rt, true, 0)
+        } else {
+            let _ = collect(mut rt, true, 0)
+        }
+    }
+    while true {
+        if mt { Sys.meta_lock(sp) }
+        let heap = if mt { Sys.shared_get_field(sp, 0) } else { rt.heap }
+        let space = if mt { Sys.shared_get_field(sp, 2) } else { rt.space_bytes }
+        let bump = if mt { Sys.shared_get_field(sp, 5) } else { ctx_get(rt, CTX_ALLOC) }
+        let los_used = Sys.shared_get_field(sp, 44)
+        let used = if bump > heap { bump - heap } else { 0 }
+        if bytes <= space && los_used <= space - bytes && used <= space - bytes - los_used {
+            let new_los = los_used + bytes
+            let max_end = heap + (space - new_los)
+            let old_heap_end = if mt { Sys.shared_get_field(sp, 1) } else { rt.heap_end }
+            let old_collect_at = if mt { Sys.shared_get_field(sp, 6) } else { rt.collect_at }
+            let new_heap_end = std.num.min(old_heap_end, max_end)
+            let new_collect_at = std.num.min(old_collect_at, max_end)
+            if mt {
+                // Lower ceiling before re-checking shared bump so concurrent TLAB refills observe it.
+                Sys.shared_set_field(sp, 6, new_collect_at)
+                Sys.shared_set_field(sp, 1, new_heap_end)
+                let bump_after = Sys.shared_get_field(sp, 5)
+                let used_after = if bump_after > heap { bump_after - heap } else { 0 }
+                if used_after > space - new_los {
+                    Sys.shared_set_field(sp, 1, old_heap_end)
+                    Sys.shared_set_field(sp, 6, old_collect_at)
+                    Sys.meta_unlock(sp)
+                    if collected || rt.holding > 0 { return false }
+                    collected = true
                     let _ = stw_collect(mut rt, true, 0)
-                } else {
-                    let _ = collect(mut rt, true, 0)
+                    continue
+                }
+            } else {
+                Sys.shared_set_field(sp, 6, new_collect_at)
+                Sys.shared_set_field(sp, 1, new_heap_end)
+            }
+            Sys.shared_set_field(sp, 44, new_los)
+            rt.los_reserved = bytes
+            rt.heap_end = std.num.min(rt.heap_end, new_heap_end)
+            rt.collect_at = std.num.min(rt.collect_at, new_collect_at)
+            if !mt {
+                let cur_limit = ctx_get(rt, CTX_HEAP_LIMIT)
+                let target_limit = if rt.holding == 0 { rt.collect_at } else { rt.heap_end }
+                if cur_limit > target_limit {
+                    ctx_set(rt, CTX_HEAP_LIMIT, target_limit)
                 }
             }
-            let live_after = (ctx_get(rt, CTX_ALLOC) - rt.heap) + Sys.shared_get_field(rt.shared, 44)
-            if live_after + bytes > rt.space_bytes { return false }
+            if mt { Sys.meta_unlock(sp) }
+            return true
         }
-        return true
+        if mt { Sys.meta_unlock(sp) }
+        if collected || rt.holding > 0 { return false }
+        collected = true
+        if mt {
+            let _ = stw_collect(mut rt, true, 0)
+        } else {
+            let _ = collect(mut rt, true, 0)
+        }
     }
-    has_room(mut rt, bytes)
+    false
 }
 
 /// Reserves room for a string of `length` characters that will be allocated via `los_alloc_string`.

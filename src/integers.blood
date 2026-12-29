@@ -213,6 +213,9 @@ fn division_datum(mut rt: Rt, n: u64) -> u64 needs { Sys, std.Unsafe } fails { R
     let w0 = load(a_base)
     if w0 == 0 {
         for j in 0..bn + 1 { out[j] = 0 }
+    } else if w0 == 1 {
+        for j in 0..bn { out[j] = load(b_base + j * 8) }
+        out[bn] = 0
     } else {
         let carry: u64 = 0
         for j in 0..bn {
@@ -227,6 +230,16 @@ fn division_datum(mut rt: Rt, n: u64) -> u64 needs { Sys, std.Unsafe } fails { R
         let w = load(a_base + i * 8)
         if w == 0 {
             out[i + bn] = 0
+            continue
+        }
+        if w == 1 {
+            let carry = false
+            for j in 0..bn {
+                let (s, c) = out[i + j].carrying_add(load(b_base + j * 8), carry)
+                out[i + j] = s
+                carry = c
+            }
+            out[i + bn] = if carry { 1u64 } else { 0u64 }
             continue
         }
         let carry: u64 = 0
@@ -247,37 +260,37 @@ fn division_datum(mut rt: Rt, n: u64) -> u64 needs { Sys, std.Unsafe } fails { R
     let b_above = sign_word(load(b_base + (bn - 1) * 8))
     let both = std.num.min(an, bn)
     let n = std.num.max(an, bn)
-    let same_a = true
-    let same_b = true
+    let diff_a: u64 = 0
+    let diff_b: u64 = 0
     for i in 0..both {
         let x = load(a_base + i * 8)
         let y = load(b_base + i * 8)
         let r = x & y
-        if r != x { same_a = false }
-        if r != y { same_b = false }
+        diff_a |= x ^ r
+        diff_b |= y ^ r
         out[i] = r
     }
     if a_above == 0 && b_above == 0 {
-        if same_a && an <= bn { return (0, 1) }
-        if same_b && bn <= an { return (0, 2) }
+        if diff_a == 0 && an <= bn { return (0, 1) }
+        if diff_b == 0 && bn <= an { return (0, 2) }
         return (shorten_slice(out, both), 0)
     }
     for i in both..an {
         let x = load(a_base + i * 8)
         let r = x & b_above
-        if r != x { same_a = false }
-        if r != b_above { same_b = false }
+        diff_a |= x ^ r
+        diff_b |= b_above ^ r
         out[i] = r
     }
     for i in both..bn {
         let y = load(b_base + i * 8)
         let r = a_above & y
-        if r != a_above { same_a = false }
-        if r != y { same_b = false }
+        diff_a |= a_above ^ r
+        diff_b |= y ^ r
         out[i] = r
     }
-    if same_a { return (0, 1) }
-    if same_b { return (0, 2) }
+    if diff_a == 0 { return (0, 1) }
+    if diff_b == 0 { return (0, 2) }
     (shorten_slice(out, n), 0)
 }
 
@@ -332,7 +345,7 @@ fn division_datum(mut rt: Rt, n: u64) -> u64 needs { Sys, std.Unsafe } fails { R
     let n = words.len()
     if n == 1 && fits_fixnum(words[0]) { return .Value(words[0] << 1) }
     let h = header(KIND_INTEGER, 0, n * 8)
-    let size = object_size(h)
+    let size = ((n + 2) & 0xffff_ffff_ffff_fffe) * 8
     let at = ctx_get(rt, CTX_ALLOC)
     if at == 0 || at + size > ctx_get(rt, CTX_HEAP_LIMIT) {
         if !has_room(mut rt, size) { return heap_error(rt) }
@@ -340,7 +353,7 @@ fn division_datum(mut rt: Rt, n: u64) -> u64 needs { Sys, std.Unsafe } fails { R
     }
     ctx_set(rt, CTX_ALLOC, at + size)
     store(at, h)
-    if n % 2 == 0 { store(at + size - 8, 0) }
+    if (n & 1) == 0 { store(at + size - 8, 0) }
     for i in 0..n { store(at + 8 + i * 8, words[i]) }
     count_made(mut rt, KIND_INTEGER, size)
     .Value(at + TAG_OBJECT)
@@ -624,9 +637,23 @@ fn calculated(mut rt: Rt, c: Calculation, n: u64, numbers: u64) -> Outcome needs
                     if second == 0 { return .Value(first) }
                 }
             }
+            if first == second {
+                return .Value(if op is .Xor { 0 } else { first })
+            }
             let an = if a_fix { 1 } else { header_bytes(load(first - TAG_OBJECT)) / 8 }
             let bn = if b_fix { 1 } else { header_bytes(load(second - TAG_OBJECT)) / 8 }
             let room = std.num.max(an, bn)
+            if room <= 8 {
+                let out: [u64; 8] = [0; 8]
+                let (used, reuse) = if op is .And && !a_fix && !b_fix {
+                    let (u, tag) = small_and_bb(first - TAG_OBJECT + 8, an, second - TAG_OBJECT + 8, bn, mut out)
+                    (u, if tag == 1 { first } else if tag == 2 { second } else { 0 })
+                } else {
+                    small_logic_ints(op, first, second, mut out)
+                }
+                if used == 0 { return .Value(reuse) }
+                return new_integer_short(mut rt, out[0..used])?
+            }
             if room <= 16 {
                 let out: [u64; 16] = [0; 16]
                 let (used, reuse) = if op is .And && !a_fix && !b_fix {
@@ -726,7 +753,7 @@ fn new_integer(mut rt: Rt, words: [u64]) -> Outcome needs { Sys, std.Unsafe } fa
 /// (%shift INTEGER COUNT): 2 to the power of COUNT, a fixnum, times the integer, rounded down.
 fn shifted(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     let first = argument(rt, 2, 0)
-    let count = argument(rt, 2, 1).to_i64() / 2
+    let count = argument(rt, 2, 1).to_i64() >> 1
     if count == 0 { return .Value(first) }
     let an = word_len(first)
     if count >= 0 {
@@ -782,7 +809,7 @@ fn shifted(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     new_integer(mut rt, out)?
 }
 
-fn size_of_fixnum(v: u64) -> u64 { let n = v.to_i64() / 2; if n < 0 { (0 - n).to_u64() } else { n.to_u64() } }
+fn size_of_fixnum(v: u64) -> u64 { let n = v.to_i64() >> 1; if n < 0 { (0 - n).to_u64() } else { n.to_u64() } }
 
 /// (%bits INTEGER WHAT): for 0 how many bits it needs without its sign, for 1 how many of them differ from the sign.
 fn bits_of(rt: Rt) -> u64 needs { std.Unsafe } {
