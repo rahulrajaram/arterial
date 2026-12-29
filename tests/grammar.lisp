@@ -243,7 +243,7 @@
   (let ((items (if (string= text "") :other (tokenize text))))
     (unless (eq items :other)
       (destructuring-bind (rule section level status grammar)
-          (cond ((eq items :error) '(invalid "2.2" required refused nil))
+          (cond ((eq items :error) '(invalid "2.2" required reader-error nil))
                 ((eq items :end) '(unterminated "2.2" required end-of-file nil))
                 ((some #'escaped-invalid-p items) '(escaped-invalid "2.1.4.3" required refused nil))
                 (t (find-if (lambda (r) (fits (fifth r) items)) *rules*)))
@@ -561,7 +561,10 @@ is around its body only (3.4.11 and the pages of DEFUN and FLET), so BODY-BLOCKS
             ((flet labels)
              (let ((names (mapcar #'car (car args))))
                (and (= (length names) (length (remove-duplicates names :test #'equal)))
-                    (notany (lambda (n) (gethash (symbol-name (block-of n)) *names*)) names) ; undefined (11.1.2.1.2), refused
+                    (notany (lambda (n)
+                              (let ((bn (block-of n)))
+                                (and (not (member bn '(nil t))) (gethash (symbol-name bn) *names*))))
+                            names) ; undefined (11.1.2.1.2), refused except NIL and T
                     (or *as-supported*
                         (every (lambda (d) (function-scoped-p (cdr d) blocks tags variables (cons (block-of (car d)) blocks))) (car args)))
                     (every (lambda (y) (scoped-p y blocks tags (append (declared-special (cdr args)) variables))) (cdr args)))))
