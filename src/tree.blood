@@ -1434,9 +1434,20 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         let sym = standard_symbol(mut rt, "MEMBER")?
         if !is_notinline(rt, t, sym) {
             let item = part(rt, args, 0)
-            let target = if is_fixnum(item) || is_character(item) || literal_symbol_arg(rt, item) is .Some(_) { "%member-eq" } else { "%member" }
-            let call = helper(mut rt, target, [item, part(rt, args, 1)])?
+            if is_fixnum(item) || is_character(item) {
+                return .Some(read_inline_member_eq(mut rt, mut t, item, args)?)
+            }
+            if literal_symbol_arg(rt, item) is .Some(item_sym) {
+                return .Some(read_inline_member_eq(mut rt, mut t, item_sym, args)?)
+            }
+            let call = helper(mut rt, "%member", [item, part(rt, args, 1)])?
             return .Some(read_form(mut rt, mut t, call)?)
+        }
+    }
+    if name == "STRING-DOWNCASE" && n == 1 && !t.is_library {
+        let sym = standard_symbol(mut rt, "STRING-DOWNCASE")?
+        if !is_notinline(rt, t, sym) {
+            return .Some(read_inline_string_downcase(mut rt, mut t, args)?)
         }
     }
     if name == "MAKE-INSTANCE" && n == 7 && !t.is_library {
@@ -1473,6 +1484,89 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     }
     let all = read_all(mut rt, mut t, args)?
     .Some(t.add(.Operation { operation: operator, args: all }))
+}
+
+/// Inlines `(member item list)` when `item` is a literal fixnum, character, or symbol,
+/// eliminating the call to `%member-eq` while preserving improper-list TYPE-ERROR behavior.
+@inline(never) fn read_inline_member_eq(mut rt: Rt, mut t: Tree, item_val: u64, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let list_node = read_part(mut rt, mut t, args, 1)?
+    let l_var = t.new_variable()
+    t.variables[l_var].assigned = true
+    t.variables[l_var].is_needed = true
+    let block = t.blocks.len()
+    t.blocks.push(Block { protects: t.protects, is_left: true })
+    let tag = t.tags
+    t.tags += 1
+    let home = t.tagbodies.len()
+    t.tagbodies.push(Tagbody { tags: Range { from: tag, to: tag + 1 }, protects: t.protects })
+
+    let l_cond = t.add(.Variable(l_var))
+    let consp_l = t.add(.Test { predicate: .Consp, args: t.one(l_cond) })
+    let item_lit = t.add(.Literal(item_val))
+    let l_car_arg = t.add(.Variable(l_var))
+    let car_l_eq = t.add(.Operation { operation: .Car, args: t.one(l_car_arg) })
+    let eq_test = t.add(.Test { predicate: .Eq, args: t.pair(item_lit, car_l_eq) })
+    let l_ret = t.add(.Variable(l_var))
+    let leave_node = t.add(.Leave { block: block, value: l_ret })
+    let nil_eq = t.add(.Nil)
+    let if_eq = t.add(.If { condition: eq_test, then: leave_node, otherwise: nil_eq })
+
+    let l_cdr_arg = t.add(.Variable(l_var))
+    let cdr_l = t.add(.Operation { operation: .Cdr, args: t.one(l_cdr_arg) })
+    let assign_l = t.add(.Assign { variable: l_var, value: cdr_l })
+    let go_tag = t.add(.Go(tag))
+
+    let step_start = t.waiting.len()
+    t.waiting.push(if_eq)
+    t.waiting.push(assign_l)
+    t.waiting.push(go_tag)
+    let step_seq = t.add(.Sequence(t.take(step_start)))
+    let nil_loop = t.add(.Nil)
+    let loop_if = t.add(.If { condition: consp_l, then: step_seq, otherwise: nil_loop })
+
+    let tb_start = t.waiting.len()
+    t.waiting.push(t.add(.Tag(tag)))
+    t.waiting.push(loop_if)
+    let tb_node = t.add(.Tagbody { all: t.take(tb_start), home: home })
+
+    let l_tail = t.add(.Variable(l_var))
+    let l_tail_car = t.add(.Variable(l_var))
+    let car_tail = t.add(.Operation { operation: .Car, args: t.one(l_tail_car) })
+    let nil_tail = t.add(.Nil)
+    let tail_check = t.add(.If { condition: l_tail, then: car_tail, otherwise: nil_tail })
+
+    let body_seq = t.add(.Sequence(t.pair(tb_node, tail_check)))
+    let let_node = t.add(.Let { bindings: t.pair(l_var, list_node), body: body_seq })
+    t.add(.Block { block: block, body: let_node })
+}
+
+/// Fast path for 1-argument `(string-downcase x)`: when `x` is a simple string (`KIND_STRING`),
+/// call `%recase` directly (skipping `&key`, `%recase-part`, `%name`, `%bounded`, and `%string-length`).
+/// Falls back to `%recase-part` for filled strings, symbols, characters, and invalid types.
+@inline(never) fn read_inline_string_downcase(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let x_node = read_part(mut rt, mut t, args, 0)?
+    let s_var = t.new_variable()
+    t.variables[s_var].is_needed = true
+
+    let s_test = t.add(.Variable(s_var))
+    let is_simple = t.add(.Test { predicate: .Stringp, args: t.one(s_test) })
+
+    let s_fast = t.add(.Variable(s_var))
+    let zero_how = t.add(.Literal(0))
+    let fast_node = t.add(.Operation { operation: .Ask(.Recase), args: t.pair(s_fast, zero_how) })
+
+    let rp_sym = internal(mut rt, "%recase-part")?
+    if is_library_function(rp_sym) { compile_library(mut rt, rp_sym)? }
+    note_use(mut rt, rp_sym, USE_FUNCTION)
+    let fb_start = t.waiting.len()
+    t.waiting.push(t.add(.Variable(s_var)))
+    t.waiting.push(t.add(.Literal(0)))
+    t.waiting.push(t.add(.Nil))
+    t.waiting.push(t.add(.Literal(0)))
+    let fb_node = t.add(.Call { function: rp_sym, args: t.take(fb_start) })
+
+    let body = t.add(.If { condition: is_simple, then: fast_node, otherwise: fb_node })
+    t.add(.Let { bindings: t.pair(s_var, x_node), body: body })
 }
 
 /// How the number is compared with 0.
@@ -2213,6 +2307,12 @@ fn Tree.bind_late(mut t: Tree, late: Vec<Name>) {
     arity("MULTIPLE-VALUE-LIST", args, 1)?
     let form = read_body(mut rt, mut t, args)?
     t.add(.ListOfValues(form))
+}
+
+fn Tree.one(mut t: Tree, a: u64) -> List {
+    let start = t.waiting.len()
+    t.waiting.push(a)
+    t.take(start)
 }
 
 fn Tree.pair(mut t: Tree, a: u64, b: u64) -> List {
