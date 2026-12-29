@@ -180,6 +180,11 @@ struct Fn {
     bound_max2: i64 = -1
     /// Symbol `%handlers`, used to stack-allocate `HANDLER-CASE` frames.
     handlers_sym: u64 = 0
+    /// Base structure index of `STANDARD_CONDITIONS` when already initialized on the main thread (0 otherwise).
+    cond_base: u64 = 0
+    /// `CL:ERROR` symbol and `.Constant` node indices proven to hold `KIND_STRING` values (populated in `generate`).
+    error_sym: u64 = 0
+    err_str_args: Vec<u64> = []
     /// Library loading disables mutable call-site constant caches to preserve image reproducibility.
     is_loading: bool = false
     /// Cached symbols and stub entries for inline `(slot-value obj 'slot)` and 1-arg reader GF call-site caches.
@@ -1792,12 +1797,77 @@ fn is_pure_handler_scan_node(t: Tree, n: u64, fn_id: u64, cond_var: u64, exit_va
     }
 }
 
+/// Whether handler test closure `fn_idx` is guaranteed to return true for a `SIMPLE-ERROR` instance.
+fn test_fn_catches_simple_error(t: Tree, fn_idx: u64, cond_base: u64) -> bool {
+    if cond_base == 0 { return false }
+    let fn_info = t.functions[fn_idx]
+    if fn_info.required != 1 || fn_info.has_rest || fn_info.has_key || fn_info.captures.len() != 0 { return false }
+    let param_var = fn_info.variables.from
+    let simple_err = cond_base + 6
+    let body = fn_info.body
+    let check = if t.nodes[body].node is .Or(all) && all.len >= 1 { t.children[all.at] } else { body }
+    match t.nodes[check].node {
+        .Test { predicate: .Exactly(ty), args } => {
+            args.len == 1
+                && ty.to_u64() == simple_err
+                && t.nodes[t.children[args.at]].node is .Variable(v)
+                && v == param_var
+        }
+        .Operation { operation: .Ask(.IsCondition), args } => {
+            if args.len != 2 { return false }
+            if !(t.nodes[t.children[args.at]].node is .Variable(v) && v == param_var) { return false }
+            let .Literal(lit) = t.nodes[t.children[args.at + 1]].node else { return false }
+            if lit & 1 != 0 { return false }
+            let n = lit / 2
+            n == cond_base || n == cond_base + 1 || n == cond_base + 2 || n == cond_base + 5 || n == simple_err
+        }
+        _ => false
+    }
+}
+
+/// Matches `(handler-case (error "literal") (error (e) (declare (ignore e)) body) ...)` where the first clause
+/// is guaranteed to catch `SIMPLE-ERROR` and ignores the condition object, returning `body` to emit directly
+/// outside the handler frame.
+fn match_direct_simple_error_body(f: Fn, t: Tree, block: u64, plan: HandlerCasePlan) -> Option<u64> {
+    if f.is_loading || f.track_calls || f.cond_base == 0 || f.error_sym == 0 { return .None }
+    if !handler_case_meta_const(t, plan) { return .None }
+    let .Call { function: fn_sym, args } = t.nodes[plan.form].node else { return .None }
+    if fn_sym != f.error_sym || args.len != 1 { return .None }
+    let arg0 = t.children[args.at]
+    if !f.err_str_args.contains(arg0) { return .None }
+    let e0 = plan.entries[0]
+    let .Closure(test_fn_idx) = t.nodes[e0.test_node].node else { return .None }
+    if !test_fn_catches_simple_error(t, test_fn_idx, f.cond_base) { return .None }
+    let .Leave { block: leave_blk, value } = t.nodes[e0.place].node else { return .None }
+    if leave_blk != block { return .None }
+    if t.nodes[value].node is .Let { bindings, body } && bindings.len == 2 {
+        let e_var = t.children[bindings.at]
+        let e_init = t.children[bindings.at + 1]
+        if t.variables[e_var].special == 0
+            && t.nodes[e_init].node is .Variable(v)
+            && v == plan.cond_var
+            && !node_refs_var(t, body, e_var)
+            && !node_refs_var(t, body, plan.cond_var)
+            && !node_refs_var(t, body, plan.exit_var) {
+            return .Some(body)
+        }
+    }
+    if !node_refs_var(t, value, plan.cond_var) && !node_refs_var(t, value, plan.exit_var) {
+        return .Some(value)
+    }
+    .None
+}
+
 @inline(never) fn gen_handler_case_stack(mut f: Fn, t: Tree, block: u64, plan: HandlerCasePlan, wants_all: bool) fails { Refused } {
     if handler_case_meta_const(t, plan)
         && !node_refs_var(t, plan.form, plan.cond_var)
         && !node_refs_var(t, plan.form, plan.exit_var)
         && is_trap_free_handler_form(f, t, plan.form) {
         gen_as(mut f, t, plan.form, wants_all)?
+        return
+    }
+    if match_direct_simple_error_body(f, t, block, plan) is .Some(clause_body) {
+        gen_as(mut f, t, clause_body, wants_all)?
         return
     }
     let depth = f.depth
@@ -4448,6 +4518,7 @@ fn pick_extra_pin(f: Fn, t: Tree, cands: [u64; 4], skip1: u64, skip2: u64, skip3
             if request is .Shift && args.len == 2 { emit_leaf_bignum_ash_right(mut f, answered) }
             if request is .MakeVector && args.len == 2 { emit_make_vector_fast(mut f, answered) }
             if request is .MakeString && args.len == 2 { emit_make_string_fast(mut f, answered) }
+            if request is .IsCondition && args.len == 2 { emit_is_condition_fast(mut f, answered) }
             f.a.mov_imm(.Rax, request.number())
             f.a.lea_label(.Rcx, answered)
             f.a.jump_mem(field(CTX_ASK))
@@ -4863,6 +4934,40 @@ fn small_vector_length(t: Tree, args: List, i: u64) -> Option<u64> {
     f.a.bind(slow)
 }
 
+/// Inline fast path for `(%is-condition x y)`. Handles exact type match on all structures/conditions and
+/// `SIMPLE-ERROR` ancestor checks (`ERROR`, `SERIOUS-CONDITION`, `CONDITION`, `SIMPLE-CONDITION`) when
+/// `f.cond_base != 0`. Falls through to `CTX_ASK` with stack untouched otherwise.
+@inline(never) fn emit_is_condition_fast(mut f: Fn, answered: x64.Label) {
+    let slow = f.a.new_label()
+    let hit = f.a.new_label()
+    f.a.load(.Rax, slot(f.depth - 1))
+    compare_kind(mut f, KIND_STRUCTURE)
+    f.a.jump_if(.NotEqual, slow)
+    f.a.load(.Rcx, object_cell(.Rax, STRUCTURE_TYPE))
+    f.a.load(.Rdx, slot(f.depth))
+    f.a.alu(.Cmp, .Rcx, .Rdx)
+    f.a.jump_if(.Equal, hit)
+    if f.cond_base != 0 {
+        // Indices match STANDARD_CONDITIONS in src/conditions.blood:
+        // 0=CONDITION, 1=SERIOUS-CONDITION, 2=ERROR, 5=SIMPLE-CONDITION, 6=SIMPLE-ERROR.
+        f.a.alu_imm(.Cmp, .Rcx, ((f.cond_base + 6) * 2).to_i64())
+        f.a.jump_if(.NotEqual, slow)
+        f.a.alu_imm(.Cmp, .Rdx, ((f.cond_base + 2) * 2).to_i64())
+        f.a.jump_if(.Equal, hit)
+        f.a.alu_imm(.Cmp, .Rdx, ((f.cond_base + 1) * 2).to_i64())
+        f.a.jump_if(.Equal, hit)
+        f.a.alu_imm(.Cmp, .Rdx, (f.cond_base * 2).to_i64())
+        f.a.jump_if(.Equal, hit)
+        f.a.alu_imm(.Cmp, .Rdx, ((f.cond_base + 5) * 2).to_i64())
+        f.a.jump_if(.Equal, hit)
+    }
+    f.a.jump(slow)
+    f.a.bind(hit)
+    f.a.load(.Rax, field(CTX_T))
+    f.a.jump(answered)
+    f.a.bind(slow)
+}
+
 /// Inline fast path for `(%make-string len ch)` when `len` is a fixnum in `[0, 256]` (always below `LOS_THRESHOLD`),
 /// `ch` is a character (not NIL), and the heap has room. Falls through to `CTX_ASK` with stack untouched otherwise.
 @inline(never) fn emit_make_string_fast(mut f: Fn, answered: x64.Label) {
@@ -5109,17 +5214,25 @@ fn unwrap_vector(mut f: Fn, t: Tree, args: List) {
 /// hash in rdx, the number of the last slot looked at in rsi and, if there is an entry, twice its number plus 2 in rdi.
 fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
     f.a.load(.Rax, slot(f.depth - 1))
-    compare_kind(mut f, KIND_TABLE)
+    compare_tag(mut f, TAG_OBJECT)
     f.a.jump_if(.NotEqual, slow)
     f.a.mov(.R8, .Rax)
-    // Weak tables carry a raw weakness word (non-zero header_bytes) and go through the host.
+    // Load the full 64-bit table header once to check KIND_TABLE and reject weak tables (non-zero header_bytes).
     f.a.load(.Rcx, object_cell(.R8, 0))
+    f.a.mov32(.Rdx, .Rcx)
+    f.a.alu32_imm(.And, .Rdx, 255)
+    f.a.alu32_imm(.Cmp, .Rdx, (TAG_HEADER | KIND_TABLE << 4).to_i64())
+    f.a.jump_if(.NotEqual, slow)
     f.a.shift(.Right, .Rcx, 36)
     f.a.test(.Rcx, .Rcx)
     f.a.jump_if(.NotEqual, slow)
     f.a.load(.R9, slot(f.depth - 2))
-    // EQ compares any key as a word, EQL all but the numbers that are objects, EQUAL and EQUALP only fixnums and symbols.
+    // Fixnums are hashed and compared identically as a word under EQ, EQL, EQUAL and EQUALP
+    // (on mismatch under EQUALP, the probe loop falls back to `slow` for e.g. 1 vs 1.0).
     let is_word = f.a.new_label()
+    f.a.test8_imm(.R9, 1)
+    f.a.jump_if(.Equal, is_word)
+    // EQ compares any key as a word, EQL all but the numbers that are objects, EQUAL and EQUALP only fixnums and symbols.
     f.a.load(.Rcx, object_cell(.R8, TABLE_TEST))
     let is_eql = f.a.new_label()
     f.a.alu_imm(.Cmp, .Rcx, 2)
@@ -5168,13 +5281,10 @@ fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
     f.a.lea(.Rax, x64.at_index(.R10, .R11, .Eight, 8 - TAG_OBJECT.to_i64()))
     f.a.alu_imm(.Sub, .R11, 1)
     f.a.mov32(.Rsi, .Rdx)
+    f.a.alu(.And, .Rsi, .R11)
     let look = f.a.new_label()
     let next = f.a.new_label()
-    f.a.jump(look)
-    f.a.bind(next)
-    f.a.alu_imm(.Add, .Rsi, 1)
     f.a.bind(look)
-    f.a.alu(.And, .Rsi, .R11)
     f.a.load(.Rdi, x64.at_index(.Rax, .Rsi, .Eight, 0))
     f.a.test(.Rdi, .Rdi)
     f.a.jump_if(.Equal, absent)
@@ -5191,7 +5301,10 @@ fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
     f.a.load(.Rcx, object_cell(.R8, TABLE_TEST))
     f.a.alu_imm(.Cmp, .Rcx, 6)
     f.a.jump_if(.Equal, slow)
-    f.a.jump(next)
+    f.a.bind(next)
+    f.a.alu_imm(.Add, .Rsi, 1)
+    f.a.alu(.And, .Rsi, .R11)
+    f.a.jump(look)
     f.a.bind(found)
 }
 
@@ -5625,9 +5738,17 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64, gro
     let reader_gfs: Vec<(u64, u64)> = []
     let has_sv_call = false
     let sv_sym = if !rt.loading && !rt.is_worker { try { standard_symbol(mut rt, "SLOT-VALUE")? } catch { _ => 0 } } else { 0 }
+    let error_sym = if !rt.loading && !rt.is_worker && rt.conditions != 0 { try { standard_symbol(mut rt, "ERROR")? } catch { _ => 0 } } else { 0 }
+    let err_str_args: Vec<u64> = []
     if !rt.loading && !rt.is_worker {
         for ni in 0..t.nodes.len() {
             if t.nodes[ni].node is .Call { function: gsym, args } {
+                if error_sym != 0 && gsym == error_sym && args.len == 1 {
+                    let arg0 = t.children[args.at]
+                    if t.nodes[arg0].node is .Constant(at) && is_string(load(at)) {
+                        err_str_args.push(arg0)
+                    }
+                }
                 if sv_sym != 0 && gsym == sv_sym && args.len == 2 {
                     has_sv_call = true
                 } else if args.len == 1 && is_symbol(gsym) && !is_undefined(rt, gsym) {
@@ -5663,7 +5784,8 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64, gro
     let unbound_sym = if sv_stub != 0 || gf_pair != 0 { try { internal(mut rt, "%unbound")? } catch { _ => 0 } } else { 0 }
     let trace_sym = if sv_stub != 0 || gf_pair != 0 { try { internal(mut rt, "%trace-active")? } catch { _ => 0 } } else { 0 }
     let svuc_epoch_sym = if sv_stub != 0 { try { internal(mut rt, "%svuc-epoch")? } catch { _ => 0 } } else { 0 }
-    let f = Fn { a: move a, entry: entry, loop_entry: loop_entry, can_tco: can_tco, function: n, place: t.functions[n].place, parameters: parameters.clone(), track_calls: rt.call_limit != 0, symbol_space: rt.symbol_space, handlers_sym: rt.handlers, is_loading: rt.loading, sv_sym: sv_sym, unbound_sym: unbound_sym, trace_sym: trace_sym, svuc_epoch_sym: svuc_epoch_sym, sv_stub: sv_stub, gf_mono_r: gf_mono_r, gf_hash_r: gf_hash_r, reader_gfs: reader_gfs }
+    let cond_base = if !rt.is_worker && !rt.loading { rt.conditions } else { 0 }
+    let f = Fn { a: move a, entry: entry, loop_entry: loop_entry, can_tco: can_tco, function: n, place: t.functions[n].place, parameters: parameters.clone(), track_calls: rt.call_limit != 0, symbol_space: rt.symbol_space, handlers_sym: rt.handlers, cond_base: cond_base, error_sym: error_sym, err_str_args: err_str_args, is_loading: rt.loading, sv_sym: sv_sym, unbound_sym: unbound_sym, trace_sym: trace_sym, svuc_epoch_sym: svuc_epoch_sym, sv_stub: sv_stub, gf_mono_r: gf_mono_r, gf_hash_r: gf_hash_r, reader_gfs: reader_gfs }
     if parameters.any(|p| p.holder is .Binding(_)) && t.nodes[body].node is .Let { bindings, .. } { f.parameter_bindings = bindings.at }
     for _ in first..t.functions[n].variables.to { f.variables.push(0) }
     for _ in t.functions[n].blocks.from..t.functions[n].blocks.to { f.blocks.push(f.a.new_label()); f.blocks_all.push(false); f.blocks_bound.push(0) }
