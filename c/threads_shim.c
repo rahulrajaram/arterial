@@ -447,7 +447,7 @@ static void mark_all_safepoints_locked(ArterialShared *s, uint32_t val) {
         if (val != 0) {
             // Force next allocation fast-path in Lisp code to trap into room_stub.
             _Atomic uint64_t *hl = (_Atomic uint64_t *)(uintptr_t)(t->ctx + s->layout.ctx_heap_limit);
-            atomic_store_explicit(hl, 0ULL, memory_order_release);
+            atomic_store_explicit(hl, 0ULL, memory_order_seq_cst);
         }
     }
 }
@@ -457,7 +457,8 @@ static void reset_all_tlabs_locked(ArterialShared *s, uint64_t epoch) {
         uint32_t st = atomic_load_explicit(&t->state, memory_order_relaxed);
         if (st == ARTERIAL_STATE_EXITED) continue;
         ctx_write(t->ctx, s->layout.ctx_alloc, 0);
-        ctx_write(t->ctx, s->layout.ctx_heap_limit, 0);
+        _Atomic uint64_t *hl = (_Atomic uint64_t *)(uintptr_t)(t->ctx + s->layout.ctx_heap_limit);
+        atomic_store_explicit(hl, 0ULL, memory_order_release);
         ctx_write(t->ctx, s->layout.ctx_tlab_end, 0);
         ctx_write(t->ctx, s->layout.ctx_collections, epoch * 2ULL);
         _Atomic uint64_t *sp = (_Atomic uint64_t *)(uintptr_t)(t->ctx + s->layout.ctx_safepoint);
@@ -1031,10 +1032,13 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
 
     // Spawn the OS thread detached so glibc/OS reclaims the pthread stack immediately on exit;
     // join-thread synchronizes via s->gc_mutex + s->thread_done_cond + t->finished.
+    // Use a local pthread_t: `t` is already linked and gc_mutex is released, so the
+    // child may finish and be reaped/freed before pthread_create stores *thread.
+    pthread_t pt;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    int rc = pthread_create(&t->tid, &attr, pthread_trampoline, t);
+    int rc = pthread_create(&pt, &attr, pthread_trampoline, t);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
         pthread_mutex_lock(&s->gc_mutex);
@@ -1522,7 +1526,7 @@ uint64_t arterial_gc_begin(uint64_t sp, uint64_t tp, uint64_t waiting) {
 
     // Become the GC coordinator.
     s->gc_in_progress = 1;
-    atomic_store_explicit(&s->safepoint_requested, 1u, memory_order_release);
+    atomic_store_explicit(&s->safepoint_requested, 1u, memory_order_seq_cst);
     atomic_store_explicit(&self->state, ARTERIAL_STATE_SAFEPOINT, memory_order_release);
     mark_all_safepoints_locked(s, 1u);
 
@@ -1602,9 +1606,16 @@ uint64_t arterial_tlab_refill(uint64_t sp, uint64_t tp, uint64_t needed, uint64_
         }
         if (atomic_compare_exchange_weak_explicit(&s->bump, &cur, cur + actual,
                                                   memory_order_acq_rel, memory_order_relaxed)) {
+            _Atomic uint64_t *hl = (_Atomic uint64_t *)(uintptr_t)(t->ctx + s->layout.ctx_heap_limit);
             ctx_write(t->ctx, s->layout.ctx_alloc, cur);
-            ctx_write(t->ctx, s->layout.ctx_heap_limit, cur + actual);
             ctx_write(t->ctx, s->layout.ctx_tlab_end, cur + actual);
+            atomic_store_explicit(hl, cur + actual, memory_order_seq_cst);
+            // Pair with safepoint_requested + mark_all_safepoints_locked (both seq_cst) so a
+            // concurrent GC initiation cannot have its heap_limit=0 overwritten.
+            if (!force && atomic_load_explicit(&s->safepoint_requested, memory_order_seq_cst)) {
+                atomic_store_explicit(hl, 0ULL, memory_order_release);
+                return 0;
+            }
             return cur;
         }
     }

@@ -627,11 +627,14 @@ uint64_t arterial_ffi_cb_get_fn(uint64_t idx) {
 }
 
 void arterial_ffi_cb_set_fn(uint64_t idx, uint64_t lisp_fn) {
-    if (idx >= g_cb_len) return;
-    ArtFfiCallback *cb = g_callbacks[idx];
-    if (cb && cb->in_use) {
-        cb->lisp_fn = lisp_fn;
+    pthread_mutex_lock(&g_cb_mutex);
+    if (idx < g_cb_len) {
+        ArtFfiCallback *cb = g_callbacks[idx];
+        if (cb && cb->in_use) {
+            cb->lisp_fn = lisp_fn;
+        }
     }
+    pthread_mutex_unlock(&g_cb_mutex);
 }
 
 uint32_t arterial_ffi_cb_ret_code(uint64_t idx) {
