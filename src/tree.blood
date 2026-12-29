@@ -235,6 +235,8 @@ struct Tree {
     /// Whether this is a form to run, and no definition.
     is_form: bool = false
     nesting: u64 = 0
+    /// Cached symbol for `%compiler-macro-names` so calls skip internal-package lookup when none are defined.
+    compiler_macro_names: u64 = 0
     /// What there was before each of the calls that are being read, the innermost last. They are not in the frames of `read_form`, which can be 1000s deep.
     extents: Vec<Extent> = []
 }
@@ -625,9 +627,27 @@ fn is_notinline(rt: Rt, t: Tree, sym: u64) -> bool needs { std.Unsafe } {
 
 /// If `sym` has a registered compiler macro (and is not NOTINLINE), runs it on `form`.
 /// Returns the expanded form when it is not `eq` to `form`, or 0 to proceed with normal compilation.
+fn compiler_macros_active(mut rt: Rt, mut t: Tree) -> bool needs { Sys, std.Unsafe } fails { Refused } {
+    if rt.loading || t.is_library { return false }
+    let names_sym = if t.compiler_macro_names != 0 {
+        t.compiler_macro_names
+    } else {
+        let s = internal(mut rt, "%compiler-macro-names")?
+        t.compiler_macro_names = s
+        s
+    }
+    is_cons(load(value_cell_of(names_sym)))
+}
+
 @inline(never) fn maybe_expand_compiler_macro(mut rt: Rt, mut t: Tree, form: u64, sym: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if rt.loading || t.is_library || !is_symbol(sym) || flags(sym) & INTERNAL != 0 { return 0 }
-    let names_sym = internal(mut rt, "%compiler-macro-names")?
+    let names_sym = if t.compiler_macro_names != 0 {
+        t.compiler_macro_names
+    } else {
+        let s = internal(mut rt, "%compiler-macro-names")?
+        t.compiler_macro_names = s
+        s
+    }
     let names = load(value_cell_of(names_sym))
     if !is_cons(names) { return 0 }
     let found = false
@@ -700,7 +720,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
         if is_cons(f) && is_symbol(car(f)) && operator_name(rt, car(f)) == "FUNCTION" && is_cons(cdr(f)) && cdr(cdr(f)) == rt.nil {
             let target = car(cdr(f))
             if is_symbol(target) && t.macro_here(rt, target) == 0 && find_name(t.function_names, target) is .None {
-                let expansion = maybe_expand_compiler_macro(mut rt, mut t, cur_x, target)?
+                let expansion = if compiler_macros_active(mut rt, mut t)? { maybe_expand_compiler_macro(mut rt, mut t, cur_x, target)? } else { 0 }
                 if expansion != 0 {
                     let was_rewritten = rt.is_rewritten
                     rt.is_rewritten = true
@@ -718,7 +738,7 @@ fn read_call(mut rt: Rt, mut t: Tree, x: u64) -> u64 needs { Sys, execmem.Sys, s
     }
     if name == "DECLARE" { fail malformed("DECLARE is not allowed here, but only where a body begins") }
     if flags(head) & STANDARD != 0 && is_undefined(rt, head) && !is_library_function(head) { fail refuse("$name is not supported here") }
-    let expansion = maybe_expand_compiler_macro(mut rt, mut t, cur_x, head)?
+    let expansion = if compiler_macros_active(mut rt, mut t)? { maybe_expand_compiler_macro(mut rt, mut t, cur_x, head)? } else { 0 }
     if expansion != 0 {
         let was_rewritten = rt.is_rewritten
         rt.is_rewritten = true
@@ -1141,14 +1161,122 @@ fn read_operator(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64>
 enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
 
 @inline(never) fn operator_kind(name: str) -> OperatorKind {
-    for x in ["IF", "WHEN", "UNLESS", "COND", "AND", "OR"] { if name == x { return .Condition } }
-    for x in ["PROGN", "LET", "LET*", "SETQ", "SETF", "FLET", "LABELS", "MACROLET", "SYMBOL-MACROLET", "LOCALLY", "PROGV", "EVAL-WHEN", "LOAD-TIME-VALUE", "%flet-next"] { if name == x { return .Scope } }
-    for x in ["QUOTE", "BLOCK", "RETURN-FROM", "RETURN", "FUNCTION", "FUNCALL", "APPLY", "TAGBODY", "GO", "CATCH", "THROW", "UNWIND-PROTECT"] { if name == x { return .Control } }
-    for x in ["PUSH", "PUSHNEW", "POP", "INCF", "DECF", "PSETF", "ROTATEF", "SHIFTF", "REMF"] { if name == x { return .Composed } }
-    if name == "DESTRUCTURING-BIND" || name == "DEFUN" || name == "DEFMACRO" || name == "%handling" || name == "%associating" || name == "%together" || name == "%before-loop" || name == "%given" || name == "%argument" || name == "%arguments-from" || name == "%key-place" || name == "%keys-known" || name == "%keys-paired" { return .Composed }
-    if name == "VALUES" || name == "THE" || name == "NTH-VALUE" || name == "%values-list" || name == "%eval" { return .Values }
-    for x in ["MULTIPLE-VALUE-LIST", "MULTIPLE-VALUE-BIND", "MULTIPLE-VALUE-SETQ", "MULTIPLE-VALUE-CALL", "MULTIPLE-VALUE-PROG1"] { if name == x { return .Values } }
-    .Other
+    if name.len() == 0 { return .Other }
+    match name.byte(0) {
+        37 => { // '%'
+            if name.len() <= 1 { return .Other }
+            match name.byte(1) {
+                97 => { // 'a'
+                    if name == "%associating" { return .Composed }
+                    if name == "%argument" { return .Composed }
+                    if name == "%arguments-from" { return .Composed }
+                    .Other
+                }
+                98 => { if name == "%before-loop" { .Composed } else { .Other } } // 'b'
+                101 => { if name == "%eval" { .Values } else { .Other } } // 'e'
+                102 => { if name == "%flet-next" { .Scope } else { .Other } } // 'f'
+                103 => { if name == "%given" { .Composed } else { .Other } } // 'g'
+                104 => { if name == "%handling" { .Composed } else { .Other } } // 'h'
+                107 => { // 'k'
+                    if name == "%key-place" { return .Composed }
+                    if name == "%keys-known" { return .Composed }
+                    if name == "%keys-paired" { return .Composed }
+                    .Other
+                }
+                116 => { if name == "%together" { .Composed } else { .Other } } // 't'
+                118 => { if name == "%values-list" { .Values } else { .Other } } // 'v'
+                _ => .Other
+            }
+        }
+        65 => { // 'A'
+            if name == "AND" { return .Condition }
+            if name == "APPLY" { return .Control }
+            .Other
+        }
+        66 => { if name == "BLOCK" { .Control } else { .Other } } // 'B'
+        67 => { // 'C'
+            if name == "COND" { return .Condition }
+            if name == "CATCH" { return .Control }
+            .Other
+        }
+        68 => { // 'D'
+            if name == "DECF" { return .Composed }
+            if name == "DESTRUCTURING-BIND" { return .Composed }
+            if name == "DEFUN" { return .Composed }
+            if name == "DEFMACRO" { return .Composed }
+            .Other
+        }
+        69 => { if name == "EVAL-WHEN" { .Scope } else { .Other } } // 'E'
+        70 => { // 'F'
+            if name == "FLET" { return .Scope }
+            if name == "FUNCTION" { return .Control }
+            if name == "FUNCALL" { return .Control }
+            .Other
+        }
+        71 => { if name == "GO" { .Control } else { .Other } } // 'G'
+        73 => { // 'I'
+            if name == "IF" { return .Condition }
+            if name == "INCF" { return .Composed }
+            .Other
+        }
+        76 => { // 'L'
+            if name == "LET" { return .Scope }
+            if name == "LET*" { return .Scope }
+            if name == "LABELS" { return .Scope }
+            if name == "LOCALLY" { return .Scope }
+            if name == "LOAD-TIME-VALUE" { return .Scope }
+            .Other
+        }
+        77 => { // 'M'
+            if name == "MACROLET" { return .Scope }
+            if name == "MULTIPLE-VALUE-LIST" { return .Values }
+            if name == "MULTIPLE-VALUE-BIND" { return .Values }
+            if name == "MULTIPLE-VALUE-SETQ" { return .Values }
+            if name == "MULTIPLE-VALUE-CALL" { return .Values }
+            if name == "MULTIPLE-VALUE-PROG1" { return .Values }
+            .Other
+        }
+        78 => { if name == "NTH-VALUE" { .Values } else { .Other } } // 'N'
+        79 => { if name == "OR" { .Condition } else { .Other } } // 'O'
+        80 => { // 'P'
+            if name == "PROGN" { return .Scope }
+            if name == "PROGV" { return .Scope }
+            if name == "PUSH" { return .Composed }
+            if name == "PUSHNEW" { return .Composed }
+            if name == "POP" { return .Composed }
+            if name == "PSETF" { return .Composed }
+            .Other
+        }
+        81 => { if name == "QUOTE" { .Control } else { .Other } } // 'Q'
+        82 => { // 'R'
+            if name == "RETURN-FROM" { return .Control }
+            if name == "RETURN" { return .Control }
+            if name == "ROTATEF" { return .Composed }
+            if name == "REMF" { return .Composed }
+            .Other
+        }
+        83 => { // 'S'
+            if name == "SETQ" { return .Scope }
+            if name == "SETF" { return .Scope }
+            if name == "SYMBOL-MACROLET" { return .Scope }
+            if name == "SHIFTF" { return .Composed }
+            .Other
+        }
+        84 => { // 'T'
+            if name == "TAGBODY" { return .Control }
+            if name == "THROW" { return .Control }
+            if name == "THE" { return .Values }
+            .Other
+        }
+        85 => { // 'U'
+            if name == "UNLESS" { return .Condition }
+            if name == "UNWIND-PROTECT" { return .Control }
+            .Other
+        }
+        86 => { if name == "VALUES" { .Values } else { .Other } } // 'V'
+        87 => { if name == "WHEN" { .Condition } else { .Other } } // 'W'
+        _ => .Other
+    }
 }
 
 @inline(never) fn read_condition(mut rt: Rt, mut t: Tree, name: str, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
@@ -1361,321 +1489,458 @@ fn comparison(name: str) -> Option<x64.Cond> {
 fn read_test(t: Tree, name: str) -> Option<Predicate> { if name == "STRINGP" && !t.is_library { .Some(.Textp) } else { predicate(name) } }
 
 fn predicate(name: str) -> Option<Predicate> {
-    if name == "EQ" { return .Some(.Eq) }
-    if name == "EQL" { return .Some(.Eql) }
-    if name == "%fixnump" { return .Some(.Fixnump) }
-    if name == "NOT" || name == "NULL" { return .Some(.Null) }
-    if name == "CONSP" { return .Some(.Consp) }
-    if name == "ATOM" { return .Some(.Atom) }
-    if name == "INTEGERP" { return .Some(.Integerp) }
-    if name == "EVENP" { return .Some(.Evenp) }
-    if name == "ODDP" { return .Some(.Oddp) }
-    if name == "CHAR=" { return .Some(.SameCharacters) }
-    if name == "%equal-strings" { return .Some(.SameStrings) }
-    if name == "SYMBOLP" { return .Some(.Symbolp) }
-    if name == "STRINGP" { return .Some(.Stringp) }
-    if name == "%textp" { return .Some(.Textp) }
-    if name == "%nil-string-p" { return .Some(.NilStringp) }
-    if name == "%bits-p" { return .Some(.Bitsp) }
-    if name == "%octets-p" { return .Some(.Octetsp) }
-    if name == "%filled-p" { return .Some(.Filledp) }
-    if name == "PACKAGEP" { return .Some(.Packagep) }
-    if name == "%characterp" || name == "CHARACTERP" { return .Some(.Characterp) }
-    if name == "%keywordp" { return .Some(.Keywordp) }
-    if name == "HASH-TABLE-P" { return .Some(.HashTablep) }
-    if name == "%functionp" { return .Some(.Functionp) }
-    if name == "FUNCTIONP" { return .Some(.Functionp) }
-    if name == "NUMBERP" { return .Some(.Numberp) }
-    if name == "COMPLEXP" { return .Some(.Complexp) }
-    if name == "RANDOM-STATE-P" { return .Some(.Structure(RANDOM_TYPE.to_u32())) }
-    if name == "RATIONALP" { return .Some(.Rationalp) }
-    if name == "%ratiop" { return .Some(.Ratiop) }
-    if name == "FLOATP" { return .Some(.Floatp) }
-    if name == "%doublep" { return .Some(.Doublep) }
-    if name == "SIMPLE-VECTOR-P" { return .Some(.Vectorp) }
-    if name == "LISTP" { return .Some(.Listp) }
-    if name == "%boundp" { return .Some(.Boundp) }
-    if name == "%constantp" { return .Some(.Constantp) }
-    if name == "%lacking-variable-p" { return .Some(.Lacking) }
-    .None
+    if name.len() == 0 { return .None }
+    match name.byte(0) {
+        37 => { // '%'
+            if name.len() <= 1 { return .None }
+            match name.byte(1) {
+                98 => { // 'b'
+                    if name == "%bits-p" { return .Some(.Bitsp) }
+                    if name == "%boundp" { return .Some(.Boundp) }
+                    .None
+                }
+                99 => { // 'c'
+                    if name == "%characterp" { return .Some(.Characterp) }
+                    if name == "%constantp" { return .Some(.Constantp) }
+                    .None
+                }
+                100 => { if name == "%doublep" { .Some(.Doublep) } else { .None } } // 'd'
+                101 => { if name == "%equal-strings" { .Some(.SameStrings) } else { .None } } // 'e'
+                102 => { // 'f'
+                    if name == "%fixnump" { return .Some(.Fixnump) }
+                    if name == "%filled-p" { return .Some(.Filledp) }
+                    if name == "%functionp" { return .Some(.Functionp) }
+                    .None
+                }
+                107 => { if name == "%keywordp" { .Some(.Keywordp) } else { .None } } // 'k'
+                108 => { if name == "%lacking-variable-p" { .Some(.Lacking) } else { .None } } // 'l'
+                110 => { if name == "%nil-string-p" { .Some(.NilStringp) } else { .None } } // 'n'
+                111 => { if name == "%octets-p" { .Some(.Octetsp) } else { .None } } // 'o'
+                114 => { if name == "%ratiop" { .Some(.Ratiop) } else { .None } } // 'r'
+                116 => { if name == "%textp" { .Some(.Textp) } else { .None } } // 't'
+                _ => .None
+            }
+        }
+        65 => { if name == "ATOM" { .Some(.Atom) } else { .None } } // 'A'
+        67 => { // 'C'
+            if name == "CONSP" { return .Some(.Consp) }
+            if name == "CHAR=" { return .Some(.SameCharacters) }
+            if name == "CHARACTERP" { return .Some(.Characterp) }
+            if name == "COMPLEXP" { return .Some(.Complexp) }
+            .None
+        }
+        69 => { // 'E'
+            if name == "EQ" { return .Some(.Eq) }
+            if name == "EQL" { return .Some(.Eql) }
+            if name == "EVENP" { return .Some(.Evenp) }
+            .None
+        }
+        70 => { // 'F'
+            if name == "FUNCTIONP" { return .Some(.Functionp) }
+            if name == "FLOATP" { return .Some(.Floatp) }
+            .None
+        }
+        72 => { if name == "HASH-TABLE-P" { .Some(.HashTablep) } else { .None } } // 'H'
+        73 => { if name == "INTEGERP" { .Some(.Integerp) } else { .None } } // 'I'
+        76 => { if name == "LISTP" { .Some(.Listp) } else { .None } } // 'L'
+        78 => { // 'N'
+            if name == "NOT" { return .Some(.Null) }
+            if name == "NULL" { return .Some(.Null) }
+            if name == "NUMBERP" { return .Some(.Numberp) }
+            .None
+        }
+        79 => { if name == "ODDP" { .Some(.Oddp) } else { .None } } // 'O'
+        80 => { if name == "PACKAGEP" { .Some(.Packagep) } else { .None } } // 'P'
+        82 => { // 'R'
+            if name == "RANDOM-STATE-P" { return .Some(.Structure(RANDOM_TYPE.to_u32())) }
+            if name == "RATIONALP" { return .Some(.Rationalp) }
+            .None
+        }
+        83 => { // 'S'
+            if name == "SYMBOLP" { return .Some(.Symbolp) }
+            if name == "STRINGP" { return .Some(.Stringp) }
+            if name == "SIMPLE-VECTOR-P" { return .Some(.Vectorp) }
+            .None
+        }
+        _ => .None
+    }
 }
 
 fn operator_of(name: str) -> Option<Operator> {
-    if name == "+" { return .Some(.Arithmetic(.Add)) }
-    if name == "-" { return .Some(.Arithmetic(.Subtract)) }
-    if name == "*" { return .Some(.Arithmetic(.Multiply)) }
-    if name == "1+" { return .Some(.Increment) }
-    if name == "1-" { return .Some(.Decrement) }
-    if name == "REM" { return .Some(.Remainder) }
-    if name == "MOD" { return .Some(.Modulo) }
-    if name == "%quotient" { return .Some(.Quotient) }
-    if name == "%and" { return .Some(.Bits(.And)) }
-    if name == "%or" { return .Some(.Bits(.Or)) }
-    if name == "%xor" { return .Some(.Bits(.Xor)) }
-    if name == "CONS" { return .Some(.Cons) }
-    if name == "LIST" { return .Some(.List) }
-    if name == "LIST*" || name == "%list*" { return .Some(.ListStar) }
-    if name == "CAR" || name == "FIRST" { return .Some(.Car) }
-    if name == "CDR" || name == "REST" { return .Some(.Cdr) }
-    if name == "SECOND" || name == "CADR" { return .Some(.Second) }
-    if name == "THIRD" || name == "CADDR" { return .Some(.Third) }
-    if name == "FOURTH" { return .Some(.Fourth) }
-    if name == "CAAR" { return .Some(.Caar) }
-    if name == "CDDR" { return .Some(.Cddr) }
-    if name == "CHAR" { return .Some(.Char) }
-    if name == "SVREF" { return .Some(.Svref) }
-    if name == "%set-svref" { return .Some(.SetSvref) }
-    if name == "AREF" { return .Some(.Aref) }
-    if name == "%set-aref" { return .Some(.SetAref) }
-    if name == "%set-gethash" { return .Some(.SetGetHash) }
-    if name == "%parse-pathname" { return .Some(.Ask(.ParsePathname)) }
-    if name == "%namestring" { return .Some(.Ask(.Namestring)) }
-    if name == "%same-pathnames" { return .Some(.Ask(.SamePathnames)) }
-    if name == "%file-open" { return .Some(.Ask(.FileOpen)) }
-    if name == "%file-close" { return .Some(.Ask(.FileClose)) }
-    if name == "%file-read" { return .Some(.Ask(.FileRead)) }
-    if name == "%file-write" { return .Some(.Ask(.FileWrite)) }
-    if name == "%list-dir" { return .Some(.Ask(.ListDir)) }
-    if name == "%file-delete" { return .Some(.Ask(.FileDelete)) }
-    if name == "%file-truename" { return .Some(.Ask(.FileTruename)) }
-    if name == "%file-seek" { return .Some(.Ask(.FileSeek)) }
-    if name == "%file-read-byte" { return .Some(.Ask(.FileReadByte)) }
-    if name == "%file-write-byte" { return .Some(.Ask(.FileWriteByte)) }
-    if name == "%file-read-bytes" { return .Some(.Ask(.FileReadBytes)) }
-    if name == "%file-write-bytes" { return .Some(.Ask(.FileWriteBytes)) }
-    if name == "%mkdir" { return .Some(.Ask(.FileMkdir)) }
-    if name == "%sleep" { return .Some(.Ask(.Sleep)) }
-    if name == "%unix-time" { return .Some(.Ask(.UnixTime)) }
-    if name == "%local-zone" { return .Some(.Ask(.LocalZone)) }
-    if name == "%rename" { return .Some(.Ask(.FileRename)) }
-    if name == "%file-mtime" { return .Some(.Ask(.FileMtime)) }
-    if name == "%homedir" { return .Some(.Ask(.Homedir)) }
-    if name == "%clock-usec" { return .Some(.Ask(.ClockUsec)) }
-    if name == "%poll-fd" { return .Some(.Ask(.PollFd)) }
-    if name == "%getenv" { return .Some(.Ask(.GetEnv)) }
-    if name == "%gc" { return .Some(.Ask(.Gc)) }
-    if name == "%make-weak-pointer" { return .Some(.Ask(.MakeWeakPointer)) }
-    if name == "%weak-pointer-p" { return .Some(.Ask(.WeakPointerP)) }
-    if name == "%weak-pointer-value" { return .Some(.Ask(.WeakPointerValue)) }
-    if name == "%weak-dead-p" { return .Some(.Ask(.WeakPointerDeadP)) }
-    if name == "%finalize" { return .Some(.Ask(.Finalize)) }
-    if name == "%cancel-finalization" { return .Some(.Ask(.CancelFinalization)) }
-    if name == "%tcp-listen" { return .Some(.Ask(.TcpListen)) }
-    if name == "%tcp-accept" { return .Some(.Ask(.TcpAccept)) }
-    if name == "%tcp-connect" { return .Some(.Ask(.TcpConnect)) }
-    if name == "%udp-open" { return .Some(.Ask(.UdpOpen)) }
-    if name == "%udp-send" { return .Some(.Ask(.UdpSend)) }
-    if name == "%udp-recv" { return .Some(.Ask(.UdpRecv)) }
-    if name == "%sock-close" { return .Some(.Ask(.SockClose)) }
-    if name == "%sock-local-port" { return .Some(.Ask(.SockLocalPort)) }
-    if name == "%sock-read" { return .Some(.Ask(.SockRead)) }
-    if name == "%sock-write" { return .Some(.Ask(.SockWrite)) }
-    if name == "%sock-listen" { return .Some(.Ask(.SockListen)) }
-    if name == "%tls-connect" { return .Some(.Ask(.TlsConnect)) }
-    if name == "%tls-accept" { return .Some(.Ask(.TlsAccept)) }
-    if name == "%tls-read" { return .Some(.Ask(.TlsRead)) }
-    if name == "%tls-write" { return .Some(.Ask(.TlsWrite)) }
-    if name == "%tls-listen" { return .Some(.Ask(.TlsListen)) }
-    if name == "%tls-info" { return .Some(.Ask(.TlsInfo)) }
-    if name == "%tls-close" { return .Some(.Ask(.TlsClose)) }
-    if name == "%make-string" { return .Some(.Ask(.MakeString)) }
-    if name == "%vector-length" { return .Some(.VectorLength) }
-    if name == "%bits-length" || name == "%octets-length" { return .Some(.RawLength) }
-    if name == "%make-bits" { return .Some(.Ask(.MakeBits)) }
-    if name == "%bits-of" { return .Some(.Ask(.BitsOf)) }
-    if name == "%equal-bits" { return .Some(.Ask(.EqualBits)) }
-    if name == "%bit-operation" { return .Some(.Ask(.BitOperation)) }
-    if name == "%make-octets" { return .Some(.Ask(.MakeOctets)) }
-    if name == "%octets-of" { return .Some(.Ask(.OctetsOf)) }
-    if name == "%make-vector" { return .Some(.Ask(.MakeVector)) }
-    if name == "%vector-of" { return .Some(.Ask(.VectorOf)) }
-    if name == "%argument-at" { return .Some(.ArgumentAt) }
-    if name == "%last" { return .Some(.Last) }
-    if name == "%conses" { return .Some(.Conses) }
-    if name == "%steps" { return .Some(.Steps) }
-    if name == "%string-length" { return .Some(.StringLength) }
-    if name == "%filled" { return .Some(.FilledCell(FILLED_COUNT.to_u32())) }
-    if name == "%storage" { return .Some(.FilledCell(FILLED_STORAGE.to_u32())) }
-    if name == "%view-target" { return .Some(.FilledCell(VIEW_TARGET.to_u32())) }
-    if name == "%set-view-target" { return .Some(.SetFilled(VIEW_TARGET.to_u32())) }
-    if name == "%set-view-offset" { return .Some(.SetFilled(VIEW_OFFSET.to_u32())) }
-    if name == "%set-view-size" { return .Some(.SetFilled(VIEW_SIZE.to_u32())) }
-    if name == "%view-offset" { return .Some(.FilledCell(VIEW_OFFSET.to_u32())) }
-    if name == "%view-size" { return .Some(.FilledCell(VIEW_SIZE.to_u32())) }
-    if name == "%reach" { return .Some(.FilledCell(FILLED_REACH.to_u32())) }
-    if name == "%set-reach" { return .Some(.SetFilled(FILLED_REACH.to_u32())) }
-    if name == "%has-fill" { return .Some(.FilledCell(FILLED_POINTER.to_u32())) }
-    if name == "%set-filled" { return .Some(.SetFilled(FILLED_COUNT.to_u32())) }
-    if name == "%set-storage" { return .Some(.SetFilled(FILLED_STORAGE.to_u32())) }
-    if name == "%new-filled" { return .Some(.Ask(.NewFilled)) }
-    if name == "%copy-filled" { return .Some(.Ask(.CopyFilled)) }
-    if name == "%grow" { return .Some(.Ask(.Grow)) }
-    if name == "MAX" { return .Some(.Maximum) }
-    if name == "MIN" { return .Some(.Minimum) }
-    if name == "CHAR-CODE" { return .Some(.CharCode) }
-    if name == "%code-char" { return .Some(.CodeChar) }
-    if name == "%set-car" { return .Some(.SetCar) }
-    if name == "%set-cdr" { return .Some(.SetCdr) }
-    if name == "SYMBOL-VALUE" { return .Some(.ValueOf) }
-    if name == "%set-value" { return .Some(.SetValue) }
-    if name == "%old-value" { return .Some(.OldValue) }
-    if name == "%unbind" { return .Some(.Unbind) }
-    if name == "%bind-tls" { return .Some(.BindTls) }
-    if name == "%unbind-tls" { return .Some(.UnbindTls) }
-    if name == "%make-thread" { return .Some(.Ask(.MakeThread)) }
-    if name == "%join-thread" { return .Some(.Ask(.JoinThread)) }
-    if name == "%thread-alive-p" { return .Some(.Ask(.ThreadAliveP)) }
-    if name == "%current-thread" { return .Some(.Ask(.CurrentThread)) }
-    if name == "%all-threads" { return .Some(.Ask(.AllThreads)) }
-    if name == "%make-lock" { return .Some(.Ask(.MakeLock)) }
-    if name == "%acquire-lock" { return .Some(.Ask(.AcquireLock)) }
-    if name == "%release-lock" { return .Some(.Ask(.ReleaseLock)) }
-    if name == "%make-cv" { return .Some(.Ask(.MakeCv)) }
-    if name == "%cv-wait" { return .Some(.Ask(.CvWait)) }
-    if name == "%cv-notify" { return .Some(.Ask(.CvNotify)) }
-    if name == "%ffi-open" { return .Some(.Ask(.FfiOpen)) }
-    if name == "%ffi-close" { return .Some(.Ask(.FfiClose)) }
-    if name == "%ffi-sym" { return .Some(.Ask(.FfiSym)) }
-    if name == "%ffi-alloc" { return .Some(.Ask(.FfiAlloc)) }
-    if name == "%ffi-free" { return .Some(.Ask(.FfiFree)) }
-    if name == "%ffi-null-p" { return .Some(.Ask(.FfiNullP)) }
-    if name == "%ffi-address" { return .Some(.Ask(.FfiAddress)) }
-    if name == "%ffi-make-ptr" { return .Some(.Ask(.FfiMakePtr)) }
-    if name == "%ffi-ref" { return .Some(.Ask(.FfiRef)) }
-    if name == "%set-foreign-ref" { return .Some(.Ask(.FfiSetRef)) }
-    if name == "%ffi-call" { return .Some(.Ask(.FfiCall)) }
-    if name == "%ffi-str-to-lisp" { return .Some(.Ask(.FfiStrToLisp)) }
-    if name == "%ffi-lisp-to-str" { return .Some(.Ask(.FfiLispToStr)) }
-    if name == "%ffi-errno" { return .Some(.Ask(.FfiErrno)) }
-    if name == "%ffi-pointer-p" { return .Some(.Ask(.FfiPointerP)) }
-    if name == "%ffi-make-callback" { return .Some(.Ask(.FfiMakeCallback)) }
-    if name == "%ffi-free-callback" { return .Some(.Ask(.FfiFreeCallback)) }
-    if name == "%ffi-write-bytes" { return .Some(.Ask(.FfiWriteBytes)) }
-    if name == "%ffi-read-bytes" { return .Some(.Ask(.FfiReadBytes)) }
-    if name == "%proclaim" { return .Some(.Ask(.Proclaim)) }
-    if name == "%draft-special" { return .Some(.Ask(.DraftSpecial)) }
-    if name == "%defined" { return .Some(.Ask(.Defined)) }
-    if name == "%define-symbol-macro" { return .Some(.Ask(.DefineSymbolMacro)) }
-    if name == "%define-constant" { return .Some(.Ask(.DefineConstant)) }
-    if name == "%wrong-type" { return .Some(.Ask(.WrongType)) }
-    if name == "%string" { return .Some(.Ask(.StringOf)) }
-    if name == "%string-upcase" { return .Some(.Ask(.Upcase)) }
-    if name == "%reverse-string" { return .Some(.Ask(.ReverseString)) }
-    if name == "%refuse" { return .Some(.Ask(.Refuse)) }
-    if name == "%malformed" { return .Some(.Ask(.Blame)) }
-    if name == "%symbol-from" { return .Some(.Ask(.SymbolFrom)) }
-    if name == "%new-table" { return .Some(.Ask(.NewTable)) }
-    if name == "%find-entry" { return .Some(.Ask(.FindEntry)) }
-    if name == "%put-entry" { return .Some(.Ask(.PutEntry)) }
-    if name == "%remove-entry" { return .Some(.Ask(.RemoveEntry)) }
-    if name == "%clear-table" { return .Some(.Ask(.ClearTable)) }
-    if name == "%same-tables" { return .Some(.Ask(.SameTables)) }
-    if name == "%table-weakness" { return .Some(.Ask(.TableWeakness)) }
-    if name == "%table-test" { return .Some(.TableCell(TABLE_TEST.to_u32())) }
-    if name == "HASH-TABLE-COUNT" { return .Some(.TableCell(TABLE_COUNT.to_u32())) }
-    if name == "%table-used" { return .Some(.TableCell(TABLE_USED.to_u32())) }
-    if name == "%entry-key" { return .Some(.Entry(0)) }
-    if name == "%entry-value" { return .Some(.Entry(8)) }
-    if name == "%same-structures" { return .Some(.Ask(.SameStructures)) }
-    if name == "%slot-of" { return .Some(.Ask(.SlotOf)) }
-    if name == "%set-slot-of" { return .Some(.Ask(.SetSlotOf)) }
-    if name == "%structure-number" { return .Some(.Ask(.StructureNumber)) }
-    if name == "%structure-type" { return .Some(.Ask(.StructureType)) }
-    if name == "%warn-unfit" { return .Some(.Ask(.WarnUnfit)) }
-    if name == "%note-constructor" { return .Some(.Ask(.NoteConstructor)) }
-    if name == "%note-reader" { return .Some(.Ask(.NoteReader)) }
-    if name == "%structure-name" { return .Some(.Ask(.StructureName)) }
-    if name == "%has-own-macro" { return .Some(.Ask(.HasOwnMacro)) }
-    if name == "%macro-of" { return .Some(.Ask(.MacroOf)) }
-    if name == "%expand-destructuring-bind" { return .Some(.Ask(.ExpandDestructuring)) }
-    if name == "%check-type-name" { return .Some(.Ask(.CheckTypeName)) }
-    if name == "%define-structure" { return .Some(.Ask(.DefineStructure)) }
-    if name == "%new-symbol" { return .Some(.Ask(.NewSymbol)) }
-    if name == "%define-condition" { return .Some(.Ask(.DefineCondition)) }
-    if name == "%condition-part" { return .Some(.Ask(.ConditionPart)) }
-    if name == "%condition-number" { return .Some(.Ask(.ConditionNumber)) }
-    if name == "%is-condition" { return .Some(.Ask(.IsCondition)) }
-    if name == "%new-condition" { return .Some(.Ask(.NewCondition)) }
-    if name == "%condition-slot" { return .Some(.Ask(.ConditionSlot)) }
-    if name == "%set-condition-slot" { return .Some(.Ask(.SetConditionSlot)) }
-    if name == "%write-out" { return .Some(.Ask(.WriteOut)) }
-    if name == "%send-out" { return .Some(.Ask(.SendOut)) }
-    if name == "%column-of" { return .Some(.Ask(.Column)) }
-    if name == "%end-report" { return .Some(.Ask(.EndReport)) }
-    if name == "%count-reports" { return .Some(.Ask(.CountReports)) }
-    if name == "%copy-of-structure" { return .Some(.Ask(.CopyStructure)) }
-    if name == "%type-fact" { return .Some(.Ask(.TypeFact)) }
-    if name == "%condition-type" { return .Some(.Ask(.ConditionType)) }
-    if name == "%condition-slots" { return .Some(.Ask(.ConditionSlots)) }
-    if name == "%restart-info" { return .Some(.Ask(.RestartInfo)) }
-    if name == "%backtrace" { return .Some(.Ask(.Backtrace)) }
-    if name == "%push-call-limit" { return .Some(.Ask(.PushCallLimit)) }
-    if name == "%pop-call-limit" { return .Some(.Ask(.PopCallLimit)) }
-    if name == "%calls-remaining" { return .Some(.Ask(.CallsRemaining)) }
-    if name == "%get-input" { return .Some(.Ask(.ReadIn)) }
-    if name == "%join" { return .Some(.Ask(.Join)) }
-    if name == "%print" { return .Some(.Ask(.Print)) }
-    if name == "%error-detail" { return .Some(.Ask(.ErrorDetail)) }
-    if name == "%expected-type" { return .Some(.Ask(.ExpectedType)) }
-    if name == "%unhandled" { return .Some(.Ask(.Unhandled)) }
-    if name == "%digits" { return .Some(.Ask(.Digits)) }
-    if name == "%shift" { return .Some(.Ask(.Shift)) }
-    if name == "%bits" { return .Some(.Ask(.Bits)) }
-    if name == "%gcd" { return .Some(.Ask(.Gcd)) }
-    if name == "%signal-wrong" { return .Some(.Ask(.SignalWrong)) }
-    if name == "%unknown-names" { return .Some(.Ask(.UnknownNames)) }
-    if name == "%macro-function" { return .Some(.Ask(.MacroFunction)) }
-    if name == "%set-macro" { return .Some(.Ask(.SetMacroFunction)) }
-    if name == "%to-float" { return .Some(.Ask(.ToFloat)) }
-    if name == "%divide" { return .Some(.Ask(.Divide)) }
-    if name == "%random" { return .Some(.Ask(.Random)) }
-    if name == "%new-random-state" { return .Some(.Ask(.NewRandomState)) }
-    if name == "%float-part" { return .Some(.Ask(.FloatPart)) }
-    if name == "%scale-float" { return .Some(.Ask(.ScaleFloat)) }
-    if name == "%single-float-bits" { return .Some(.Ask(.SingleFloatBits)) }
-    if name == "%double-float-bits" { return .Some(.Ask(.DoubleFloatBits)) }
-    if name == "%bits-single-float" { return .Some(.Ask(.BitsSingleFloat)) }
-    if name == "%bits-double-float" { return .Some(.Ask(.BitsDoubleFloat)) }
-    if name == "%rational" { return .Some(.Ask(.Rational)) }
-    if name == "%complex" { return .Some(.Ask(.Complex)) }
-    if name == "%complex-part" { return .Some(.Ask(.ComplexPart)) }
-    if name == "%irrational" { return .Some(.Ask(.Irrational)) }
-    if name == "%underflow" { return .Some(.Ask(.Underflow)) }
-    if name == "%ratio-part" { return .Some(.Ask(.RatioPart)) }
-    if name == "%equal-folded" { return .Some(.Ask(.EqualFolded)) }
-    if name == "%read-from" { return .Some(.Ask(.ReadFrom)) }
-    if name == "%lay-out" { return .Some(.Ask(.LayOut)) }
-    if name == "%recase" { return .Some(.Ask(.Recase)) }
-    if name == "%char-kind" { return .Some(.Ask(.CharKind)) }
-    if name == "%function-of" { return .Some(.Ask(.FunctionOf)) }
-    if name == "%is-fbound" { return .Some(.Ask(.IsFbound)) }
-    if name == "%new-generic" { return .Some(.Ask(.NewGeneric)) }
-    if name == "%enter-by" { return .Some(.Ask(.EnterBy)) }
-    if name == "%enter-pic" { return .Some(.Ask(.EnterPic)) }
-    if name == "%generic-state" { return .Some(.Ask(.GenericState)) }
-    if name == "%new-funcallable" { return .Some(.Ask(.NewFuncallable)) }
-    if name == "%funcallable-p" { return .Some(.Ask(.FuncallableP)) }
-    if name == "%funcallable-layout" { return .Some(.Ask(.FuncallableLayout)) }
-    if name == "%funcallable-slots" { return .Some(.Ask(.FuncallableSlots)) }
-    if name == "%set-funcallable-fn" { return .Some(.Ask(.SetFuncallableFn)) }
-    if name == "%set-funcallable-layout" { return .Some(.Ask(.SetFuncallableLayout)) }
-    if name == "%set-funcallable-slots" { return .Some(.Ask(.SetFuncallableSlots)) }
-    if name == "%set-accessor" { return .Some(.Ask(.SetAccessor)) }
-    if name == "%set-function" { return .Some(.Ask(.SetFunction)) }
-    if name == "%forget-function" { return .Some(.Ask(.ForgetFunction)) }
-    if name == "%part" { return .Some(.Ask(.Part)) }
-    if name == "%current-package" { return .Some(.Ask(.CurrentPackage)) }
-    if name == "%intern" { return .Some(.Ask(.Intern)) }
-    if name == "%find-status" { return .Some(.Ask(.FindStatus)) }
-    if name == "%package-list" { return .Some(.Ask(.PackageList)) }
-    if name == "%change-package" { return .Some(.Ask(.ChangePackage)) }
-    if name == "%error" { return .Some(.Ask(.SignalError)) }
-    if name == "%defpackage" { return .Some(.Ask(.DefinePackage)) }
-    if name == "%in-package" { return .Some(.Ask(.InPackage)) }
-    if name == "%find-package" { return .Some(.Ask(.FindPackage)) }
-    if name == "%package-name" { return .Some(.Ask(.PackageName)) }
-    if name == "%symbol-package" { return .Some(.Ask(.SymbolPackage)) }
-    .None
+    if name.len() == 0 { return .None }
+    match name.byte(0) {
+        37 => { // '%'
+            if name.len() <= 1 { return .None }
+            match name.byte(1) {
+                97 => { // 'a'
+                    if name == "%and" { return .Some(.Bits(.And)) }
+                    if name == "%argument-at" { return .Some(.ArgumentAt) }
+                    if name == "%all-threads" { return .Some(.Ask(.AllThreads)) }
+                    if name == "%acquire-lock" { return .Some(.Ask(.AcquireLock)) }
+                    .None
+                }
+                98 => { // 'b'
+                    if name == "%bits-length" { return .Some(.RawLength) }
+                    if name == "%bits-of" { return .Some(.Ask(.BitsOf)) }
+                    if name == "%bit-operation" { return .Some(.Ask(.BitOperation)) }
+                    if name == "%bind-tls" { return .Some(.BindTls) }
+                    if name == "%backtrace" { return .Some(.Ask(.Backtrace)) }
+                    if name == "%bits" { return .Some(.Ask(.Bits)) }
+                    if name == "%bits-single-float" { return .Some(.Ask(.BitsSingleFloat)) }
+                    if name == "%bits-double-float" { return .Some(.Ask(.BitsDoubleFloat)) }
+                    .None
+                }
+                99 => { // 'c'
+                    if name == "%clock-usec" { return .Some(.Ask(.ClockUsec)) }
+                    if name == "%cancel-finalization" { return .Some(.Ask(.CancelFinalization)) }
+                    if name == "%conses" { return .Some(.Conses) }
+                    if name == "%copy-filled" { return .Some(.Ask(.CopyFilled)) }
+                    if name == "%code-char" { return .Some(.CodeChar) }
+                    if name == "%current-thread" { return .Some(.Ask(.CurrentThread)) }
+                    if name == "%cv-wait" { return .Some(.Ask(.CvWait)) }
+                    if name == "%cv-notify" { return .Some(.Ask(.CvNotify)) }
+                    if name == "%clear-table" { return .Some(.Ask(.ClearTable)) }
+                    if name == "%check-type-name" { return .Some(.Ask(.CheckTypeName)) }
+                    if name == "%condition-part" { return .Some(.Ask(.ConditionPart)) }
+                    if name == "%condition-number" { return .Some(.Ask(.ConditionNumber)) }
+                    if name == "%condition-slot" { return .Some(.Ask(.ConditionSlot)) }
+                    if name == "%column-of" { return .Some(.Ask(.Column)) }
+                    if name == "%count-reports" { return .Some(.Ask(.CountReports)) }
+                    if name == "%copy-of-structure" { return .Some(.Ask(.CopyStructure)) }
+                    if name == "%condition-type" { return .Some(.Ask(.ConditionType)) }
+                    if name == "%condition-slots" { return .Some(.Ask(.ConditionSlots)) }
+                    if name == "%calls-remaining" { return .Some(.Ask(.CallsRemaining)) }
+                    if name == "%complex" { return .Some(.Ask(.Complex)) }
+                    if name == "%complex-part" { return .Some(.Ask(.ComplexPart)) }
+                    if name == "%char-kind" { return .Some(.Ask(.CharKind)) }
+                    if name == "%current-package" { return .Some(.Ask(.CurrentPackage)) }
+                    if name == "%change-package" { return .Some(.Ask(.ChangePackage)) }
+                    .None
+                }
+                100 => { // 'd'
+                    if name == "%draft-special" { return .Some(.Ask(.DraftSpecial)) }
+                    if name == "%defined" { return .Some(.Ask(.Defined)) }
+                    if name == "%define-symbol-macro" { return .Some(.Ask(.DefineSymbolMacro)) }
+                    if name == "%define-constant" { return .Some(.Ask(.DefineConstant)) }
+                    if name == "%define-structure" { return .Some(.Ask(.DefineStructure)) }
+                    if name == "%define-condition" { return .Some(.Ask(.DefineCondition)) }
+                    if name == "%digits" { return .Some(.Ask(.Digits)) }
+                    if name == "%divide" { return .Some(.Ask(.Divide)) }
+                    if name == "%double-float-bits" { return .Some(.Ask(.DoubleFloatBits)) }
+                    if name == "%defpackage" { return .Some(.Ask(.DefinePackage)) }
+                    .None
+                }
+                101 => { // 'e'
+                    if name == "%equal-bits" { return .Some(.Ask(.EqualBits)) }
+                    if name == "%entry-key" { return .Some(.Entry(0)) }
+                    if name == "%entry-value" { return .Some(.Entry(8)) }
+                    if name == "%expand-destructuring-bind" { return .Some(.Ask(.ExpandDestructuring)) }
+                    if name == "%end-report" { return .Some(.Ask(.EndReport)) }
+                    if name == "%error-detail" { return .Some(.Ask(.ErrorDetail)) }
+                    if name == "%expected-type" { return .Some(.Ask(.ExpectedType)) }
+                    if name == "%equal-folded" { return .Some(.Ask(.EqualFolded)) }
+                    if name == "%enter-by" { return .Some(.Ask(.EnterBy)) }
+                    if name == "%enter-pic" { return .Some(.Ask(.EnterPic)) }
+                    if name == "%error" { return .Some(.Ask(.SignalError)) }
+                    .None
+                }
+                102 => { // 'f'
+                    if name == "%file-open" { return .Some(.Ask(.FileOpen)) }
+                    if name == "%file-close" { return .Some(.Ask(.FileClose)) }
+                    if name == "%file-read" { return .Some(.Ask(.FileRead)) }
+                    if name == "%file-write" { return .Some(.Ask(.FileWrite)) }
+                    if name == "%file-delete" { return .Some(.Ask(.FileDelete)) }
+                    if name == "%file-truename" { return .Some(.Ask(.FileTruename)) }
+                    if name == "%file-seek" { return .Some(.Ask(.FileSeek)) }
+                    if name == "%file-read-byte" { return .Some(.Ask(.FileReadByte)) }
+                    if name == "%file-write-byte" { return .Some(.Ask(.FileWriteByte)) }
+                    if name == "%file-read-bytes" { return .Some(.Ask(.FileReadBytes)) }
+                    if name == "%file-write-bytes" { return .Some(.Ask(.FileWriteBytes)) }
+                    if name == "%file-mtime" { return .Some(.Ask(.FileMtime)) }
+                    if name == "%finalize" { return .Some(.Ask(.Finalize)) }
+                    if name == "%filled" { return .Some(.FilledCell(FILLED_COUNT.to_u32())) }
+                    if name == "%ffi-open" { return .Some(.Ask(.FfiOpen)) }
+                    if name == "%ffi-close" { return .Some(.Ask(.FfiClose)) }
+                    if name == "%ffi-sym" { return .Some(.Ask(.FfiSym)) }
+                    if name == "%ffi-alloc" { return .Some(.Ask(.FfiAlloc)) }
+                    if name == "%ffi-free" { return .Some(.Ask(.FfiFree)) }
+                    if name == "%ffi-null-p" { return .Some(.Ask(.FfiNullP)) }
+                    if name == "%ffi-address" { return .Some(.Ask(.FfiAddress)) }
+                    if name == "%ffi-make-ptr" { return .Some(.Ask(.FfiMakePtr)) }
+                    if name == "%ffi-ref" { return .Some(.Ask(.FfiRef)) }
+                    if name == "%ffi-call" { return .Some(.Ask(.FfiCall)) }
+                    if name == "%ffi-str-to-lisp" { return .Some(.Ask(.FfiStrToLisp)) }
+                    if name == "%ffi-lisp-to-str" { return .Some(.Ask(.FfiLispToStr)) }
+                    if name == "%ffi-errno" { return .Some(.Ask(.FfiErrno)) }
+                    if name == "%ffi-pointer-p" { return .Some(.Ask(.FfiPointerP)) }
+                    if name == "%ffi-make-callback" { return .Some(.Ask(.FfiMakeCallback)) }
+                    if name == "%ffi-free-callback" { return .Some(.Ask(.FfiFreeCallback)) }
+                    if name == "%ffi-write-bytes" { return .Some(.Ask(.FfiWriteBytes)) }
+                    if name == "%ffi-read-bytes" { return .Some(.Ask(.FfiReadBytes)) }
+                    if name == "%find-entry" { return .Some(.Ask(.FindEntry)) }
+                    if name == "%float-part" { return .Some(.Ask(.FloatPart)) }
+                    if name == "%function-of" { return .Some(.Ask(.FunctionOf)) }
+                    if name == "%funcallable-p" { return .Some(.Ask(.FuncallableP)) }
+                    if name == "%funcallable-layout" { return .Some(.Ask(.FuncallableLayout)) }
+                    if name == "%funcallable-slots" { return .Some(.Ask(.FuncallableSlots)) }
+                    if name == "%forget-function" { return .Some(.Ask(.ForgetFunction)) }
+                    if name == "%find-status" { return .Some(.Ask(.FindStatus)) }
+                    if name == "%find-package" { return .Some(.Ask(.FindPackage)) }
+                    .None
+                }
+                103 => { // 'g'
+                    if name == "%getenv" { return .Some(.Ask(.GetEnv)) }
+                    if name == "%gc" { return .Some(.Ask(.Gc)) }
+                    if name == "%grow" { return .Some(.Ask(.Grow)) }
+                    if name == "%get-input" { return .Some(.Ask(.ReadIn)) }
+                    if name == "%gcd" { return .Some(.Ask(.Gcd)) }
+                    if name == "%generic-state" { return .Some(.Ask(.GenericState)) }
+                    .None
+                }
+                104 => { // 'h'
+                    if name == "%homedir" { return .Some(.Ask(.Homedir)) }
+                    if name == "%has-fill" { return .Some(.FilledCell(FILLED_POINTER.to_u32())) }
+                    if name == "%has-own-macro" { return .Some(.Ask(.HasOwnMacro)) }
+                    .None
+                }
+                105 => { // 'i'
+                    if name == "%is-condition" { return .Some(.Ask(.IsCondition)) }
+                    if name == "%irrational" { return .Some(.Ask(.Irrational)) }
+                    if name == "%is-fbound" { return .Some(.Ask(.IsFbound)) }
+                    if name == "%intern" { return .Some(.Ask(.Intern)) }
+                    if name == "%in-package" { return .Some(.Ask(.InPackage)) }
+                    .None
+                }
+                106 => { // 'j'
+                    if name == "%join-thread" { return .Some(.Ask(.JoinThread)) }
+                    if name == "%join" { return .Some(.Ask(.Join)) }
+                    .None
+                }
+                108 => { // 'l'
+                    if name == "%list*" { return .Some(.ListStar) }
+                    if name == "%list-dir" { return .Some(.Ask(.ListDir)) }
+                    if name == "%local-zone" { return .Some(.Ask(.LocalZone)) }
+                    if name == "%last" { return .Some(.Last) }
+                    if name == "%lay-out" { return .Some(.Ask(.LayOut)) }
+                    .None
+                }
+                109 => { // 'm'
+                    if name == "%mkdir" { return .Some(.Ask(.FileMkdir)) }
+                    if name == "%make-weak-pointer" { return .Some(.Ask(.MakeWeakPointer)) }
+                    if name == "%make-string" { return .Some(.Ask(.MakeString)) }
+                    if name == "%make-bits" { return .Some(.Ask(.MakeBits)) }
+                    if name == "%make-octets" { return .Some(.Ask(.MakeOctets)) }
+                    if name == "%make-vector" { return .Some(.Ask(.MakeVector)) }
+                    if name == "%make-thread" { return .Some(.Ask(.MakeThread)) }
+                    if name == "%make-lock" { return .Some(.Ask(.MakeLock)) }
+                    if name == "%make-cv" { return .Some(.Ask(.MakeCv)) }
+                    if name == "%malformed" { return .Some(.Ask(.Blame)) }
+                    if name == "%macro-of" { return .Some(.Ask(.MacroOf)) }
+                    if name == "%macro-function" { return .Some(.Ask(.MacroFunction)) }
+                    .None
+                }
+                110 => { // 'n'
+                    if name == "%namestring" { return .Some(.Ask(.Namestring)) }
+                    if name == "%new-filled" { return .Some(.Ask(.NewFilled)) }
+                    if name == "%new-table" { return .Some(.Ask(.NewTable)) }
+                    if name == "%note-constructor" { return .Some(.Ask(.NoteConstructor)) }
+                    if name == "%note-reader" { return .Some(.Ask(.NoteReader)) }
+                    if name == "%new-symbol" { return .Some(.Ask(.NewSymbol)) }
+                    if name == "%new-condition" { return .Some(.Ask(.NewCondition)) }
+                    if name == "%new-random-state" { return .Some(.Ask(.NewRandomState)) }
+                    if name == "%new-generic" { return .Some(.Ask(.NewGeneric)) }
+                    if name == "%new-funcallable" { return .Some(.Ask(.NewFuncallable)) }
+                    .None
+                }
+                111 => { // 'o'
+                    if name == "%or" { return .Some(.Bits(.Or)) }
+                    if name == "%octets-length" { return .Some(.RawLength) }
+                    if name == "%octets-of" { return .Some(.Ask(.OctetsOf)) }
+                    if name == "%old-value" { return .Some(.OldValue) }
+                    .None
+                }
+                112 => { // 'p'
+                    if name == "%parse-pathname" { return .Some(.Ask(.ParsePathname)) }
+                    if name == "%poll-fd" { return .Some(.Ask(.PollFd)) }
+                    if name == "%proclaim" { return .Some(.Ask(.Proclaim)) }
+                    if name == "%put-entry" { return .Some(.Ask(.PutEntry)) }
+                    if name == "%push-call-limit" { return .Some(.Ask(.PushCallLimit)) }
+                    if name == "%pop-call-limit" { return .Some(.Ask(.PopCallLimit)) }
+                    if name == "%print" { return .Some(.Ask(.Print)) }
+                    if name == "%part" { return .Some(.Ask(.Part)) }
+                    if name == "%package-list" { return .Some(.Ask(.PackageList)) }
+                    if name == "%package-name" { return .Some(.Ask(.PackageName)) }
+                    .None
+                }
+                113 => { if name == "%quotient" { .Some(.Quotient) } else { .None } } // 'q'
+                114 => { // 'r'
+                    if name == "%rename" { return .Some(.Ask(.FileRename)) }
+                    if name == "%reach" { return .Some(.FilledCell(FILLED_REACH.to_u32())) }
+                    if name == "%release-lock" { return .Some(.Ask(.ReleaseLock)) }
+                    if name == "%reverse-string" { return .Some(.Ask(.ReverseString)) }
+                    if name == "%refuse" { return .Some(.Ask(.Refuse)) }
+                    if name == "%remove-entry" { return .Some(.Ask(.RemoveEntry)) }
+                    if name == "%restart-info" { return .Some(.Ask(.RestartInfo)) }
+                    if name == "%random" { return .Some(.Ask(.Random)) }
+                    if name == "%rational" { return .Some(.Ask(.Rational)) }
+                    if name == "%ratio-part" { return .Some(.Ask(.RatioPart)) }
+                    if name == "%read-from" { return .Some(.Ask(.ReadFrom)) }
+                    if name == "%recase" { return .Some(.Ask(.Recase)) }
+                    .None
+                }
+                115 => { // 's'
+                    if name == "%set-svref" { return .Some(.SetSvref) }
+                    if name == "%set-aref" { return .Some(.SetAref) }
+                    if name == "%set-gethash" { return .Some(.SetGetHash) }
+                    if name == "%same-pathnames" { return .Some(.Ask(.SamePathnames)) }
+                    if name == "%sleep" { return .Some(.Ask(.Sleep)) }
+                    if name == "%sock-close" { return .Some(.Ask(.SockClose)) }
+                    if name == "%sock-local-port" { return .Some(.Ask(.SockLocalPort)) }
+                    if name == "%sock-read" { return .Some(.Ask(.SockRead)) }
+                    if name == "%sock-write" { return .Some(.Ask(.SockWrite)) }
+                    if name == "%sock-listen" { return .Some(.Ask(.SockListen)) }
+                    if name == "%steps" { return .Some(.Steps) }
+                    if name == "%string-length" { return .Some(.StringLength) }
+                    if name == "%storage" { return .Some(.FilledCell(FILLED_STORAGE.to_u32())) }
+                    if name == "%set-view-target" { return .Some(.SetFilled(VIEW_TARGET.to_u32())) }
+                    if name == "%set-view-offset" { return .Some(.SetFilled(VIEW_OFFSET.to_u32())) }
+                    if name == "%set-view-size" { return .Some(.SetFilled(VIEW_SIZE.to_u32())) }
+                    if name == "%set-reach" { return .Some(.SetFilled(FILLED_REACH.to_u32())) }
+                    if name == "%set-filled" { return .Some(.SetFilled(FILLED_COUNT.to_u32())) }
+                    if name == "%set-storage" { return .Some(.SetFilled(FILLED_STORAGE.to_u32())) }
+                    if name == "%set-car" { return .Some(.SetCar) }
+                    if name == "%set-cdr" { return .Some(.SetCdr) }
+                    if name == "%set-value" { return .Some(.SetValue) }
+                    if name == "%set-foreign-ref" { return .Some(.Ask(.FfiSetRef)) }
+                    if name == "%string" { return .Some(.Ask(.StringOf)) }
+                    if name == "%string-upcase" { return .Some(.Ask(.Upcase)) }
+                    if name == "%symbol-from" { return .Some(.Ask(.SymbolFrom)) }
+                    if name == "%same-tables" { return .Some(.Ask(.SameTables)) }
+                    if name == "%same-structures" { return .Some(.Ask(.SameStructures)) }
+                    if name == "%slot-of" { return .Some(.Ask(.SlotOf)) }
+                    if name == "%set-slot-of" { return .Some(.Ask(.SetSlotOf)) }
+                    if name == "%structure-number" { return .Some(.Ask(.StructureNumber)) }
+                    if name == "%structure-type" { return .Some(.Ask(.StructureType)) }
+                    if name == "%structure-name" { return .Some(.Ask(.StructureName)) }
+                    if name == "%set-condition-slot" { return .Some(.Ask(.SetConditionSlot)) }
+                    if name == "%send-out" { return .Some(.Ask(.SendOut)) }
+                    if name == "%shift" { return .Some(.Ask(.Shift)) }
+                    if name == "%signal-wrong" { return .Some(.Ask(.SignalWrong)) }
+                    if name == "%set-macro" { return .Some(.Ask(.SetMacroFunction)) }
+                    if name == "%scale-float" { return .Some(.Ask(.ScaleFloat)) }
+                    if name == "%single-float-bits" { return .Some(.Ask(.SingleFloatBits)) }
+                    if name == "%set-funcallable-fn" { return .Some(.Ask(.SetFuncallableFn)) }
+                    if name == "%set-funcallable-layout" { return .Some(.Ask(.SetFuncallableLayout)) }
+                    if name == "%set-funcallable-slots" { return .Some(.Ask(.SetFuncallableSlots)) }
+                    if name == "%set-accessor" { return .Some(.Ask(.SetAccessor)) }
+                    if name == "%set-function" { return .Some(.Ask(.SetFunction)) }
+                    if name == "%symbol-package" { return .Some(.Ask(.SymbolPackage)) }
+                    .None
+                }
+                116 => { // 't'
+                    if name == "%tcp-listen" { return .Some(.Ask(.TcpListen)) }
+                    if name == "%tcp-accept" { return .Some(.Ask(.TcpAccept)) }
+                    if name == "%tcp-connect" { return .Some(.Ask(.TcpConnect)) }
+                    if name == "%tls-connect" { return .Some(.Ask(.TlsConnect)) }
+                    if name == "%tls-accept" { return .Some(.Ask(.TlsAccept)) }
+                    if name == "%tls-read" { return .Some(.Ask(.TlsRead)) }
+                    if name == "%tls-write" { return .Some(.Ask(.TlsWrite)) }
+                    if name == "%tls-listen" { return .Some(.Ask(.TlsListen)) }
+                    if name == "%tls-info" { return .Some(.Ask(.TlsInfo)) }
+                    if name == "%tls-close" { return .Some(.Ask(.TlsClose)) }
+                    if name == "%thread-alive-p" { return .Some(.Ask(.ThreadAliveP)) }
+                    if name == "%table-weakness" { return .Some(.Ask(.TableWeakness)) }
+                    if name == "%table-test" { return .Some(.TableCell(TABLE_TEST.to_u32())) }
+                    if name == "%table-used" { return .Some(.TableCell(TABLE_USED.to_u32())) }
+                    if name == "%type-fact" { return .Some(.Ask(.TypeFact)) }
+                    if name == "%to-float" { return .Some(.Ask(.ToFloat)) }
+                    .None
+                }
+                117 => { // 'u'
+                    if name == "%unix-time" { return .Some(.Ask(.UnixTime)) }
+                    if name == "%udp-open" { return .Some(.Ask(.UdpOpen)) }
+                    if name == "%udp-send" { return .Some(.Ask(.UdpSend)) }
+                    if name == "%udp-recv" { return .Some(.Ask(.UdpRecv)) }
+                    if name == "%unbind" { return .Some(.Unbind) }
+                    if name == "%unbind-tls" { return .Some(.UnbindTls) }
+                    if name == "%unhandled" { return .Some(.Ask(.Unhandled)) }
+                    if name == "%unknown-names" { return .Some(.Ask(.UnknownNames)) }
+                    if name == "%underflow" { return .Some(.Ask(.Underflow)) }
+                    .None
+                }
+                118 => { // 'v'
+                    if name == "%vector-length" { return .Some(.VectorLength) }
+                    if name == "%vector-of" { return .Some(.Ask(.VectorOf)) }
+                    if name == "%view-target" { return .Some(.FilledCell(VIEW_TARGET.to_u32())) }
+                    if name == "%view-offset" { return .Some(.FilledCell(VIEW_OFFSET.to_u32())) }
+                    if name == "%view-size" { return .Some(.FilledCell(VIEW_SIZE.to_u32())) }
+                    .None
+                }
+                119 => { // 'w'
+                    if name == "%weak-pointer-p" { return .Some(.Ask(.WeakPointerP)) }
+                    if name == "%weak-pointer-value" { return .Some(.Ask(.WeakPointerValue)) }
+                    if name == "%weak-dead-p" { return .Some(.Ask(.WeakPointerDeadP)) }
+                    if name == "%wrong-type" { return .Some(.Ask(.WrongType)) }
+                    if name == "%warn-unfit" { return .Some(.Ask(.WarnUnfit)) }
+                    if name == "%write-out" { return .Some(.Ask(.WriteOut)) }
+                    .None
+                }
+                120 => { if name == "%xor" { .Some(.Bits(.Xor)) } else { .None } } // 'x'
+                _ => .None
+            }
+        }
+        42 => { if name == "*" { .Some(.Arithmetic(.Multiply)) } else { .None } } // '*'
+        43 => { if name == "+" { .Some(.Arithmetic(.Add)) } else { .None } } // '+'
+        45 => { if name == "-" { .Some(.Arithmetic(.Subtract)) } else { .None } } // '-'
+        49 => { // '1'
+            if name == "1+" { return .Some(.Increment) }
+            if name == "1-" { return .Some(.Decrement) }
+            .None
+        }
+        65 => { if name == "AREF" { .Some(.Aref) } else { .None } } // 'A'
+        67 => { // 'C'
+            if name == "CONS" { return .Some(.Cons) }
+            if name == "CAR" { return .Some(.Car) }
+            if name == "CDR" { return .Some(.Cdr) }
+            if name == "CADR" { return .Some(.Second) }
+            if name == "CADDR" { return .Some(.Third) }
+            if name == "CAAR" { return .Some(.Caar) }
+            if name == "CDDR" { return .Some(.Cddr) }
+            if name == "CHAR" { return .Some(.Char) }
+            if name == "CHAR-CODE" { return .Some(.CharCode) }
+            .None
+        }
+        70 => { // 'F'
+            if name == "FIRST" { return .Some(.Car) }
+            if name == "FOURTH" { return .Some(.Fourth) }
+            .None
+        }
+        72 => { if name == "HASH-TABLE-COUNT" { .Some(.TableCell(TABLE_COUNT.to_u32())) } else { .None } } // 'H'
+        76 => { // 'L'
+            if name == "LIST" { return .Some(.List) }
+            if name == "LIST*" { return .Some(.ListStar) }
+            .None
+        }
+        77 => { // 'M'
+            if name == "MOD" { return .Some(.Modulo) }
+            if name == "MAX" { return .Some(.Maximum) }
+            if name == "MIN" { return .Some(.Minimum) }
+            .None
+        }
+        82 => { // 'R'
+            if name == "REM" { return .Some(.Remainder) }
+            if name == "REST" { return .Some(.Cdr) }
+            .None
+        }
+        83 => { // 'S'
+            if name == "SECOND" { return .Some(.Second) }
+            if name == "SVREF" { return .Some(.Svref) }
+            if name == "SYMBOL-VALUE" { return .Some(.ValueOf) }
+            .None
+        }
+        84 => { if name == "THIRD" { .Some(.Third) } else { .None } } // 'T'
+        _ => .None
+    }
 }
 
 @inline(never) fn read_if(mut rt: Rt, mut t: Tree, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
