@@ -418,3 +418,65 @@ test "leaf_bignum_ash_right_stub handles positive bignums, demotion, and safe fa
         assert cf_z == 0 && clob_z == 0 && got_z == 0 && after_z == before_oom
     } }
 }
+
+test "fused leaf_bignum_and_stub handles reuse, allocating fallback, demotion, and safe OOM" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let rt = Rt.new(Memory { bytes: 1048576 }) catch { _ => { assert false; return } }
+        ctx_set(rt, CTX_HEAP_LIMIT, rt.collect_at)
+
+        let mask256 = mk_test_big(mut rt, [0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0])
+        let s_fit = mk_test_big(mut rt, [0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210, 0x0f0f_0f0f_0f0f_0f0f, 0x8000_0000_0000_0000, 0])
+        let s_over = mk_test_big(mut rt, [0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210, 0x0f0f_0f0f_0f0f_0f0f, 0x8000_0000_0000_0000, 1])
+        let s_short = mk_test_big(mut rt, [0xffff_0000_ffff_0000u64, 0x0000_ffff_0000_ffff, 0x3333_3333_3333_3333])
+        let s_eq_a = mk_test_big(mut rt, [0x00ff_00ff_00ff_00ffu64, 0x0000_0000_0000_0001])
+        let s_eq_b = mk_test_big(mut rt, [0xffff_ffff_ffff_ffffu64, 0x0000_0000_0000_0003])
+        let hi_bit = mk_test_big(mut rt, [0x8000_0000_0000_0000u64, 0])
+        let disjoint = mk_test_big(mut rt, [0u64, 1])
+        let neg = mk_test_big(mut rt, [0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_fffe])
+        let big17 = mk_test_big(mut rt, [1u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+
+        // Reuse hits do not advance ALLOC.
+        let before_r = ctx_get(rt, CTX_ALLOC)
+        let (cf_r1, got_r1, _, after_r1, clob_r1) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_AND, s_fit, mask256)
+        assert cf_r1 == 0 && clob_r1 == 0 && got_r1 == s_fit && after_r1 == before_r
+        let (cf_r2, got_r2, _, after_r2, clob_r2) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_AND, mask256, s_short)
+        assert cf_r2 == 0 && clob_r2 == 0 && got_r2 == s_short && after_r2 == before_r
+        let (cf_r3, got_r3, _, after_r3, clob_r3) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_AND, s_eq_a, s_eq_b)
+        assert cf_r3 == 0 && clob_r3 == 0 && got_r3 == s_eq_a && after_r3 == before_r
+        let (cf_r4, got_r4, _, after_r4, clob_r4) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_AND, s_eq_b, s_eq_a)
+        assert cf_r4 == 0 && clob_r4 == 0 && got_r4 == s_eq_a && after_r4 == before_r
+
+        // Non-reuse hits allocate directly via the fused tail and match bignum.logic(.And).
+        let alloc_pairs: [(u64, u64); 4] = [
+            (s_over, mask256), (s_fit, s_short), (s_short, s_eq_b), (hi_bit, disjoint)
+        ]
+        for (x, y) in alloc_pairs {
+            let xa = words_of(x)
+            let yb = words_of(y)
+            let want_w = zeros(bignum.logic_room(xa.len(), yb.len()))
+            want_w.truncate(bignum.logic(.And, xa, yb, mut want_w))
+            let want = integer_of(mut rt, want_w) catch { _ => 0 }
+            let (cf, got, _, _, clob) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_AND, x, y)
+            assert cf == 0 && clob == 0
+            if !is_fixnum(want) { check_integer(got - TAG_OBJECT) }
+            assert if is_fixnum(want) { got == want } else { is_same_integer(got, want) }
+        }
+
+        // Fallbacks: fixnum, negative, >16 limbs, non-integer preserve rax/rdx/ALLOC.
+        let before_fb = ctx_get(rt, CTX_ALLOC)
+        for (x, y) in [(s_fit, 14u64), (14u64, s_fit), (s_fit, neg), (big17, mask256), (s_fit, rt.nil)] {
+            let (cf, rax, rdx, after, clob) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_AND, x, y)
+            assert cf == 1 && clob == 0 && rax == y && rdx == x && after == before_fb
+        }
+
+        // OOM: non-reuse allocating case returns CF=1 preserving rax/rdx/ALLOC; reuse and fixnum demotion succeed.
+        ctx_set(rt, CTX_HEAP_LIMIT, ctx_get(rt, CTX_ALLOC))
+        let before_oom = ctx_get(rt, CTX_ALLOC)
+        let (cf_o, rax_o, rdx_o, after_o, clob_o) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_AND, s_over, mask256)
+        assert cf_o == 1 && clob_o == 0 && rax_o == mask256 && rdx_o == s_over && after_o == before_oom
+        let (cf_or, got_or, _, after_or, clob_or) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_AND, s_fit, mask256)
+        assert cf_or == 0 && clob_or == 0 && got_or == s_fit && after_or == before_oom
+        let (cf_od, got_od, _, after_od, clob_od) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_AND, hi_bit, disjoint)
+        assert cf_od == 0 && clob_od == 0 && got_od == 0 && after_od == before_oom
+    } }
+}
