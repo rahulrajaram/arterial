@@ -745,6 +745,15 @@ uint64_t arterial_ffi_cb_active_state(void) {
     return (uint64_t)(uintptr_t)t_cb_state_stack[t_cb_depth - 1];
 }
 
+uint32_t arterial_ffi_cb_depth(void) {
+    return t_cb_overflow > 0 ? 0u : t_cb_depth;
+}
+
+uint64_t arterial_ffi_cb_state_at(uint32_t idx) {
+    if (t_cb_overflow > 0 || idx >= t_cb_depth) return 0;
+    return (uint64_t)(uintptr_t)t_cb_state_stack[idx];
+}
+
 uint64_t arterial_ffi_cb_unregistered_refusals(void) {
     return atomic_load_explicit(&g_unregistered_refusals, memory_order_relaxed);
 }

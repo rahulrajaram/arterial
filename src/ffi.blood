@@ -330,6 +330,41 @@ fn ffi_free_temps(temps: Vec<u64>) needs { Sys } {
     for p in temps { Sys.ffi_free(p) }
 }
 
+fn ffi_ensure_shared_symbol(rt: Rt, pkg: u64, name: str, sym: u64, exported: u64) needs { Sys, std.Unsafe } {
+    let (np, nl) = write_pkg_name_scratch(rt, name)
+    let sym_out = rt.ctx + PAGE + OUTPUT_BUFFER + 1024
+    if Sys.sym_table_find(rt.shared, pkg, np, nl, sym_out) == 0 || load(sym_out) == 0 {
+        Sys.sym_table_put(rt.shared, pkg, np, nl, sym, exported)
+    }
+}
+
+/// Ensures `ArterialShared` mirrors contain the metadata that `cb_rt` reads with `is_worker = true`
+/// on both single-threaded (`!mt`) and multi-threaded (`mt`) main-thread callbacks.
+/// In `mt` mode, avoids `sym_table_reset` so concurrent workers never lose newly interned symbols.
+fn ffi_sync_shared_for_cb(mut rt: Rt) needs { Sys, std.Unsafe } fails { Refused } {
+    if rt.shared == 0 || rt.is_worker { return }
+    let ptr_tag = internal(mut rt, "%foreign-pointer")?
+    let err_kw = intern_keyword(mut rt, "FFI-ERROR")?
+    if is_mt(rt) {
+        ffi_ensure_shared_symbol(rt, INTERNAL_PACKAGE, "%foreign-pointer", ptr_tag, 0)
+        ffi_ensure_shared_symbol(rt, KEYWORD_PACKAGE, "FFI-ERROR", err_kw, 1)
+        return
+    }
+    sync_pending_symbols(mut rt)
+    let kw_int = intern_keyword(mut rt, "INTERNAL")?
+    let kw_ext = intern_keyword(mut rt, "EXTERNAL")?
+    let kw_inh = intern_keyword(mut rt, "INHERITED")?
+    Sys.pkg_set_keywords(rt.shared, kw_int, kw_ext, kw_inh)
+    Sys.shared_set_field(rt.shared, 14, rt.symbol_bytes_used)
+    Sys.shared_set_field(rt.shared, 15, rt.symbol_count)
+    Sys.shared_set_field(rt.shared, 39, rt.symbol_free_head)
+    sync_conditions_to_shared(mut rt)?
+    for i in 1..rt.packages.len() {
+        sync_pkg_to_shared(rt, i)
+        sync_pkg_symbols_to_shared(rt, i)
+    }
+}
+
 /// Dispatches all general CFFI/FFI host requests.
 fn ffi_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     let base = rt.ctx + PAGE
@@ -502,13 +537,17 @@ fn ffi_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             store(state_buf + 21 * 8, rt.collections)
             store(state_buf + 22 * 8, rt.bytes_copied)
             store(state_buf + 23 * 8, rt.allocated)
+            if !rt.is_worker && rt.shared != 0 && !mt && Sys.ffi_cb_len() > 0 && rt.conditions > 0 && rt.structures.len() != Sys.cond_get_global(rt.shared, 4) {
+                ffi_sync_shared_for_cb(mut rt)?
+            }
             let ptr_tag: u64 = try {
                 internal(mut rt, "%foreign-pointer")?
             } catch {
                 Refused { .. } => 0
             }
             store(state_buf + 24 * 8, ptr_tag)
-            store(state_buf + 25 * 8, if rt.is_worker { 1 } else { 0 })
+            store(state_buf + 25 * 8, 1)
+            store(state_buf + 26 * 8, rt.class_sym)
             Sys.ffi_cb_call_enter(state_buf)
             ffi_enter_blocked(rt)
             let rc = Sys.ffi_call(fn_ptr, ret_code, atypes_buf, n_args.to_u32(), avals_buf, retbuf, errbuf, FFI_ERR_LEN)
@@ -527,6 +566,9 @@ fn ffi_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
                 rt.collections = load(state_buf + 21 * 8)
                 rt.bytes_copied = load(state_buf + 22 * 8)
                 rt.allocated = load(state_buf + 23 * 8)
+            }
+            if !rt.is_worker {
+                sync_pending_symbols(mut rt)
             }
             ffi_free_temps(temps)
             if rc != 0 { return ffi_buf_error(mut rt, "foreign-call failed")? }
@@ -579,6 +621,7 @@ fn ffi_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             }
             let rc = Sys.ffi_cb_create(lisp_fn, ret_code, atypes_buf, n_args.to_u32(), retbuf, errbuf, FFI_ERR_LEN)
             if rc != 0 { return ffi_buf_error(mut rt, "make-foreign-callback failed")? }
+            ffi_sync_shared_for_cb(mut rt)?
             ffi_make_ptr(mut rt, load(retbuf))?
         }
         .FfiFreeCallback => {
@@ -779,7 +822,10 @@ fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 
         shared_sym_count_addr: Sys.shared_field_addr(shared, 15)
         shared_sym_free_addr: Sys.shared_field_addr(shared, 39)
         shared_const_addr: Sys.shared_field_addr(shared, 16)
-        is_worker: load(state_buf + 25 * 8) != 0
+        // Always route callback host lookups through `ArterialShared` because `cb_rt` has empty
+        // local `packages`/`structures` vectors even on the main thread.
+        is_worker: true
+        class_sym: load(state_buf + 26 * 8)
         enter_at: Sys.shared_get_field(shared, 22)
         enter_closure_at: Sys.shared_get_field(shared, 35)
         enter_callback_at: enter_cb_at
@@ -803,12 +849,33 @@ fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 
                 cb_rt.extra_segments.push(Segment { rsp: load(at), rbp: load(at + 8), top: load(at + 16) })
             }
         }
+        cb_rt.extra_segments.push(Segment { rsp: outer_rsp, rbp: outer_rbp, top: outer_top })
+    } else {
+        // In `!mt` mode, forward all enclosing `foreign-call` frames (0..depth-1), not just the
+        // innermost one, so a GC inside a nested callback never leaves outer frames dangling.
+        let depth = Sys.ffi_cb_depth()
+        if depth > 0 {
+            for i in 0..depth {
+                let st = Sys.ffi_cb_state_at(i)
+                if st != 0 {
+                    cb_rt.extra_segments.push(Segment { rsp: load(st + 6 * 8), rbp: load(st + 7 * 8), top: load(st + 8 * 8) })
+                }
+            }
+        } else {
+            cb_rt.extra_segments.push(Segment { rsp: outer_rsp, rbp: outer_rbp, top: outer_top })
+        }
     }
-    cb_rt.extra_segments.push(Segment { rsp: outer_rsp, rbp: outer_rbp, top: outer_top })
     for _ in 0..16 { cb_rt.made.push(Made {}) }
 
     if mt {
         sync_rt_from_shared(mut cb_rt)
+    }
+    if cb_rt.class_sym == 0 {
+        let (np_c, nl_c) = write_pkg_name_scratch(cb_rt, "CLASS")
+        let sym_out = ctx + PAGE + OUTPUT_BUFFER + 1024
+        if Sys.sym_table_find(shared, COMMON_LISP, np_c, nl_c, sym_out) != 0 {
+            cb_rt.class_sym = load(sym_out)
+        }
     }
 
     let n_args = Sys.ffi_cb_n_args(cb_idx)
@@ -937,9 +1004,9 @@ fn ffi_callback_dispatch_inner(cb_idx: u64, args_ptr: u64, ret_ptr: u64) -> i32 
         store(state_buf + 14 * 8, cb_rt.collect_at)
         store(state_buf + 15 * 8, cb_rt.kept_end)
         store(state_buf + 17 * 8, cb_rt.constants)
-        store(state_buf + 18 * 8, cb_rt.symbol_bytes_used)
-        store(state_buf + 19 * 8, cb_rt.symbol_count)
-        store(state_buf + 20 * 8, cb_rt.symbol_free_head)
+        store(state_buf + 18 * 8, Sys.shared_get_field(shared, 14))
+        store(state_buf + 19 * 8, Sys.shared_get_field(shared, 15))
+        store(state_buf + 20 * 8, Sys.shared_get_field(shared, 39))
         store(state_buf + 21 * 8, cb_rt.collections)
         store(state_buf + 22 * 8, cb_rt.bytes_copied)
         store(state_buf + 23 * 8, cb_rt.allocated)

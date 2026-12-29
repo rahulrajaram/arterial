@@ -588,3 +588,96 @@ test "ffi nested foreign-call inside callback preserves outer state across GC" {
         }
     }
 }
+
+test "ffi nested main-thread callbacks survive GC, foreign-alloc, and errors (!mt and mt)" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(flet ((run-nested (tag)
+         (let* ((qsort-fn (arterial:foreign-symbol "qsort"))
+                (depth 0)
+                (max-depth 0)
+                (inner-ok t)
+                (outer-keep (list tag 'outer-live 1 2 3))
+                (cb-box (vector nil))
+                (make-buf (lambda (vals)
+                            (let ((b (arterial:foreign-alloc (* (length vals) 4)))
+                                  (i 0))
+                              (dolist (v vals)
+                                (setf (arterial:foreign-ref b :int32 (* i 4)) v)
+                                (setq i (1+ i)))
+                              b)))
+                (read-buf (lambda (b n)
+                            (let ((out nil))
+                              (dotimes (i n)
+                                (push (arterial:foreign-ref b :int32 (* i 4)) out))
+                              (reverse out))))
+                (cmp (arterial:make-foreign-callback
+                       (lambda (a b)
+                         (let ((d (1+ depth)))
+                           (setq depth d)
+                           (when (> d max-depth) (setq max-depth d))
+                           (unwind-protect
+                                (progn
+                                  ;; Exercise foreign-alloc/free, ffi_error, and condition handling inside main-thread callback.
+                                  (let ((tmp (arterial:foreign-alloc 8)))
+                                    (arterial:foreign-free tmp))
+                                  (when (< d 4)
+                                    (let* ((nb 4)
+                                           (sub (funcall make-buf (list (+ 40 d) (- 10 d) (+ 20 d) d))))
+                                      (unwind-protect
+                                           (progn
+                                             (arterial:foreign-call qsort-fn :void
+                                                                    :pointer sub :uint64 nb :uint64 4
+                                                                    :pointer (svref cb-box 0))
+                                             (let ((got (funcall read-buf sub nb)))
+                                               (unless (equal got (list d (- 10 d) (+ 20 d) (+ 40 d)))
+                                                 (setq inner-ok nil))))
+                                        (arterial:foreign-free sub))))
+                                  (when (= d 4)
+                                    ;; Intern BEFORE forcing GC at deepest nested callback to verify symbol-table sync
+                                    ;; and that all outer stack segments are forwarded.
+                                    (let ((s (intern "CB-NESTED-INTERNED")))
+                                      (unless (symbolp s) (setq inner-ok nil)))
+                                    (arterial:gc)
+                                    (let ((caught (handler-case
+                                                      (progn (arterial:foreign-ref nil :int 0) nil)
+                                                    (error () t))))
+                                      (unless caught (setq inner-ok nil))))
+                                  (let ((x (arterial:foreign-ref a :int32 0))
+                                        (y (arterial:foreign-ref b :int32 0)))
+                                    (cond ((< x y) -1) ((> x y) 1) (t 0))))
+                             (setq depth (1- d)))))
+                       :int :pointer :pointer)))
+           (setf (svref cb-box 0) cmp)
+           (let ((top (funcall make-buf '(30 10 20))))
+             (unwind-protect
+                  (progn
+                    ;; Warm helpers on main thread before entering callback.
+                    (arterial:gc)
+                    (handler-case (arterial:foreign-ref nil :int 0) (error () nil))
+                    (let ((w (arterial:foreign-alloc 4))) (arterial:foreign-free w))
+                    (symbolp (intern "CB-NESTED-WARM"))
+                    (find-symbol "CB-NESTED-WARM")
+                    (arterial:foreign-call qsort-fn :void :pointer top :uint64 3 :uint64 4 :pointer cmp)
+                    (list tag
+                          (funcall read-buf top 3)
+                          max-depth
+                          inner-ok
+                          (equal outer-keep (list tag 'outer-live 1 2 3))
+                          (not (null (find-symbol "CB-NESTED-INTERNED")))))
+               (arterial:foreign-free top)
+               (arterial:free-foreign-callback cmp))))))
+  (let ((single (funcall #'run-nested :single)))
+    (arterial:join-thread (arterial:make-thread (lambda () :warm) :name "ffi-nested-warm"))
+    (let ((multi (funcall #'run-nested :multi)))
+      (list single multi))))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "((:SINGLE (10 20 30) 4 T T T) (:MULTI (10 20 30) 4 T T T))"
+            }
+        }
+    }
+}
