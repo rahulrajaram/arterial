@@ -110,6 +110,59 @@ fn alloc_store(mut rt: Rt, capacity: u64, is_weak: bool) -> u64 needs { std.Unsa
     at
 }
 
+/// Allocates a larger non-weak store, copying `used` live entries from `from` via `memcpy` without first
+/// zero-filling that prefix with NIL. Caller must ensure `has_room(rt, object_size(sh))` just succeeded so `from` does not move.
+@overflow(wrap) fn alloc_store_grow_copy(mut rt: Rt, capacity: u64, from: Store, used: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    let h = header(KIND_STORE, capacity * 2, slotindex.slots_for(capacity) * 8)
+    let size = object_size(h)
+    let at = alloc(rt, size)?
+    store(at, h)
+    let from_base = from.at + STORE_ENTRIES
+    let to_base = at + STORE_ENTRIES
+    let copy_words = used * 2
+    if copy_words > 0 {
+        let _ = Sys.ffi_write_bytes(to_base, from_base, copy_words * 8)
+    }
+    let i = copy_words
+    let values = capacity * 2
+    let nil = rt.nil
+    while i + 8 <= values {
+        let p = to_base + i * 8
+        store(p, nil)
+        store(p + 8, nil)
+        store(p + 16, nil)
+        store(p + 24, nil)
+        store(p + 32, nil)
+        store(p + 40, nil)
+        store(p + 48, nil)
+        store(p + 56, nil)
+        i += 8
+    }
+    while i < values {
+        store(to_base + i * 8, nil)
+        i += 1
+    }
+    let words = size / 8 - 1
+    while i + 8 <= words {
+        let p = to_base + i * 8
+        store(p, 0)
+        store(p + 8, 0)
+        store(p + 16, 0)
+        store(p + 24, 0)
+        store(p + 32, 0)
+        store(p + 40, 0)
+        store(p + 48, 0)
+        store(p + 56, 0)
+        i += 8
+    }
+    while i < words {
+        store(to_base + i * 8, 0)
+        i += 1
+    }
+    count_made(mut rt, KIND_STORE, size)
+    at
+}
+
 /// A hash, and whether an address went into it.
 @derive(Copy) struct Hash { bits: u64, has_address: bool }
 
@@ -323,6 +376,7 @@ fn short(h: Hash) -> u32 { (h.bits & 0xffff_ffff).to_u32() }
 @overflow(wrap) fn index_entries(rt: Rt, table: u64) needs { Sys, std.Unsafe } {
     let entries = store_of(table)
     let slots = entries.slots()
+    let mask = slots - 1
     let index = entries.index_base()
     for i in 0..slots { store(index + i * 8, 0) }
     set_table_cell(table, TABLE_INDEXED, rt.nil)
@@ -336,7 +390,7 @@ fn short(h: Hash) -> u32 { (h.bits & 0xffff_ffff).to_u32() }
             if key == rt.removed { continue }
             let hash = if by == Test.Eql && !is_lasting(key) && is_number_object(key) { hash_number(Hash { bits: 0, has_address: false }, key) } else { hash_word(Hash { bits: 0, has_address: false }, key) }
             let h = short(hash)
-            store(index + slotindex.free_slot(slots, h, { i => load(index + i * 8) }) * 8, slotindex.slot(h, i))
+            store(index + probe_free_slot(index, mask, h) * 8, slotindex.slot(h, i))
             if hash.has_address { has_address = true }
         }
         if has_address { set_table_cell(table, TABLE_INDEXED, rt.collections * 2) }
@@ -348,24 +402,44 @@ fn short(h: Hash) -> u32 { (h.bits & 0xffff_ffff).to_u32() }
         if key == rt.removed { continue }
         let hash = hash_of(rt, by, key)
         let h = short(hash)
-        store(index + slotindex.free_slot(slots, h, { i => load(index + i * 8) }) * 8, slotindex.slot(h, i))
+        store(index + probe_free_slot(index, mask, h) * 8, slotindex.slot(h, i))
         if hash.has_address { has_address = true }
     }
     if has_address { set_table_cell(table, TABLE_INDEXED, rt.collections * 2) }
 }
 
+@inline(always) @overflow(wrap) fn place_index_word(index: u64, mask: u64, word: u64) needs { std.Unsafe } {
+    let at = (word >> 32) & mask
+    while load(index + at * 8) != 0 { at = (at + 1) & mask }
+    store(index + at * 8, word)
+}
+
 /// Fills the empty index of `to` from the good one of a smaller store with the same entries.
+/// Batch-loads 4 source slots before storing to avoid false aliasing between `inttoptr` reads and writes.
 @overflow(wrap) fn grow_index(from: Store, to: Store) needs { std.Unsafe } {
     let from_slots = from.slots()
     let from_index = from.index_base()
-    let slots = to.slots()
+    let mask = to.slots() - 1
     let index = to.index_base()
-    for i in 0..from_slots {
-        let word = load(from_index + i * 8)
-        if word != 0 {
-            let h = (word >> 32).to_u32()
-            store(index + slotindex.free_slot(slots, h, { i => load(index + i * 8) }) * 8, word)
+    let i: u64 = 0
+    while i + 4 <= from_slots {
+        let p = from_index + i * 8
+        let w0 = load(p)
+        let w1 = load(p + 8)
+        let w2 = load(p + 16)
+        let w3 = load(p + 24)
+        if ((w0 | w1) | (w2 | w3)) != 0 {
+            if w0 != 0 { place_index_word(index, mask, w0) }
+            if w1 != 0 { place_index_word(index, mask, w1) }
+            if w2 != 0 { place_index_word(index, mask, w2) }
+            if w3 != 0 { place_index_word(index, mask, w3) }
         }
+        i += 4
+    }
+    while i < from_slots {
+        let word = load(from_index + i * 8)
+        if word != 0 { place_index_word(index, mask, word) }
+        i += 1
     }
 }
 
@@ -467,15 +541,26 @@ fn new_table(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } 
         let weak = is_weak_table(table)
         let max_entries = if weak { MOST_ENTRIES / 2 } else { MOST_ENTRIES }
         if capacity == max_entries { fail refuse("a hash table can have at most $max_entries entries") }
-        let sh = store_header_for(capacity * 2, weak)
+        let next_cap = if !weak && capacity >= 128 && capacity <= 32768 { capacity * 4 } else { capacity * 2 }
+        let sh = store_header_for(next_cap, weak)
         if !has_room(mut rt, object_size(sh)) { return heap_error(rt) }
-        let larger = alloc_store(mut rt, capacity * 2, weak)?
         let same = argument(rt, 3, 1)
         let smaller = store_of(same)
         let keeps_numbers = table_cell(same, TABLE_COUNT) == table_cell(same, TABLE_USED)
-        move_entries(rt, same, Store { at: larger })
-        set_table_cell(same, TABLE_STORE, larger + TAG_OBJECT)
-        if keeps_numbers && is_indexed(rt, same) { grow_index(smaller, Store { at: larger }) } else { index_entries(rt, same) }
+        if !weak && keeps_numbers {
+            let used = table_number(same, TABLE_USED)
+            let larger = alloc_store_grow_copy(mut rt, next_cap, smaller, used)?
+            set_table_cell(same, TABLE_STORE, larger + TAG_OBJECT)
+            if is_indexed(rt, same) { grow_index(smaller, Store { at: larger }) } else { index_entries(rt, same) }
+        } else {
+            let larger = alloc_store(mut rt, next_cap, weak)?
+            let same = argument(rt, 3, 1)
+            let smaller = store_of(same)
+            let keeps_numbers = table_cell(same, TABLE_COUNT) == table_cell(same, TABLE_USED)
+            move_entries(rt, same, Store { at: larger })
+            set_table_cell(same, TABLE_STORE, larger + TAG_OBJECT)
+            if keeps_numbers && is_indexed(rt, same) { grow_index(smaller, Store { at: larger }) } else { index_entries(rt, same) }
+        }
     }
     heap_error(rt)
 }
