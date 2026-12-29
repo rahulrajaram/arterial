@@ -312,3 +312,114 @@ test "recase fast path matches boundaries for ASCII and non-ASCII strings" {
         assert result_of(code) == "(\"\" \"a\" \"ab\" \"abcdefg\" \"abcdefgh\" \"abcdefghi\" \"hello world 1234\" \"hello world 1234z\" \"abcdefghλijk\" \"λabcdefgh\" \"Hello World\" \"Hello world\" \"Ab\" \"\" \"A\" \"ABCDEFGHI\" \"ABCDEFGHΛI\")\n"
     } }
 }
+
+fn call_leaf_stub_probe(mut rt: Rt, slot: u64, arg0: u64, arg1: u64) -> (u64, u64, u64, u64, u64) needs { Sys, execmem.Sys, std.Unsafe } {
+    let a = x64.Asm.new()
+    let bad = a.new_label()
+    let ok = a.new_label()
+    a.push(.Rbp)
+    a.push(.Rbx)
+    a.push(.R12)
+    a.push(.R13)
+    a.push(.R14)
+    a.push(.R15)
+    a.mov(.R13, .Rsi)
+    a.load(.R12, field(CTX_ALLOC))
+    a.load(.R14, field(CTX_NIL))
+    let _ = a.mov_imm64(.Rbx, 0x1234_5678_9abc_def0)
+    let _ = a.mov_imm64(.R15, 0x0fed_cba9_8765_4321)
+    a.mov(.Rbp, .Rsp)
+    a.mov(.Rax, .Rdx)
+    a.mov(.Rdx, .Rdi)
+    a.push(.Rsi)
+    a.call_mem(field(slot))
+    a.mov_imm(.Rcx, 0)
+    a.set_if(.Below, .Rcx)
+    a.store(field(CTX_SAVED_RSI), .Rcx)
+    a.store(field(CTX_SAVED_RAX), .Rax)
+    a.store(field(CTX_SAVED_RDX), .Rdx)
+    a.store(field(CTX_ALLOC), .R12)
+    a.pop(.Rsi)
+    a.alu32(.Xor, .Rdi, .Rdi)
+    a.alu(.Cmp, .R13, .Rsi)
+    a.jump_if(.NotEqual, bad)
+    a.alu_load(.Cmp, .R14, field(CTX_NIL))
+    a.jump_if(.NotEqual, bad)
+    let _ = a.mov_imm64(.Rcx, 0x1234_5678_9abc_def0)
+    a.alu(.Cmp, .Rbx, .Rcx)
+    a.jump_if(.NotEqual, bad)
+    let _ = a.mov_imm64(.Rcx, 0x0fed_cba9_8765_4321)
+    a.alu(.Cmp, .R15, .Rcx)
+    a.jump_if(.NotEqual, bad)
+    a.alu(.Cmp, .Rbp, .Rsp)
+    a.jump_if(.NotEqual, bad)
+    a.jump(ok)
+    a.bind(bad)
+    a.mov_imm(.Rdi, 1)
+    a.bind(ok)
+    a.store(field(CTX_SAVED_RDI), .Rdi)
+    a.pop(.R15)
+    a.pop(.R14)
+    a.pop(.R13)
+    a.pop(.R12)
+    a.pop(.Rbx)
+    a.pop(.Rbp)
+    a.ret()
+    let entry = install(mut rt, a.finish()) catch { _ => 0 }
+    assert entry != 0
+    let _ = execmem.call(entry, arg0, rt.ctx, arg1)
+    (ctx_get(rt, CTX_SAVED_RSI), ctx_get(rt, CTX_SAVED_RAX), ctx_get(rt, CTX_SAVED_RDX), ctx_get(rt, CTX_ALLOC), ctx_get(rt, CTX_SAVED_RDI))
+}
+
+fn make_test_str(mut rt: Rt, text: str) -> u64 needs { std.Unsafe } {
+    let codes: Vec<u32> = []
+    let r = Reader.new(text)
+    while r.at < r.text.len() { codes.push(next_code(mut r, "test") catch { _ => 0 }) }
+    new_string(mut rt, codes) catch { _ => 0 }
+}
+
+test "leaf_recase_stub handles ASCII downcase/upcase and falls back cleanly" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let rt = Rt.new(Memory { bytes: 1048576 }) catch { _ => { assert false; return } }
+        ctx_set(rt, CTX_HEAP_LIMIT, rt.collect_at)
+        let cases: [str; 9] = ["", "A", "z", "Ab", "aBc", "AbCdEfG", "AbCdEfGh", "HeLLo WoRLd 1234", "HeLLo WoRLd 1234Z@[`{"]
+        for text in cases {
+            let src = make_test_str(mut rt, text)
+            let want_lo = make_test_str(mut rt, std.text.ascii_lower_str(text))
+            let before = ctx_get(rt, CTX_ALLOC)
+            for i in 0..20u64 { store(before + i * 8, 0xffff_ffff_ffff_ffff) }
+            let (cf, got, _, after, clob) = call_leaf_stub_probe(mut rt, CTX_LEAF_RECASE, src, 0)
+            assert cf == 0 && clob == 0 && got != src
+            assert is_same_string(got, want_lo, false) && is_padded(got)
+            assert after == before + object_size(header(KIND_STRING, 0, text.len() * 4))
+            // Verify upcase (how=3 -> tagged 6)
+            let want_up = make_test_str(mut rt, std.text.ascii_upper_str(text))
+            let before2 = ctx_get(rt, CTX_ALLOC)
+            for i in 0..20u64 { store(before2 + i * 8, 0xffff_ffff_ffff_ffff) }
+            let (cf2, got2, _, after2, clob2) = call_leaf_stub_probe(mut rt, CTX_LEAF_RECASE, src, 6)
+            assert cf2 == 0 && clob2 == 0 && got2 != src
+            assert is_same_string(got2, want_up, false) && is_padded(got2)
+            assert after2 == before2 + object_size(header(KIND_STRING, 0, text.len() * 4))
+        }
+        // Fallback: non-ASCII, unsupported how, non-string, nil-element string, and no room.
+        let non_ascii = make_test_str(mut rt, "AbCdΛe")
+        let before_fb = ctx_get(rt, CTX_ALLOC)
+        let (cf_na, _, _, after_na, clob_na) = call_leaf_stub_probe(mut rt, CTX_LEAF_RECASE, non_ascii, 0)
+        assert cf_na == 1 && clob_na == 0 && after_na == before_fb
+        let ascii = make_test_str(mut rt, "AbCd")
+        let before_fb2 = ctx_get(rt, CTX_ALLOC)
+        let (cf_how, _, _, after_how, clob_how) = call_leaf_stub_probe(mut rt, CTX_LEAF_RECASE, ascii, 2)
+        assert cf_how == 1 && clob_how == 0 && after_how == before_fb2
+        let (cf_ns, _, _, after_ns, clob_ns) = call_leaf_stub_probe(mut rt, CTX_LEAF_RECASE, 42, 0)
+        assert cf_ns == 1 && clob_ns == 0 && after_ns == before_fb2
+        let nil_s_at = alloc_object(mut rt, KIND_STRING, 1, 0) catch { _ => 0 }
+        set_cell(nil_s_at + 8, 6)
+        let before_nil = ctx_get(rt, CTX_ALLOC)
+        let (cf_nil, _, _, after_nil, clob_nil) = call_leaf_stub_probe(mut rt, CTX_LEAF_RECASE, nil_s_at + TAG_OBJECT, 0)
+        assert cf_nil == 1 && clob_nil == 0 && after_nil == before_nil
+        ctx_set(rt, CTX_HEAP_LIMIT, ctx_get(rt, CTX_ALLOC))
+        let before_oom = ctx_get(rt, CTX_ALLOC)
+        let (cf_oom, _, _, after_oom, clob_oom) = call_leaf_stub_probe(mut rt, CTX_LEAF_RECASE, ascii, 0)
+        assert cf_oom == 1 && clob_oom == 0 && after_oom == before_oom
+    } }
+}

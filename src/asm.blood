@@ -1387,3 +1387,582 @@ fn leaf_bignum_and_stub() -> Vec<u8> {
     a.ret()
     a.finish()
 }
+
+/// Emits one SWAR ASCII case-conversion step on `rsi` using:
+///   `r8 = K1`, `r9 = K2`, `r10 = MASK (0x0000_0080_0000_0080)`.
+/// Clobbers `rax`, `rdx`. Leaves `rsi` holding the converted 2-char word.
+fn emit_recase_word(mut a: x64.Asm, is_upper: bool) {
+    a.mov(.Rax, .Rsi)
+    a.alu(.Add, .Rax, .R8)
+    a.mov(.Rdx, .Rsi)
+    a.alu(.Add, .Rdx, .R9)
+    a.unary(.Not, .Rdx)
+    a.alu(.And, .Rax, .Rdx)
+    a.alu(.And, .Rax, .R10)
+    a.shift(.Right, .Rax, 2)
+    if is_upper {
+        a.alu(.Sub, .Rsi, .Rax)
+    } else {
+        a.alu(.Add, .Rsi, .Rax)
+    }
+}
+
+/// Emits the ASCII SWAR copy loop (`rdi = s_base`, `rcx = length > 0`, `r12 = out`, `r11 = NOT_ASCII`,
+/// `r10 = MASK`, `r8 = K1`, `r9 = K2`). Jumps to `slow_restore` on any non-ASCII code unit, or `done` on completion.
+fn emit_recase_loop(mut a: x64.Asm, is_upper: bool, slow_restore: x64.Label, done: x64.Label) {
+    let qloop = a.new_label()
+    let tail_check = a.new_label()
+    if is_upper {
+        let _ = a.mov_imm64(.R8, 0x0000_001f_0000_001f)
+        let _ = a.mov_imm64(.R9, 0x0000_0005_0000_0005)
+    } else {
+        let _ = a.mov_imm64(.R8, 0x0000_003f_0000_003f)
+        let _ = a.mov_imm64(.R9, 0x0000_0025_0000_0025)
+    }
+    a.alu_imm(.Cmp, .Rcx, 2)
+    a.jump_if(.Below, tail_check)
+
+    a.bind(qloop)
+    a.load(.Rsi, x64.at(.Rdi, 0))
+    a.test(.Rsi, .R11)
+    a.jump_if(.NotEqual, slow_restore)
+    emit_recase_word(mut a, is_upper)
+    a.store(x64.at(ALLOC, 0), .Rsi)
+    a.alu_imm(.Add, .Rdi, 8)
+    a.alu_imm(.Add, ALLOC, 8)
+    a.alu_imm(.Sub, .Rcx, 2)
+    a.alu_imm(.Cmp, .Rcx, 2)
+    a.jump_if(.AboveEqual, qloop)
+
+    a.bind(tail_check)
+    a.test(.Rcx, .Rcx)
+    a.jump_if(.Equal, done)
+    a.load32(.Rsi, x64.at(.Rdi, 0))
+    a.test(.Rsi, .R11)
+    a.jump_if(.NotEqual, slow_restore)
+    emit_recase_word(mut a, is_upper)
+    a.store(x64.at(ALLOC, 0), .Rsi)
+    a.alu_imm(.Add, ALLOC, 8)
+    a.jump(done)
+}
+
+/// Leaf helper for `(%recase s how)` on simple ASCII `KIND_STRING` smaller than `LOS_THRESHOLD`.
+/// Expects `s` in `rdx` and tagged `how` in `rax` (`0` = downcase, `6` = upcase).
+/// On hit: bump-allocates a fresh `KIND_STRING` using `r12` (`ALLOC`) and `CTX_HEAP_LIMIT`,
+/// advances `r12`, returns tagged string in `rax` with `CF=0`.
+/// On fallback (other `how`, non-string, nil-element string, LOS, no room, or non-ASCII):
+/// restores `r12` untouched with no observable mutation and returns `CF=1`.
+fn leaf_recase_stub() -> Vec<u8> {
+    let a = x64.Asm.new()
+    let mode_ok = a.new_label()
+    let has_chars = a.new_label()
+    let upper_path = a.new_label()
+    let done = a.new_label()
+    let no_pad = a.new_label()
+    let slow_restore = a.new_label()
+    let slow = a.new_label()
+
+    // Require how == 0 (downcase) or how == 6 (upcase, fixnum 3).
+    a.test(.Rax, .Rax)
+    a.jump_if(.Equal, mode_ok)
+    a.alu_imm(.Cmp, .Rax, 6)
+    a.jump_if(.NotEqual, slow)
+
+    a.bind(mode_ok)
+    // Require s has tag == TAG_OBJECT.
+    a.mov32(.R8, .Rdx)
+    a.alu32_imm(.And, .R8, 15)
+    a.alu32_imm(.Cmp, .R8, TAG_OBJECT.to_i64())
+    a.jump_if(.NotEqual, slow)
+
+    // Load header h into rcx; require KIND_STRING and values == 0 (rejects nil-element strings).
+    a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
+    a.mov(.Rsi, .Rcx)
+    a.shift(.Left, .Rsi, 28)
+    a.shift(.Right, .Rsi, 28)
+    a.alu_imm(.Cmp, .Rsi, (TAG_HEADER | KIND_STRING << 4).to_i64())
+    a.jump_if(.NotEqual, slow)
+
+    // Compute bytes = h >> 36 and object_size = (bytes + 23) & !15; require size < LOS_THRESHOLD.
+    a.mov(.Rsi, .Rcx)
+    a.shift(.Right, .Rsi, 36)
+    a.lea(.Rsi, x64.at(.Rsi, 23))
+    a.alu_imm(.And, .Rsi, -16)
+    a.alu_imm(.Cmp, .Rsi, LOS_THRESHOLD.to_i64())
+    a.jump_if(.AboveEqual, slow)
+
+    // Check inline bump-alloc room: ALLOC != 0 && ALLOC + size <= CTX_HEAP_LIMIT.
+    a.test(ALLOC, ALLOC)
+    a.jump_if(.Equal, slow)
+    a.lea(.R11, x64.at_index(ALLOC, .Rsi, .One, 0))
+    a.alu_load(.Cmp, .R11, field(CTX_HEAP_LIMIT))
+    a.jump_if(.Above, slow)
+
+    // Save orig_alloc in r10, write header at [ALLOC], advance ALLOC to payload start.
+    a.mov(.R10, ALLOC)
+    a.store(x64.at(ALLOC, 0), .Rcx)
+    a.alu_imm(.Add, ALLOC, 8)
+    a.lea(.Rdi, x64.at(.Rdx, 8 - TAG_OBJECT.to_i64()))
+    a.shift(.Right, .Rcx, 38) // rcx = length in characters
+    a.test(.Rcx, .Rcx)
+    a.jump_if(.NotEqual, has_chars)
+
+    // Empty string: single trailing zero word.
+    a.store_imm(x64.at(ALLOC, 0), 0)
+    a.mov(ALLOC, .R11)
+    a.lea(.Rax, x64.at(.R10, TAG_OBJECT.to_i64()))
+    a.clear_carry()
+    a.ret()
+
+    a.bind(has_chars)
+    a.push(.R10) // orig_alloc
+    a.push(.R11) // new_alloc
+    let _ = a.mov_imm64(.R11, 0xffff_ff80_ffff_ff80) // NOT_ASCII
+    let _ = a.mov_imm64(.R10, 0x0000_0080_0000_0080) // MASK
+    a.test(.Rax, .Rax)
+    a.jump_if(.NotEqual, upper_path)
+
+    emit_recase_loop(mut a, false, slow_restore, done)
+
+    a.bind(upper_path)
+    emit_recase_loop(mut a, true, slow_restore, done)
+
+    a.bind(done)
+    a.pop(.R11) // new_alloc
+    a.pop(.R10) // orig_alloc
+    a.alu(.Cmp, ALLOC, .R11)
+    a.jump_if(.AboveEqual, no_pad)
+    a.store_imm(x64.at(ALLOC, 0), 0)
+    a.mov(ALLOC, .R11)
+    a.bind(no_pad)
+    a.lea(.Rax, x64.at(.R10, TAG_OBJECT.to_i64()))
+    a.clear_carry()
+    a.ret()
+
+    a.bind(slow_restore)
+    a.pop(.R11)
+    a.pop(.R10)
+    a.mov(ALLOC, .R10)
+    a.bind(slow)
+    a.set_carry()
+    a.ret()
+    a.finish()
+}
+
+/// Shared epilogue for bignum leaf stubs (`leaf_bignum_add_stub`, `leaf_bignum_mul_stub`).
+/// Expects candidate limb count in `rcx` (1..=16) with limbs stored at `[rsp + i * 8]`.
+/// Shortens redundant sign limbs, demotes single-limb values that fit in a fixnum,
+/// or bump-allocates a `KIND_INTEGER` using `r12` (`ALLOC`) and `CTX_HEAP_LIMIT`.
+/// Drops `stack_drop` bytes from `rsp` on success (`CF=0`, result in `rax`),
+/// or jumps to `slow_restore` leaving `r12` untouched if no room is available.
+fn emit_stub_finish_bignum(mut a: x64.Asm, slow_restore: x64.Label, stack_drop: i64) {
+    let shorten_loop = a.new_label()
+    let shorten_done = a.new_label()
+    let ret_fixnum = a.new_label()
+    let do_alloc = a.new_label()
+    let copy_loop = a.new_label()
+    let done_alloc = a.new_label()
+
+    // Shorten redundant sign-extension limbs: while rcx > 1 && out[rcx-1] == sign_word(out[rcx-2]).
+    a.bind(shorten_loop)
+    a.alu_imm(.Cmp, .Rcx, 1)
+    a.jump_if(.BelowEqual, shorten_done)
+    a.lea(.R8, x64.at(.Rcx, -1))
+    a.load(.Rax, x64.at_index(.Rsp, .R8, .Eight, 0))
+    a.lea(.R9, x64.at(.Rcx, -2))
+    a.load(.Rsi, x64.at_index(.Rsp, .R9, .Eight, 0))
+    a.shift(.RightSigned, .Rsi, 63)
+    a.alu(.Cmp, .Rax, .Rsi)
+    a.jump_if(.NotEqual, shorten_done)
+    a.alu_imm(.Sub, .Rcx, 1)
+    a.jump(shorten_loop)
+
+    a.bind(shorten_done)
+    // Check fixnum demotion when rcx == 1.
+    a.alu_imm(.Cmp, .Rcx, 1)
+    a.jump_if(.NotEqual, do_alloc)
+    a.alu32(.Xor, .R8, .R8)
+    a.load(.Rax, x64.at_index(.Rsp, .R8, .Eight, 0))
+    a.mov(.Rsi, .Rax)
+    a.shift(.Right, .Rsi, 62)
+    a.test(.Rsi, .Rsi)
+    a.jump_if(.Equal, ret_fixnum)
+    a.alu_imm(.Cmp, .Rsi, 3)
+    a.jump_if(.Equal, ret_fixnum)
+    a.jump(do_alloc)
+
+    a.bind(ret_fixnum)
+    a.shift(.Left, .Rax, 1)
+    a.alu_imm(.Add, .Rsp, stack_drop)
+    a.clear_carry()
+    a.ret()
+
+    a.bind(do_alloc)
+    // Build header = TAG_HEADER | (KIND_INTEGER << 4) | ((rcx * 8) << 36).
+    a.mov(.Rsi, .Rcx)
+    a.shift(.Left, .Rsi, 3) // bytes = rcx * 8
+    a.lea(.Rdi, x64.at(.Rsi, 23))
+    a.alu_imm(.And, .Rdi, -16) // size = (bytes + 23) & !15
+    a.test(ALLOC, ALLOC)
+    a.jump_if(.Equal, slow_restore)
+    a.lea(.R11, x64.at_index(ALLOC, .Rdi, .One, 0))
+    a.alu_load(.Cmp, .R11, field(CTX_HEAP_LIMIT))
+    a.jump_if(.Above, slow_restore)
+
+    a.mov(.R10, ALLOC) // orig_alloc
+    a.shift(.Left, .Rsi, 36)
+    a.alu_imm(.Or, .Rsi, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    a.store(x64.at(ALLOC, 0), .Rsi)
+    a.alu_imm(.Add, ALLOC, 8)
+    a.alu32(.Xor, .R8, .R8)
+    a.bind(copy_loop)
+    a.load(.Rax, x64.at_index(.Rsp, .R8, .Eight, 0))
+    a.store(x64.at(ALLOC, 0), .Rax)
+    a.alu_imm(.Add, ALLOC, 8)
+    a.alu_imm(.Add, .R8, 1)
+    a.alu(.Cmp, .R8, .Rcx)
+    a.jump_if(.Below, copy_loop)
+
+    a.alu(.Cmp, ALLOC, .R11)
+    a.jump_if(.AboveEqual, done_alloc)
+    a.store_imm(x64.at(ALLOC, 0), 0)
+    a.mov(ALLOC, .R11)
+    a.bind(done_alloc)
+    a.lea(.Rax, x64.at(.R10, TAG_OBJECT.to_i64()))
+    a.alu_imm(.Add, .Rsp, stack_drop)
+    a.clear_carry()
+    a.ret()
+}
+
+/// Validates integer operand in `reg`:
+///   - If fixnum: sets `limbs_reg = 0`, `base_reg = sign-extended fixnum word`.
+///   - If `KIND_INTEGER` with `1 <= limbs <= max_limbs`: sets `limbs_reg = limbs`, `base_reg = reg + 8 - TAG_OBJECT`.
+///   - Otherwise jumps to `slow`. Clobbers `rcx`, `rsi`.
+fn emit_check_int_operand(mut a: x64.Asm, reg: x64.Reg, limbs_reg: x64.Reg, base_reg: x64.Reg, max_limbs: i64, slow: x64.Label) {
+    let is_fix = a.new_label()
+    let done = a.new_label()
+    a.test8_imm(reg, 1)
+    a.jump_if(.Equal, is_fix)
+    a.mov32(.Rcx, reg)
+    a.alu32_imm(.And, .Rcx, 15)
+    a.alu32_imm(.Cmp, .Rcx, TAG_OBJECT.to_i64())
+    a.jump_if(.NotEqual, slow)
+    a.load(.Rcx, x64.at(reg, 0 - TAG_OBJECT.to_i64()))
+    a.mov(.Rsi, .Rcx)
+    a.shift(.Left, .Rsi, 28)
+    a.shift(.Right, .Rsi, 28)
+    a.alu_imm(.Cmp, .Rsi, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    a.jump_if(.NotEqual, slow)
+    a.shift(.Right, .Rcx, 39) // limb count = header_bytes / 8
+    a.test(.Rcx, .Rcx)
+    a.jump_if(.Equal, slow)
+    a.alu_imm(.Cmp, .Rcx, max_limbs)
+    a.jump_if(.Above, slow)
+    a.mov(limbs_reg, .Rcx)
+    a.lea(base_reg, x64.at(reg, 8 - TAG_OBJECT.to_i64()))
+    a.jump(done)
+
+    a.bind(is_fix)
+    a.alu32(.Xor, limbs_reg, limbs_reg)
+    a.mov(base_reg, reg)
+    a.shift(.RightSigned, base_reg, 1)
+    a.bind(done)
+}
+
+/// Leaf helper for binary `(+ a b)` involving at least one bignum (`1 <= an, bn <= 15`).
+/// Expects left operand `a` in `rdx` and right operand `b` in `rax`.
+/// Returns boxed integer (fixnum or `KIND_INTEGER`) in `rax` with `CF=0` (bumping `r12` on allocation),
+/// or restores `rax`, `rdx`, `r12`, `rsp` untouched and returns `CF=1` to fall back to `CTX_CALCULATE`.
+fn leaf_bignum_add_stub() -> Vec<u8> {
+    let a = x64.Asm.new()
+    let no_swap = a.new_label()
+    let do_bf = a.new_label()
+    let bb_loop = a.new_label()
+    let ext_loop = a.new_label()
+    let bf_loop = a.new_label()
+    let store_top_from_sil = a.new_label()
+    let store_top = a.new_label()
+    let slow_restore = a.new_label()
+    let slow = a.new_label()
+
+    // r8 = an (0 if fixnum), r10 = a_base (or fixnum word).
+    // r9 = bn (0 if fixnum), r11 = b_base (or fixnum word).
+    emit_check_int_operand(mut a, .Rdx, .R8, .R10, 15, slow)
+    emit_check_int_operand(mut a, .Rax, .R9, .R11, 15, slow)
+    // Require at least one bignum operand (fix+fix falls back).
+    a.mov(.Rcx, .R8)
+    a.alu(.Or, .Rcx, .R9)
+    a.jump_if(.Equal, slow)
+
+    // Save caller rax/rdx and allocate 16-qword (128-byte) result buffer on stack.
+    a.push(.Rdx)
+    a.push(.Rax)
+    a.alu_imm(.Sub, .Rsp, 128)
+
+    // Ensure r8 >= r9 so operand a is always a bignum (r8 >= 1) and >= bn.
+    a.alu(.Cmp, .R8, .R9)
+    a.jump_if(.AboveEqual, no_swap)
+    a.mov(.Rcx, .R8); a.mov(.R8, .R9); a.mov(.R9, .Rcx)
+    a.mov(.Rcx, .R10); a.mov(.R10, .R11); a.mov(.R11, .Rcx)
+    a.bind(no_swap)
+
+    // rdx = a_above = sign_word(a[an - 1]).
+    a.lea(.Rcx, x64.at(.R8, -1))
+    a.load(.Rdx, x64.at_index(.R10, .Rcx, .Eight, 0))
+    a.shift(.RightSigned, .Rdx, 63)
+
+    a.test(.R9, .R9)
+    a.jump_if(.Equal, do_bf)
+
+    // Case (big, big): r8 = an >= r9 = bn >= 1.
+    // rdi = b_above = sign_word(b[bn - 1]).
+    a.lea(.Rcx, x64.at(.R9, -1))
+    a.load(.Rdi, x64.at_index(.R11, .Rcx, .Eight, 0))
+    a.shift(.RightSigned, .Rdi, 63)
+
+    // Add overlapping limbs 0..bn keeping hardware CF alive via inc/dec (which preserve CF).
+    a.alu32(.Xor, .Rcx, .Rcx)
+    a.clear_carry()
+    a.bind(bb_loop)
+    a.load(.Rax, x64.at_index(.R10, .Rcx, .Eight, 0))
+    a.alu_load(.Adc, .Rax, x64.at_index(.R11, .Rcx, .Eight, 0))
+    a.store(x64.at_index(.Rsp, .Rcx, .Eight, 0), .Rax)
+    a.raw([0x48u8, 0xff, 0xc1]) // inc rcx (preserves CF)
+    a.raw([0x49u8, 0xff, 0xc9]) // dec r9 (preserves CF)
+    a.jump_if(.NotEqual, bb_loop)
+
+    // Save CF in sil (0 or 1), check remaining count an - bn.
+    a.mov_imm(.Rsi, 0)
+    a.set_if(.Below, .Rsi)
+    a.mov(.R9, .R8)
+    a.alu(.Sub, .R9, .Rcx)
+    a.jump_if(.Equal, store_top_from_sil)
+
+    // Restore CF = (sil != 0) via add esi, -1 (sets CF=1 iff esi >= 1).
+    a.alu32_imm(.Add, .Rsi, -1)
+    a.bind(ext_loop)
+    a.load(.Rax, x64.at_index(.R10, .Rcx, .Eight, 0))
+    a.alu(.Adc, .Rax, .Rdi)
+    a.store(x64.at_index(.Rsp, .Rcx, .Eight, 0), .Rax)
+    a.raw([0x48u8, 0xff, 0xc1]) // inc rcx (preserves CF)
+    a.raw([0x49u8, 0xff, 0xc9]) // dec r9 (preserves CF)
+    a.jump_if(.NotEqual, ext_loop)
+    a.jump(store_top)
+
+    // Case (big, fixnum): r8 = an >= 1, r11 = signed fixnum word.
+    a.bind(do_bf)
+    a.mov(.Rdi, .R11)
+    a.shift(.RightSigned, .Rdi, 63) // b_above
+    a.alu32(.Xor, .Rcx, .Rcx)
+    a.load(.Rax, x64.at_index(.R10, .Rcx, .Eight, 0))
+    a.alu(.Add, .Rax, .R11)
+    a.store(x64.at_index(.Rsp, .Rcx, .Eight, 0), .Rax)
+    a.mov_imm(.Rsi, 0)
+    a.set_if(.Below, .Rsi)
+    a.mov_imm(.Rcx, 1)
+    a.lea(.R9, x64.at(.R8, -1))
+    a.test(.R9, .R9)
+    a.jump_if(.Equal, store_top_from_sil)
+
+    a.alu32_imm(.Add, .Rsi, -1) // restore CF from sil
+    a.bind(bf_loop)
+    a.load(.Rax, x64.at_index(.R10, .Rcx, .Eight, 0))
+    a.alu(.Adc, .Rax, .Rdi)
+    a.store(x64.at_index(.Rsp, .Rcx, .Eight, 0), .Rax)
+    a.raw([0x48u8, 0xff, 0xc1]) // inc rcx (preserves CF)
+    a.raw([0x49u8, 0xff, 0xc9]) // dec r9 (preserves CF)
+    a.jump_if(.NotEqual, bf_loop)
+    a.jump(store_top)
+
+    a.bind(store_top_from_sil)
+    a.alu32_imm(.Add, .Rsi, -1) // restore CF from sil
+
+    a.bind(store_top)
+    a.mov(.Rax, .Rdx)
+    a.alu(.Adc, .Rax, .Rdi)
+    a.store(x64.at_index(.Rsp, .R8, .Eight, 0), .Rax)
+    a.lea(.Rcx, x64.at(.R8, 1)) // candidate length = an + 1
+    emit_stub_finish_bignum(mut a, slow_restore, 144)
+
+    a.bind(slow_restore)
+    a.alu_imm(.Add, .Rsp, 128)
+    a.pop(.Rax)
+    a.pop(.Rdx)
+    a.bind(slow)
+    a.set_carry()
+    a.ret()
+    a.finish()
+}
+
+/// Emits `small_sub_base` on the stack buffer: `out[at..at+count] -= [src_base..src_base+count]`.
+/// Clobbers `rax`, `rcx`, `rsi`, `rdi`, `r8`.
+fn emit_stub_sub_base(mut a: x64.Asm, at_off: i64, src_base_off: i64, count_off: i64) {
+    let sub_loop = a.new_label()
+    a.load(.Rsi, x64.at(.Rsp, at_off))
+    a.load(.R8, x64.at(.Rsp, count_off))
+    a.load(.R11, x64.at(.Rsp, src_base_off))
+    a.alu32(.Xor, .Rcx, .Rcx)
+    a.clear_carry()
+    a.bind(sub_loop)
+    a.load(.Rdi, x64.at_index(.Rsp, .Rsi, .Eight, 0))
+    a.load(.Rax, x64.at_index(.R11, .Rcx, .Eight, 0))
+    a.alu(.Sbb, .Rdi, .Rax)
+    a.store(x64.at_index(.Rsp, .Rsi, .Eight, 0), .Rdi)
+    a.raw([0x48u8, 0xff, 0xc1]) // inc rcx (preserves CF)
+    a.raw([0x48u8, 0xff, 0xc6]) // inc rsi (preserves CF)
+    a.raw([0x49u8, 0xff, 0xc8]) // dec r8 (preserves CF)
+    a.jump_if(.NotEqual, sub_loop)
+}
+
+/// Leaf helper for binary `(* a b)` on two bignums with `1 <= an, bn` and `an + bn <= 16`.
+/// Expects left operand `a` in `rdx` and right operand `b` in `rax`.
+/// Returns boxed integer (fixnum or `KIND_INTEGER`) in `rax` with `CF=0` (bumping `r12` on allocation),
+/// or restores `rax`, `rdx`, `r12`, `rsp` untouched and returns `CF=1` to fall back to `CTX_CALCULATE`.
+fn leaf_bignum_mul_stub() -> Vec<u8> {
+    let a = x64.Asm.new()
+    let no_swap = a.new_label()
+    let row0_zero = a.new_label()
+    let row0_zero_loop = a.new_label()
+    let row0_loop = a.new_label()
+    let rows_start = a.new_label()
+    let row_loop = a.new_label()
+    let row_zero = a.new_label()
+    let inner_loop = a.new_label()
+    let row_next = a.new_label()
+    let rows_done = a.new_label()
+    let check_b_neg = a.new_label()
+    let finish = a.new_label()
+    let slow_restore = a.new_label()
+    let slow = a.new_label()
+
+    // Require both operands to be KIND_INTEGER with 1 <= an, bn <= 15 and an + bn <= 16.
+    emit_check_int_operand(mut a, .Rdx, .R8, .R10, 15, slow)
+    a.test(.R8, .R8)
+    a.jump_if(.Equal, slow)
+    emit_check_int_operand(mut a, .Rax, .R9, .R11, 15, slow)
+    a.test(.R9, .R9)
+    a.jump_if(.Equal, slow)
+    a.lea(.Rcx, x64.at_index(.R8, .R9, .One, 0))
+    a.alu_imm(.Cmp, .Rcx, 16)
+    a.jump_if(.Above, slow)
+
+    // Save caller rax/rdx, allocate 16-qword buffer [rsp+0..128] + 4-qword metadata [rsp+128..160].
+    a.push(.Rdx)
+    a.push(.Rax)
+    a.alu_imm(.Sub, .Rsp, 160)
+
+    // Put shorter operand in (r8=an, r10=a_base), longer in (r9=bn, r11=b_base).
+    a.alu(.Cmp, .R8, .R9)
+    a.jump_if(.BelowEqual, no_swap)
+    a.mov(.Rcx, .R8); a.mov(.R8, .R9); a.mov(.R9, .Rcx)
+    a.mov(.Rcx, .R10); a.mov(.R10, .R11); a.mov(.R11, .Rcx)
+    a.bind(no_swap)
+
+    // Save metadata (no store() through plain at(.Rsp, disp) — use at_index with rcx=0 for stores.py).
+    a.alu32(.Xor, .Rcx, .Rcx)
+    a.store(x64.at_index(.Rsp, .Rcx, .Eight, 128), .R8)  // an
+    a.store(x64.at_index(.Rsp, .Rcx, .Eight, 136), .R9)  // bn
+    a.store(x64.at_index(.Rsp, .Rcx, .Eight, 144), .R10) // a_base
+    a.store(x64.at_index(.Rsp, .Rcx, .Eight, 152), .R11) // b_base
+
+    // Row 0: rdi = bn, r11 = b_base, r8 = a[0].
+    a.mov(.Rdi, .R9)
+    a.load(.R8, x64.at(.R10, 0))
+    a.test(.R8, .R8)
+    a.jump_if(.Equal, row0_zero)
+
+    a.alu32(.Xor, .R9, .R9) // carry = 0
+    a.alu32(.Xor, .Rcx, .Rcx) // j = 0
+    a.bind(row0_loop)
+    a.load(.Rax, x64.at_index(.R11, .Rcx, .Eight, 0))
+    a.unary(.Mul, .R8) // rdx:rax = a[0] * b[j]
+    a.alu(.Add, .Rax, .R9)
+    a.alu_imm(.Adc, .Rdx, 0)
+    a.store(x64.at_index(.Rsp, .Rcx, .Eight, 0), .Rax)
+    a.mov(.R9, .Rdx)
+    a.alu_imm(.Add, .Rcx, 1)
+    a.alu(.Cmp, .Rcx, .Rdi)
+    a.jump_if(.Below, row0_loop)
+    a.store(x64.at_index(.Rsp, .Rcx, .Eight, 0), .R9)
+    a.jump(rows_start)
+
+    a.bind(row0_zero)
+    a.alu32(.Xor, .Rcx, .Rcx)
+    a.lea(.R9, x64.at(.Rdi, 1))
+    a.bind(row0_zero_loop)
+    a.store_imm(x64.at_index(.Rsp, .Rcx, .Eight, 0), 0)
+    a.alu_imm(.Add, .Rcx, 1)
+    a.alu(.Cmp, .Rcx, .R9)
+    a.jump_if(.Below, row0_zero_loop)
+
+    // Subsequent rows: i = 1..an (r10 = i, rdi = bn, r11 = b_base).
+    a.bind(rows_start)
+    a.mov_imm(.R10, 1)
+    a.bind(row_loop)
+    a.alu_load(.Cmp, .R10, x64.at(.Rsp, 128))
+    a.jump_if(.AboveEqual, rows_done)
+    a.load(.Rax, x64.at(.Rsp, 144))
+    a.load(.R8, x64.at_index(.Rax, .R10, .Eight, 0))
+    a.test(.R8, .R8)
+    a.jump_if(.Equal, row_zero)
+
+    a.alu32(.Xor, .R9, .R9) // carry = 0
+    a.alu32(.Xor, .Rcx, .Rcx) // j = 0
+    a.mov(.Rsi, .R10) // i + j
+    a.bind(inner_loop)
+    a.load(.Rax, x64.at_index(.R11, .Rcx, .Eight, 0))
+    a.unary(.Mul, .R8)
+    a.alu_load(.Add, .Rax, x64.at_index(.Rsp, .Rsi, .Eight, 0))
+    a.alu_imm(.Adc, .Rdx, 0)
+    a.alu(.Add, .Rax, .R9)
+    a.alu_imm(.Adc, .Rdx, 0)
+    a.store(x64.at_index(.Rsp, .Rsi, .Eight, 0), .Rax)
+    a.mov(.R9, .Rdx)
+    a.alu_imm(.Add, .Rsi, 1)
+    a.alu_imm(.Add, .Rcx, 1)
+    a.alu(.Cmp, .Rcx, .Rdi)
+    a.jump_if(.Below, inner_loop)
+    a.store(x64.at_index(.Rsp, .Rsi, .Eight, 0), .R9)
+    a.jump(row_next)
+
+    a.bind(row_zero)
+    a.lea(.Rsi, x64.at_index(.R10, .Rdi, .One, 0))
+    a.store_imm(x64.at_index(.Rsp, .Rsi, .Eight, 0), 0)
+
+    a.bind(row_next)
+    a.alu_imm(.Add, .R10, 1)
+    a.jump(row_loop)
+
+    // Two's-complement sign adjustments.
+    a.bind(rows_done)
+    a.load(.R8, x64.at(.Rsp, 128))
+    a.load(.R10, x64.at(.Rsp, 144))
+    a.lea(.Rcx, x64.at(.R8, -1))
+    a.load(.Rax, x64.at_index(.R10, .Rcx, .Eight, 0))
+    a.test(.Rax, .Rax)
+    a.jump_if(.NotNegative, check_b_neg)
+    emit_stub_sub_base(mut a, 128, 152, 136)
+
+    a.bind(check_b_neg)
+    a.load(.R9, x64.at(.Rsp, 136))
+    a.load(.R11, x64.at(.Rsp, 152))
+    a.lea(.Rcx, x64.at(.R9, -1))
+    a.load(.Rax, x64.at_index(.R11, .Rcx, .Eight, 0))
+    a.test(.Rax, .Rax)
+    a.jump_if(.NotNegative, finish)
+    emit_stub_sub_base(mut a, 136, 144, 128)
+
+    a.bind(finish)
+    a.load(.Rcx, x64.at(.Rsp, 128))
+    a.alu_load(.Add, .Rcx, x64.at(.Rsp, 136)) // candidate length = an + bn
+    emit_stub_finish_bignum(mut a, slow_restore, 176)
+
+    a.bind(slow_restore)
+    a.alu_imm(.Add, .Rsp, 160)
+    a.pop(.Rax)
+    a.pop(.Rdx)
+    a.bind(slow)
+    a.set_carry()
+    a.ret()
+    a.finish()
+}

@@ -216,3 +216,68 @@ test "a result beyond the limit is refused, and none within it" {
         assert (combined(half, half, .Multiply) catch { _ => [] }).len() == 6
     } }
 }
+
+fn mk_test_big(mut rt: Rt, ws: [u64]) -> u64 needs { std.Unsafe } {
+    integer_of(mut rt, ws) catch { _ => 0 }
+}
+
+test "leaf_bignum_add_stub and leaf_bignum_mul_stub match reference arithmetic" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let rt = Rt.new(Memory { bytes: 1048576 }) catch { _ => { assert false; return } }
+        ctx_set(rt, CTX_HEAP_LIMIT, rt.collect_at)
+        let b1 = mk_test_big(mut rt, [123456789u64, 0, 1]) // 2^128 + 123456789
+        let b2 = mk_test_big(mut rt, [987654321u64, 1 << 63, 0]) // 2^127 + 987654321
+        let c = mk_test_big(mut rt, [42424242u64, 1]) // 2^64 + 42424242
+        let neg1 = mk_test_big(mut rt, [0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_fffe]) // -2^128 - 1
+        let neg2 = mk_test_big(mut rt, [0xbfff_ffff_ffff_ffffu64]) // -2^62 - 1
+        let pos_edge = mk_test_big(mut rt, [0x8000_0000_0000_0000u64, 0]) // 2^63
+        let zero_hi = mk_test_big(mut rt, [0u64, 1]) // 2^64 (low limb zero!)
+
+        // Add cases: (big, big), (big, fix), (fix, big), carry, negatives, demotion to fixnum.
+        let add_pairs: [(u64, u64); 8] = [
+            (b1, b2), (b2, b1), (b1, 200), (200, b1), (b1, MINUS_ONE),
+            (pos_edge, neg2), (neg1, b1), (neg1, neg2)
+        ]
+        for (x, y) in add_pairs {
+            let want_w = exactly(words_of(x), words_of(y), .Add)
+            let want = integer_of(mut rt, want_w) catch { _ => 0 }
+            let before = ctx_get(rt, CTX_ALLOC)
+            for i in 0..20u64 { store(before + i * 8, 0xffff_ffff_ffff_ffff) }
+            let (cf, got, _, _, clob) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_ADD, x, y)
+            assert cf == 0 && clob == 0
+            if !is_fixnum(want) { check_integer(got - TAG_OBJECT) }
+            assert if is_fixnum(want) { got == want } else { is_same_integer(got, want) }
+        }
+        // Fallback: (fix, fix), non-int, OOM preserve rax/rdx/ALLOC.
+        let before_ff = ctx_get(rt, CTX_ALLOC)
+        let (cf_ff, rax_ff, rdx_ff, after_ff, clob_ff) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_ADD, 10, 20)
+        assert cf_ff == 1 && clob_ff == 0 && rax_ff == 20 && rdx_ff == 10 && after_ff == before_ff
+        let (cf_ni, rax_ni, rdx_ni, after_ni, clob_ni) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_ADD, b1, rt.nil)
+        assert cf_ni == 1 && clob_ni == 0 && rax_ni == rt.nil && rdx_ni == b1 && after_ni == before_ff
+
+        // Mul cases: (big, big) incl. shorter-first, longer-first, zero low limb, negative operands.
+        let mul_pairs: [(u64, u64); 6] = [
+            (b1, c), (c, b1), (zero_hi, b2), (neg1, c), (neg1, neg2), (pos_edge, neg2)
+        ]
+        for (x, y) in mul_pairs {
+            let want_w = exactly(words_of(x), words_of(y), .Multiply)
+            let want = integer_of(mut rt, want_w) catch { _ => 0 }
+            let before = ctx_get(rt, CTX_ALLOC)
+            for i in 0..20u64 { store(before + i * 8, 0xffff_ffff_ffff_ffff) }
+            let (cf, got, _, _, clob) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_MUL, x, y)
+            assert cf == 0 && clob == 0
+            if !is_fixnum(want) { check_integer(got - TAG_OBJECT) }
+            assert if is_fixnum(want) { got == want } else { is_same_integer(got, want) }
+        }
+        // Fallback: fixnum operand and OOM preserve rax/rdx/ALLOC.
+        let before_mf = ctx_get(rt, CTX_ALLOC)
+        let (cf_mf, rax_mf, rdx_mf, after_mf, clob_mf) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_MUL, b1, 4)
+        assert cf_mf == 1 && clob_mf == 0 && rax_mf == 4 && rdx_mf == b1 && after_mf == before_mf
+        ctx_set(rt, CTX_HEAP_LIMIT, ctx_get(rt, CTX_ALLOC))
+        let before_mo = ctx_get(rt, CTX_ALLOC)
+        let (cf_ao, rax_ao, rdx_ao, after_ao, clob_ao) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_ADD, b1, b2)
+        assert cf_ao == 1 && clob_ao == 0 && rax_ao == b2 && rdx_ao == b1 && after_ao == before_mo
+        let (cf_mo, rax_mo, rdx_mo, after_mo, clob_mo) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_MUL, b1, c)
+        assert cf_mo == 1 && clob_mo == 0 && rax_mo == c && rdx_mo == b1 && after_mo == before_mo
+    } }
+}
