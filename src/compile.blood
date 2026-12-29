@@ -95,7 +95,7 @@ const MAX_PARAMETERS: u64 = 8191
 /// Where an operation on integers goes when the fixnums don't suffice: the host does it instead, and the code goes on at
 /// `back` with the result in rax. An overflow has changed the operands, so it goes to `overflow`, which restores them.
 /// The numbers of the arguments, for reports, are the `count` from `first` in `Fn.arguments`.
-@derive(Copy) struct Slow { entry: x64.Label, overflow: x64.Label, back: x64.Label, calculation: Calculation, operands: Operands, count: u64, first: u64, place: u64, ready: u64 }
+@derive(Copy) struct Slow { entry: x64.Label, overflow: x64.Label, back: x64.Label, calculation: Calculation, operands: Operands, count: u64, first: u64, place: u64, ready: u64, pinned_depth: u64 = 0 }
 /// Where the operands are: in rax, in rdx and rax, all on the stack, or on the stack but for the first, which is in rdx
 /// and belongs in the slot of this depth.
 @derive(Copy) enum Operands { One, Two, Pushed, Begun(u64) }
@@ -103,10 +103,10 @@ const MAX_PARAMETERS: u64 = 8191
 @derive(Copy) struct Room { full: x64.Label, retry: x64.Label, bytes: u64 }
 
 /// An out-of-line call to the shared scoped call-limit check stub when `--max-calls` is not active.
-@derive(Copy) struct CallCheck { check: x64.Label, back: x64.Label, place: u64, ready: u64 }
+@derive(Copy) struct CallCheck { check: x64.Label, back: x64.Label, place: u64, ready: u64, pinned_depth: u64 = 0 }
 
 /// An out-of-line STW GC safepoint poll target.
-@derive(Copy) struct SafepointCheck { check: x64.Label, back: x64.Label, place: u64, ready: u64 }
+@derive(Copy) struct SafepointCheck { check: x64.Label, back: x64.Label, place: u64, ready: u64, pinned_depth: u64 = 0 }
 
 struct Fn {
     a: x64.Asm = x64.Asm.new()
@@ -153,6 +153,9 @@ struct Fn {
     can_tco: bool = false
     loop_entry: x64.Label
     loop_depth: u64 = 0
+    /// A single non-boxed, non-special local variable currently pinned in `r15`, and its canonical frame depth (`slot(pinned_depth)`).
+    pinned_var: u64 = NO_BODY
+    pinned_depth: u64 = 0
 }
 
 /// What a form has to undo at its end: the kind of its record, the symbol if that is a binding, and the depth after
@@ -200,37 +203,41 @@ fn emit_call_limit_check(mut f: Fn) {
     f.a.alu_mem_imm(.Cmp, field(CTX_CALLS_LEFT), 0)
     f.a.jump_if(.NotEqual, check)
     f.a.bind(back)
-    f.call_checks.push(CallCheck { check: check, back: back, place: f.place, ready: f.ready })
+    f.call_checks.push(CallCheck { check: check, back: back, place: f.place, ready: f.ready, pinned_depth: f.pinned_depth })
 }
 
 fn emit_call_checks(mut f: Fn) {
     for i in 0..f.call_checks.len() {
         let c = f.call_checks[i]
         f.a.bind(c.check)
+        if c.pinned_depth != 0 { f.a.store(slot(c.pinned_depth), .R15) }
         f.a.call_mem(field(CTX_CALL_CHECK))
         f.records.add(Record { offset: f.a.len(), place: c.place, ready: c.ready })
+        if c.pinned_depth != 0 { f.a.load(.R15, slot(c.pinned_depth)) }
         f.a.jump(c.back)
     }
     for i in 0..f.safepoints.len() {
         let sp = f.safepoints[i]
         f.a.bind(sp.check)
+        if sp.pinned_depth != 0 { f.a.store(slot(sp.pinned_depth), .R15) }
         f.a.store(field(CTX_COUNT), .Rcx)
         f.a.call_mem(field(CTX_SAFEPOINT_STUB))
         f.records.add(Record { offset: f.a.len(), place: sp.place, ready: sp.ready })
         f.a.load(.Rcx, field(CTX_COUNT))
+        if sp.pinned_depth != 0 { f.a.load(.R15, slot(sp.pinned_depth)) }
         f.a.jump(sp.back)
     }
 }
 
 /// Emits a read-only L1-cached STW GC safepoint poll: `cmp [r13 + CTX_SAFEPOINT], 0; jne slow`.
-/// Only called where all live Lisp values are on the stack (or in rax/rdx).
+/// Only called where all live Lisp values are on the stack (or in rax/rdx), or with pinned r15 spilled in slow stub.
 fn emit_safepoint(mut f: Fn) {
     let check = f.a.new_label()
     let back = f.a.new_label()
     f.a.alu_mem_imm(.Cmp, field(CTX_SAFEPOINT), 0)
     f.a.jump_if(.NotEqual, check)
     f.a.bind(back)
-    f.safepoints.push(SafepointCheck { check: check, back: back, place: f.place, ready: f.ready })
+    f.safepoints.push(SafepointCheck { check: check, back: back, place: f.place, ready: f.ready, pinned_depth: f.pinned_depth })
 }
 
 fn trap_if(mut f: Fn, c: x64.Cond, error: u64) {
@@ -330,6 +337,7 @@ fn capture(function: x64.Reg, i: u64) -> x64.Mem { x64.at(function, (FUNCTION_CA
 
 /// Loads what stands for a variable: its box if it has one, else its value.
 fn emit_variable(mut f: Fn, t: Tree, to: x64.Reg, variable: u64) {
+    if variable == f.pinned_var { f.a.mov(to, .R15); return }
     if t.variables[variable].owner == f.function { f.a.load(to, variable_slot(f, t, variable)); return }
     f.a.load(to, x64.at(.Rbp, f.itself))
     if t.functions[f.function].itself == variable { return }
@@ -409,7 +417,7 @@ fn emit_cons(mut f: Fn) {
 
 /// A way out for an operation on integers, in which the arguments from `from` on take part.
 @inline(never) fn slow_way(mut f: Fn, t: Tree, args: List, from: u64, calculation: Calculation, operands: Operands) -> Slow {
-    let way = Slow { entry: f.a.new_label(), overflow: f.a.new_label(), back: f.a.new_label(), calculation: calculation, operands: operands, count: args.len - from, first: f.arguments.len(), place: f.place, ready: f.ready }
+    let way = Slow { entry: f.a.new_label(), overflow: f.a.new_label(), back: f.a.new_label(), calculation: calculation, operands: operands, count: args.len - from, first: f.arguments.len(), place: f.place, ready: f.ready, pinned_depth: f.pinned_depth }
     for i in from..args.len { f.arguments.push(argument_of(f, t, args, i).to_u8()) }
     f.slow.push(way)
     way
@@ -495,7 +503,9 @@ fn emit_float_divide(mut f: Fn, answered: x64.Label) {
                 .Multiply => CTX_FLOAT_MUL
                 _ => CTX_FLOAT_CMP
             }
+            if way.pinned_depth != 0 { f.a.store(slot(way.pinned_depth), .R15) }
             f.a.call_mem(field(stub_slot))
+            if way.pinned_depth != 0 { f.a.load(.R15, slot(way.pinned_depth)) }
             if way.calculation is .Order | .Equality {
                 f.a.alu32_imm(.Cmp, .Rsi, 2)
                 f.a.jump_if(.Equal, slow_call)
@@ -506,6 +516,7 @@ fn emit_float_divide(mut f: Fn, answered: x64.Label) {
             }
         }
         f.a.bind(slow_call)
+        if way.pinned_depth != 0 { f.a.store(slot(way.pinned_depth), .R15) }
         let is_pushed = match way.operands {
             .One => { f.a.push(.Rax); true }
             .Two => { f.a.push(.Rdx); f.a.push(.Rax); true }
@@ -516,6 +527,7 @@ fn emit_float_divide(mut f: Fn, answered: x64.Label) {
         f.a.raw([(way.calculation.number() | (if is_pushed { PUSHED_HERE } else { 0u64 })).to_u8(), (way.count & 255).to_u8(), (way.count >> 8).to_u8()])
         f.a.raw(f.arguments[way.first..way.first + way.count])
         f.records.add(Record { offset: f.a.len(), place: way.place, ready: way.ready })
+        if way.pinned_depth != 0 { f.a.load(.R15, slot(way.pinned_depth)) }
         // For `Same` the host says 0 if they are, and else how the first compares with the second as a number below, equal to or above 0.
         if way.calculation is .Order | .Same | .Equality { f.a.alu_imm(.Cmp, .Rax, 0) }
         f.a.jump(way.back)
@@ -1093,6 +1105,8 @@ fn parameter_number(t: Tree, f: Fn, v: u64) -> u64 {
     if t.is_boxed(variable) {
         emit_variable(mut f, t, .Rdx, variable)
         emit_set(mut f, box_value(.Rdx), .Rax)
+    } else if variable == f.pinned_var {
+        f.a.mov(.R15, .Rax)
     } else { f.a.store(variable_slot(f, t, variable), .Rax) }
 }
 
@@ -1124,12 +1138,14 @@ fn end_bindings(mut f: Fn, keep: u64) {
 
 @inline(never) fn gen_block(mut f: Fn, t: Tree, block: u64, body: u64, wants_all: bool, tail: bool) fails { Refused } {
     let depth = f.depth
+    let saved_depth = f.pinned_depth
     let index = block - t.functions[f.function].blocks.from
     f.blocks_all[index] = wants_all
     f.blocks_bound[index] = f.bound.len()
     let exit = t.blocks[block].exit
     if exit != NO_EXIT { gen_with_exit(mut f, t, exit, body, wants_all)? } else { gen_as_tail(mut f, t, body, wants_all, tail)? }
     f.a.bind(f.blocks[index])
+    if saved_depth != 0 { f.a.load(.R15, slot(saved_depth)) }
     reset_depth(mut f, depth)
 }
 
@@ -1148,6 +1164,7 @@ fn end_bindings(mut f: Fn, keep: u64) {
     let index = block - t.functions[f.function].blocks.from
     gen_as(mut f, t, value, f.blocks_all[index])?
     emit_unbind(mut f, f.blocks_bound[index])
+    if f.pinned_depth != 0 { f.a.store(slot(f.pinned_depth), .R15) }
     f.a.jump(f.blocks[index])
 }
 
@@ -1949,6 +1966,98 @@ fn emit_pop_list(mut f: Fn) {
     reset_depth(mut f, depth)
 }
 
+struct PinScan {
+    fn_id: u64
+    first_var: u64
+    tags: Range
+    weights: Vec<u64>
+    ok: bool = true
+}
+
+fn pin_scan_list(mut s: PinScan, t: Tree, list: List) {
+    for i in 0..list.len {
+        if !s.ok { return }
+        pin_scan_node(mut s, t, t.children[list.at + i])
+    }
+}
+
+fn pin_scan_var(mut s: PinScan, t: Tree, v: u64, weight: u64) {
+    if t.variables[v].owner != s.fn_id || t.is_boxed(v) || t.variables[v].special != 0 { return }
+    let idx = v - s.first_var
+    if idx < s.weights.len() { s.weights[idx] += weight }
+}
+
+fn pin_scan_op_safe(op: Operator) -> bool {
+    match op {
+        .Arithmetic(_) | .Increment | .Decrement | .Remainder | .Modulo | .Quotient | .Bits(_) => true
+        .Maximum | .Minimum | .CharCode | .CodeChar => true
+        .Svref | .Aref | .SetSvref | .SetAref | .VectorLength | .RawLength | .StringLength => true
+        .Car | .Cdr | .Second | .Third | .Fourth | .Caar | .Cddr | .SetCar | .SetCdr => true
+        _ => false
+    }
+}
+
+@inline(never) fn pin_scan_node(mut s: PinScan, t: Tree, n: u64) {
+    if !s.ok || n == NO_BODY { return }
+    match t.nodes[n].node {
+        .Nil | .Literal(_) | .Constant(_) | .Tag(_) => {}
+        .Variable(v) => pin_scan_var(mut s, t, v, 1)
+        .Assign { variable, value } => {
+            pin_scan_node(mut s, t, value)
+            pin_scan_var(mut s, t, variable, 2)
+        }
+        .Sequence(all) | .And(all) | .Or(all) => pin_scan_list(mut s, t, all)
+        .If { condition, then, otherwise } => {
+            pin_scan_node(mut s, t, condition)
+            pin_scan_node(mut s, t, then)
+            pin_scan_node(mut s, t, otherwise)
+        }
+        .Cond(clauses) => pin_scan_list(mut s, t, clauses)
+        .Let { bindings, body } => {
+            for i in 0..bindings.len / 2 {
+                pin_scan_node(mut s, t, t.children[bindings.at + i * 2 + 1])
+            }
+            pin_scan_node(mut s, t, body)
+        }
+        .Block { block, body } => {
+            if t.blocks[block].exit != NO_EXIT { s.ok = false; return }
+            pin_scan_node(mut s, t, body)
+        }
+        .Leave { value, .. } => pin_scan_node(mut s, t, value)
+        .Test { args, .. } => pin_scan_list(mut s, t, args)
+        .Operation { operation, args } => {
+            if !pin_scan_op_safe(operation) { s.ok = false; return }
+            pin_scan_list(mut s, t, args)
+        }
+        .Go(tag) => {
+            if tag < s.tags.from || tag >= s.tags.to { s.ok = false }
+        }
+        _ => { s.ok = false }
+    }
+}
+
+fn pick_pinned_var(f: Fn, t: Tree, all: List, home: Tagbody) -> u64 {
+    if home.exit != NO_EXIT || all.len == 0 { return NO_BODY }
+    let first = t.functions[f.function].variables.from
+    let nvars = f.variables.len()
+    if nvars == 0 { return NO_BODY }
+    let s = PinScan { fn_id: f.function, first_var: first, tags: home.tags, weights: [] }
+    for _ in 0..nvars { s.weights.push(0) }
+    pin_scan_list(mut s, t, all)
+    if !s.ok { return NO_BODY }
+    let best_var = NO_BODY
+    let best_w: u64 = 0
+    for i in 0..nvars {
+        let w = s.weights[i]
+        let v = first + i
+        if w > 0 && f.variables[i] < 0 && !t.is_boxed(v) && t.variables[v].special == 0 {
+            let better = w > best_w || (w == best_w && best_var != NO_BODY && t.variables[v].assigned && !t.variables[best_var].assigned)
+            if better { best_w = w; best_var = v }
+        }
+    }
+    best_var
+}
+
 @inline(never) fn gen_tagbody(mut f: Fn, t: Tree, all: List, home: Tagbody) fails { Refused } {
     let start = f.depth
     let bound = f.bound.len()
@@ -1957,6 +2066,16 @@ fn emit_pop_list(mut f: Fn) {
         open_exit(mut f, t, home.exit, landing)?
         // Whatever goes there goes to a tag.
         f.landings.push(Landing { label: landing, finish: landing, depth: f.depth, wants_all: false, tags: home.tags })
+    }
+    let saved_var = f.pinned_var
+    let saved_depth = f.pinned_depth
+    let pin = pick_pinned_var(f, t, all, home)
+    let pin_depth: u64 = if pin != NO_BODY { (0 - f.variables[pin - t.functions[f.function].variables.from]).to_u64() / 8 } else { 0 }
+    if pin != NO_BODY {
+        if saved_depth != 0 { f.a.store(slot(saved_depth), .R15) }
+        f.a.load(.R15, slot(pin_depth))
+        f.pinned_var = pin
+        f.pinned_depth = pin_depth
     }
     let depth = f.depth
     for i in 0..all.len {
@@ -1969,6 +2088,12 @@ fn emit_pop_list(mut f: Fn) {
             f.a.bind(f.tags[index])
             reset_depth(mut f, depth)
         } else { gen_child(mut f, t, all, i)? }
+    }
+    if pin != NO_BODY {
+        f.a.store(slot(pin_depth), .R15)
+        f.pinned_var = saved_var
+        f.pinned_depth = saved_depth
+        if saved_depth != 0 { f.a.load(.R15, slot(saved_depth)) }
     }
     if home.exit != NO_EXIT {
         end_bindings(mut f, bound)
