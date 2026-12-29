@@ -95,7 +95,7 @@ const MAX_PARAMETERS: u64 = 8191
 /// Where an operation on integers goes when the fixnums don't suffice: the host does it instead, and the code goes on at
 /// `back` with the result in rax. An overflow has changed the operands, so it goes to `overflow`, which restores them.
 /// The numbers of the arguments, for reports, are the `count` from `first` in `Fn.arguments`.
-@derive(Copy) struct Slow { entry: x64.Label, overflow: x64.Label, back: x64.Label, calculation: Calculation, operands: Operands, count: u64, first: u64, place: u64, ready: u64, pinned_depth: u64 = 0 }
+@derive(Copy) struct Slow { entry: x64.Label, overflow: x64.Label, back: x64.Label, calculation: Calculation, operands: Operands, count: u64, first: u64, place: u64, ready: u64, pinned_depth: u64 = 0, pinned_depth2: u64 = 0 }
 /// Where the operands are: in rax, in rdx and rax, all on the stack, or on the stack but for the first, which is in rdx
 /// and belongs in the slot of this depth.
 @derive(Copy) enum Operands { One, Two, Pushed, Begun(u64) }
@@ -103,10 +103,10 @@ const MAX_PARAMETERS: u64 = 8191
 @derive(Copy) struct Room { full: x64.Label, retry: x64.Label, bytes: u64 }
 
 /// An out-of-line call to the shared scoped call-limit check stub when `--max-calls` is not active.
-@derive(Copy) struct CallCheck { check: x64.Label, back: x64.Label, place: u64, ready: u64, pinned_depth: u64 = 0 }
+@derive(Copy) struct CallCheck { check: x64.Label, back: x64.Label, place: u64, ready: u64, pinned_depth: u64 = 0, pinned_depth2: u64 = 0 }
 
 /// An out-of-line STW GC safepoint poll target.
-@derive(Copy) struct SafepointCheck { check: x64.Label, back: x64.Label, place: u64, ready: u64, pinned_depth: u64 = 0 }
+@derive(Copy) struct SafepointCheck { check: x64.Label, back: x64.Label, place: u64, ready: u64, pinned_depth: u64 = 0, pinned_depth2: u64 = 0 }
 
 struct Fn {
     a: x64.Asm = x64.Asm.new()
@@ -153,9 +153,13 @@ struct Fn {
     can_tco: bool = false
     loop_entry: x64.Label
     loop_depth: u64 = 0
-    /// A single non-boxed, non-special local variable currently pinned in `r15`, and its canonical frame depth (`slot(pinned_depth)`).
+    /// Up to two non-boxed, non-special local variables currently pinned in callee-saved `r15` and `rbx`, and their canonical frame depths.
     pinned_var: u64 = NO_BODY
     pinned_depth: u64 = 0
+    pinned_var2: u64 = NO_BODY
+    pinned_depth2: u64 = 0
+    /// An invariant local variable already proven to be a `KIND_RAW` `RAW_OCTETS` vector inside the current fast loop.
+    fast_octet_var: u64 = NO_BODY
     /// Symbol `%handlers`, used to stack-allocate `HANDLER-CASE` frames.
     handlers_sym: u64 = 0
 }
@@ -192,6 +196,16 @@ fn record(mut f: Fn) { f.records.add(Record { offset: f.a.len(), place: f.place,
 
 @inline(never) fn plain_stub(mut f: Fn, error: u64) -> x64.Label { stub(mut f, error, false, 0) }
 
+fn spill_pinned_depths(mut f: Fn, d1: u64, d2: u64) {
+    if d1 != 0 { f.a.store(slot(d1), .R15) }
+    if d2 != 0 { f.a.store(slot(d2), .Rbx) }
+}
+
+fn reload_pinned_depths(mut f: Fn, d1: u64, d2: u64) {
+    if d1 != 0 { f.a.load(.R15, slot(d1)) }
+    if d2 != 0 { f.a.load(.Rbx, slot(d2)) }
+}
+
 /// Decrements the active call-limit counter and traps when exhausted.
 /// With `--max-calls`, emits a direct decrement; otherwise uses a read-only zero check with an out-of-line stub so unlimited runs stay clean in L1 cache.
 fn emit_call_limit_check(mut f: Fn) {
@@ -205,41 +219,41 @@ fn emit_call_limit_check(mut f: Fn) {
     f.a.alu_mem_imm(.Cmp, field(CTX_CALLS_LEFT), 0)
     f.a.jump_if(.NotEqual, check)
     f.a.bind(back)
-    f.call_checks.push(CallCheck { check: check, back: back, place: f.place, ready: f.ready, pinned_depth: f.pinned_depth })
+    f.call_checks.push(CallCheck { check: check, back: back, place: f.place, ready: f.ready, pinned_depth: f.pinned_depth, pinned_depth2: f.pinned_depth2 })
 }
 
 fn emit_call_checks(mut f: Fn) {
     for i in 0..f.call_checks.len() {
         let c = f.call_checks[i]
         f.a.bind(c.check)
-        if c.pinned_depth != 0 { f.a.store(slot(c.pinned_depth), .R15) }
+        spill_pinned_depths(mut f, c.pinned_depth, c.pinned_depth2)
         f.a.call_mem(field(CTX_CALL_CHECK))
         f.records.add(Record { offset: f.a.len(), place: c.place, ready: c.ready })
-        if c.pinned_depth != 0 { f.a.load(.R15, slot(c.pinned_depth)) }
+        reload_pinned_depths(mut f, c.pinned_depth, c.pinned_depth2)
         f.a.jump(c.back)
     }
     for i in 0..f.safepoints.len() {
         let sp = f.safepoints[i]
         f.a.bind(sp.check)
-        if sp.pinned_depth != 0 { f.a.store(slot(sp.pinned_depth), .R15) }
+        spill_pinned_depths(mut f, sp.pinned_depth, sp.pinned_depth2)
         f.a.store(field(CTX_COUNT), .Rcx)
         f.a.call_mem(field(CTX_SAFEPOINT_STUB))
         f.records.add(Record { offset: f.a.len(), place: sp.place, ready: sp.ready })
         f.a.load(.Rcx, field(CTX_COUNT))
-        if sp.pinned_depth != 0 { f.a.load(.R15, slot(sp.pinned_depth)) }
+        reload_pinned_depths(mut f, sp.pinned_depth, sp.pinned_depth2)
         f.a.jump(sp.back)
     }
 }
 
 /// Emits a read-only L1-cached STW GC safepoint poll: `cmp [r13 + CTX_SAFEPOINT], 0; jne slow`.
-/// Only called where all live Lisp values are on the stack (or in rax/rdx), or with pinned r15 spilled in slow stub.
+/// Only called where all live Lisp values are on the stack (or in rax/rdx), or with pinned regs spilled in slow stub.
 fn emit_safepoint(mut f: Fn) {
     let check = f.a.new_label()
     let back = f.a.new_label()
     f.a.alu_mem_imm(.Cmp, field(CTX_SAFEPOINT), 0)
     f.a.jump_if(.NotEqual, check)
     f.a.bind(back)
-    f.safepoints.push(SafepointCheck { check: check, back: back, place: f.place, ready: f.ready, pinned_depth: f.pinned_depth })
+    f.safepoints.push(SafepointCheck { check: check, back: back, place: f.place, ready: f.ready, pinned_depth: f.pinned_depth, pinned_depth2: f.pinned_depth2 })
 }
 
 fn trap_if(mut f: Fn, c: x64.Cond, error: u64) {
@@ -340,6 +354,7 @@ fn capture(function: x64.Reg, i: u64) -> x64.Mem { x64.at(function, (FUNCTION_CA
 /// Loads what stands for a variable: its box if it has one, else its value.
 fn emit_variable(mut f: Fn, t: Tree, to: x64.Reg, variable: u64) {
     if variable == f.pinned_var { f.a.mov(to, .R15); return }
+    if variable == f.pinned_var2 { f.a.mov(to, .Rbx); return }
     if t.variables[variable].owner == f.function { f.a.load(to, variable_slot(f, t, variable)); return }
     f.a.load(to, x64.at(.Rbp, f.itself))
     if t.functions[f.function].itself == variable { return }
@@ -419,7 +434,7 @@ fn emit_cons(mut f: Fn) {
 
 /// A way out for an operation on integers, in which the arguments from `from` on take part.
 @inline(never) fn slow_way(mut f: Fn, t: Tree, args: List, from: u64, calculation: Calculation, operands: Operands) -> Slow {
-    let way = Slow { entry: f.a.new_label(), overflow: f.a.new_label(), back: f.a.new_label(), calculation: calculation, operands: operands, count: args.len - from, first: f.arguments.len(), place: f.place, ready: f.ready, pinned_depth: f.pinned_depth }
+    let way = Slow { entry: f.a.new_label(), overflow: f.a.new_label(), back: f.a.new_label(), calculation: calculation, operands: operands, count: args.len - from, first: f.arguments.len(), place: f.place, ready: f.ready, pinned_depth: f.pinned_depth, pinned_depth2: f.pinned_depth2 }
     for i in from..args.len { f.arguments.push(argument_of(f, t, args, i).to_u8()) }
     f.slow.push(way)
     way
@@ -505,9 +520,9 @@ fn emit_float_divide(mut f: Fn, answered: x64.Label) {
                 .Multiply => CTX_FLOAT_MUL
                 _ => CTX_FLOAT_CMP
             }
-            if way.pinned_depth != 0 { f.a.store(slot(way.pinned_depth), .R15) }
+            spill_pinned_depths(mut f, way.pinned_depth, way.pinned_depth2)
             f.a.call_mem(field(stub_slot))
-            if way.pinned_depth != 0 { f.a.load(.R15, slot(way.pinned_depth)) }
+            reload_pinned_depths(mut f, way.pinned_depth, way.pinned_depth2)
             if way.calculation is .Order | .Equality {
                 f.a.alu32_imm(.Cmp, .Rsi, 2)
                 f.a.jump_if(.Equal, slow_call)
@@ -518,7 +533,7 @@ fn emit_float_divide(mut f: Fn, answered: x64.Label) {
             }
         }
         f.a.bind(slow_call)
-        if way.pinned_depth != 0 { f.a.store(slot(way.pinned_depth), .R15) }
+        spill_pinned_depths(mut f, way.pinned_depth, way.pinned_depth2)
         let is_pushed = match way.operands {
             .One => { f.a.push(.Rax); true }
             .Two => { f.a.push(.Rdx); f.a.push(.Rax); true }
@@ -529,7 +544,7 @@ fn emit_float_divide(mut f: Fn, answered: x64.Label) {
         f.a.raw([(way.calculation.number() | (if is_pushed { PUSHED_HERE } else { 0u64 })).to_u8(), (way.count & 255).to_u8(), (way.count >> 8).to_u8()])
         f.a.raw(f.arguments[way.first..way.first + way.count])
         f.records.add(Record { offset: f.a.len(), place: way.place, ready: way.ready })
-        if way.pinned_depth != 0 { f.a.load(.R15, slot(way.pinned_depth)) }
+        reload_pinned_depths(mut f, way.pinned_depth, way.pinned_depth2)
         // For `Same` the host says 0 if they are, and else how the first compares with the second as a number below, equal to or above 0.
         if way.calculation is .Order | .Same | .Equality { f.a.alu_imm(.Cmp, .Rax, 0) }
         f.a.jump(way.back)
@@ -1112,6 +1127,8 @@ fn parameter_number(t: Tree, f: Fn, v: u64) -> u64 {
         emit_set(mut f, box_value(.Rdx), .Rax)
     } else if variable == f.pinned_var {
         f.a.mov(.R15, .Rax)
+    } else if variable == f.pinned_var2 {
+        f.a.mov(.Rbx, .Rax)
     } else { f.a.store(variable_slot(f, t, variable), .Rax) }
 }
 
@@ -1214,6 +1231,7 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
 @inline(never) fn gen_handler_case_stack(mut f: Fn, t: Tree, block: u64, plan: HandlerCasePlan, wants_all: bool) fails { Refused } {
     let depth = f.depth
     let saved_depth = f.pinned_depth
+    let saved_depth2 = f.pinned_depth2
     let bound_before_exit = f.bound.len()
     let index = block - t.functions[f.function].blocks.from
     f.blocks_all[index] = wants_all
@@ -1407,7 +1425,7 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
     // Protected form: on normal completion, unbind `%handlers` and `RECORD_EXIT` and jump to block end.
     gen_as(mut f, t, plan.form, wants_all)?
     emit_unbind_raw(mut f, bound_before_exit, wants_all)
-    if f.pinned_depth != 0 { f.a.store(slot(f.pinned_depth), .R15) }
+    spill_pinned_depths(mut f, f.pinned_depth, f.pinned_depth2)
     f.a.jump(f.blocks[index])
 
     // Handler clauses execute outside `%handlers` binding, with `RECORD_EXIT` still active until each `Leave`.
@@ -1423,7 +1441,7 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
     }
     f.bound.truncate(bound_before_exit)
     f.a.bind(f.blocks[index])
-    if saved_depth != 0 { f.a.load(.R15, slot(saved_depth)) }
+    reload_pinned_depths(mut f, saved_depth, saved_depth2)
     reset_depth(mut f, depth)
 }
 
@@ -1434,13 +1452,14 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
     }
     let depth = f.depth
     let saved_depth = f.pinned_depth
+    let saved_depth2 = f.pinned_depth2
     let index = block - t.functions[f.function].blocks.from
     f.blocks_all[index] = wants_all
     f.blocks_bound[index] = f.bound.len()
     let exit = t.blocks[block].exit
     if exit != NO_EXIT { gen_with_exit(mut f, t, exit, body, wants_all)? } else { gen_as_tail(mut f, t, body, wants_all, tail)? }
     f.a.bind(f.blocks[index])
-    if saved_depth != 0 { f.a.load(.R15, slot(saved_depth)) }
+    reload_pinned_depths(mut f, saved_depth, saved_depth2)
     reset_depth(mut f, depth)
 }
 
@@ -1459,7 +1478,7 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
     let index = block - t.functions[f.function].blocks.from
     gen_as(mut f, t, value, f.blocks_all[index])?
     emit_unbind(mut f, f.blocks_bound[index])
-    if f.pinned_depth != 0 { f.a.store(slot(f.pinned_depth), .R15) }
+    spill_pinned_depths(mut f, f.pinned_depth, f.pinned_depth2)
     f.a.jump(f.blocks[index])
 }
 
@@ -2266,6 +2285,9 @@ struct PinScan {
     first_var: u64
     tags: Range
     weights: Vec<u64>
+    assigned: Vec<bool>
+    octet_uses: Vec<u64>
+    node_count: u64 = 0
     ok: bool = true
 }
 
@@ -2276,10 +2298,13 @@ fn pin_scan_list(mut s: PinScan, t: Tree, list: List) {
     }
 }
 
-fn pin_scan_var(mut s: PinScan, t: Tree, v: u64, weight: u64) {
+fn pin_scan_var(mut s: PinScan, t: Tree, v: u64, weight: u64, is_assign: bool) {
     if t.variables[v].owner != s.fn_id || t.is_boxed(v) || t.variables[v].special != 0 { return }
     let idx = v - s.first_var
-    if idx < s.weights.len() { s.weights[idx] += weight }
+    if idx < s.weights.len() {
+        s.weights[idx] += weight
+        if is_assign { s.assigned[idx] = true }
+    }
 }
 
 fn pin_scan_op_safe(op: Operator) -> bool {
@@ -2294,12 +2319,13 @@ fn pin_scan_op_safe(op: Operator) -> bool {
 
 @inline(never) fn pin_scan_node(mut s: PinScan, t: Tree, n: u64) {
     if !s.ok || n == NO_BODY { return }
+    s.node_count += 1
     match t.nodes[n].node {
         .Nil | .Literal(_) | .Constant(_) | .Tag(_) => {}
-        .Variable(v) => pin_scan_var(mut s, t, v, 1)
+        .Variable(v) => pin_scan_var(mut s, t, v, 1, false)
         .Assign { variable, value } => {
             pin_scan_node(mut s, t, value)
-            pin_scan_var(mut s, t, variable, 2)
+            pin_scan_var(mut s, t, variable, 2, true)
         }
         .Sequence(all) | .And(all) | .Or(all) => pin_scan_list(mut s, t, all)
         .If { condition, then, otherwise } => {
@@ -2322,6 +2348,14 @@ fn pin_scan_op_safe(op: Operator) -> bool {
         .Test { args, .. } => pin_scan_list(mut s, t, args)
         .Operation { operation, args } => {
             if !pin_scan_op_safe(operation) { s.ok = false; return }
+            if (operation is .Aref || operation is .SetAref) && args.len >= 2 {
+                if t.nodes[t.children[args.at]].node is .Variable(v) {
+                    if t.variables[v].owner == s.fn_id && !t.is_boxed(v) && t.variables[v].special == 0 {
+                        let idx = v - s.first_var
+                        if idx < s.octet_uses.len() { s.octet_uses[idx] += 1 }
+                    }
+                }
+            }
             pin_scan_list(mut s, t, args)
         }
         .Go(tag) => {
@@ -2331,26 +2365,82 @@ fn pin_scan_op_safe(op: Operator) -> bool {
     }
 }
 
-fn pick_pinned_var(f: Fn, t: Tree, all: List, home: Tagbody) -> u64 {
-    if home.exit != NO_EXIT || all.len == 0 { return NO_BODY }
+@derive(Copy) struct PinPlan {
+    pin1: u64 = NO_BODY
+    pin2: u64 = NO_BODY
+    octet_var: u64 = NO_BODY
+    ok: bool = false
+}
+
+fn pin_is_better(t: Tree, weights: Vec<u64>, first: u64, i: u64, best_var: u64, best_w: u64) -> bool {
+    let w = weights[i]
+    let v = first + i
+    w > best_w || (w == best_w && best_var != NO_BODY && t.variables[v].assigned && !t.variables[best_var].assigned)
+}
+
+fn pick_pin_plan(f: Fn, t: Tree, all: List, home: Tagbody) -> PinPlan {
+    if home.exit != NO_EXIT || all.len == 0 { return PinPlan {} }
     let first = t.functions[f.function].variables.from
     let nvars = f.variables.len()
-    if nvars == 0 { return NO_BODY }
-    let s = PinScan { fn_id: f.function, first_var: first, tags: home.tags, weights: [] }
-    for _ in 0..nvars { s.weights.push(0) }
+    if nvars == 0 { return PinPlan {} }
+    let s = PinScan { fn_id: f.function, first_var: first, tags: home.tags, weights: [], assigned: [], octet_uses: [] }
+    for _ in 0..nvars {
+        s.weights.push(0)
+        s.assigned.push(false)
+        s.octet_uses.push(0)
+    }
     pin_scan_list(mut s, t, all)
-    if !s.ok { return NO_BODY }
-    let best_var = NO_BODY
-    let best_w: u64 = 0
+    if !s.ok { return PinPlan {} }
+    let p1 = NO_BODY
+    let w1: u64 = 0
     for i in 0..nvars {
         let w = s.weights[i]
         let v = first + i
         if w > 0 && f.variables[i] < 0 && !t.is_boxed(v) && t.variables[v].special == 0 {
-            let better = w > best_w || (w == best_w && best_var != NO_BODY && t.variables[v].assigned && !t.variables[best_var].assigned)
-            if better { best_w = w; best_var = v }
+            if pin_is_better(t, s.weights, first, i, p1, w1) { w1 = w; p1 = v }
         }
     }
-    best_var
+    let p2 = NO_BODY
+    let w2: u64 = 0
+    for i in 0..nvars {
+        let w = s.weights[i]
+        let v = first + i
+        if v != p1 && w > 0 && f.variables[i] < 0 && !t.is_boxed(v) && t.variables[v].special == 0 {
+            if pin_is_better(t, s.weights, first, i, p2, w2) { w2 = w; p2 = v }
+        }
+    }
+    let octet_var = NO_BODY
+    let best_oct: u64 = 0
+    if s.node_count <= 80 {
+        for i in 0..nvars {
+            let uses = s.octet_uses[i]
+            let v = first + i
+            if uses > best_oct && !s.assigned[i] && f.variables[i] < 0 && !t.is_boxed(v) && t.variables[v].special == 0 {
+                best_oct = uses
+                octet_var = v
+            }
+        }
+    }
+    PinPlan { pin1: p1, pin2: p2, octet_var: octet_var, ok: true }
+}
+
+fn pin_slot_depth(f: Fn, t: Tree, v: u64) -> u64 {
+    if v == NO_BODY { return 0 }
+    (0 - f.variables[v - t.functions[f.function].variables.from]).to_u64() / 8
+}
+
+fn emit_tagbody_body(mut f: Fn, t: Tree, all: List, depth: u64) fails { Refused } {
+    for i in 0..all.len {
+        if t.nodes[t.children[all.at + i]].node is .Tag(tag) { f.tags_bound[tag - t.functions[f.function].tags.from] = f.bound.len() }
+    }
+    for i in 0..all.len {
+        if t.nodes[t.children[all.at + i]].node is .Tag(tag) {
+            let index = tag - t.functions[f.function].tags.from
+            f.tags_seen[index] = true
+            f.a.bind(f.tags[index])
+            reset_depth(mut f, depth)
+        } else { gen_child(mut f, t, all, i)? }
+    }
 }
 
 @inline(never) fn gen_tagbody(mut f: Fn, t: Tree, all: List, home: Tagbody) fails { Refused } {
@@ -2364,31 +2454,66 @@ fn pick_pinned_var(f: Fn, t: Tree, all: List, home: Tagbody) -> u64 {
     }
     let saved_var = f.pinned_var
     let saved_depth = f.pinned_depth
-    let pin = pick_pinned_var(f, t, all, home)
-    let pin_depth: u64 = if pin != NO_BODY { (0 - f.variables[pin - t.functions[f.function].variables.from]).to_u64() / 8 } else { 0 }
-    if pin != NO_BODY {
-        if saved_depth != 0 { f.a.store(slot(saved_depth), .R15) }
-        f.a.load(.R15, slot(pin_depth))
-        f.pinned_var = pin
-        f.pinned_depth = pin_depth
+    let saved_var2 = f.pinned_var2
+    let saved_depth2 = f.pinned_depth2
+    let saved_octet = f.fast_octet_var
+    let plan = pick_pin_plan(f, t, all, home)
+    let has_pin = plan.pin1 != NO_BODY || plan.pin2 != NO_BODY
+    let d1 = pin_slot_depth(f, t, plan.pin1)
+    let d2 = pin_slot_depth(f, t, plan.pin2)
+    if has_pin {
+        spill_pinned_depths(mut f, saved_depth, saved_depth2)
+        reload_pinned_depths(mut f, d1, d2)
+        f.pinned_var = plan.pin1
+        f.pinned_depth = d1
+        f.pinned_var2 = plan.pin2
+        f.pinned_depth2 = d2
     }
+    if !plan.ok { f.fast_octet_var = NO_BODY }
     let depth = f.depth
-    for i in 0..all.len {
-        if t.nodes[t.children[all.at + i]].node is .Tag(tag) { f.tags_bound[tag - t.functions[f.function].tags.from] = f.bound.len() }
+    if plan.octet_var != NO_BODY && plan.octet_var != saved_octet {
+        let slow_loop = f.a.new_label()
+        let end_loop = f.a.new_label()
+        emit_variable(mut f, t, .Rax, plan.octet_var)
+        compare_raw(mut f, RAW_OCTETS)
+        f.a.jump_if(.NotEqual, slow_loop)
+        let first_tag = t.functions[f.function].tags.from
+        let saved_labels: Vec<x64.Label> = []
+        let saved_seen: Vec<bool> = []
+        let saved_bound: Vec<u64> = []
+        for tag in home.tags.from..home.tags.to {
+            let idx = tag - first_tag
+            saved_labels.push(f.tags[idx])
+            saved_seen.push(f.tags_seen[idx])
+            saved_bound.push(f.tags_bound[idx])
+            f.tags[idx] = f.a.new_label()
+            f.tags_seen[idx] = false
+        }
+        f.fast_octet_var = plan.octet_var
+        emit_tagbody_body(mut f, t, all, depth)?
+        f.a.jump(end_loop)
+        for tag in home.tags.from..home.tags.to {
+            let k = tag - home.tags.from
+            let idx = tag - first_tag
+            f.tags[idx] = saved_labels[k]
+            f.tags_seen[idx] = saved_seen[k]
+            f.tags_bound[idx] = saved_bound[k]
+        }
+        f.fast_octet_var = saved_octet
+        f.a.bind(slow_loop)
+        emit_tagbody_body(mut f, t, all, depth)?
+        f.a.bind(end_loop)
+    } else {
+        emit_tagbody_body(mut f, t, all, depth)?
     }
-    for i in 0..all.len {
-        if t.nodes[t.children[all.at + i]].node is .Tag(tag) {
-            let index = tag - t.functions[f.function].tags.from
-            f.tags_seen[index] = true
-            f.a.bind(f.tags[index])
-            reset_depth(mut f, depth)
-        } else { gen_child(mut f, t, all, i)? }
-    }
-    if pin != NO_BODY {
-        f.a.store(slot(pin_depth), .R15)
+    f.fast_octet_var = saved_octet
+    if has_pin {
+        spill_pinned_depths(mut f, d1, d2)
         f.pinned_var = saved_var
         f.pinned_depth = saved_depth
-        if saved_depth != 0 { f.a.load(.R15, slot(saved_depth)) }
+        f.pinned_var2 = saved_var2
+        f.pinned_depth2 = saved_depth2
+        reload_pinned_depths(mut f, saved_depth, saved_depth2)
     }
     if home.exit != NO_EXIT {
         end_bindings(mut f, bound)
@@ -2680,6 +2805,120 @@ fn pick_pinned_var(f: Fn, t: Tree, all: List, home: Tagbody) -> u64 {
 }
 
 /// A function of its own, because its variables would take host stack at every level of nested forms.
+fn is_fast_octet_var(f: Fn, t: Tree, args: List, i: u64) -> bool {
+    if f.fast_octet_var == NO_BODY || i >= args.len { return false }
+    if t.nodes[t.children[args.at + i]].node is .Variable(v) { return v == f.fast_octet_var }
+    false
+}
+
+/// Whether `node` always evaluates to a fixnum in `[0, 255]` (tagged even integers `0..510`) if it returns normally.
+fn is_octet_value(t: Tree, node: u64) -> bool {
+    match t.nodes[node].node {
+        .Literal(v) => is_fixnum(v) && v >= 0 && v <= 510
+        .Operation { operation: .Bits(.And), args } => {
+            if args.len != 2 { return false }
+            let m0 = if t.nodes[t.children[args.at]].node is .Literal(v) { is_fixnum(v) && v >= 0 && v <= 510 } else { false }
+            let m1 = if t.nodes[t.children[args.at + 1]].node is .Literal(v) { is_fixnum(v) && v >= 0 && v <= 510 } else { false }
+            m0 || m1
+        }
+        _ => false
+    }
+}
+
+fn emit_fast_octet_set_aref(mut f: Fn, t: Tree, args: List) {
+    f.a.load(.Rdx, slot(f.depth - 2))
+    f.a.load(.Rax, slot(f.depth - 1))
+    f.a.load(.Rcx, object_cell(.Rdx, RAW_LENGTH))
+    f.a.shift(.Right, .Rcx, 4)
+    check_fixnum(mut f, t, args, 1, AN_INDEX)
+    f.a.alu(.Cmp, .Rax, .Rcx)
+    trap_child(mut f, t, args, 1, .AboveEqual, AN_INDEX, 0)
+    f.a.mov(.Rsi, .Rax)
+    f.a.shift(.Right, .Rsi, 1)
+    f.a.load(.Rax, slot(f.depth))
+    if !is_octet_value(t, t.children[args.at + 2]) {
+        f.a.mov(.R8, .Rax)
+        f.a.alu_imm(.And, .R8, -511)
+        trap_child(mut f, t, args, 2, .NotEqual, AN_OCTET, 0)
+    }
+    f.a.mov(.R8, .Rax)
+    f.a.shift(.Right, .R8, 1)
+    f.a.store8(x64.at_index(.Rdx, .Rsi, .One, (RAW_DATA - TAG_OBJECT).to_i64()), .R8)
+}
+
+fn emit_fast_octet_aref_regs(mut f: Fn, t: Tree, args: List) {
+    f.a.load(.Rcx, object_cell(.Rdx, RAW_LENGTH))
+    f.a.shift(.Right, .Rcx, 4)
+    check_fixnum(mut f, t, args, 1, AN_INDEX)
+    f.a.alu(.Cmp, .Rax, .Rcx)
+    trap_child(mut f, t, args, 1, .AboveEqual, AN_INDEX, 0)
+    f.a.shift(.Right, .Rax, 1)
+    f.a.load8(.Rax, x64.at_index(.Rdx, .Rax, .One, (RAW_DATA - TAG_OBJECT).to_i64()))
+    f.a.shift(.Left, .Rax, 1)
+}
+
+fn node_assigns_var(t: Tree, n: u64, target: u64) -> bool {
+    if n == NO_BODY { return false }
+    match t.nodes[n].node {
+        .Assign { variable, value } => variable == target || node_assigns_var(t, value, target)
+        .Sequence(all) | .And(all) | .Or(all) | .Cond(all) => {
+            for i in 0..all.len { if node_assigns_var(t, t.children[all.at + i], target) { return true } }
+            false
+        }
+        .If { condition, then, otherwise } => node_assigns_var(t, condition, target) || node_assigns_var(t, then, target) || node_assigns_var(t, otherwise, target)
+        .Let { bindings, body } => {
+            for i in 0..bindings.len / 2 { if node_assigns_var(t, t.children[bindings.at + i * 2 + 1], target) { return true } }
+            node_assigns_var(t, body, target)
+        }
+        .Block { body, .. } | .Leave { value: body, .. } => node_assigns_var(t, body, target)
+        .Test { args, .. } | .Operation { args, .. } => {
+            for i in 0..args.len { if node_assigns_var(t, t.children[args.at + i], target) { return true } }
+            false
+        }
+        .Nil | .Literal(_) | .Constant(_) | .Variable(_) | .Tag(_) | .Go(_) => false
+        _ => true
+    }
+}
+
+fn can_emit_fast_octet_set_direct(f: Fn, t: Tree, args: List) -> bool {
+    if !is_fast_octet_var(f, t, args, 0) { return false }
+    let val = t.children[args.at + 2]
+    match t.nodes[t.children[args.at + 1]].node {
+        .Literal(_) => true
+        .Variable(iv) => !t.is_boxed(iv) && t.variables[iv].special == 0 && !node_assigns_var(t, val, iv)
+        _ => false
+    }
+}
+
+fn emit_fast_octet_set_direct(mut f: Fn, t: Tree, args: List) fails { Refused } {
+    gen_child(mut f, t, args, 2)?
+    f.a.mov(.R8, .Rax)
+    gen_child(mut f, t, args, 0)?
+    f.a.mov(.Rdx, .Rax)
+    gen_child(mut f, t, args, 1)?
+    f.a.load(.Rcx, object_cell(.Rdx, RAW_LENGTH))
+    f.a.shift(.Right, .Rcx, 4)
+    check_fixnum(mut f, t, args, 1, AN_INDEX)
+    f.a.alu(.Cmp, .Rax, .Rcx)
+    trap_child(mut f, t, args, 1, .AboveEqual, AN_INDEX, 0)
+    f.a.shift(.Right, .Rax, 1)
+    if !is_octet_value(t, t.children[args.at + 2]) {
+        f.a.mov(.Rsi, .Rax)
+        f.a.mov(.Rax, .R8)
+        f.a.mov(.Rcx, .Rax)
+        f.a.alu_imm(.And, .Rcx, -511)
+        trap_child(mut f, t, args, 2, .NotEqual, AN_OCTET, 0)
+        f.a.mov(.Rcx, .Rax)
+        f.a.shift(.Right, .Rcx, 1)
+        f.a.store8(x64.at_index(.Rdx, .Rsi, .One, (RAW_DATA - TAG_OBJECT).to_i64()), .Rcx)
+    } else {
+        f.a.mov(.Rsi, .R8)
+        f.a.shift(.Right, .Rsi, 1)
+        f.a.store8(x64.at_index(.Rdx, .Rax, .One, (RAW_DATA - TAG_OBJECT).to_i64()), .Rsi)
+        f.a.mov(.Rax, .R8)
+    }
+}
+
 @inline(never) fn gen_array_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Refused } {
     let depth = f.depth
     if operation is .VectorLength {
@@ -2689,9 +2928,20 @@ fn pick_pinned_var(f: Fn, t: Tree, all: List, home: Tagbody) -> u64 {
         return
     }
     if operation is .SetSvref || operation is .SetAref {
+        if operation is .SetAref && can_emit_fast_octet_set_direct(f, t, args) {
+            emit_fast_octet_set_direct(mut f, t, args)?
+            return
+        }
         gen_pushed(mut f, t, args)?
-        if operation is .SetAref { emit_set_aref(mut f, t, args) } else { emit_set_svref(mut f, t, args) }
+        if operation is .SetAref {
+            if is_fast_octet_var(f, t, args, 0) { emit_fast_octet_set_aref(mut f, t, args) } else { emit_set_aref(mut f, t, args) }
+        } else { emit_set_svref(mut f, t, args) }
         reset_depth(mut f, depth)
+        return
+    }
+    if operation is .Aref && is_fast_octet_var(f, t, args, 0) {
+        gen_pair_regs(mut f, t, args)?
+        emit_fast_octet_aref_regs(mut f, t, args)
         return
     }
     gen_pair(mut f, t, args)?
@@ -2896,9 +3146,11 @@ fn unwrap_vector(mut f: Fn, t: Tree, args: List) {
     f.a.mov(.Rsi, .Rax)
     f.a.shift(.Right, .Rsi, 1)
     f.a.load(.Rax, slot(f.depth))
-    f.a.mov(.R8, .Rax)
-    f.a.alu_imm(.And, .R8, -511)
-    trap_child(mut f, t, args, 2, .NotEqual, AN_OCTET, 0)
+    if !is_octet_value(t, t.children[args.at + 2]) {
+        f.a.mov(.R8, .Rax)
+        f.a.alu_imm(.And, .R8, -511)
+        trap_child(mut f, t, args, 2, .NotEqual, AN_OCTET, 0)
+    }
     f.a.shift(.Right, .Rax, 1)
     f.a.store8(x64.at_index(.Rdx, .Rsi, .One, (RAW_DATA - TAG_OBJECT).to_i64()), .Rax)
     f.a.jump(done)
