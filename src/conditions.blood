@@ -126,7 +126,9 @@ fn standard_condition(rt: Rt, name: str) -> u64 needs { std.Unsafe } {
 /// Whether `v` is a condition of the type `n` or of one below it.
 fn has_condition_type(rt: Rt, v: u64, n: u64) -> bool needs { Sys, std.Unsafe } {
     if rt.is_worker { return rt.shared != 0 && worker_has_condition_type(rt, v, n) }
-    is_condition(rt, v) && condition_of(rt, structure_type(v)).ancestors.contains(n)
+    if !is_structure(v) { return false }
+    if rt.structures[structure_type(v)].condition is .Some(c) { return c.ancestors.contains(n) }
+    false
 }
 /// Whether structure type `n` is `other` or includes it, directly or not.
 fn is_type_under(rt: Rt, n: u64, other: u64) -> bool {
@@ -553,7 +555,12 @@ fn condition_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe 
         if !is_symbol(x) { return .Value((if is_filled(x) { wrapped_capacity(x) } else { array_length(x) }) * 2) }
         let n = condition_number(rt, x)
         let other = structure_number(rt, y)
-        return .Value(if other != 0 && (n != 0 && condition_of(rt, n).ancestors.contains(other) || n == 0 && is_type_under(rt, structure_number(rt, x), other)) { rt.t } else { rt.nil })
+        let is_anc = if n != 0 {
+            if rt.structures[n].condition is .Some(c) { c.ancestors.contains(other) } else { false }
+        } else {
+            is_type_under(rt, structure_number(rt, x), other)
+        }
+        return .Value(if other != 0 && is_anc { rt.t } else { rt.nil })
     }
     if r is .DefineCondition {
         let known = rt.structures.len()
@@ -566,16 +573,23 @@ fn condition_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe 
     if r is .IsCondition { return .Value(if has_condition_type(rt, x, y / 2) || is_structure(x) && is_type_under(rt, structure_type(x), y / 2) { rt.t } else { rt.nil }) }
     // Entry Y of the plan of type X; -1 and -2 are the type's own functions for default initargs and for the
     // report, -3 is the report that it has or inherits, and below that are those for its own slots.
-    let c = condition_of(rt, x / 2)
-    let i = y.to_i64() / 2
-    if i >= 0 { return .Value(c.plan[i.to_u64()]) }
-    if i == -1 { return .Value(c.defaults) }
-    if i == -2 { return .Value(c.report) }
-    if i == -3 {
-        for a in c.ancestors { let report = condition_of(rt, a).report; if report != rt.nil { return .Value(report) } }
-        return .Value(rt.nil)
+    if rt.structures[x / 2].condition is .Some(c) {
+        let i = y.to_i64() / 2
+        if i >= 0 { return .Value(c.plan[i.to_u64()]) }
+        if i == -1 { return .Value(c.defaults) }
+        if i == -2 { return .Value(c.report) }
+        if i == -3 {
+            for a in c.ancestors {
+                if rt.structures[a].condition is .Some(ac) {
+                    if ac.report != rt.nil { return .Value(ac.report) }
+                }
+            }
+            return .Value(rt.nil)
+        }
+        return .Value(c.own[(-4 - i).to_u64()].init)
     }
-    .Value(c.own[(-4 - i).to_u64()].init)
+    assert false
+    .Value(rt.nil)
 }
 
 /// (%new-condition TYPE VALUES), with a value for each slot. One without a value has the symbol `%unbound`, which
@@ -616,9 +630,10 @@ fn condition_slot(mut rt: Rt, is_set: bool) -> Outcome needs { Sys, std.Unsafe }
         return .Error { code: ERR_TYPE, datum: x }
     }
     let name = argument(rt, count, 2)
-    let slots = rt.structures[structure_type(x)].slots.clone()
-    for i in 0..slots.len() {
-        if slots[i] != name { continue }
+    let st = structure_type(x)
+    let nslots = rt.structures[st].slots.len()
+    for i in 0..nslots {
+        if rt.structures[st].slots[i] != name { continue }
         if is_set {
             let value = argument(rt, count, 3)
             set_cell(x - TAG_OBJECT + STRUCTURE_SLOTS + i * 8, value)
@@ -644,18 +659,19 @@ fn unbound_marker(mut rt: Rt) -> u64 needs { Sys, std.Unsafe } fails { Refused }
 fn condition_slots_request(mut rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     let c = argument(rt, 1, 0)
     if !is_condition(rt, c) { return type_error(mut rt, c, A_CONDITION) }
-    let slots = rt.structures[structure_type(c)].slots.clone()
+    let st = structure_type(c)
+    let nslots = rt.structures[st].slots.len()
     let unbound = unbound_marker(mut rt)?
     let unknown = intern_in(mut rt, INTERNAL_PACKAGE, "%unknown")?
-    if !has_room(mut rt, slots.len() * 32 + 16) { return heap_error(rt) }
+    if !has_room(mut rt, nslots * 32 + 16) { return heap_error(rt) }
     let c = argument(rt, 1, 0)
     let out = rt.nil
-    let i = slots.len()
+    let i = nslots
     while i > 0 {
         i -= 1
         let v = slot_of(c, i)
         if v == unbound || v == unknown { continue }
-        out = cons(rt, cons(rt, slots[i], v)?, out)?
+        out = cons(rt, cons(rt, rt.structures[st].slots[i], v)?, out)?
     }
     give_back_room(mut rt)
     .Value(out)
