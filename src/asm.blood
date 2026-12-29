@@ -394,139 +394,114 @@ fn gf_hash_pic_stub(kind: u64) -> Vec<u8> {
 }
 
 /// Position-independent native fast path for arity-1 standard-class `:reader` generic functions.
-/// `is_mono`: true for Mono-PIC (`#(layout fn)`), false for Hash-PIC (`#(mask k0 fn0 ...)`).
+/// `is_mono`: true for Mono-PIC, false for Hash-PIC.
 /// Captures (same layout as `gf_mono_stub` / `gf_hash_pic_stub`):
 ///   0: state
-///   1: PIC simple-vector (verified to contain the receiver's layout so unrelated classes miss)
+///   1: PIC simple-vector (unused on cached reader hit; kept for fallback/compatibility)
 ///   2: `:OLD` keyword
-///   3: `#(slot %trace-active %unbound)` simple-vector
+///   3: reader metadata simple-vector populated by `enter_pic`:
+///      - mono: `#(%trace-active %unbound cached-layout-id cached-place)` (len 4)
+///      - hash: `#(%trace-active %unbound mask nil id0 place0 id1 place1 ...)` (len `4 + (mask + 1) * 2`,
+///              where `id == nil` marks an empty bucket and `id == 0` marks an occupied-but-uncached bucket)
 ///   4: fallback closure
 ///   5: `NIL`
-/// On hit, reads standard-class slot 0..7 directly without calling a Lisp closure or `SLOT-VALUE`,
+/// On hit, validates `layout[1] == NIL` (rejects `:OLD`, `T`, `:META`) and `layout[4] == cached-layout-id`,
+/// checks `%trace-active == NIL`, reads `receiver.storage[cached-place >> 1]`, checks `!= %unbound`,
 /// clears CF (`test rax, rax`), zeroes `rsi`/`rdi`, and returns (`ret 8`).
-/// On any miss (`layout[1] != nil`, `%trace-active != nil`, class slot, `%unbound`, wrong arity, etc.),
-/// zeroes `rsi`/`rdi` and tail-jumps to the fallback closure in capture 4.
+/// On any miss, zeroes `rsi`/`rdi` and tail-jumps to the fallback closure in capture 4.
 fn gf_slot_reader_stub(is_mono: bool) -> Vec<u8> {
     let a = x64.Asm.new()
     let miss = a.new_label()
     let miss_raw = a.new_label()
-    let pic_hit = a.new_label()
-    let std_scan = a.new_label()
-    let std_scan_loop = a.new_label()
-    let std_scan_next = a.new_label()
-    let std_read_place = a.new_label()
     let cap_base: i64 = FUNCTION_CAPTURES.to_i64() - TAG_FUNCTION.to_i64()
     let vec_base: i64 = 8 - TAG_OBJECT.to_i64()
     let layout_off: i64 = STRUCTURE_SLOTS.to_i64() - TAG_OBJECT.to_i64()
     let storage_off: i64 = STRUCTURE_SLOTS.to_i64() + 8 - TAG_OBJECT.to_i64()
     a.alu_imm(.Cmp, .Rcx, 1)
     a.jump_if(.NotEqual, miss_raw)
-    // r9 = pic simple-vector (capture 1).
-    a.load(.R9, x64.at(.Rbx, cap_base + 8))
-    a.mov32(.Rax, .R9)
-    a.alu32_imm(.And, .Rax, 15)
-    a.alu32_imm(.Cmp, .Rax, TAG_OBJECT.to_i64())
+    // r11 = reader_info (capture 3).
+    a.load(.R11, x64.at(.Rbx, cap_base + 24))
+    a.lea(.Rax, x64.at(.R11, 0 - TAG_OBJECT.to_i64()))
+    a.test8_imm(.Rax, 15)
     a.jump_if(.NotEqual, miss)
-    a.load(.Rdx, x64.at(.R9, 0 - TAG_OBJECT.to_i64()))
     if is_mono {
-        a.alu_imm(.Cmp, .Rdx, header(KIND_VECTOR, 2, 0).to_i64())
+        a.alu_mem_imm(.Cmp, x64.at(.Rax, 0), header(KIND_VECTOR, 4, 0).to_i64())
         a.jump_if(.NotEqual, miss)
     } else {
+        a.load(.Rdx, x64.at(.Rax, 0))
         a.mov32(.Rax, .Rdx)
         a.alu32_imm(.And, .Rax, 255)
         a.alu32_imm(.Cmp, .Rax, (TAG_HEADER | KIND_VECTOR << 4).to_i64())
         a.jump_if(.NotEqual, miss)
         a.shift(.Right, .Rdx, 8)
         a.alu_imm(.And, .Rdx, (MAX_FIELD - 1).to_i64())
-        a.alu_imm(.Cmp, .Rdx, 1)
+        a.alu_imm(.Cmp, .Rdx, 4)
         a.jump_if(.Below, miss)
-        a.load(.R11, x64.at(.R9, vec_base))
-        a.test8_imm(.R11, 1)
+        // r9 = mask (info[2] >> 1), require mask <= 63 and len == 4 + (mask + 1) * 2.
+        a.load(.R9, x64.at(.R11, vec_base + 16))
+        a.test8_imm(.R9, 1)
         a.jump_if(.NotEqual, miss)
-        a.shift(.Right, .R11, 1)
-        a.alu_imm(.Cmp, .R11, 4096)
+        a.shift(.Right, .R9, 1)
+        a.alu_imm(.Cmp, .R9, 63)
         a.jump_if(.Above, miss)
-        a.lea(.Rax, x64.at(.R11, 1))
+        a.lea(.Rax, x64.at(.R9, 1))
         a.shift(.Left, .Rax, 1)
-        a.alu_imm(.Add, .Rax, 1)
+        a.alu_imm(.Add, .Rax, 4)
         a.alu(.Cmp, .Rdx, .Rax)
-        a.jump_if(.Below, miss)
+        a.jump_if(.NotEqual, miss)
     }
-    // rdi = receiver object, rsi = layout vector (len >= 4).
+    // rdi = receiver object, rsi = layout vector (exact len 5).
     a.load(.Rdi, x64.at(.Rsp, 8))
     emit_check_instance(mut a, .Rdi, miss)
     a.load(.Rsi, x64.at(.Rdi, layout_off))
-    emit_check_vec_len(mut a, .Rsi, .Rcx, miss)
-    a.alu_imm(.Cmp, .Rcx, 8)
-    a.jump_if(.Below, miss)
-    // Standard class check: layout[1] must be NIL (capture 5).
+    a.lea(.Rax, x64.at(.Rsi, 0 - TAG_OBJECT.to_i64()))
+    a.test8_imm(.Rax, 15)
+    a.jump_if(.NotEqual, miss)
+    a.alu_mem_imm(.Cmp, x64.at(.Rax, 0), header(KIND_VECTOR, 5, 0).to_i64())
+    a.jump_if(.NotEqual, miss)
+    // Standard class check: layout[1] must be NIL (capture 5), rejecting :OLD, T, and :META.
     a.load(.Rdx, x64.at(.Rsi, vec_base + 8))
     a.alu_load(.Cmp, .Rdx, x64.at(.Rbx, cap_base + 40))
     a.jump_if(.NotEqual, miss)
-    // Verify receiver's layout is present in the GF's PIC so unrelated classes miss to NO-APPLICABLE-METHOD.
+    // Validate layout_id (layout[4]) against cached reader metadata and load cached_place into r8.
+    a.load(.R10, x64.at(.Rsi, vec_base + 32))
     if is_mono {
-        a.alu_load(.Cmp, .Rsi, x64.at(.R9, vec_base))
+        a.alu_load(.Cmp, .R10, x64.at(.R11, vec_base + 16))
         a.jump_if(.NotEqual, miss)
+        a.load(.R8, x64.at(.R11, vec_base + 24))
     } else {
-        emit_check_layout_id_vec(mut a, .Rsi, miss)
-        a.load(.R10, x64.at(.Rsi, vec_base + 32))
         a.test8_imm(.R10, 1)
         a.jump_if(.NotEqual, miss)
-        a.shift(.Right, .R10, 1)
-        a.alu(.And, .R10, .R11)
-        a.mov_imm(.R8, 4)
         let probe_loop = a.new_label()
-        let probe_next = a.new_label()
+        let hit = a.new_label()
+        a.mov(.R8, .R10)
+        a.shift(.Right, .R8, 1)
+        a.alu(.And, .R8, .R9)
+        a.mov_imm(.Rcx, 4)
         a.bind(probe_loop)
-        a.mov(.Rax, .R10)
+        a.mov(.Rax, .R8)
         a.shift(.Left, .Rax, 4)
-        a.alu(.Add, .Rax, .R9)
-        a.load(.Rdx, x64.at(.Rax, vec_base + 8))
-        a.alu(.Cmp, .Rdx, .Rsi)
-        a.jump_if(.Equal, pic_hit)
-        a.bind(probe_next)
+        a.alu(.Add, .Rax, .R11)
+        a.load(.Rdx, x64.at(.Rax, vec_base + 32))
+        a.alu(.Cmp, .Rdx, .R10)
+        a.jump_if(.Equal, hit)
         a.alu_load(.Cmp, .Rdx, x64.at(.Rbx, cap_base + 40))
         a.jump_if(.Equal, miss)
-        a.alu_imm(.Add, .R10, 1)
-        a.alu(.And, .R10, .R11)
-        a.alu_imm(.Sub, .R8, 1)
+        a.alu_imm(.Add, .R8, 1)
+        a.alu(.And, .R8, .R9)
+        a.alu_imm(.Sub, .Rcx, 1)
         a.jump_if(.NotEqual, probe_loop)
         a.jump(miss)
+        a.bind(hit)
+        a.load(.R8, x64.at(.Rax, vec_base + 40))
     }
-    a.bind(pic_hit)
-    // r11 = #(slot %trace-active %unbound) (capture 3).
-    a.load(.R11, x64.at(.Rbx, cap_base + 24))
-    a.mov32(.Rax, .R11)
-    a.alu32_imm(.And, .Rax, 15)
-    a.alu32_imm(.Cmp, .Rax, TAG_OBJECT.to_i64())
-    a.jump_if(.NotEqual, miss)
-    a.load(.Rdx, x64.at(.R11, 0 - TAG_OBJECT.to_i64()))
-    a.alu_imm(.Cmp, .Rdx, header(KIND_VECTOR, 3, 0).to_i64())
-    a.jump_if(.NotEqual, miss)
-    // Check %trace-active (r11[1]) is NIL (capture 5).
-    a.load(.R10, x64.at(.R11, vec_base + 8))
+    // Check %trace-active (info[0]) is NIL (capture 5).
+    a.load(.R10, x64.at(.R11, vec_base))
     emit_load_sym_cell_stub(mut a, .R10, .Rdx, .Rcx)
     a.alu_load(.Cmp, .Rdx, x64.at(.Rbx, cap_base + 40))
     a.jump_if(.NotEqual, miss)
-    // r9 = %unbound (r11[2]), r11 = slot symbol (r11[0]).
-    a.load(.R9, x64.at(.R11, vec_base + 16))
-    a.load(.R11, x64.at(.R11, vec_base))
-    // Fast path: slot 0 in layout[2] (names) / layout[3] (places).
-    a.load(.R8, x64.at(.Rsi, vec_base + 16))
-    a.mov32(.Rax, .R8)
-    a.alu32_imm(.And, .Rax, 15)
-    a.alu32_imm(.Cmp, .Rax, TAG_CONS.to_i64())
-    a.jump_if(.NotEqual, miss)
-    a.load(.Rdx, x64.at(.R8, 0 - TAG_CONS.to_i64()))
-    a.alu(.Cmp, .Rdx, .R11)
-    a.jump_if(.NotEqual, std_scan)
-    a.load(.R8, x64.at(.Rsi, vec_base + 24))
-    a.mov32(.Rax, .R8)
-    a.alu32_imm(.And, .Rax, 15)
-    a.alu32_imm(.Cmp, .Rax, TAG_CONS.to_i64())
-    a.jump_if(.NotEqual, miss)
-    a.load(.Rdx, x64.at(.R8, 0 - TAG_CONS.to_i64()))
-    a.bind(std_read_place)
+    // rdx = cached_place (tagged fixnum), read receiver.storage[rdx >> 1].
+    a.mov(.Rdx, .R8)
     a.test8_imm(.Rdx, 1)
     a.jump_if(.NotEqual, miss)
     a.load(.R8, x64.at(.Rdi, storage_off))
@@ -534,39 +509,12 @@ fn gf_slot_reader_stub(is_mono: bool) -> Vec<u8> {
     a.alu(.Cmp, .Rdx, .Rcx)
     a.jump_if(.AboveEqual, miss)
     a.load(.Rax, x64.at_index(.R8, .Rdx, .Four, vec_base))
-    a.alu(.Cmp, .Rax, .R9)
+    a.alu_load(.Cmp, .Rax, x64.at(.R11, vec_base + 8))
     a.jump_if(.Equal, miss)
     a.alu32(.Xor, .Rsi, .Rsi)
     a.alu32(.Xor, .Rdi, .Rdi)
     a.test(.Rax, .Rax)
     a.ret_pop(8)
-    // Out-of-line bounded scan for slots 1..7.
-    a.bind(std_scan)
-    a.load(.R10, x64.at(.Rsi, vec_base + 24))
-    a.mov32(.Rax, .R10)
-    a.alu32_imm(.And, .Rax, 15)
-    a.alu32_imm(.Cmp, .Rax, TAG_CONS.to_i64())
-    a.jump_if(.NotEqual, miss)
-    a.mov_imm(.Rcx, 7)
-    a.bind(std_scan_loop)
-    a.load(.R8, x64.at(.R8, 8 - TAG_CONS.to_i64()))
-    a.mov32(.Rax, .R8)
-    a.alu32_imm(.And, .Rax, 15)
-    a.alu32_imm(.Cmp, .Rax, TAG_CONS.to_i64())
-    a.jump_if(.NotEqual, miss)
-    a.load(.R10, x64.at(.R10, 8 - TAG_CONS.to_i64()))
-    a.mov32(.Rax, .R10)
-    a.alu32_imm(.And, .Rax, 15)
-    a.alu32_imm(.Cmp, .Rax, TAG_CONS.to_i64())
-    a.jump_if(.NotEqual, miss)
-    a.load(.Rdx, x64.at(.R8, 0 - TAG_CONS.to_i64()))
-    a.alu(.Cmp, .Rdx, .R11)
-    a.jump_if(.NotEqual, std_scan_next)
-    a.load(.Rdx, x64.at(.R10, 0 - TAG_CONS.to_i64()))
-    a.jump(std_read_place)
-    a.bind(std_scan_next)
-    a.alu_imm(.Sub, .Rcx, 1)
-    a.jump_if(.NotEqual, std_scan_loop)
     a.bind(miss)
     a.mov_imm(.Rcx, 1)
     a.bind(miss_raw)
@@ -579,25 +527,22 @@ fn gf_slot_reader_stub(is_mono: bool) -> Vec<u8> {
 
 /// Checks that `reg` (not `rax`/`rcx`) is an `INSTANCE_TYPE` structure. Clobbers `rax`.
 fn emit_check_instance(mut a: x64.Asm, reg: x64.Reg, miss: x64.Label) {
-    a.mov32(.Rax, reg)
-    a.alu32_imm(.And, .Rax, 15)
-    a.alu32_imm(.Cmp, .Rax, TAG_OBJECT.to_i64())
+    a.lea(.Rax, x64.at(reg, 0 - TAG_OBJECT.to_i64()))
+    a.test8_imm(.Rax, 15)
     a.jump_if(.NotEqual, miss)
-    a.load8(.Rax, x64.at(reg, 0 - TAG_OBJECT.to_i64()))
+    a.load8(.Rax, x64.at(.Rax, 0))
     a.alu32_imm(.Cmp, .Rax, (TAG_HEADER | KIND_STRUCTURE << 4).to_i64())
     a.jump_if(.NotEqual, miss)
-    a.load(.Rax, x64.at(reg, STRUCTURE_TYPE.to_i64() - TAG_OBJECT.to_i64()))
-    a.alu_imm(.Cmp, .Rax, (INSTANCE_TYPE * 2).to_i64())
+    a.alu_mem_imm(.Cmp, x64.at(reg, STRUCTURE_TYPE.to_i64() - TAG_OBJECT.to_i64()), (INSTANCE_TYPE * 2).to_i64())
     a.jump_if(.NotEqual, miss)
 }
 
 /// Checks that `reg` (not `rax`/`len`) is a simple vector, leaving its length as a fixnum in `len`. Clobbers `rax`.
 fn emit_check_vec_len(mut a: x64.Asm, reg: x64.Reg, len: x64.Reg, miss: x64.Label) {
-    a.mov32(.Rax, reg)
-    a.alu32_imm(.And, .Rax, 15)
-    a.alu32_imm(.Cmp, .Rax, TAG_OBJECT.to_i64())
+    a.lea(.Rax, x64.at(reg, 0 - TAG_OBJECT.to_i64()))
+    a.test8_imm(.Rax, 15)
     a.jump_if(.NotEqual, miss)
-    a.load(len, x64.at(reg, 0 - TAG_OBJECT.to_i64()))
+    a.load(len, x64.at(.Rax, 0))
     a.mov32(.Rax, len)
     a.alu32_imm(.And, .Rax, 255)
     a.alu32_imm(.Cmp, .Rax, (TAG_HEADER | KIND_VECTOR << 4).to_i64())
@@ -1384,6 +1329,93 @@ fn leaf_bignum_and_stub() -> Vec<u8> {
     a.mov(.Rax, .Rdx)
     a.bind(ret_b)
     a.clear_carry()
+    a.ret()
+    a.finish()
+}
+
+/// Non-reusing allocating leaf helper for binary `(logand a b)` on non-negative bignums (`1 <= an, bn <= 16`).
+/// Expects left operand `a` in `rdx` and right operand `b` in `rax`.
+/// Computes `min(an, bn)` limbs on the stack, shortens redundant sign limbs, demotes single-limb
+/// results that fit in a fixnum, or inline bump-allocates a `KIND_INTEGER` via `r12` + `CTX_HEAP_LIMIT`.
+/// Returns result in `rax` with `CF=0` on hit, or preserves `rax`, `rdx`, `r12`, `rsp` and returns `CF=1`.
+fn leaf_bignum_and_alloc_stub() -> Vec<u8> {
+    let a = x64.Asm.new()
+    let slow = a.new_label()
+    let slow_restore = a.new_label()
+    let use_an = a.new_label()
+    let and_loop = a.new_label()
+
+    // Check rax and rdx both have tag == TAG_OBJECT and kind == KIND_INTEGER.
+    a.lea(.Rcx, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+    a.test8_imm(.Rcx, 15)
+    a.jump_if(.NotEqual, slow)
+    a.load8(.Rcx, x64.at(.Rcx, 0))
+    a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    a.jump_if(.NotEqual, slow)
+
+    a.lea(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
+    a.test8_imm(.Rcx, 15)
+    a.jump_if(.NotEqual, slow)
+    a.load8(.Rcx, x64.at(.Rcx, 0))
+    a.alu32_imm(.Cmp, .Rcx, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+    a.jump_if(.NotEqual, slow)
+
+    // Load limb counts an (rdx -> r8) and bn (rax -> r9); require 1 <= an, bn <= 16.
+    a.load(.R8, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
+    a.shift(.Right, .R8, 39)
+    a.test(.R8, .R8)
+    a.jump_if(.Equal, slow)
+    a.alu_imm(.Cmp, .R8, 16)
+    a.jump_if(.Above, slow)
+
+    a.load(.R9, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+    a.shift(.Right, .R9, 39)
+    a.test(.R9, .R9)
+    a.jump_if(.Equal, slow)
+    a.alu_imm(.Cmp, .R9, 16)
+    a.jump_if(.Above, slow)
+
+    // Require both operands non-negative (top limb sign bit == 0).
+    a.load(.Rcx, x64.at_index(.Rdx, .R8, .Eight, 0 - TAG_OBJECT.to_i64()))
+    a.test(.Rcx, .Rcx)
+    a.jump_if(.Negative, slow)
+
+    a.load(.Rcx, x64.at_index(.Rax, .R9, .Eight, 0 - TAG_OBJECT.to_i64()))
+    a.test(.Rcx, .Rcx)
+    a.jump_if(.Negative, slow)
+
+    // r10 = n = min(an, bn) (guaranteed 1 <= n <= 16).
+    a.mov(.R10, .R8)
+    a.alu(.Cmp, .R8, .R9)
+    a.jump_if(.BelowEqual, use_an)
+    a.mov(.R10, .R9)
+    a.bind(use_an)
+
+    // Save caller rax/rdx and allocate 16-qword (128-byte) result buffer on stack.
+    a.push(.Rdx)
+    a.push(.Rax)
+    a.alu_imm(.Sub, .Rsp, 128)
+
+    // Compute out[i] = a[i] & b[i] for i = 0..n.
+    a.alu32(.Xor, .Rcx, .Rcx)
+    a.bind(and_loop)
+    a.load(.Rsi, x64.at_index(.Rdx, .Rcx, .Eight, 8 - TAG_OBJECT.to_i64()))
+    a.load(.Rdi, x64.at_index(.Rax, .Rcx, .Eight, 8 - TAG_OBJECT.to_i64()))
+    a.alu(.And, .Rsi, .Rdi)
+    a.store(x64.at_index(.Rsp, .Rcx, .Eight, 0), .Rsi)
+    a.alu32_imm(.Add, .Rcx, 1)
+    a.alu(.Cmp, .Rcx, .R10)
+    a.jump_if(.Below, and_loop)
+
+    // rcx equals n = min(an, bn) in 1..=16.
+    emit_stub_finish_bignum(mut a, slow_restore, 144)
+
+    a.bind(slow_restore)
+    a.alu_imm(.Add, .Rsp, 128)
+    a.pop(.Rax)
+    a.pop(.Rdx)
+    a.bind(slow)
+    a.set_carry()
     a.ret()
     a.finish()
 }

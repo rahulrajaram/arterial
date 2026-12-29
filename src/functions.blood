@@ -137,6 +137,47 @@ fn enter_by(generic: u64, function: u64) -> u64 needs { std.Unsafe } {
     generic
 }
 
+/// Resolves `slot_sym` in a standard-class layout vector (`layout[1] == NIL`, exact len 5).
+/// Returns `.Some((layout_id, place_fixnum))` only for local instance slots (fixnum place).
+/// Bounded to 64 slots so metadata setup stays strictly bounded.
+fn lookup_std_slot_index(rt: Rt, layout: u64, slot_sym: u64) -> Option<(u64, u64)> needs { std.Unsafe } {
+    if (layout & 15) != TAG_OBJECT { return .None }
+    if load(layout - TAG_OBJECT) != header(KIND_VECTOR, 5, 0) { return .None }
+    let lbase = layout - TAG_OBJECT + 8
+    if load(lbase + 8) != rt.nil { return .None }
+    let layout_id = load(lbase + 32)
+    if (layout_id & 1) != 0 || layout_id == 0 { return .None }
+    let names = load(lbase + 16)
+    let places = load(lbase + 24)
+    for _ in 0..64u64 {
+        if (names & 15) != TAG_CONS || (places & 15) != TAG_CONS { return .None }
+        if load(names - TAG_CONS) == slot_sym {
+            let place = load(places - TAG_CONS)
+            if (place & 1) != 0 { return .None }
+            return .Some((layout_id, place))
+        }
+        names = load(names - TAG_CONS + 8)
+        places = load(places - TAG_CONS + 8)
+    }
+    .None
+}
+
+/// Returns the power-of-2 capacity of a Hash-PIC simple-vector if `1 <= cap <= 64`, else 0.
+fn hash_pic_cap(pic: u64) -> u64 needs { std.Unsafe } {
+    if (pic & 15) != TAG_OBJECT { return 0 }
+    let ph = load(pic - TAG_OBJECT)
+    if header_kind(ph) != KIND_VECTOR { return 0 }
+    let plen = header_values(ph)
+    if plen < 1 { return 0 }
+    let mask_fx = load(pic - TAG_OBJECT + 8)
+    if (mask_fx & 1) != 0 { return 0 }
+    let mask = mask_fx >> 1
+    if mask > 63 { return 0 }
+    let cap = mask + 1
+    if plen != 1 + cap * 2 { return 0 }
+    cap
+}
+
 /// Installs a position-independent native PIC trampoline for `generic` (`kind` 1..3),
 /// choosing `gf_mono_stub` when `fallback`'s PIC vector is a Mono-PIC (len 2 for kind 1/2, len 3 for kind 3)
 /// and `gf_hash_pic_stub` otherwise. Preserves `fallback` in capture 4 and `:OLD` in capture 2.
@@ -196,11 +237,15 @@ fn enter_pic(mut rt: Rt, generic: u64, fallback: u64, kind: u64) -> u64 needs { 
     let old_sym = intern_keyword(mut rt, "OLD")?
     let trace_sym = internal(mut rt, "%trace-active")?
     let unbound_sym = internal(mut rt, "%unbound")?
-    let has_info_room = kind == 1 && !rt.is_worker && has_room(mut rt, 64)
+    let info_cap: u64 = if kind == 1 && !rt.is_worker && !is_mono { hash_pic_cap(load(argument(rt, 3, 1) - TAG_FUNCTION + FUNCTION_CAPTURES + 8)) } else { 0 }
+    let want_info = kind == 1 && !rt.is_worker && (is_mono || info_cap != 0)
+    let need_info_bytes: u64 = if is_mono { 64 } else { (8 + (4 + info_cap * 2) * 8 + 15) / 16 * 16 }
+    let has_info_room = want_info && has_room(mut rt, need_info_bytes)
     let cur_generic = argument(rt, 3, 0)
     let cur_fallback = argument(rt, 3, 1)
     let at2 = cur_fallback - TAG_FUNCTION
     let state = load(at2 + FUNCTION_CAPTURES)
+    let cur_pic = load(at2 + FUNCTION_CAPTURES + 8)
     let reader_info = rt.nil
     let is_reader = false
     if has_info_room && (state & 15) == TAG_OBJECT {
@@ -213,12 +258,47 @@ fn enter_pic(mut rt: Rt, generic: u64, fallback: u64, kind: u64) -> u64 needs { 
             let mc = load(sbase + 10 * 8)
             if is_symbol(slot_sym) && slot_sym != rt.nil && custom_df == rt.nil && mc == rt.nil
                 && (methods & 15) == TAG_CONS && load(methods - TAG_CONS + 8) == rt.nil {
-                let info = alloc_object(mut rt, KIND_VECTOR, 3, 0)?
-                set_cell(info + 8, slot_sym)
-                set_cell(info + 16, trace_sym)
-                set_cell(info + 24, unbound_sym)
-                reader_info = info + TAG_OBJECT
-                is_reader = true
+                if is_mono {
+                    if (cur_pic & 15) == TAG_OBJECT && load(cur_pic - TAG_OBJECT) == header(KIND_VECTOR, 2, 0) {
+                        if lookup_std_slot_index(rt, load(cur_pic - TAG_OBJECT + 8), slot_sym) is .Some((lid, place)) {
+                            let info = alloc_object(mut rt, KIND_VECTOR, 4, 0)?
+                            set_cell(info + 8, trace_sym)
+                            set_cell(info + 16, unbound_sym)
+                            set_cell(info + 24, lid)
+                            set_cell(info + 32, place)
+                            reader_info = info + TAG_OBJECT
+                            is_reader = true
+                        }
+                    }
+                } else if hash_pic_cap(cur_pic) == info_cap {
+                    let info = alloc_object(mut rt, KIND_VECTOR, 4 + info_cap * 2, 0)?
+                    set_cell(info + 8, trace_sym)
+                    set_cell(info + 16, unbound_sym)
+                    set_cell(info + 24, (info_cap - 1) * 2)
+                    set_cell(info + 32, rt.nil)
+                    let pbase = cur_pic - TAG_OBJECT + 8
+                    let cached: u64 = 0
+                    for s in 0..info_cap {
+                        let key = load(pbase + 8 + s * 16)
+                        if key == rt.nil {
+                            set_cell(info + 40 + s * 16, rt.nil)
+                            set_cell(info + 48 + s * 16, rt.nil)
+                        } else if lookup_std_slot_index(rt, key, slot_sym) is .Some((lid, place)) {
+                            set_cell(info + 40 + s * 16, lid)
+                            set_cell(info + 48 + s * 16, place)
+                            cached += 1
+                        } else {
+                            // Occupied-but-uncached bucket: fixnum 0 never matches a real layout_id,
+                            // so linear probing continues past it instead of stopping early.
+                            set_cell(info + 40 + s * 16, 0)
+                            set_cell(info + 48 + s * 16, rt.nil)
+                        }
+                    }
+                    if cached != 0 {
+                        reader_info = info + TAG_OBJECT
+                        is_reader = true
+                    }
+                }
             }
         }
     }

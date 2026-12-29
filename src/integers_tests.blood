@@ -281,3 +281,64 @@ test "leaf_bignum_add_stub and leaf_bignum_mul_stub match reference arithmetic" 
         assert cf_mo == 1 && clob_mo == 0 && rax_mo == c && rdx_mo == b1 && after_mo == before_mo
     } }
 }
+
+test "leaf_bignum_and_alloc_stub handles positive bignums, demotion, and safe fallback" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let rt = Rt.new(Memory { bytes: 1048576 }) catch { _ => { assert false; return } }
+        let saved_and = ctx_get(rt, CTX_LEAF_BIGNUM_AND)
+        let alloc_stub_at = install(mut rt, leaf_bignum_and_alloc_stub()) catch { _ => { assert false; return } }
+        ctx_set(rt, CTX_LEAF_BIGNUM_AND, alloc_stub_at)
+        ctx_set(rt, CTX_HEAP_LIMIT, rt.collect_at)
+
+        let mask256 = mk_test_big(mut rt, [0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0])
+        let s1 = mk_test_big(mut rt, [0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210, 0x0f0f_0f0f_0f0f_0f0f, 0x8000_0000_0000_0000, 0])
+        let s2 = mk_test_big(mut rt, [0xffff_0000_ffff_0000u64, 0x0000_ffff_0000_ffff, 0x3333_3333_3333_3333])
+        let hi_bit = mk_test_big(mut rt, [0x8000_0000_0000_0000u64, 0]) // 2^63 (2 limbs)
+        let edge63 = mk_test_big(mut rt, [0x7fff_ffff_ffff_ffffu64]) // 2^63 - 1 (1 limb, does NOT fit fixnum)
+        let mask63 = mk_test_big(mut rt, [0xffff_ffff_ffff_ffffu64, 0]) // 2^64 - 1 (2 limbs)
+        let disjoint = mk_test_big(mut rt, [0u64, 1]) // 2^64
+        let neg = mk_test_big(mut rt, [0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_fffe])
+        let big16_a = mk_test_big(mut rt, [0xaa55u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+        let big16_b = mk_test_big(mut rt, [0x0fffu64, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f])
+        let big17 = mk_test_big(mut rt, [1u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+
+        let pairs: [(u64, u64); 10] = [
+            (s1, s2), (s2, s1), (s1, mask256), (hi_bit, mask63),
+            (edge63, mask63), (hi_bit, edge63), (hi_bit, disjoint),
+            (disjoint, s2), (big16_a, big16_b), (s2, mask256)
+        ]
+        for (x, y) in pairs {
+            let xa = words_of(x)
+            let yb = words_of(y)
+            let want_w = zeros(bignum.logic_room(xa.len(), yb.len()))
+            want_w.truncate(bignum.logic(.And, xa, yb, mut want_w))
+            let want = integer_of(mut rt, want_w) catch { _ => 0 }
+            let before = ctx_get(rt, CTX_ALLOC)
+            for i in 0..20u64 { store(before + i * 8, 0xffff_ffff_ffff_ffff) }
+            let (cf, got, _, _, clob) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_AND, x, y)
+            assert cf == 0 && clob == 0
+            if !is_fixnum(want) { check_integer(got - TAG_OBJECT) }
+            assert if is_fixnum(want) { got == want } else { is_same_integer(got, want) }
+        }
+        // Fallback: fixnum operand, negative operand, >16 limbs, non-integer preserve rax/rdx/ALLOC.
+        let before_fb = ctx_get(rt, CTX_ALLOC)
+        let fallbacks: [(u64, u64); 5] = [
+            (s1, 14), (14, s1), (s1, neg), (big17, mask256), (s1, rt.nil)
+        ]
+        for (x, y) in fallbacks {
+            let (cf, rax, rdx, after, clob) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_AND, x, y)
+            assert cf == 1 && clob == 0 && rax == y && rdx == x && after == before_fb
+        }
+        // OOM fallback preserves rax/rdx/ALLOC.
+        ctx_set(rt, CTX_HEAP_LIMIT, ctx_get(rt, CTX_ALLOC))
+        let before_oom = ctx_get(rt, CTX_ALLOC)
+        let (cf_o, rax_o, rdx_o, after_o, clob_o) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_AND, s1, s2)
+        assert cf_o == 1 && clob_o == 0 && rax_o == s2 && rdx_o == s1 && after_o == before_oom
+
+        // Fixnum-demoted result still succeeds even when heap limit equals ALLOC (no allocation needed).
+        let (cf_d, got_d, _, after_d, clob_d) = call_leaf_stub_probe(mut rt, CTX_LEAF_BIGNUM_AND, hi_bit, disjoint)
+        assert cf_d == 0 && clob_d == 0 && got_d == 0 && after_d == before_oom
+
+        ctx_set(rt, CTX_LEAF_BIGNUM_AND, saved_and)
+    } }
+}
