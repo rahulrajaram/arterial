@@ -547,20 +547,22 @@ fn emit_check_vec_len(mut a: x64.Asm, reg: x64.Reg, len: x64.Reg, miss: x64.Labe
 }
 
 /// Loads the raw value cell of `sym_reg` into `dst_reg`, checking the per-thread TLS table first.
-/// All three registers must be distinct.
+/// All three registers must be distinct. Fast path loads global value in parallel with flags and
+/// falls through when the symbol has no TLS index.
 fn emit_load_sym_cell_stub(mut a: x64.Asm, sym_reg: x64.Reg, dst_reg: x64.Reg, tmp_reg: x64.Reg) {
-    let use_global = a.new_label()
     let done = a.new_label()
+    a.load(dst_reg, x64.at(sym_reg, SYMBOL_VALUE.to_i64() - TAG_SYMBOL.to_i64()))
     a.load(tmp_reg, x64.at(sym_reg, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
     a.shift(.Right, tmp_reg, TLS_SHIFT.to_u8())
     a.alu_imm(.And, tmp_reg, 0xffff)
-    a.jump_if(.Equal, use_global)
-    a.load(dst_reg, field(CTX_TLS))
-    a.load(dst_reg, x64.at_index(dst_reg, tmp_reg, .Eight, 0))
-    a.alu_imm(.Cmp, dst_reg, TAG_FORWARDED.to_i64())
-    a.jump_if(.NotEqual, done)
-    a.bind(use_global)
-    a.load(dst_reg, x64.at(sym_reg, SYMBOL_VALUE.to_i64() - TAG_SYMBOL.to_i64()))
+    a.jump_if(.Equal, done)
+    a.push(sym_reg)
+    a.load(sym_reg, field(CTX_TLS))
+    a.load(tmp_reg, x64.at_index(sym_reg, tmp_reg, .Eight, 0))
+    a.pop(sym_reg)
+    a.alu_imm(.Cmp, tmp_reg, TAG_FORWARDED.to_i64())
+    a.jump_if(.Equal, done)
+    a.mov(dst_reg, tmp_reg)
     a.bind(done)
 }
 
@@ -782,26 +784,27 @@ fn default_svuc_read_stub() -> Vec<u8> {
     let storage_off: i64 = STRUCTURE_SLOTS.to_i64() + 8 - TAG_OBJECT.to_i64()
     a.alu_imm(.Cmp, .Rcx, 3)
     a.jump_if(.NotEqual, miss_raw)
-    // Load mop::%sd-loc-idx (capture 1) and verify it is a fixnum.
+    // Issue independent loads for %sd-loc-idx sym (r10), slotd (r8), and object (rdi) upfront.
     a.load(.R10, x64.at(.Rbx, cap_base + 8))
+    a.load(.R8, x64.at(.Rsp, 8))
+    a.load(.Rdi, x64.at(.Rsp, 16))
+    // Validate slotd and object headers/types before consuming loc_idx.
+    emit_check_instance(mut a, .R8, miss)
+    emit_check_instance(mut a, .Rdi, miss)
+    a.load(.R9, x64.at(.R8, storage_off))
+    a.load(.R8, x64.at(.Rdi, storage_off))
+    // Load mop::%sd-loc-idx (capture 1) and verify it is a fixnum.
     emit_load_sym_cell_stub(mut a, .R10, .R11, .Rcx)
     a.test8_imm(.R11, 1)
     a.jump_if(.NotEqual, miss)
-    // r8 = slotd ([rsp+8]), r11 = loc = slotd.storage[loc_idx >> 1].
-    a.load(.R8, x64.at(.Rsp, 8))
-    emit_check_instance(mut a, .R8, miss)
-    a.load(.R9, x64.at(.R8, storage_off))
-    emit_check_vec_len(mut a, .R9, .Rcx, miss)
-    a.alu(.Cmp, .R11, .Rcx)
+    // r11 = loc = slotd.storage[loc_idx >> 1]; check object.storage vec header before branching on loc.
+    emit_check_vec_len(mut a, .R9, .Rdx, miss)
+    a.alu(.Cmp, .R11, .Rdx)
     a.jump_if(.AboveEqual, miss)
     a.load(.R11, x64.at_index(.R9, .R11, .Four, vec_base))
-    // rdi = object ([rsp+16]).
-    a.load(.Rdi, x64.at(.Rsp, 16))
-    emit_check_instance(mut a, .Rdi, miss)
+    emit_check_vec_len(mut a, .R8, .Rcx, miss)
     a.test8_imm(.R11, 1)
     a.jump_if(.NotEqual, class_slot)
-    a.load(.R8, x64.at(.Rdi, storage_off))
-    emit_check_vec_len(mut a, .R8, .Rcx, miss)
     a.alu(.Cmp, .R11, .Rcx)
     a.jump_if(.AboveEqual, miss)
     a.load(.Rax, x64.at_index(.R8, .R11, .Four, vec_base))

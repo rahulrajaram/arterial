@@ -215,14 +215,71 @@ fn ensure_gf_kind1_stubs(mut rt: Rt) -> u64 needs { Sys, execmem.Sys, std.Unsafe
     pair_addr
 }
 
+/// Prewarms a single lazy CLOS library helper symbol if there is room on the stack and heap.
+/// Returns `false` if skipped due to low stack/heap headroom so callers fall back to lazy compilation.
+fn prewarm_clos_sym(mut rt: Rt, sym: u64, rsp: u64, rbp: u64, count: u64, top: u64) -> bool needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if !is_undefined(rt, sym) || (flags(sym) & LIBRARY_FUNCTION) == 0 { return true }
+    let cur_alloc = ctx_get(rt, CTX_ALLOC)
+    if cur_alloc == 0 || cur_alloc + LIBRARY_HEAP > rt.heap_end {
+        ctx_set(rt, CTX_NEEDED, LIBRARY_HEAP)
+        if !make_room(mut rt) { return false }
+    }
+    ctx_set(rt, CTX_STACK_TOP, rsp / 16 * 16 - 16)
+    compile_library(mut rt, sym)?
+    ctx_set(rt, CTX_STACK_TOP, top)
+    ctx_set(rt, CTX_SAVED_RSP, rsp)
+    ctx_set(rt, CTX_SAVED_RBP, rbp)
+    ctx_set(rt, CTX_COUNT, count)
+    give_back_room(mut rt)
+    true
+}
+
+/// Eagerly compiles the lazy CLOS PIC, dispatch, and `make-instance` helpers on the first
+/// `enter_pic` call so fresh-process loops avoid paying lazy compilation inside timed sections.
+fn prewarm_clos_helpers(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    if rt.is_worker || rt.loading || rt.holding > 0 || is_mt(rt) || rt.stress { return }
+    let rsp = ctx_get(rt, CTX_SAVED_RSP)
+    if rsp == 0 || rsp < ctx_get(rt, CTX_STACK_LIMIT) + LIBRARY_STACK { return }
+    let rbp = ctx_get(rt, CTX_SAVED_RBP)
+    let count = ctx_get(rt, CTX_COUNT)
+    let top = ctx_get(rt, CTX_STACK_TOP)
+    let internal_names = [
+        "%enter-last", "%pic-new", "%pic-grow", "%pic-place", "%pic-hash", "%pic-id",
+        "%pic-find", "%pic-mono-kind", "%pic-mono-p", "%pic-valid-p", "%install-pic-entry",
+        "%entry-for", "%entry-1", "%entry-2", "%entry-2-0", "%entry-3", "%entry-3-02",
+        "%dispatch", "%cached", "%dispatch-key", "%no-wrong-count", "%applicable",
+        "%method-applies", "%put-method", "%is-before", "%same-specializer",
+        "%effective", "%method-function", "%keys-accepted",
+        "%make-instance-3", "%build-ctor-desc", "%fast-make-instance", "%only-std-method-p",
+        "%finished", "%finish-class", "%classes-of-class", "%unknown-above", "%system-class",
+        "%layout-of", "%next-layout-id", "%initargs-of", "%standard-state", "%is-own-class",
+        "%is-of-class", "%memq", "%reverse", "%class-key", "%own-key"
+    ]
+    for name in internal_names {
+        let sym = internal(mut rt, name)?
+        if !prewarm_clos_sym(mut rt, sym, rsp, rbp, count, top)? { return }
+    }
+    let std_names = ["MAKE-ARRAY", "ASSOC", "GET", "CLASS-OF", "FIND-CLASS"]
+    for name in std_names {
+        let sym = standard_symbol(mut rt, name)?
+        if !prewarm_clos_sym(mut rt, sym, rsp, rbp, count, top)? { return }
+    }
+}
+
 /// Installs a position-independent native PIC trampoline for `generic` (`kind` 1..3),
 /// choosing `gf_mono_stub` when `fallback`'s PIC vector is a Mono-PIC (len 2 for kind 1/2, len 3 for kind 3)
 /// and `gf_hash_pic_stub` otherwise. Preserves `fallback` in capture 4 and `:OLD` in capture 2.
 fn enter_pic(mut rt: Rt, generic: u64, fallback: u64, kind: u64) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     assert is_generic(generic)
     assert kind >= 1 && kind <= 3
-    let at = fallback - TAG_FUNCTION
-    assert load(at) == header(KIND_FUNCTION, GENERIC_CAPTURES + 1, 0) && generic_state(fallback) == generic_state(generic)
+    if rt.gf_stubs[0] == 0 && !rt.is_worker && !rt.loading && rt.holding == 0 && !is_mt(rt) && !rt.stress {
+        prewarm_clos_helpers(mut rt)?
+        let _ = ensure_gf_kind1_stubs(mut rt)?
+    }
+    let cur_g0 = argument(rt, 3, 0)
+    let cur_f0 = argument(rt, 3, 1)
+    let at = cur_f0 - TAG_FUNCTION
+    assert load(at) == header(KIND_FUNCTION, GENERIC_CAPTURES + 1, 0) && generic_state(cur_f0) == generic_state(cur_g0)
     let idx = kind - 1
     let stub = rt.gf_stubs[idx]
     let pic = load(at + FUNCTION_CAPTURES + 8)
