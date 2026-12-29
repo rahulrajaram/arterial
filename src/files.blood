@@ -142,6 +142,103 @@ fn file_write_byte_request(rt: Rt) -> Outcome needs { Sys, std.Unsafe } {
     .Value(raw)
 }
 
+struct RowSlice {
+    ptr: u64,
+    start: u64,
+    stop: u64,
+}
+
+/// Resolves `(vec, start, end)` to a backing cell pointer for a simple, adjustable, or displaced value vector.
+/// Returns `None` if `vec` is not a value vector (`is_row`) or bounds are invalid.
+fn row_byte_slice(vec: u64, start_arg: u64, end_arg: u64) -> Option<RowSlice> needs { std.Unsafe } {
+    if !is_row(vec) || !is_fixnum(start_arg) || !is_fixnum(end_arg) { return .None }
+    let start_i = start_arg.to_i64() / 2
+    let end_i = end_arg.to_i64() / 2
+    if start_i < 0 || end_i < start_i { return .None }
+    let start = start_i.to_u64()
+    let stop = end_i.to_u64()
+    if stop > row_length(vec) { return .None }
+    let vec_base = (if is_vector(vec) { vec } else { storage_of(vec) }) - TAG_OBJECT + 8
+    let vec_off = if is_vector(vec) { 0 } else { vector_offset(vec) }
+    .Some(RowSlice { ptr: vec_base + (vec_off + start) * 8, start, stop })
+}
+
+/// (%file-read-bytes FD VECTOR START END) -> end index fixnum (START + bytes read) on success/EOF,
+/// NIL if VECTOR is not a value vector or bounds are invalid, or T on read error.
+fn file_read_bytes_request(rt: Rt) -> Outcome needs { Sys, std.Unsafe } {
+    let fd = (argument(rt, 4, 0).to_i64() / 2).to_i32()
+    let slice = match row_byte_slice(argument(rt, 4, 1), argument(rt, 4, 2), argument(rt, 4, 3)) {
+        .Some(s) => s
+        .None => return .Value(rt.nil)
+    }
+    let count = slice.stop - slice.start
+    if count == 0 { return .Value(slice.stop * 2) }
+    let buf = rt.ctx + PAGE
+    let total: u64 = 0
+    while total < count {
+        let want = std.num.min(count - total, OUTPUT_BUFFER)
+        let got = try { Sys.read(fd, buf, want)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return .Value(rt.t)
+            }
+        }
+        if got <= 0 { break }
+        let n = got.to_u64()
+        let i: u64 = 0
+        while i < n {
+            let b = std.ffi.MutPtr.from_raw<u8>(buf + i).read().to_u64()
+            set_cell(slice.ptr + (total + i) * 8, b * 2)
+            i += 1
+        }
+        total += n
+    }
+    .Value((slice.start + total) * 2)
+}
+
+/// (%file-write-bytes FD VECTOR START END) -> END fixnum on success,
+/// NIL if VECTOR is not a value vector, bounds are invalid, or any element is outside 0..255, or T on write error.
+fn file_write_bytes_request(rt: Rt) -> Outcome needs { Sys, std.Unsafe } {
+    let fd = (argument(rt, 4, 0).to_i64() / 2).to_i32()
+    let slice = match row_byte_slice(argument(rt, 4, 1), argument(rt, 4, 2), argument(rt, 4, 3)) {
+        .Some(s) => s
+        .None => return .Value(rt.nil)
+    }
+    let count = slice.stop - slice.start
+    if count == 0 { return .Value(slice.stop * 2) }
+    // Validate all elements before writing so an invalid byte falls back to element-wise write-byte with nothing written yet.
+    let i: u64 = 0
+    while i < count {
+        let el = load(slice.ptr + i * 8)
+        if (el & 1) != 0 || el > 510 { return .Value(rt.nil) }
+        i += 1
+    }
+    let buf = rt.ctx + PAGE
+    let offset: u64 = 0
+    while offset < count {
+        let chunk = std.num.min(count - offset, OUTPUT_BUFFER)
+        let j: u64 = 0
+        while j < chunk {
+            let el = load(slice.ptr + (offset + j) * 8)
+            std.ffi.MutPtr.from_raw<u8>(buf + j).write((el >> 1).to_u8())
+            j += 1
+        }
+        let written: u64 = 0
+        while written < chunk {
+            let now = try { Sys.write(fd, buf + written, chunk - written)? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    return .Value(rt.t)
+                }
+            }
+            if now <= 0 { return .Value(rt.t) }
+            written += now.to_u64()
+        }
+        offset += chunk
+    }
+    .Value(slice.stop * 2)
+}
+
 /// (%file-write FD STRING) -> STRING on success, or T on write error.
 fn file_write_request(rt: Rt) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
     let fd = (argument(rt, 2, 0).to_i64() / 2).to_i32()
