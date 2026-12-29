@@ -1360,3 +1360,36 @@ test "MT combined semispace and LOS budget enforces space_bytes across threads" 
         }
     }
 }
+
+test "concurrent TLAB refills and LOS allocations preserve budget and data integrity" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let limit: u64 = 3145728 // 3 MiB tight heap to force frequent TLAB refills + STW GC
+                let s = Session.with("", Memory { bytes: limit })?
+                assert eval_str(mut s, "(defvar *tlab-los-ok* (vector 0))") == "*TLAB-LOS-OK*"
+                assert eval_str(mut s, "(defvar *tlab-los-lk* (arterial:make-lock \"tlab-los-lk\"))") == "*TLAB-LOS-LK*"
+                assert eval_str(mut s, "(defvar *tlab-los-threads* nil)") == "*TLAB-LOS-THREADS*"
+                // 3 churn threads driving rapid 64 KiB TLAB refills.
+                let churn_spawn = "(dotimes (w 3) (push (arterial:make-thread (lambda () (let ((acc 0)) (dotimes (i 120000) (let ((c (cons i (cons (+ i 1) nil)))) (setq acc (+ acc (car c))))) (when (> acc 0) (arterial:with-lock-held (*tlab-los-lk*) (setf (svref *tlab-los-ok* 0) (1+ (svref *tlab-los-ok* 0))))))) :name \"tlab-churn\") *tlab-los-threads*))"
+                // 2 LOS threads repeatedly reserving and checking >= 64 KiB byte arrays.
+                let los_spawn = "(dotimes (w 2) (push (arterial:make-thread (lambda () (let ((ok t)) (dotimes (i 48) (let* ((tag (mod (+ i w 1) 251)) (v (make-array 131072 :element-type '(unsigned-byte 8) :initial-element tag))) (unless (and (= (aref v 0) tag) (= (aref v 65536) tag) (= (aref v 131071) tag)) (setq ok nil)))) (when ok (arterial:with-lock-held (*tlab-los-lk*) (setf (svref *tlab-los-ok* 0) (1+ (svref *tlab-los-ok* 0))))))) :name \"los-churn\") *tlab-los-threads*))"
+                assert eval_str(mut s, churn_spawn) == "NIL"
+                assert eval_str(mut s, los_spawn) == "NIL"
+                assert eval_str(mut s, "(dolist (th *tlab-los-threads*) (arterial:join-thread th))") == "NIL"
+                assert s.rt.shared != 0
+                let heap = Sys.shared_get_field(s.rt.shared, 0)
+                let bump = Sys.shared_get_field(s.rt.shared, 5)
+                let heap_end = Sys.shared_get_field(s.rt.shared, 1)
+                let used = if bump > heap { bump - heap } else { 0 }
+                let los = los_bytes_used(s.rt.shared)
+                assert bump <= heap_end
+                assert used + los <= limit
+                assert eval_str(mut s, "(svref *tlab-los-ok* 0)") == "5"
+                assert eval_str(mut s, "(progn (setq *tlab-los-threads* nil) (arterial:gc))") == "NIL"
+                assert los_bytes_used(s.rt.shared) == 0
+                assert s.rt.heap_end == Sys.shared_get_field(s.rt.shared, 0) + limit
+            }
+        }
+    }
+}

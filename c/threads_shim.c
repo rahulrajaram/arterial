@@ -1602,52 +1602,57 @@ uint64_t arterial_tlab_refill(uint64_t sp, uint64_t tp, uint64_t needed, uint64_
         return 0;
     }
 
-    uint64_t grant = needed;
+    uint64_t need_aligned = (needed <= UINT64_MAX - 15ULL) ? ((needed + 15ULL) & ~15ULL) : UINT64_MAX;
+    uint64_t grant = need_aligned;
     if (s->stress == 0 && grant < ARTERIAL_TLAB_SIZE) {
         grant = ARTERIAL_TLAB_SIZE;
     }
-    // Round up to 16-byte boundary.
-    grant = (grant + 15ULL) & ~15ULL;
+
+    // Serialize with has_room_for_los_bytes (which lowers collect_at/heap_end under meta_mutex)
+    // so a concurrent TLAB refill cannot observe a stale ceiling and overshoot past heap_end.
+    // meta_mutex is a leaf lock, so bump has a single writer here outside STW GC.
+    pthread_mutex_lock(&s->meta_mutex);
+    if (!force && atomic_load_explicit(&s->safepoint_requested, memory_order_acquire)) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return 0;
+    }
 
     uint64_t limit = force ? s->heap_end : s->collect_at;
-
     uint64_t cur = atomic_load_explicit(&s->bump, memory_order_relaxed);
-    while (1) {
-        if (!force && atomic_load_explicit(&s->safepoint_requested, memory_order_acquire)) {
-            return 0;
-        }
-        // Shrink grant to fit if needed fits in remaining space up to limit.
-        uint64_t actual = grant;
-        if (cur + actual > limit) {
-            if (cur + needed <= limit) {
-                actual = (needed + 15ULL) & ~15ULL;
-            } else {
-                return 0; // Need STW GC!
-            }
-        }
-        if (cur + actual > s->heap_end) {
-            return 0;
-        }
-        if (atomic_compare_exchange_weak_explicit(&s->bump, &cur, cur + actual,
-                                                  memory_order_acq_rel, memory_order_relaxed)) {
-            _Atomic uint64_t *hl = (_Atomic uint64_t *)(uintptr_t)(t->ctx + s->layout.ctx_heap_limit);
-            ctx_write(t->ctx, s->layout.ctx_alloc, cur);
-            ctx_write(t->ctx, s->layout.ctx_tlab_end, cur + actual);
-            if (force) {
-                // Forced post-STW refill never checks safepoint_requested; release suffices.
-                atomic_store_explicit(hl, cur + actual, memory_order_release);
-                return cur;
-            }
-            // Pair with safepoint_requested + mark_all_safepoints_locked (both seq_cst) so a
-            // concurrent GC initiation cannot have its heap_limit=0 overwritten.
-            atomic_store_explicit(hl, cur + actual, memory_order_seq_cst);
-            if (atomic_load_explicit(&s->safepoint_requested, memory_order_seq_cst)) {
-                atomic_store_explicit(hl, 0ULL, memory_order_release);
-                return 0;
-            }
-            return cur;
+    // Shrink grant to fit if needed fits in remaining space up to limit.
+    uint64_t actual = grant;
+    if (cur > limit || actual > limit - cur) {
+        if (cur <= limit && need_aligned <= limit - cur) {
+            actual = need_aligned;
+        } else {
+            pthread_mutex_unlock(&s->meta_mutex);
+            return 0; // Need STW GC!
         }
     }
+    if (cur > s->heap_end || actual > s->heap_end - cur) {
+        pthread_mutex_unlock(&s->meta_mutex);
+        return 0;
+    }
+    uint64_t next = cur + actual;
+    atomic_store_explicit(&s->bump, next, memory_order_release);
+    pthread_mutex_unlock(&s->meta_mutex);
+
+    _Atomic uint64_t *hl = (_Atomic uint64_t *)(uintptr_t)(t->ctx + s->layout.ctx_heap_limit);
+    ctx_write(t->ctx, s->layout.ctx_alloc, cur);
+    ctx_write(t->ctx, s->layout.ctx_tlab_end, next);
+    if (force) {
+        // Forced post-STW refill never checks safepoint_requested; release suffices.
+        atomic_store_explicit(hl, next, memory_order_release);
+        return cur;
+    }
+    // Pair with safepoint_requested + mark_all_safepoints_locked (both seq_cst) so a
+    // concurrent GC initiation cannot have its heap_limit=0 overwritten.
+    atomic_store_explicit(hl, next, memory_order_seq_cst);
+    if (atomic_load_explicit(&s->safepoint_requested, memory_order_seq_cst)) {
+        atomic_store_explicit(hl, 0ULL, memory_order_release);
+        return 0;
+    }
+    return cur;
 }
 
 // =========================================================================
