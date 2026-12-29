@@ -212,23 +212,79 @@ fn emit_check_layout_id_vec(mut a: x64.Asm, layout_reg: x64.Reg, miss: x64.Label
     a.jump_if(.Below, miss)
 }
 
-/// Position-independent native PIC trampoline for generic functions.
+/// Position-independent native monomorphic PIC trampoline for generic functions.
 /// `kind`: 1 = arity 1 keyed (T), 2 = arity 2 keyed (T NIL), 3 = arity 3 keyed (T NIL T).
-/// Supports two disjoint simple-vector formats in capture 1:
-///   - Mono-PIC (len = 2 for kind 1/2, len = 3 for kind 3): `#(k0 [k2] fn)` — skips hash/mask/layout-id checks.
-///   - Hash-PIC (len = 1 + cap * stride, cap = mask + 1): `#(mask k0 [k1] [k2] fn ...)` with GC-invariant
-///     fixnum layout IDs stored at `layout[4]` and up to 4 linear probes (stopping at NIL).
+/// Expects a Mono-PIC simple-vector `#(k0 [k2] fn)` in capture 1 (len 2 for kind 1/2, len 3 for kind 3).
 /// On hit, tail-jumps directly to the matching method function; on miss, tail-jumps to the fallback closure in capture 4.
 /// Capture 2 holds the interned `:OLD` keyword so the stub contains zero absolute or RIP-relative addresses.
-fn gf_pic_stub(kind: u64) -> Vec<u8> {
+/// Both hit and miss tail-jumps zero `rsi` and `rdi` so no stale layout pointers remain in GC root registers.
+fn gf_mono_stub(kind: u64) -> Vec<u8> {
     let a = x64.Asm.new()
     let miss = a.new_label()
-    let poly = a.new_label()
+    let arity = kind
+    let mono_len: u64 = if kind == 3 { 3 } else { 2 }
+    let pic_base: i64 = 8 - TAG_OBJECT.to_i64()
+    a.alu_imm(.Cmp, .Rcx, arity.to_i64())
+    a.jump_if(.NotEqual, miss)
+    // r9 = pic simple-vector (capture 1), r8 = :OLD keyword (capture 2)
+    a.load(.R9, x64.at(.Rbx, (FUNCTION_CAPTURES + 8).to_i64() - TAG_FUNCTION.to_i64()))
+    a.load(.R8, x64.at(.Rbx, (FUNCTION_CAPTURES + 16).to_i64() - TAG_FUNCTION.to_i64()))
+    a.mov32(.Rax, .R9)
+    a.alu32_imm(.And, .Rax, 15)
+    a.alu32_imm(.Cmp, .Rax, TAG_OBJECT.to_i64())
+    a.jump_if(.NotEqual, miss)
+    // Verify exact Mono-PIC vector header (kind=VECTOR, values=mono_len, raw_bytes=0).
+    a.load(.Rdx, x64.at(.R9, 0 - TAG_OBJECT.to_i64()))
+    a.alu_imm(.Cmp, .Rdx, header(KIND_VECTOR, mono_len, 0).to_i64())
+    a.jump_if(.NotEqual, miss)
+    // Note: [rsp] holds the caller's return address; arguments sit at [rsp + 8] upward.
+    if kind == 1 {
+        emit_check_std_layout_fast(mut a, 8, .Rsi, miss)
+    } else if kind == 2 {
+        emit_check_std_layout_fast(mut a, 16, .Rsi, miss)
+    } else {
+        emit_check_std_layout_fast(mut a, 24, .Rsi, miss)
+        emit_check_std_layout_fast(mut a, 8, .Rdi, miss)
+    }
+    a.alu_load(.Cmp, .Rsi, x64.at(.R9, pic_base))
+    a.jump_if(.NotEqual, miss)
+    if kind == 3 {
+        a.alu_load(.Cmp, .Rdi, x64.at(.R9, pic_base + 8))
+        a.jump_if(.NotEqual, miss)
+        a.load(.Rdx, x64.at(.R9, pic_base + 16))
+    } else {
+        a.load(.Rdx, x64.at(.R9, pic_base + 8))
+    }
+    a.mov32(.Rax, .Rdx)
+    a.alu32_imm(.And, .Rax, 15)
+    a.alu32_imm(.Cmp, .Rax, TAG_FUNCTION.to_i64())
+    a.jump_if(.NotEqual, miss)
+    a.mov(.Rbx, .Rdx)
+    a.alu32(.Xor, .Rsi, .Rsi)
+    a.alu32(.Xor, .Rdi, .Rdi)
+    a.jump_mem(x64.at(.Rbx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64()))
+    a.bind(miss)
+    a.alu32(.Xor, .Rsi, .Rsi)
+    a.alu32(.Xor, .Rdi, .Rdi)
+    a.load(.Rbx, x64.at(.Rbx, (FUNCTION_CAPTURES + 32).to_i64() - TAG_FUNCTION.to_i64()))
+    a.jump_mem(x64.at(.Rbx, FUNCTION_ENTRY.to_i64() - TAG_FUNCTION.to_i64()))
+    a.finish()
+}
+
+/// Position-independent native hash-indexed PIC trampoline for generic functions.
+/// `kind`: 1 = arity 1 keyed (T), 2 = arity 2 keyed (T NIL), 3 = arity 3 keyed (T NIL T).
+/// Expects a Hash-PIC simple-vector in capture 1 (len = 1 + cap * stride, cap = mask + 1):
+/// `#(mask k0 [k1] [k2] fn ...)` with GC-invariant fixnum layout IDs stored at `layout[4]`
+/// and up to 4 linear probes (stopping at NIL).
+/// On hit, tail-jumps directly to the matching method function; on miss, tail-jumps to the fallback closure in capture 4.
+/// Capture 2 holds the interned `:OLD` keyword so the stub contains zero absolute or RIP-relative addresses.
+/// Both hit and miss tail-jumps zero `rsi` and `rdi` so no stale layout pointers remain in GC root registers.
+fn gf_hash_pic_stub(kind: u64) -> Vec<u8> {
+    let a = x64.Asm.new()
+    let miss = a.new_label()
     let probe_loop = a.new_label()
     let probe_next = a.new_label()
-    let hit_fn = a.new_label()
     let arity = kind
-    let mono_len: i64 = if kind == 3 { 3 } else { 2 }
     let pic_base: i64 = 8 - TAG_OBJECT.to_i64()
     a.alu_imm(.Cmp, .Rcx, arity.to_i64())
     a.jump_if(.NotEqual, miss)
@@ -244,33 +300,8 @@ fn gf_pic_stub(kind: u64) -> Vec<u8> {
     a.alu32_imm(.And, .Rax, 255)
     a.alu32_imm(.Cmp, .Rax, (TAG_HEADER | KIND_VECTOR << 4).to_i64())
     a.jump_if(.NotEqual, miss)
-    // Note: [rsp] holds the caller's return address; arguments sit at [rsp + 8] upward.
-    if kind == 1 {
-        emit_check_std_layout_fast(mut a, 8, .Rsi, miss)
-    } else if kind == 2 {
-        emit_check_std_layout_fast(mut a, 16, .Rsi, miss)
-    } else {
-        emit_check_std_layout_fast(mut a, 24, .Rsi, miss)
-        emit_check_std_layout_fast(mut a, 8, .Rdi, miss)
-    }
-    // Check Mono-PIC fast path: `#(k0 [k2] fn)` (len == 2 for kind 1/2, 3 for kind 3).
-    a.load(.Rdx, x64.at(.R9, 0 - TAG_OBJECT.to_i64()))
     a.shift(.Right, .Rdx, 8)
     a.alu_imm(.And, .Rdx, (MAX_FIELD - 1).to_i64())
-    a.alu_imm(.Cmp, .Rdx, mono_len)
-    a.jump_if(.NotEqual, poly)
-    a.alu_load(.Cmp, .Rsi, x64.at(.R9, pic_base))
-    a.jump_if(.NotEqual, miss)
-    if kind == 3 {
-        a.alu_load(.Cmp, .Rdi, x64.at(.R9, pic_base + 8))
-        a.jump_if(.NotEqual, miss)
-        a.load(.Rdx, x64.at(.R9, pic_base + 16))
-    } else {
-        a.load(.Rdx, x64.at(.R9, pic_base + 8))
-    }
-    a.jump(hit_fn)
-    // Hash-PIC path: `#(mask k0 [k1] [k2] fn ...)`.
-    a.bind(poly)
     a.alu_imm(.Cmp, .Rdx, 1)
     a.jump_if(.Below, miss)
     a.load(.R11, x64.at(.R9, pic_base))
@@ -290,6 +321,15 @@ fn gf_pic_stub(kind: u64) -> Vec<u8> {
     a.alu_imm(.Add, .Rax, 1)
     a.alu(.Cmp, .Rdx, .Rax)
     a.jump_if(.Below, miss)
+    // Note: [rsp] holds the caller's return address; arguments sit at [rsp + 8] upward.
+    if kind == 1 {
+        emit_check_std_layout_fast(mut a, 8, .Rsi, miss)
+    } else if kind == 2 {
+        emit_check_std_layout_fast(mut a, 16, .Rsi, miss)
+    } else {
+        emit_check_std_layout_fast(mut a, 24, .Rsi, miss)
+        emit_check_std_layout_fast(mut a, 8, .Rdi, miss)
+    }
     // Validate layout vector(s) have length >= 5 before reading layout[4].
     emit_check_layout_id_vec(mut a, .Rsi, miss)
     if kind == 3 {
@@ -308,7 +348,7 @@ fn gf_pic_stub(kind: u64) -> Vec<u8> {
         a.alu(.Xor, .R10, .Rax)
     }
     a.alu(.And, .R10, .R11)
-    // Probe 0 inline (fast path) + loop for probes 1..3 (r8 is free after :OLD checks).
+    // Up to 4 linear probes (r8 is free after :OLD checks).
     a.mov_imm(.R8, 4)
     a.bind(probe_loop)
     if kind == 1 {
@@ -330,7 +370,6 @@ fn gf_pic_stub(kind: u64) -> Vec<u8> {
         a.jump_if(.NotEqual, probe_next)
     }
     a.load(.Rdx, x64.at(.Rax, pic_base + 8 + (arity * 8).to_i64()))
-    a.bind(hit_fn)
     a.mov32(.Rax, .Rdx)
     a.alu32_imm(.And, .Rax, 15)
     a.alu32_imm(.Cmp, .Rax, TAG_FUNCTION.to_i64())
