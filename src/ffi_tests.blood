@@ -532,3 +532,59 @@ test "ffi bulk 4KB round-trip and un-warmed worker thread" {
         }
     }
 }
+
+test "ffi nested foreign-call inside callback preserves outer state across GC" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((qsort-fn (arterial:foreign-symbol "qsort"))
+       (abs-fn (arterial:foreign-symbol "abs"))
+       (n 16)
+       (vals (list -15 3 -1 12 0 -9 7 -4 20 -20 8 -2 11 -6 5 -13))
+       (buf (arterial:foreign-alloc (* n 4)))
+       (calls 0)
+       (cmp (arterial:make-foreign-callback
+              (lambda (a b)
+                (setq calls (+ calls 1))
+                (let* ((x (arterial:foreign-ref a :int32 0))
+                       (y (arterial:foreign-ref b :int32 0))
+                       (ax (arterial:foreign-call abs-fn :int :int x))
+                       (ay (arterial:foreign-call abs-fn :int :int y)))
+                  (when (= (mod calls 7) 0)
+                    (arterial:gc))
+                  (cond ((< ax ay) -1)
+                        ((> ax ay) 1)
+                        ((< x y) -1)
+                        ((> x y) 1)
+                        (t 0))))
+              :int :pointer :pointer)))
+  (let ((i 0))
+    (dolist (v vals)
+      (setf (arterial:foreign-ref buf :int32 (* i 4)) v)
+      (setq i (+ i 1))))
+  ;; Warm lazy helpers before entering worker.
+  (arterial:foreign-ref buf :int32 0)
+  (arterial:foreign-call abs-fn :int :int -1)
+  (arterial:foreign-call qsort-fn :void :pointer buf :uint64 0 :uint64 4 :pointer cmp)
+  (let ((w (arterial:make-thread
+             (lambda ()
+               (arterial:foreign-call qsort-fn :void :pointer buf :uint64 n :uint64 4 :pointer cmp)
+               :ok)
+             :name "ffi-nested-cb")))
+    (arterial:gc)
+    (let ((status (arterial:join-thread w))
+          (out nil))
+      (dotimes (j n)
+        (push (arterial:foreign-ref buf :int32 (* j 4)) out))
+      (arterial:free-foreign-callback cmp)
+      (arterial:foreign-free buf)
+      (list status (> calls 10) (reverse out)))))
+"#
+                let out = run_ffi_program(code, Memory {})?
+                assert out.len() == 1
+                assert out[0] == "(:OK T (0 -1 -2 3 -4 5 -6 7 8 -9 11 12 -13 -15 -20 20))"
+            }
+        }
+    }
+}

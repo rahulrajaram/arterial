@@ -441,8 +441,10 @@ static uint64_t g_cb_len = 0;
 static uint64_t g_cb_cap = 0;
 static _Atomic uint64_t g_unregistered_refusals = 0;
 
-static _Thread_local uint64_t t_cb_state_stack[ART_FFI_CB_MAX_DEPTH];
+static _Thread_local uint64_t t_cb_state_stack[ART_FFI_CB_MAX_DEPTH][32];
+static _Thread_local uint64_t *t_cb_caller_buf[ART_FFI_CB_MAX_DEPTH];
 static _Thread_local uint32_t t_cb_depth = 0;
+static _Thread_local uint32_t t_cb_overflow = 0;
 
 extern int32_t arterial_ffi_callback_dispatch(uint64_t cb_idx, uint64_t args_ptr, uint64_t ret_ptr);
 
@@ -475,7 +477,7 @@ static void art_ffi_closure_handler(ffi_cif *cif, void *ret, void **args, void *
         errno = saved_errno;
         return;
     }
-    if (t_cb_depth == 0 || t_cb_state_stack[t_cb_depth - 1] == 0) {
+    if (t_cb_depth == 0 || t_cb_overflow > 0) {
         // Refuse cleanly when invoked from an unregistered foreign OS thread
         // or outside an active Arterial foreign-call. Never touch r13!
         atomic_fetch_add_explicit(&g_unregistered_refusals, 1, memory_order_relaxed);
@@ -711,21 +713,33 @@ void arterial_ffi_cb_write_ret(uint64_t ret_ptr, uint32_t type_code, uint64_t bi
 }
 
 void arterial_ffi_cb_call_enter(uint64_t state_buf) {
-    if (t_cb_depth < ART_FFI_CB_MAX_DEPTH) {
-        t_cb_state_stack[t_cb_depth++] = state_buf;
+    if (t_cb_depth < ART_FFI_CB_MAX_DEPTH && state_buf != 0) {
+        t_cb_caller_buf[t_cb_depth] = (uint64_t *)(uintptr_t)state_buf;
+        memcpy(t_cb_state_stack[t_cb_depth], (const void *)(uintptr_t)state_buf, sizeof(t_cb_state_stack[0]));
+        t_cb_depth++;
+    } else {
+        t_cb_overflow++;
     }
 }
 
 void arterial_ffi_cb_call_leave(void) {
+    if (t_cb_overflow > 0) {
+        t_cb_overflow--;
+        return;
+    }
     if (t_cb_depth > 0) {
         t_cb_depth--;
-        t_cb_state_stack[t_cb_depth] = 0;
+        if (t_cb_caller_buf[t_cb_depth]) {
+            memcpy(t_cb_caller_buf[t_cb_depth], t_cb_state_stack[t_cb_depth], sizeof(t_cb_state_stack[0]));
+            t_cb_caller_buf[t_cb_depth] = NULL;
+        }
+        memset(t_cb_state_stack[t_cb_depth], 0, sizeof(t_cb_state_stack[0]));
     }
 }
 
 uint64_t arterial_ffi_cb_active_state(void) {
-    if (t_cb_depth == 0) return 0;
-    return t_cb_state_stack[t_cb_depth - 1];
+    if (t_cb_depth == 0 || t_cb_overflow > 0) return 0;
+    return (uint64_t)(uintptr_t)t_cb_state_stack[t_cb_depth - 1];
 }
 
 uint64_t arterial_ffi_cb_unregistered_refusals(void) {
