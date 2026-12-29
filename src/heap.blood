@@ -8,6 +8,7 @@ namespace arterial
 
 pub extern service Sys {
     fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn unmap(addr: u64, len: u64) -> i32 = "munmap";
     fn advise(addr: u64, len: u64, advice: i32) -> i32 = "madvise";
     fn protect(addr: u64, len: u64, prot: i32) -> i32 = "mprotect";
     fn write(fd: i32, addr: u64, len: u64) -> i64 fails { std.os.Errno } = "write";
@@ -213,6 +214,17 @@ const PROT_NONE: i32 = 0
 const PROT_READ_WRITE: i32 = 3
 const MADV_DONTNEED: i32 = 4
 const MADV_NOHUGEPAGE: i32 = 15
+/// Minimum object size (bytes, including 8-byte header) routed to the nonmoving Large-Object Space.
+/// Only pointer-free payloads (`KIND_RAW`, and `KIND_STRING` with `header_values == 0`) enter LOS.
+const LOS_THRESHOLD: u64 = 65536
+/// Metadata prefix immediately preceding each LOS object header (64 bytes keeps 16-byte alignment).
+const LOS_HEADER_SIZE: u64 = 64
+const LOS_NEXT: u64 = 0
+const LOS_MAP_LEN: u64 = 8
+const LOS_OBJ_SIZE: u64 = 16
+const LOS_MARK: u64 = 24
+const LOS_MAGIC: u64 = 32
+const LOS_MAGIC_VAL: u64 = 0x4152_544C_4F53_3031
 /// Room below the checked stack limit for one frame's pushes.
 const STACK_MARGIN: u64 = 65536
 
@@ -1004,6 +1016,145 @@ fn alloc_string(mut rt: Rt, length: u64) -> u64 needs { std.Unsafe } fails { Ref
     store(at, h)
     count_made(mut rt, KIND_STRING, size)
     at + 8
+}
+
+/// Allocates a pointer-free `KIND_RAW` or `KIND_STRING` object directly in the nonmoving Large-Object Space.
+/// Anonymous `mmap` pages are already zero-initialized by the OS, so no memset is needed.
+/// Returns the untagged object start address (`base + LOS_HEADER_SIZE`).
+fn los_alloc_raw(mut rt: Rt, h: u64, size: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    assert rt.shared != 0
+    let map_len = (LOS_HEADER_SIZE + size + PAGE - 1) / PAGE * PAGE
+    let base = Sys.map(0, map_len, PROT_READ_WRITE, 0x4022, -1, 0) // MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
+    if base == std.u64.MAX { fail Refused { what: "mmap failed for large object" } }
+    store(base + LOS_MAP_LEN, map_len)
+    store(base + LOS_OBJ_SIZE, size)
+    store(base + LOS_MARK, 0)
+    store(base + LOS_MAGIC, LOS_MAGIC_VAL)
+    let mt = is_mt(rt)
+    if mt { Sys.meta_lock(rt.shared) }
+    let head = Sys.shared_get_field(rt.shared, 43)
+    store(base + LOS_NEXT, head)
+    Sys.shared_set_field(rt.shared, 43, base)
+    Sys.shared_set_field(rt.shared, 44, Sys.shared_get_field(rt.shared, 44) + size)
+    Sys.shared_set_field(rt.shared, 45, Sys.shared_get_field(rt.shared, 45) + 1)
+    if mt { Sys.meta_unlock(rt.shared) }
+    let obj_at = base + LOS_HEADER_SIZE
+    store(obj_at, h)
+    obj_at
+}
+
+/// Allocates a `KIND_RAW` object in LOS if `object_size >= LOS_THRESHOLD`, otherwise in the copying heap.
+fn los_alloc_raw_object(mut rt: Rt, values: u64, bytes: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    let h = header(KIND_RAW, values, bytes)
+    let size = object_size(h)
+    if values == 1 && size >= LOS_THRESHOLD && rt.shared != 0 {
+        return los_alloc_raw(mut rt, h, size)?
+    }
+    alloc_object(mut rt, KIND_RAW, values, bytes)?
+}
+
+/// Allocates a `KIND_STRING` object in LOS if `object_size >= LOS_THRESHOLD`, otherwise in the copying heap.
+/// Returns the payload start address (`obj_at + 8`), matching `alloc_string`.
+fn los_alloc_string(mut rt: Rt, length: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    let h = header(KIND_STRING, 0, length * 4)
+    let size = object_size(h)
+    if size >= LOS_THRESHOLD && rt.shared != 0 {
+        return los_alloc_raw(mut rt, h, size)? + 8
+    }
+    alloc_string(mut rt, length)?
+}
+
+/// Whether LOS allocation pressure warrants triggering a collection before allocating another large object.
+fn los_should_collect(rt: Rt) -> bool needs { Sys } {
+    if rt.shared == 0 { return false }
+    let count = Sys.shared_get_field(rt.shared, 45)
+    if count == 0 { return false }
+    if rt.stress { return true }
+    let bytes = Sys.shared_get_field(rt.shared, 44)
+    let limit = Sys.shared_get_field(rt.shared, 46)
+    bytes >= limit
+}
+
+/// Reserves room for a potentially-LOS allocation of `bytes`.
+/// For LOS objects (`bytes >= LOS_THRESHOLD`), skips semispace reservation while enforcing `rt.space_bytes`
+/// across semispace + LOS combined and triggering GC on pressure or stress mode.
+fn has_room_for_los_bytes(mut rt: Rt, bytes: u64) -> bool needs { Sys, std.Unsafe } {
+    if bytes >= LOS_THRESHOLD && rt.shared != 0 {
+        let heap_used = ctx_get(rt, CTX_ALLOC) - rt.heap
+        let los_used = Sys.shared_get_field(rt.shared, 44)
+        let over = heap_used + los_used + bytes > rt.space_bytes
+        if over || (rt.holding == 0 && los_should_collect(rt)) {
+            if rt.holding == 0 {
+                if is_mt(rt) {
+                    let _ = stw_collect(mut rt, true, 0)
+                } else {
+                    let _ = collect(mut rt, true, 0)
+                }
+            }
+            let live_after = (ctx_get(rt, CTX_ALLOC) - rt.heap) + Sys.shared_get_field(rt.shared, 44)
+            if live_after + bytes > rt.space_bytes { return false }
+        }
+        return true
+    }
+    has_room(mut rt, bytes)
+}
+
+/// Reserves room for a string of `length` characters that will be allocated via `los_alloc_string`.
+fn has_room_for_string_los(mut rt: Rt, length: u64) -> bool needs { Sys, std.Unsafe } fails { Refused } {
+    if length > MAX_STRING { fail refuse("a string can have at most $MAX_STRING characters") }
+    has_room_for_los_bytes(mut rt, object_size(header(KIND_STRING, 0, length * 4)))
+}
+
+/// Sweeps unmarked LOS allocations, unmapping dead objects immediately to return memory to the OS.
+/// Caller must hold exclusive collector ownership (single-threaded `collect` or STW coordinator).
+/// Returns `(live_bytes, live_count, reclaimed_count)`.
+fn los_sweep(sp: u64, stress: bool) -> (u64, u64, u64) needs { Sys, std.Unsafe } {
+    if sp == 0 { return (0, 0, 0) }
+    let node = Sys.shared_get_field(sp, 43)
+    if node == 0 { return (0, 0, 0) }
+    let kept_head: u64 = 0
+    let kept_tail: u64 = 0
+    let live_bytes: u64 = 0
+    let live_count: u64 = 0
+    let reclaimed: u64 = 0
+    while node != 0 {
+        let next = load(node + LOS_NEXT)
+        if load(node + LOS_MARK) != 0 {
+            store(node + LOS_MARK, 0)
+            store(node + LOS_NEXT, 0)
+            if kept_head == 0 { kept_head = node } else { store(kept_tail + LOS_NEXT, node) }
+            kept_tail = node
+            live_bytes += load(node + LOS_OBJ_SIZE)
+            live_count += 1
+        } else {
+            let map_len = load(node + LOS_MAP_LEN)
+            let _ = Sys.unmap(node, map_len)
+            reclaimed += 1
+        }
+        node = next
+    }
+    Sys.shared_set_field(sp, 43, kept_head)
+    Sys.shared_set_field(sp, 44, live_bytes)
+    Sys.shared_set_field(sp, 45, live_count)
+    let next_limit = if stress { 0 } else { std.num.max(COLLECT_AFTER, live_bytes * 2) }
+    Sys.shared_set_field(sp, 46, next_limit)
+    (live_bytes, live_count, reclaimed)
+}
+
+/// Unmaps all remaining LOS allocations on runtime shutdown.
+fn los_free_all(sp: u64) needs { Sys, std.Unsafe } {
+    if sp == 0 { return }
+    let node = Sys.shared_get_field(sp, 43)
+    while node != 0 {
+        let next = load(node + LOS_NEXT)
+        let map_len = load(node + LOS_MAP_LEN)
+        let _ = Sys.unmap(node, map_len)
+        node = next
+    }
+    Sys.shared_set_field(sp, 43, 0)
+    Sys.shared_set_field(sp, 44, 0)
+    Sys.shared_set_field(sp, 45, 0)
+    Sys.shared_set_field(sp, 46, COLLECT_AFTER)
 }
 
 fn new_function(mut rt: Rt, entry: u64) -> u64 needs { std.Unsafe } fails { Refused } {

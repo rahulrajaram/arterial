@@ -258,6 +258,10 @@ struct ArterialShared {
     uint64_t symbol_bytes_used;
     uint64_t symbol_count;
     uint64_t symbol_free_head;
+    uint64_t los_head;
+    uint64_t los_bytes;
+    uint64_t los_count;
+    uint64_t los_collect_at;
     ArterialSymChunk *sym_chunks;
     uint64_t sym_chunks_len;
     uint64_t sym_chunks_cap;
@@ -505,6 +509,10 @@ uint64_t arterial_shared_new(uint64_t heap, uint64_t heap_end, uint64_t space_by
     s->symbol_bytes_used = 0;
     s->symbol_count = 0;
     s->symbol_free_head = 0;
+    s->los_head = 0;
+    s->los_bytes = 0;
+    s->los_count = 0;
+    s->los_collect_at = 67108864ULL;
     s->sym_chunks = NULL;
     s->sym_chunks_len = 0;
     s->sym_chunks_cap = 0;
@@ -643,6 +651,10 @@ uint64_t arterial_shared_field_addr(uint64_t sp, uint64_t which) {
         case 39: return (uint64_t)(uintptr_t)&s->symbol_free_head;
         case 40: return (uint64_t)(uintptr_t)&s->sym_chunks;
         case 41: return (uint64_t)(uintptr_t)&s->sym_chunks_len;
+        case 43: return (uint64_t)(uintptr_t)&s->los_head;
+        case 44: return (uint64_t)(uintptr_t)&s->los_bytes;
+        case 45: return (uint64_t)(uintptr_t)&s->los_count;
+        case 46: return (uint64_t)(uintptr_t)&s->los_collect_at;
         default: return 0;
     }
 }
@@ -696,6 +708,10 @@ uint64_t arterial_shared_get_field(uint64_t sp, uint64_t which) {
         case 38: return s->timeout_kw;
         case 39: return s->symbol_free_head;
         case 42: return s->enter_callback_at;
+        case 43: return s->los_head;
+        case 44: return s->los_bytes;
+        case 45: return s->los_count;
+        case 46: return s->los_collect_at;
         default: return 0;
     }
 }
@@ -724,6 +740,10 @@ void arterial_shared_set_field(uint64_t sp, uint64_t which, uint64_t val) {
         case 38: s->timeout_kw = val; break;
         case 39: s->symbol_free_head = val; break;
         case 42: s->enter_callback_at = val; break;
+        case 43: s->los_head = val; break;
+        case 44: s->los_bytes = val; break;
+        case 45: s->los_count = val; break;
+        case 46: s->los_collect_at = val; break;
         default: break;
     }
 }

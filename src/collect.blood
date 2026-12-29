@@ -39,6 +39,53 @@ struct Copier {
     sym_chunks_len_addr: u64 = 0
     sym_work: Vec<u64> = []
     raw_copies: Vec<RawCopy> = []
+    los_count: u64 = 0
+    los_min: u64 = 0xffff_ffff_ffff_ffff
+    los_max: u64 = 0
+    los_objs: Set<u64> = Set.new()
+}
+
+/// Populates `c`'s LOS lookup set and clears every LOS node's mark bit before tracing.
+/// When no LOS objects exist, does zero allocations and leaves `c.los_count == 0`.
+fn init_copier_los(mut c: Copier, sp: u64) needs { Sys, std.Unsafe } {
+    if sp == 0 { return }
+    let node = Sys.shared_get_field(sp, 43)
+    if node == 0 { return }
+    let count: u64 = 0
+    let lo = 0xffff_ffff_ffff_ffff
+    let hi: u64 = 0
+    while node != 0 {
+        store(node + LOS_MARK, 0)
+        let obj_at = node + LOS_HEADER_SIZE
+        c.los_objs.insert(obj_at)
+        if obj_at < lo { lo = obj_at }
+        if obj_at > hi { hi = obj_at }
+        count += 1
+        node = load(node + LOS_NEXT)
+    }
+    c.los_count = count
+    c.los_min = lo
+    c.los_max = hi
+}
+
+/// Whether `v` is a tagged pointer to a tracked LOS object.
+@inline(always) fn is_los_object(c: Copier, v: u64) -> bool {
+    if c.los_count == 0 || (v & 15) != TAG_OBJECT { return false }
+    let at = v - TAG_OBJECT
+    if at < c.los_min || at > c.los_max { return false }
+    c.los_objs.contains(at)
+}
+
+/// Whether the tracked LOS object `v` has been marked live in this collection cycle.
+@inline(always) fn is_los_marked(v: u64) -> bool needs { std.Unsafe } {
+    load(v - TAG_OBJECT - LOS_HEADER_SIZE + LOS_MARK) != 0
+}
+
+/// Marks `v` live if it is a tracked LOS object.
+@inline(always) fn mark_los_if_member(c: Copier, v: u64) needs { std.Unsafe } {
+    if is_los_object(c, v) {
+        store(v - TAG_OBJECT - LOS_HEADER_SIZE + LOS_MARK, 1)
+    }
 }
 
 /// Executes all deferred non-pointer object payload copies via C `memcpy`.
@@ -219,7 +266,10 @@ fn forward(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
     }
     if !is_movable(v) { return v }
     let at = v - (v & 15)
-    if at < c.from || at >= c.from_end { return v }
+    if at < c.from || at >= c.from_end {
+        mark_los_if_member(c, v)
+        return v
+    }
     let first = load(at)
     if first & 15 == TAG_FORWARDED { return first - TAG_FORWARDED + (v & 15) }
     let to = c.free
@@ -263,6 +313,8 @@ fn forward(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
         mark_symbol(mut c, v)
     } else if v >= c.from && v < c.from_end && is_movable(v) {
         store(at, forward(mut c, v))
+    } else if c.los_count > 0 {
+        mark_los_if_member(c, v)
     }
 }
 
@@ -390,6 +442,7 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
         clear_symbol_marks(base, base + used)
     }
     let c = Copier { from: rt.heap, from_end: used_end, free: to, symbol_space: rt.symbol_space, symbol_end: sym_end, sym_chunks_addr: rt.shared_sym_chunks_addr, sym_chunks_len_addr: rt.shared_sym_chunks_len_addr }
+    init_copier_los(mut c, rt.shared)
     let reclaim_code = !is_mt(rt) && !waiting && rt.nesting == 0 && rt.compiling == 0 && !rt.noted.is_on && rt.units.any(|u| u.group != 0 && !u.is_library)
     let slot_owner: Vec<u64> = []
     let group_consts: Map<u64, (u64, u64)> = Map.new()
@@ -455,6 +508,8 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
                 mark_symbol(mut c, v)
             } else if v != TAG_FORWARDED && v >= c.from && v < c.from_end && is_movable(v) {
                 store(t_tls + i * 8, forward(mut c, v))
+            } else if c.los_count > 0 {
+                mark_los_if_member(c, v)
             }
         }
     }
@@ -507,6 +562,7 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     update_weak_pointers(rt, c, weak_ptrs)
     update_finalizers(rt, c)
     flush_raw_copies(mut c)
+    let _ = los_sweep(rt.shared, rt.stress)
     let (new_free_head, reclaimed_syms) = sweep_all_symbols(rt.shared, rt.symbol_space, sym_end)
     rt.symbol_free_head = new_free_head
     rt.symbol_count -= reclaimed_syms
