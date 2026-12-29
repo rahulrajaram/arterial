@@ -43,6 +43,7 @@ trap 'stop; exit 130' INT TERM
 
 run build compile build build arterial.main -o arterial
 run build-stress compile stress build arterial_stress.main -o "$out/stress/arterial"
+run prelude_parens tests/prelude_parens.py
 run stores tests/stores.py
 # Optimized, the unit tests need a third of the time, with the same traps. Blood then runs one after the other, so there are several of it.
 mapfile -t files < <(grep -lrE '^test "' --include='*.blood' src pkg | sort)
