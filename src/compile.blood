@@ -1195,6 +1195,38 @@ fn parameter_number(t: Tree, f: Fn, v: u64) -> u64 {
                 }
             }
         }
+        if t.nodes[value].node is .Operation { operation: .Arithmetic(.Add), args } {
+            if args.len == 2 {
+                if pinned_reg_of(f, variable) is .Some(r) {
+                    let a0 = t.children[args.at]
+                    let a1 = t.children[args.at + 1]
+                    let m0 = expr_range_max(f, t, a0)
+                    let m1 = expr_range_max(f, t, a1)
+                    if m0 >= 0 && m1 >= 0 && m0 <= (1i64 << 60) && m1 <= (1i64 << 60) {
+                        let other = NO_BODY
+                        if t.nodes[a0].node is .Variable(v0) && v0 == variable {
+                            other = a1
+                        } else if t.nodes[a1].node is .Variable(v1) && v1 == variable {
+                            other = a0
+                        }
+                        if other != NO_BODY {
+                            if t.nodes[other].node is .Literal(lv) && is_fixnum(lv) {
+                                let sv = lv.to_i64()
+                                if sv >= -0x8000_0000i64 && sv <= 0x7fff_ffffi64 {
+                                    f.a.alu_imm(.Add, r, sv)
+                                    f.a.mov(.Rax, r)
+                                    return
+                                }
+                            }
+                            gen(mut f, t, other)?
+                            f.a.alu(.Add, r, .Rax)
+                            f.a.mov(.Rax, r)
+                            return
+                        }
+                    }
+                }
+            }
+        }
     }
     gen(mut f, t, value)?
     if t.is_boxed(variable) {
@@ -1307,15 +1339,226 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
     .Some(HandlerCasePlan { cond_var: cond_var, exit_var: exit_var, home: home, form: form_node, entries: move entries })
 }
 
+fn handler_entry_ts_const(t: Tree, e: HandlerEntry) -> bool {
+    t.nodes[e.ts].node is .Nil || t.nodes[e.ts].node is .Literal(_)
+}
+
+fn handler_entry_test_const(t: Tree, e: HandlerEntry) -> bool {
+    match t.nodes[e.test_node].node {
+        .Closure(fn_idx) => t.functions[fn_idx].captures.len() == 0
+        _ => false
+    }
+}
+
+fn handler_case_meta_const(t: Tree, plan: HandlerCasePlan) -> bool {
+    for e in plan.entries {
+        if !handler_entry_ts_const(t, e) || !handler_entry_test_const(t, e) { return false }
+    }
+    true
+}
+
+fn node_refs_var(t: Tree, n: u64, target: u64) -> bool {
+    if n == NO_BODY { return false }
+    match t.nodes[n].node {
+        .Nil | .Literal(_) | .Constant(_) | .Tag(_) | .Go(_) | .Function(_) | .SymbolValue(_) => false
+        .Variable(v) => v == target
+        .Assign { variable, value } => variable == target || node_refs_var(t, value, target)
+        .Sequence(all) | .And(all) | .Or(all) | .Cond(all) | .Tagbody { all, .. } | .Values(all) => {
+            for i in 0..all.len {
+                if node_refs_var(t, t.children[all.at + i], target) { return true }
+            }
+            false
+        }
+        .If { condition, then, otherwise } => {
+            node_refs_var(t, condition, target) || node_refs_var(t, then, target) || node_refs_var(t, otherwise, target)
+        }
+        .Let { bindings, body } => {
+            for i in 0..bindings.len / 2 {
+                if node_refs_var(t, t.children[bindings.at + i * 2 + 1], target) { return true }
+            }
+            node_refs_var(t, body, target)
+        }
+        .Block { body, .. } | .Leave { value: body, .. } | .LeaveOut { value: body, .. } | .ValuesList(body) | .ListOfValues(body) | .NthValue { form: body, .. } | .Checked { form: body, .. } | .Eval(body) | .SetSymbol { value: body, .. } => {
+            node_refs_var(t, body, target)
+        }
+        .Test { args, .. } | .Operation { args, .. } | .Call { args, .. } | .CallLocal { args, .. } | .GetHash { args, .. } => {
+            for i in 0..args.len {
+                if node_refs_var(t, t.children[args.at + i], target) { return true }
+            }
+            false
+        }
+        .CallValue { function, args } | .Apply { function, args } => {
+            if node_refs_var(t, function, target) { return true }
+            for i in 0..args.len {
+                if node_refs_var(t, t.children[args.at + i], target) { return true }
+            }
+            false
+        }
+        _ => true
+    }
+}
+
+/// True when `n` cannot signal, call, allocate, assign, branch out, or touch `%handlers`
+/// given the currently proven fixnum bounds in `f`.
+fn is_trap_free_handler_form(f: Fn, t: Tree, n: u64) -> bool {
+    if n == NO_BODY { return true }
+    match t.nodes[n].node {
+        .Nil | .Literal(_) | .Constant(_) => true
+        .Variable(v) => t.variables[v].owner == f.function && !t.is_boxed(v) && t.variables[v].special == 0
+        .Sequence(all) | .And(all) | .Or(all) | .Cond(all) => {
+            for i in 0..all.len {
+                if !is_trap_free_handler_form(f, t, t.children[all.at + i]) { return false }
+            }
+            true
+        }
+        .Tagbody { all, home } => {
+            let tb = t.tagbodies[home]
+            if tb.exit != NO_EXIT || tb.tags.from != tb.tags.to { return false }
+            for i in 0..all.len {
+                if !is_trap_free_handler_form(f, t, t.children[all.at + i]) { return false }
+            }
+            true
+        }
+        .If { condition, then, otherwise } => {
+            is_trap_free_handler_form(f, t, condition)
+                && is_trap_free_handler_form(f, t, then)
+                && is_trap_free_handler_form(f, t, otherwise)
+        }
+        .Let { bindings, body } => {
+            for i in 0..bindings.len / 2 {
+                let bv = t.children[bindings.at + i * 2]
+                if t.variables[bv].special != 0 || t.is_boxed(bv) { return false }
+                if !is_trap_free_handler_form(f, t, t.children[bindings.at + i * 2 + 1]) { return false }
+            }
+            is_trap_free_handler_form(f, t, body)
+        }
+        .Block { block, body } => {
+            if f.handlers_sym != 0 {
+                if match_handler_case(f, t, block, body) is .Some(plan) {
+                    return handler_case_meta_const(t, plan)
+                        && !node_refs_var(t, plan.form, plan.cond_var)
+                        && !node_refs_var(t, plan.form, plan.exit_var)
+                        && is_trap_free_handler_form(f, t, plan.form)
+                }
+            }
+            false
+        }
+        .Test { predicate, args } => {
+            if !(predicate is .Compare(_)) || args.len != 2 { return false }
+            is_proven_fixnum(f, t, t.children[args.at])
+                && is_proven_fixnum(f, t, t.children[args.at + 1])
+                && is_trap_free_handler_form(f, t, t.children[args.at])
+                && is_trap_free_handler_form(f, t, t.children[args.at + 1])
+        }
+        .Operation { operation, args } => {
+            match operation {
+                .Increment => args.len == 1 && is_fast_idx_var(f, t, args, 0)
+                .Arithmetic(.Add) => {
+                    if args.len != 2 { return false }
+                    let m0 = expr_range_max(f, t, t.children[args.at])
+                    let m1 = expr_range_max(f, t, t.children[args.at + 1])
+                    m0 >= 0 && m1 >= 0 && m0 <= (1i64 << 60) && m1 <= (1i64 << 60)
+                        && is_trap_free_handler_form(f, t, t.children[args.at])
+                        && is_trap_free_handler_form(f, t, t.children[args.at + 1])
+                }
+                .Arithmetic(.Multiply) => {
+                    if args.len != 2 { return false }
+                    let m0 = expr_range_max(f, t, t.children[args.at])
+                    let m1 = expr_range_max(f, t, t.children[args.at + 1])
+                    m0 >= 0 && m1 >= 0 && m0 <= (1i64 << 30) && m1 <= (1i64 << 30)
+                        && is_trap_free_handler_form(f, t, t.children[args.at])
+                        && is_trap_free_handler_form(f, t, t.children[args.at + 1])
+                }
+                .Bits(_) => {
+                    if args.len != 2 || !is_proven_fixnum(f, t, t.children[args.at]) { return false }
+                    if t.nodes[t.children[args.at + 1]].node is .Literal(v) && is_fixnum(v) {
+                        let sv = v.to_i64()
+                        return sv >= -0x8000_0000i64 && sv <= 0x7fff_ffffi64
+                            && is_trap_free_handler_form(f, t, t.children[args.at])
+                    }
+                    false
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Conservative scan used during `pin_scan_node` to peek through a pure `HANDLER-CASE` form
+/// before `fast_idx_var` is known. Rejects calls, allocations, assignments, and exits.
+fn is_pure_handler_scan_node(t: Tree, n: u64, fn_id: u64, cond_var: u64, exit_var: u64) -> bool {
+    if n == NO_BODY { return true }
+    match t.nodes[n].node {
+        .Nil | .Literal(_) | .Constant(_) => true
+        .Variable(v) => v != cond_var && v != exit_var && t.variables[v].owner == fn_id && !t.is_boxed(v) && t.variables[v].special == 0
+        .Sequence(all) | .And(all) | .Or(all) | .Cond(all) => {
+            for i in 0..all.len {
+                if !is_pure_handler_scan_node(t, t.children[all.at + i], fn_id, cond_var, exit_var) { return false }
+            }
+            true
+        }
+        .If { condition, then, otherwise } => {
+            is_pure_handler_scan_node(t, condition, fn_id, cond_var, exit_var)
+                && is_pure_handler_scan_node(t, then, fn_id, cond_var, exit_var)
+                && is_pure_handler_scan_node(t, otherwise, fn_id, cond_var, exit_var)
+        }
+        .Let { bindings, body } => {
+            for i in 0..bindings.len / 2 {
+                let bv = t.children[bindings.at + i * 2]
+                if t.variables[bv].special != 0 || t.is_boxed(bv) { return false }
+                if !is_pure_handler_scan_node(t, t.children[bindings.at + i * 2 + 1], fn_id, cond_var, exit_var) { return false }
+            }
+            is_pure_handler_scan_node(t, body, fn_id, cond_var, exit_var)
+        }
+        .Test { predicate, args } => {
+            if !(predicate is .Compare(_)) || args.len != 2 { return false }
+            is_pure_handler_scan_node(t, t.children[args.at], fn_id, cond_var, exit_var)
+                && is_pure_handler_scan_node(t, t.children[args.at + 1], fn_id, cond_var, exit_var)
+        }
+        .Operation { operation, args } => {
+            match operation {
+                .Bits(_) => {
+                    if args.len != 2 { return false }
+                    if t.nodes[t.children[args.at + 1]].node is .Literal(v) && is_fixnum(v) {
+                        let sv = v.to_i64()
+                        return sv >= -0x8000_0000i64 && sv <= 0x7fff_ffffi64
+                            && is_pure_handler_scan_node(t, t.children[args.at], fn_id, cond_var, exit_var)
+                    }
+                    false
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
 @inline(never) fn gen_handler_case_stack(mut f: Fn, t: Tree, block: u64, plan: HandlerCasePlan, wants_all: bool) fails { Refused } {
+    if handler_case_meta_const(t, plan)
+        && !node_refs_var(t, plan.form, plan.cond_var)
+        && !node_refs_var(t, plan.form, plan.exit_var)
+        && is_trap_free_handler_form(f, t, plan.form) {
+        gen_as(mut f, t, plan.form, wants_all)?
+        return
+    }
     let depth = f.depth
     let saved_depth = f.pinned_depth
     let saved_depth2 = f.pinned_depth2
     let bound_before_exit = f.bound.len()
     let index = block - t.functions[f.function].blocks.from
+    let k = plan.entries.len()
+    let saved_block_label = f.blocks[index]
+    f.blocks[index] = f.a.new_label()
+    let saved_tag_labels: Vec<x64.Label> = []
+    for i in 0..k {
+        let tag_idx = plan.entries[i].tag - f.first_tag
+        saved_tag_labels.push(f.tags[tag_idx])
+        f.tags[tag_idx] = f.a.new_label()
+        f.tags_seen[tag_idx] = false
+    }
     f.blocks_all[index] = wants_all
     f.blocks_bound[index] = bound_before_exit
-    let k = plan.entries.len()
 
     // Compute 16-byte aligned stack layout.
     let cond_boxed = t.is_boxed(plan.cond_var)
@@ -1356,7 +1599,7 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
     let test_depths: Vec<u64> = []
     for i in 0..k {
         let e = plan.entries[i]
-        let ts_is_const = t.nodes[e.ts].node is .Nil || t.nodes[e.ts].node is .Literal(_)
+        let ts_is_const = handler_entry_ts_const(t, e)
         if ts_is_const {
             ts_depths.push(0)
         } else {
@@ -1364,10 +1607,7 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
             push_value(mut f)?
             ts_depths.push(f.depth)
         }
-        let test_is_const = match t.nodes[e.test_node].node {
-            .Closure(fn_idx) => t.functions[fn_idx].captures.len() == 0
-            _ => false
-        }
+        let test_is_const = handler_entry_test_const(t, e)
         if test_is_const {
             test_depths.push(0)
         } else {
@@ -1397,23 +1637,12 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
     push_value(mut f)?
     set_slot(mut f, t, plan.cond_var, 0 - f.depth.to_i64() * 8)
 
-    // Initialize `exit` object on the stack and push `RECORD_EXIT`.
+    // Initialize `exit` object header on the stack (EXIT_TARGET is written below before publishing CTX_CHAIN).
     f.a.store_imm(x64.at(.R10, exit_off.to_i64()), header(KIND_EXIT, 1, 0).to_i64())
-    f.a.store_imm(x64.at(.R10, (exit_off + EXIT_TARGET).to_i64()), 0)
     f.a.lea(.Rax, x64.at(.R10, (exit_off + TAG_OBJECT).to_i64()))
     push_value(mut f)?
-    set_slot(mut f, t, plan.exit_var, 0 - f.depth.to_i64() * 8)
-
-    let landing = f.a.new_label()
-    f.a.lea_label(.Rdx, landing)
-    f.a.push(.Rdx)
-    f.a.push(.Rax)
-    emit_record(mut f, RECORD_EXIT)
-    f.bound.push(Bound { kind: RECORD_EXIT, symbol: 0, depth: f.depth })
-    emit_set(mut f, exit_target(.Rax), .Rsp)
-    let clause_depth = f.depth
-    let bound_after_exit = f.bound.len()
-    f.landings.push(Landing { label: landing, finish: landing, depth: clause_depth, wants_all: false, tags: t.tagbodies[plan.home].tags })
+    let exit_slot_depth = f.depth
+    set_slot(mut f, t, plan.exit_var, 0 - exit_slot_depth.to_i64() * 8)
 
     // Build handler closures, entry pairs, entries, and cluster spine directly in the aligned stack buffer.
     for i in 0..k {
@@ -1468,7 +1697,7 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
         }
     }
 
-    // Link cluster node to current `%handlers` and bind `%handlers` with a single TLS lookup.
+    // Resolve `%handlers` TLS slot before pushing either chain record so a trap leaves CTX_CHAIN untouched.
     emit_symbol(mut f, .Rcx, f.handlers_sym)
     let has_tls = f.a.new_label()
     f.a.load(.Rdx, x64.at(.Rcx, SYMBOL_FLAGS.to_i64() - TAG_SYMBOL.to_i64()))
@@ -1493,13 +1722,36 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
     f.a.load(.Rax, symbol_value(.Rcx))
     f.a.bind(old_ok)
     f.a.store(x64.at(.R10, (cluster_off + 8).to_i64()), .Rax)
-    f.a.lea(.Rax, x64.at(.R10, (cluster_off + TAG_CONS).to_i64()))
-    f.a.mov(.R10, .Rdx)
+
+    // Spill pinned loop registers before exposing the handler frame so a nonlocal unwind observes up-to-date slots.
+    spill_pinned_depths(mut f, f.pinned_depth, f.pinned_depth2)
+
+    // Push `RECORD_EXIT` and `RECORD_BIND` back-to-back with a single `CTX_CHAIN` store.
+    let landing = f.a.new_label()
+    f.a.load(.Rax, slot(exit_slot_depth))
+    f.a.lea_label(.Rdi, landing)
+    f.a.push(.Rdi)
+    f.a.push(.Rax)
+    f.a.mov_imm(.Rdi, RECORD_EXIT)
+    f.a.push(.Rdi)
+    f.a.push_mem(field(CTX_CHAIN))
+    f.a.mov(.Rdi, .Rsp)
+    f.depth += RECORD_WORDS
+    f.bound.push(Bound { kind: RECORD_EXIT, symbol: 0, depth: f.depth })
+    emit_set(mut f, exit_target(.Rax), .Rdi)
+    let clause_depth = f.depth
+    let bound_after_exit = f.bound.len()
+
     f.a.push(.R11)
     f.a.push(.Rcx)
-    emit_record(mut f, RECORD_BIND)
+    f.a.mov_imm(.R11, RECORD_BIND)
+    f.a.push(.R11)
+    f.a.push(.Rdi)
+    f.a.store(field(CTX_CHAIN), .Rsp)
+    f.depth += RECORD_WORDS
     f.bound.push(Bound { kind: RECORD_BIND, symbol: f.handlers_sym, depth: f.depth })
-    f.a.store(x64.at_index(.Rsi, .R10, .Eight, 0), .Rax)
+    f.a.lea(.Rax, x64.at(.R10, (cluster_off + TAG_CONS).to_i64()))
+    f.a.store(x64.at_index(.Rsi, .Rdx, .Eight, 0), .Rax)
 
     // Protected form: on normal completion, unbind `%handlers` and `RECORD_EXIT` and jump to block end.
     gen_as(mut f, t, plan.form, wants_all)?
@@ -1508,6 +1760,19 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
     f.a.jump(f.blocks[index])
 
     // Handler clauses execute outside `%handlers` binding, with `RECORD_EXIT` still active until each `Leave`.
+    // Emit `landing` inline so duplicate `gen_handler_case_stack` instances (fast/slow loops) never share labels.
+    if f.a.len() % 2 != 0 { f.a.raw([0x90u8]) }
+    f.a.bind(landing)
+    f.a.lea(.Rbp, x64.at(.Rdx, clause_depth.to_i64() * 8))
+    f.a.mov(.Rsp, .Rdx)
+    if k > 1 {
+        for i in 0..k {
+            let e = plan.entries[i]
+            let tag_idx = e.tag - f.first_tag
+            f.a.alu_imm(.Cmp, .Rax, e.tag.to_i64() * 2)
+            f.a.jump_if(.Equal, f.tags[tag_idx])
+        }
+    }
     f.bound.truncate(bound_after_exit)
     for i in 0..k {
         let e = plan.entries[i]
@@ -1516,10 +1781,17 @@ fn match_handler_case(f: Fn, t: Tree, block: u64, body: u64) -> Option<HandlerCa
         f.tags_seen[tag_idx] = true
         f.a.bind(f.tags[tag_idx])
         reset_depth(mut f, clause_depth)
+        reload_pinned_depths(mut f, saved_depth, saved_depth2)
         gen(mut f, t, e.place)?
     }
     f.bound.truncate(bound_before_exit)
     f.a.bind(f.blocks[index])
+    f.blocks[index] = saved_block_label
+    for i in 0..k {
+        let tag_idx = plan.entries[i].tag - f.first_tag
+        f.tags[tag_idx] = saved_tag_labels[i]
+        f.tags_seen[tag_idx] = false
+    }
     reload_pinned_depths(mut f, saved_depth, saved_depth2)
     reset_depth(mut f, depth)
 }
@@ -1972,7 +2244,77 @@ fn is_no_big(t: Tree, args: List, i: u64) -> bool {
     f.a.bind(end)
 }
 
+/// Matches `setf.blood`'s `(let ((%place0 expr)) (setq av (+ av %place0)))` (or commutative `(+ %place0 av)`).
+/// Returns `(av, expr)` when both variables are local, unboxed, non-special, and distinct.
+fn match_incf_place_let(f: Fn, t: Tree, bindings: List, body: u64) -> Option<(u64, u64)> {
+    if bindings.len != 2 { return .None }
+    let tmp = t.children[bindings.at]
+    let init = t.children[bindings.at + 1]
+    if t.variables[tmp].owner != f.function || t.is_boxed(tmp) || t.variables[tmp].special != 0 { return .None }
+    let .Assign { variable: av, value: val } = t.nodes[body].node else { return .None }
+    if av == tmp || t.is_boxed(av) || t.variables[av].special != 0 { return .None }
+    let .Operation { operation: .Arithmetic(.Add), args } = t.nodes[val].node else { return .None }
+    if args.len != 2 { return .None }
+    let a0 = t.children[args.at]
+    let a1 = t.children[args.at + 1]
+    let is_add_tmp = (t.nodes[a0].node is .Variable(v0) && v0 == av && t.nodes[a1].node is .Variable(t1) && t1 == tmp)
+        || (t.nodes[a1].node is .Variable(v1) && v1 == av && t.nodes[a0].node is .Variable(t0) && t0 == tmp)
+    if !is_add_tmp { return .None }
+    .Some((av, init))
+}
+
 @inline(never) fn gen_let(mut f: Fn, t: Tree, bindings: List, body: u64, wants_all: bool, tail: bool) fails { Refused } {
+    if bindings.len == 2 && bindings.at != f.parameter_bindings {
+        let tmp = t.children[bindings.at]
+        let init = t.children[bindings.at + 1]
+        if t.variables[tmp].owner == f.function && !t.is_boxed(tmp) && t.variables[tmp].special == 0 {
+            if t.nodes[body].node is .Assign { variable: av, value: val } {
+                if av != tmp && !t.is_boxed(av) && t.variables[av].special == 0 {
+                    if pinned_reg_of(f, av) is .Some(r) {
+                        // Shape A: `(let ((tmp (+ av expr))) (setq av tmp))`
+                        if t.nodes[val].node is .Variable(vv) && vv == tmp {
+                            if t.nodes[init].node is .Operation { operation: .Arithmetic(.Add), args } {
+                                if args.len == 2 {
+                                    let a0 = t.children[args.at]
+                                    let a1 = t.children[args.at + 1]
+                                    let m0 = expr_range_max(f, t, a0)
+                                    let m1 = expr_range_max(f, t, a1)
+                                    let matches_var = (t.nodes[a0].node is .Variable(v0) && v0 == av) || (t.nodes[a1].node is .Variable(v1) && v1 == av)
+                                    if matches_var && m0 >= 0 && m1 >= 0 && m0 <= (1i64 << 60) && m1 <= (1i64 << 60) {
+                                        gen_assign(mut f, t, av, init)?
+                                        if wants_all { f.a.clear_carry() }
+                                        return
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if match_incf_place_let(f, t, bindings, body) is .Some((av, expr)) {
+            if pinned_reg_of(f, av) is .Some(r) {
+                let m_acc = if av == f.bound_var1 { f.bound_max1 } else if av == f.bound_var2 { f.bound_max2 } else { -1 }
+                let m_init = expr_range_max(f, t, expr)
+                if m_acc >= 0 && m_init >= 0 && m_acc <= (1i64 << 60) && m_init <= (1i64 << 60) {
+                    if t.nodes[expr].node is .Literal(lv) && is_fixnum(lv) {
+                        let sv = lv.to_i64()
+                        if sv >= -0x8000_0000i64 && sv <= 0x7fff_ffffi64 {
+                            f.a.alu_imm(.Add, r, sv)
+                            f.a.mov(.Rax, r)
+                            if wants_all { f.a.clear_carry() }
+                            return
+                        }
+                    }
+                    gen(mut f, t, expr)?
+                    f.a.alu(.Add, r, .Rax)
+                    f.a.mov(.Rax, r)
+                    if wants_all { f.a.clear_carry() }
+                    return
+                }
+            }
+        }
+    }
     let depth = f.depth
     let bound = f.bound.len()
     for i in 0..bindings.len / 2 {
@@ -2446,6 +2788,172 @@ fn expr_range_max(f: Fn, t: Tree, node: u64) -> i64 {
                 _ => -1
             }
         }
+        .Block { block, body } => {
+            if f.handlers_sym != 0 {
+                if match_handler_case(f, t, block, body) is .Some(plan) {
+                    if handler_case_meta_const(t, plan)
+                        && !node_refs_var(t, plan.form, plan.cond_var)
+                        && !node_refs_var(t, plan.form, plan.exit_var)
+                        && is_trap_free_handler_form(f, t, plan.form) {
+                        return expr_range_max(f, t, plan.form)
+                    }
+                }
+            }
+            -1
+        }
+        _ => -1
+    }
+}
+
+/// Untagged upper bound on `node` inside a `dotimes` body with candidate index variable `idx_var`.
+/// Used to bound non-masked accumulator increments `(incf acc expr)` without relying on `f.fast_idx_var`.
+fn acc_expr_max(f: Fn, t: Tree, node: u64, idx_var: u64) -> i64 {
+    match t.nodes[node].node {
+        .Literal(v) => {
+            if is_fixnum(v) {
+                let sv = v.to_i64()
+                if sv >= 0 && sv <= (1i64 << 30) { return sv / 2 }
+            }
+            -1
+        }
+        .Operation { operation: .Bits(.And), args } => {
+            if args.len != 2 { return -1 }
+            let m = logand_small_mask(t, node)
+            if m < 0 { return -1 }
+            if t.nodes[t.children[args.at]].node is .Variable(v) && v == idx_var { return m }
+            if t.nodes[t.children[args.at + 1]].node is .Variable(v) && v == idx_var { return m }
+            -1
+        }
+        .Block { block, body } => {
+            if f.handlers_sym != 0 {
+                if match_handler_case(f, t, block, body) is .Some(plan) {
+                    if handler_case_meta_const(t, plan)
+                        && !node_refs_var(t, plan.form, plan.cond_var)
+                        && !node_refs_var(t, plan.form, plan.exit_var) {
+                        return acc_expr_max(f, t, plan.form, idx_var)
+                    }
+                }
+            }
+            -1
+        }
+        _ => -1
+    }
+}
+
+fn acc_inc_value_max(f: Fn, t: Tree, value: u64, target: u64, idx_var: u64) -> i64 {
+    match t.nodes[value].node {
+        .Operation { operation: .Increment, args } => {
+            if args.len == 1 && t.nodes[t.children[args.at]].node is .Variable(v) && v == target { 1 } else { -1 }
+        }
+        .Operation { operation: .Arithmetic(.Add), args } => {
+            if args.len != 2 { return -1 }
+            let a0 = t.children[args.at]
+            let a1 = t.children[args.at + 1]
+            if t.nodes[a0].node is .Variable(v0) && v0 == target {
+                return acc_expr_max(f, t, a1, idx_var)
+            }
+            if t.nodes[a1].node is .Variable(v1) && v1 == target {
+                return acc_expr_max(f, t, a0, idx_var)
+            }
+            -1
+        }
+        _ => -1
+    }
+}
+
+/// Upper-bound untagged non-negative increment added to `target` across a single iteration
+/// of a `dotimes` body. Returns `-1` if `target` is modified in any other way or if the body
+/// can jump back to `loop_tag` or loop internally.
+fn acc_step_scan_node(f: Fn, t: Tree, n: u64, target: u64, idx_var: u64, end_tag: u64) -> i64 {
+    if n == NO_BODY { return 0 }
+    match t.nodes[n].node {
+        .Nil | .Literal(_) | .Constant(_) | .Variable(_) | .Tag(_) => 0
+        .Go(tag) => if tag == end_tag { 0 } else { -1 }
+        .Assign { variable, value } => {
+            if variable != target {
+                return if acc_step_scan_node(f, t, value, target, idx_var, end_tag) >= 0 { 0 } else { -1 }
+            }
+            acc_inc_value_max(f, t, value, target, idx_var)
+        }
+        .Sequence(all) | .And(all) | .Or(all) | .Cond(all) => {
+            let total: i64 = 0
+            for i in 0..all.len {
+                let s = acc_step_scan_node(f, t, t.children[all.at + i], target, idx_var, end_tag)
+                if s < 0 || total > (1i64 << 30) - s { return -1 }
+                total += s
+            }
+            total
+        }
+        .Tagbody { all, home } => {
+            let tb = t.tagbodies[home]
+            if tb.exit != NO_EXIT || tb.tags.from != tb.tags.to { return -1 }
+            let total: i64 = 0
+            for i in 0..all.len {
+                let s = acc_step_scan_node(f, t, t.children[all.at + i], target, idx_var, end_tag)
+                if s < 0 || total > (1i64 << 30) - s { return -1 }
+                total += s
+            }
+            total
+        }
+        .If { condition, then, otherwise } => {
+            let sc = acc_step_scan_node(f, t, condition, target, idx_var, end_tag)
+            let st = acc_step_scan_node(f, t, then, target, idx_var, end_tag)
+            let so = acc_step_scan_node(f, t, otherwise, target, idx_var, end_tag)
+            if sc < 0 || st < 0 || so < 0 { return -1 }
+            let m = if st >= so { st } else { so }
+            if sc > (1i64 << 30) - m { return -1 }
+            sc + m
+        }
+        .Let { bindings, body } => {
+            if bindings.len == 2 {
+                let tmp = t.children[bindings.at]
+                let init = t.children[bindings.at + 1]
+                if tmp != target && t.variables[tmp].owner == f.function && !t.is_boxed(tmp) && t.variables[tmp].special == 0 {
+                    if t.nodes[body].node is .Assign { variable: av, value: val } {
+                        if av == target && t.nodes[val].node is .Variable(vv) && vv == tmp {
+                            return acc_inc_value_max(f, t, init, target, idx_var)
+                        }
+                    }
+                }
+                if match_incf_place_let(f, t, bindings, body) is .Some((av, expr)) {
+                    if av == target { return acc_expr_max(f, t, expr, idx_var) }
+                }
+            }
+            let total: i64 = 0
+            for i in 0..bindings.len / 2 {
+                let s = acc_step_scan_node(f, t, t.children[bindings.at + i * 2 + 1], target, idx_var, end_tag)
+                if s < 0 || total > (1i64 << 30) - s { return -1 }
+                total += s
+            }
+            let sb = acc_step_scan_node(f, t, body, target, idx_var, end_tag)
+            if sb < 0 || total > (1i64 << 30) - sb { return -1 }
+            total + sb
+        }
+        .Block { block, body } => {
+            if t.blocks[block].exit != NO_EXIT { return -1 }
+            if f.handlers_sym != 0 {
+                if match_handler_case(f, t, block, body) is .Some(plan) {
+                    if handler_case_meta_const(t, plan)
+                        && !node_refs_var(t, plan.form, plan.cond_var)
+                        && !node_refs_var(t, plan.form, plan.exit_var)
+                        && is_pure_handler_scan_node(t, plan.form, f.function, plan.cond_var, plan.exit_var) {
+                        return 0
+                    }
+                    return -1
+                }
+            }
+            acc_step_scan_node(f, t, body, target, idx_var, end_tag)
+        }
+        .Leave { value, .. } => acc_step_scan_node(f, t, value, target, idx_var, end_tag)
+        .Test { args, .. } | .Operation { args, .. } => {
+            let total: i64 = 0
+            for i in 0..args.len {
+                let s = acc_step_scan_node(f, t, t.children[args.at + i], target, idx_var, end_tag)
+                if s < 0 || total > (1i64 << 30) - s { return -1 }
+                total += s
+            }
+            total
+        }
         _ => -1
     }
 }
@@ -2466,10 +2974,10 @@ fn is_fast_idx_var(f: Fn, t: Tree, args: List, i: u64) -> bool {
     false
 }
 
-fn pin_scan_list(mut s: PinScan, t: Tree, list: List) {
+fn pin_scan_list(mut s: PinScan, f: Fn, t: Tree, list: List) {
     for i in 0..list.len {
         if !s.ok { return }
-        pin_scan_node(mut s, t, t.children[list.at + i])
+        pin_scan_node(mut s, f, t, t.children[list.at + i])
     }
 }
 
@@ -2492,14 +3000,14 @@ fn pin_scan_op_safe(op: Operator) -> bool {
     }
 }
 
-@inline(never) fn pin_scan_node(mut s: PinScan, t: Tree, n: u64) {
+@inline(never) fn pin_scan_node(mut s: PinScan, f: Fn, t: Tree, n: u64) {
     if !s.ok || n == NO_BODY { return }
     s.node_count += 1
     match t.nodes[n].node {
         .Nil | .Literal(_) | .Constant(_) | .Tag(_) => {}
         .Variable(v) => pin_scan_var(mut s, t, v, 1, false)
         .Assign { variable, value } => {
-            pin_scan_node(mut s, t, value)
+            pin_scan_node(mut s, f, t, value)
             if t.variables[variable].owner == s.fn_id && !t.is_boxed(variable) && t.variables[variable].special == 0 {
                 let idx = variable - s.first_var
                 if idx < s.bound_ok.len() {
@@ -2513,30 +3021,43 @@ fn pin_scan_op_safe(op: Operator) -> bool {
             }
             pin_scan_var(mut s, t, variable, 2, true)
         }
-        .Sequence(all) | .And(all) | .Or(all) => pin_scan_list(mut s, t, all)
+        .Sequence(all) | .And(all) | .Or(all) => pin_scan_list(mut s, f, t, all)
         .If { condition, then, otherwise } => {
-            pin_scan_node(mut s, t, condition)
-            pin_scan_node(mut s, t, then)
-            pin_scan_node(mut s, t, otherwise)
+            pin_scan_node(mut s, f, t, condition)
+            pin_scan_node(mut s, f, t, then)
+            pin_scan_node(mut s, f, t, otherwise)
         }
-        .Cond(clauses) => pin_scan_list(mut s, t, clauses)
+        .Cond(clauses) => pin_scan_list(mut s, f, t, clauses)
         .Let { bindings, body } => {
             for i in 0..bindings.len / 2 {
-                pin_scan_node(mut s, t, t.children[bindings.at + i * 2 + 1])
+                pin_scan_node(mut s, f, t, t.children[bindings.at + i * 2 + 1])
             }
-            pin_scan_node(mut s, t, body)
+            pin_scan_node(mut s, f, t, body)
         }
         .Block { block, body } => {
             if t.blocks[block].exit != NO_EXIT { s.ok = false; return }
-            pin_scan_node(mut s, t, body)
+            if f.handlers_sym != 0 {
+                if match_handler_case(f, t, block, body) is .Some(plan) {
+                    if handler_case_meta_const(t, plan)
+                        && !node_refs_var(t, plan.form, plan.cond_var)
+                        && !node_refs_var(t, plan.form, plan.exit_var)
+                        && is_pure_handler_scan_node(t, plan.form, s.fn_id, plan.cond_var, plan.exit_var) {
+                        pin_scan_node(mut s, f, t, plan.form)
+                        return
+                    }
+                    s.ok = false
+                    return
+                }
+            }
+            pin_scan_node(mut s, f, t, body)
         }
         .Tagbody { all, home } => {
             let tb = t.tagbodies[home]
             if tb.exit != NO_EXIT || tb.tags.from != tb.tags.to { s.ok = false; return }
-            pin_scan_list(mut s, t, all)
+            pin_scan_list(mut s, f, t, all)
         }
-        .Leave { value, .. } => pin_scan_node(mut s, t, value)
-        .Test { args, .. } => pin_scan_list(mut s, t, args)
+        .Leave { value, .. } => pin_scan_node(mut s, f, t, value)
+        .Test { args, .. } => pin_scan_list(mut s, f, t, args)
         .Operation { operation, args } => {
             if !pin_scan_op_safe(operation) { s.ok = false; return }
             if (operation is .Aref || operation is .SetAref) && args.len >= 2 {
@@ -2547,7 +3068,7 @@ fn pin_scan_op_safe(op: Operator) -> bool {
                     }
                 }
             }
-            pin_scan_list(mut s, t, args)
+            pin_scan_list(mut s, f, t, args)
         }
         .Go(tag) => {
             if tag < s.tags.from || tag >= s.tags.to { s.ok = false }
@@ -2564,8 +3085,10 @@ fn pin_scan_op_safe(op: Operator) -> bool {
     idx_limit: u64 = NO_BODY
     bound_var1: u64 = NO_BODY
     bound_max1: i64 = -1
+    bound_step1: i64 = 0
     bound_var2: u64 = NO_BODY
     bound_max2: i64 = -1
+    bound_step2: i64 = 0
     ok: bool = false
 }
 
@@ -2593,8 +3116,8 @@ fn match_dotimes_idx(f: Fn, t: Tree, all: List, octet_var: u64) -> (u64, u64) {
     let .Variable(inc_v) = t.nodes[t.children[inc_args.at]].node else { return (NO_BODY, NO_BODY) }
     if inc_v != iv { return (NO_BODY, NO_BODY) }
     let body = t.children[all.at + 2]
-    if node_assigns_var(t, body, iv) || node_assigns_var(t, body, lv) { return (NO_BODY, NO_BODY) }
-    if octet_var != NO_BODY && node_assigns_var(t, body, octet_var) { return (NO_BODY, NO_BODY) }
+    if node_assigns_var_hc(f, t, body, iv) || node_assigns_var_hc(f, t, body, lv) { return (NO_BODY, NO_BODY) }
+    if octet_var != NO_BODY && node_assigns_var_hc(f, t, body, octet_var) { return (NO_BODY, NO_BODY) }
     if t.variables[iv].owner != f.function || t.variables[lv].owner != f.function { return (NO_BODY, NO_BODY) }
     (iv, lv)
 }
@@ -2618,7 +3141,7 @@ fn pick_pin_plan(f: Fn, t: Tree, all: List, home: Tagbody) -> PinPlan {
         s.bound_max.push(-1)
         s.bound_ok.push(true)
     }
-    pin_scan_list(mut s, t, all)
+    pin_scan_list(mut s, f, t, all)
     if !s.ok { return PinPlan {} }
     let p1 = NO_BODY
     let w1: u64 = 0
@@ -2653,8 +3176,10 @@ fn pick_pin_plan(f: Fn, t: Tree, all: List, home: Tagbody) -> PinPlan {
     let idx_pair = match_dotimes_idx(f, t, all, octet_var)
     let bound_var1 = NO_BODY
     let bound_max1: i64 = -1
+    let bound_step1: i64 = 0
     let bound_var2 = NO_BODY
     let bound_max2: i64 = -1
+    let bound_step2: i64 = 0
     if s.node_count <= 80 {
         for i in 0..nvars {
             let v = first + i
@@ -2668,8 +3193,29 @@ fn pick_pin_plan(f: Fn, t: Tree, all: List, home: Tagbody) -> PinPlan {
                 }
             }
         }
+        if idx_pair.0 != NO_BODY && (bound_var1 == NO_BODY || bound_var2 == NO_BODY) {
+            let .Tag(end_tag) = t.nodes[t.children[all.at + 5]].node else { assert false; return PinPlan {} }
+            let body = t.children[all.at + 2]
+            for i in 0..nvars {
+                let v = first + i
+                if s.assigned[i] && !s.bound_ok[i] && v != idx_pair.0 && v != idx_pair.1 && v != bound_var1 && v != bound_var2 && f.variables[i] < 0 && !t.is_boxed(v) && t.variables[v].special == 0 {
+                    let step = acc_step_scan_node(f, t, body, v, idx_pair.0, end_tag)
+                    if step > 0 && step <= (1i64 << 30) {
+                        if bound_var1 == NO_BODY {
+                            bound_var1 = v
+                            bound_max1 = 1i64 << 60
+                            bound_step1 = step
+                        } else if bound_var2 == NO_BODY {
+                            bound_var2 = v
+                            bound_max2 = 1i64 << 60
+                            bound_step2 = step
+                        }
+                    }
+                }
+            }
+        }
     }
-    PinPlan { pin1: p1, pin2: p2, octet_var: octet_var, idx_var: idx_pair.0, idx_limit: idx_pair.1, bound_var1: bound_var1, bound_max1: bound_max1, bound_var2: bound_var2, bound_max2: bound_max2, ok: true }
+    PinPlan { pin1: p1, pin2: p2, octet_var: octet_var, idx_var: idx_pair.0, idx_limit: idx_pair.1, bound_var1: bound_var1, bound_max1: bound_max1, bound_step1: bound_step1, bound_var2: bound_var2, bound_max2: bound_max2, bound_step2: bound_step2, ok: true }
 }
 
 fn pin_slot_depth(f: Fn, t: Tree, v: u64) -> u64 {
@@ -2980,10 +3526,28 @@ fn is_pure_fixnum_node(f: Fn, t: Tree, n: u64) -> bool {
             is_pure_fixnum_node(f, t, condition) && is_pure_fixnum_node(f, t, then) && is_pure_fixnum_node(f, t, otherwise)
         }
         .Let { bindings, body } => {
+            if match_incf_place_let(f, t, bindings, body) is .Some((av, expr)) {
+                let m_acc = if av == f.bound_var1 { f.bound_max1 } else if av == f.bound_var2 { f.bound_max2 } else { -1 }
+                let m_init = expr_range_max(f, t, expr)
+                if m_acc >= 0 && m_init >= 0 && m_acc <= (1i64 << 60) && m_init <= (1i64 << 60) {
+                    return is_pure_fixnum_node(f, t, expr)
+                }
+            }
             for i in 0..bindings.len / 2 {
                 if !is_pure_fixnum_node(f, t, t.children[bindings.at + i * 2 + 1]) { return false }
             }
             is_pure_fixnum_node(f, t, body)
+        }
+        .Block { block, body } => {
+            if f.handlers_sym != 0 {
+                if match_handler_case(f, t, block, body) is .Some(plan) {
+                    return handler_case_meta_const(t, plan)
+                        && !node_refs_var(t, plan.form, plan.cond_var)
+                        && !node_refs_var(t, plan.form, plan.exit_var)
+                        && is_trap_free_handler_form(f, t, plan.form)
+                }
+            }
+            false
         }
         .Test { predicate, args } => {
             if !(predicate is .Compare(_)) || args.len != 2 { return false }
@@ -3120,15 +3684,37 @@ fn pick_extra_pin(f: Fn, t: Tree, cands: [u64; 4], skip1: u64, skip2: u64, skip3
             emit_variable(mut f, t, .Rax, plan.bound_var1)
             f.a.test8_imm(.Rax, 1)
             f.a.jump_if(.NotEqual, slow_loop)
-            f.a.alu_imm(.Cmp, .Rax, plan.bound_max1 * 2)
-            f.a.jump_if(.Above, slow_loop)
+            if plan.bound_step1 > 0 {
+                f.a.mov_imm(.Rcx, (1i64 << 60).to_u64())
+                f.a.alu(.Cmp, .Rax, .Rcx)
+                f.a.jump_if(.Above, slow_loop)
+                let max_lv_tagged = (((1i64 << 59) / plan.bound_step1) * 2).to_u64()
+                emit_variable(mut f, t, .Rax, plan.idx_limit)
+                f.a.mov_imm(.Rcx, max_lv_tagged)
+                f.a.alu(.Cmp, .Rax, .Rcx)
+                f.a.jump_if(.Above, slow_loop)
+            } else {
+                f.a.alu_imm(.Cmp, .Rax, plan.bound_max1 * 2)
+                f.a.jump_if(.Above, slow_loop)
+            }
         }
         if plan.bound_var2 != NO_BODY {
             emit_variable(mut f, t, .Rax, plan.bound_var2)
             f.a.test8_imm(.Rax, 1)
             f.a.jump_if(.NotEqual, slow_loop)
-            f.a.alu_imm(.Cmp, .Rax, plan.bound_max2 * 2)
-            f.a.jump_if(.Above, slow_loop)
+            if plan.bound_step2 > 0 {
+                f.a.mov_imm(.Rcx, (1i64 << 60).to_u64())
+                f.a.alu(.Cmp, .Rax, .Rcx)
+                f.a.jump_if(.Above, slow_loop)
+                let max_lv_tagged = (((1i64 << 59) / plan.bound_step2) * 2).to_u64()
+                emit_variable(mut f, t, .Rax, plan.idx_limit)
+                f.a.mov_imm(.Rcx, max_lv_tagged)
+                f.a.alu(.Cmp, .Rax, .Rcx)
+                f.a.jump_if(.Above, slow_loop)
+            } else {
+                f.a.alu_imm(.Cmp, .Rax, plan.bound_max2 * 2)
+                f.a.jump_if(.Above, slow_loop)
+            }
         }
         let first_tag = t.functions[f.function].tags.from
         let saved_labels: Vec<x64.Label> = []
@@ -3630,6 +4216,46 @@ fn emit_fast_octet_aref_regs(mut f: Fn, t: Tree, args: List) {
     f.a.shift(.Right, .Rax, 1)
     f.a.load8(.Rax, x64.at_index(.Rdx, .Rax, .One, (RAW_DATA - TAG_OBJECT).to_i64()))
     f.a.shift(.Left, .Rax, 1)
+}
+
+fn node_assigns_var_hc(f: Fn, t: Tree, n: u64, target: u64) -> bool {
+    if n == NO_BODY { return false }
+    match t.nodes[n].node {
+        .Assign { variable, value } => variable == target || node_assigns_var_hc(f, t, value, target)
+        .Sequence(all) | .And(all) | .Or(all) | .Cond(all) => {
+            for i in 0..all.len { if node_assigns_var_hc(f, t, t.children[all.at + i], target) { return true } }
+            false
+        }
+        .Tagbody { all, .. } => {
+            for i in 0..all.len { if node_assigns_var_hc(f, t, t.children[all.at + i], target) { return true } }
+            false
+        }
+        .If { condition, then, otherwise } => node_assigns_var_hc(f, t, condition, target) || node_assigns_var_hc(f, t, then, target) || node_assigns_var_hc(f, t, otherwise, target)
+        .Let { bindings, body } => {
+            for i in 0..bindings.len / 2 { if node_assigns_var_hc(f, t, t.children[bindings.at + i * 2 + 1], target) { return true } }
+            node_assigns_var_hc(f, t, body, target)
+        }
+        .Block { block, body } => {
+            if f.handlers_sym != 0 {
+                if match_handler_case(f, t, block, body) is .Some(plan) {
+                    if handler_case_meta_const(t, plan)
+                        && !node_refs_var(t, plan.form, plan.cond_var)
+                        && !node_refs_var(t, plan.form, plan.exit_var)
+                        && is_pure_handler_scan_node(t, plan.form, f.function, plan.cond_var, plan.exit_var) {
+                        return false
+                    }
+                }
+            }
+            node_assigns_var_hc(f, t, body, target)
+        }
+        .Leave { value: body, .. } => node_assigns_var_hc(f, t, body, target)
+        .Test { args, .. } | .Operation { args, .. } => {
+            for i in 0..args.len { if node_assigns_var_hc(f, t, t.children[args.at + i], target) { return true } }
+            false
+        }
+        .Nil | .Literal(_) | .Constant(_) | .Variable(_) | .Tag(_) | .Go(_) => false
+        _ => true
+    }
 }
 
 fn node_assigns_var(t: Tree, n: u64, target: u64) -> bool {

@@ -238,3 +238,34 @@ test "SSE2 octet add-and-sum loop and pure fixnum loop handle edge lengths, nega
         assert result_of("(progn $fx4 (list (fx4-test -5) (handler-case (fx4-test :bad) (type-error () :bad))))") == "(0 :BAD)\n"
     } }
 }
+
+test "bounded dotimes accumulator guard and pure/tightened handler-case preserve exact semantics" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Basic counted accumulator and folded member-10 loop.
+        let acc_fn = "(defun acc-const (acc n) (dotimes (i n acc) (incf acc 10)))"
+        assert result_of("(progn $acc_fn (list (acc-const 0 0) (acc-const 0 -5) (acc-const 0 1000) (acc-const 7 25)))") == "(0 0 10000 257)\n"
+        // Fallback: negative acc.
+        assert result_of("(progn $acc_fn (list (acc-const -5 3) (acc-const -100 10) (acc-const -10 1)))") == "(25 0 0)\n"
+        // Fallback: acc near MOST-POSITIVE-FIXNUM and at 2^59 boundary promotes cleanly to bignum.
+        assert result_of("(progn $acc_fn (list (= (acc-const (- most-positive-fixnum 15) 3) (+ most-positive-fixnum 15)) (= (acc-const most-positive-fixnum 2) (+ most-positive-fixnum 20)) (= (acc-const (ash 1 59) 3) (+ (ash 1 59) 30)) (= (acc-const (1+ (ash 1 59)) 2) (+ (ash 1 59) 21))))") == "(T T T T)\n"
+        // Fallback: huge limit (MOST-POSITIVE-FIXNUM and bignum) with early exit.
+        let huge = "(defun acc-huge (acc lim) (block done (dotimes (i lim acc) (incf acc 10) (when (= i 3) (return-from done acc)))))"
+        assert result_of("(progn $huge (list (acc-huge 0 most-positive-fixnum) (acc-huge 0 (ash 1 70)) (acc-huge most-positive-fixnum 5)))") == "(40 40 4611686018427387943)\n"
+        // Fallback: non-fixnum limit raises TYPE-ERROR; bignum acc stays exact.
+        assert result_of("(progn $acc_fn (list (handler-case (acc-const 0 :bad) (type-error () :bad)) (= (acc-const (ash 1 70) 3) (+ (ash 1 70) 30))))") == "(:BAD T)\n"
+        // Fallback: acc mutated in non-additive way inside the same loop.
+        assert result_of("(let ((acc 1)) (dotimes (i 5 acc) (incf acc 10) (setq acc (* acc 2))))") == "652\n"
+        // Conditional increments across if branches and multiple increments in one iteration.
+        assert result_of("(let ((acc 0)) (dotimes (i 10 acc) (if (evenp i) (incf acc 3) (incf acc 7)) (incf acc 2)))") == "70\n"
+        // Pure handler-case inside dotimes (fast elision) and non-fixnum handler-case (full tightened stack frame + pinned spill/reload).
+        let hc_ok = "(defun hc-ok-fn (n) (let ((acc 0)) (dotimes (i n acc) (incf acc (handler-case (logand i 15) (error (e) (declare (ignore e)) -1))))))"
+        assert result_of("(progn $hc_ok (list (hc-ok-fn 0) (hc-ok-fn -3) (hc-ok-fn 32) (hc-ok-fn 1000) (handler-case (hc-ok-fn :bad) (type-error () :bad))))") == "(0 0 240 7468 :BAD)\n"
+        let hc_var = "(defun hc-var-fn (x n) (let ((acc 0)) (dotimes (i n acc) (incf acc (handler-case (logand x 15) (error (e) (declare (ignore e)) -1))))))"
+        assert result_of("(progn $hc_var (list (hc-var-fn 19 5) (hc-var-fn \"oops\" 5) (hc-var-fn 1.5 4)))") == "(15 -5 -4)\n"
+        // Pure handler-case respects call limits on the enclosing dotimes loop.
+        assert result_of("(progn $hc_ok (handler-case (arterial:with-call-limit (200) (hc-ok-fn 100000)) (arterial:call-limit-exceeded () :stopped)))") == ":STOPPED\n"
+        // Tightened non-elided handler-case: errors, nested handlers, unwind-protect, nonlocal return-from and go.
+        assert result_of("(let ((acc 0) (log nil)) (dotimes (i 10 (list acc (nreverse log))) (incf acc (handler-case (if (evenp i) (error \"e\") (logand i 7)) (error () (push i log) 100)))))") == "(517 (0 2 4 6 8))\n"
+        assert result_of("(let ((out nil)) (block done (tagbody (handler-case (unwind-protect (progn (push 'in out) (error \"boom\")) (push 'clean out)) (error () (push 'handled out) (go after))) (push 'bad out) after (push 'after out) (return-from done (nreverse out)))))") == "(IN CLEAN HANDLED AFTER)\n"
+    } }
+}
