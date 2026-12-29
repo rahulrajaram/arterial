@@ -269,3 +269,41 @@ test "bounded dotimes accumulator guard and pure/tightened handler-case preserve
         assert result_of("(let ((out nil)) (block done (tagbody (handler-case (unwind-protect (progn (push 'in out) (error \"boom\")) (push 'clean out)) (error () (push 'handled out) (go after))) (push 'bad out) after (push 'after out) (return-from done (nreverse out)))))") == "(IN CLEAN HANDLED AFTER)\n"
     } }
 }
+
+test "pinned registers survive CONS GC relocation, nested branches, block fallthrough, and fast SET-SVREF stays exact" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Build long lists with pinned loop locals across repeated GC cycles; verify full list integrity.
+        let cons_gc = "(let ((lst nil) (other nil) (sum 0)) (dotimes (i 120000) (setq lst (cons i lst)) (when (eql (logand i 3) 0) (setq other (cons (+ i 1) other)))) (dolist (x lst) (incf sum x)) (list (length lst) (car lst) (length other) (car other) sum))"
+        assert result_of(cons_gc) == "(120000 119999 30000 119997 7199940000)\n"
+        // Nested branches and local block fallthrough / return-from with live cons roots pinned across CONS GC.
+        let branch_gc = "(let ((acc nil) (drop nil) (cnt 0)) (dotimes (i 80000) (block step (when (eql (logand i 7) 3) (setq drop (cons (cons i acc) drop)) (return-from step nil)) (setq acc (cons i acc)) (when (eql (logand i 31) 0) (setq drop nil)) (incf cnt))) (list (length acc) (car acc) (length drop) cnt))"
+        assert result_of(branch_gc) == "(70000 79999 4 70000)\n"
+        // Masked-index SET-SVREF with fast vector guard, LCG multiply in i60 range, and live GC churn.
+        let sv_fast = "(defun sv-mut (vec iters) (let ((idx 1)) (dotimes (i iters) (setq idx (logand (+ (* idx 1103515245) 12345) 1023)) (setf (svref vec idx) (cons i idx))) idx))"
+        assert result_of("(progn $sv_fast (let ((v (make-array 1024 :initial-element nil))) (let ((last (sv-mut v 60000))) (list last (car (svref v last)) (cdr (svref v last)) (consp (svref v 0))))))") == "(673 59999 673 T)\n"
+        // Shorter vector falls back cleanly and raises TYPE-ERROR on out-of-bounds index; non-vector raises TYPE-ERROR.
+        assert result_of("(progn $sv_fast (let ((short (make-array 16 :initial-element nil))) (handler-case (sv-mut short 100) (type-error () :oob))))") == ":OOB\n"
+        assert result_of("(progn $sv_fast (handler-case (sv-mut :not-a-vec 5) (type-error () :not-vec)))") == ":NOT-VEC\n"
+        // Direct (setf (svref v (logand i 15)) ...) with short vector and exact vector; literal index; dotimes idx.
+        let sv_direct = "(defun sv-mask-dir (v n) (dotimes (i n v) (setf (svref v (logand i 15)) (cons i (logand i 15)))))"
+        assert result_of("(progn $sv_direct (let ((v (make-array 16 :initial-element nil))) (sv-mask-dir v 100) (list (svref v 0) (svref v 3) (svref v 15))))") == "((96 . 0) (99 . 3) (95 . 15))\n"
+        assert result_of("(progn $sv_direct (let ((v (make-array 8 :initial-element nil))) (sv-mask-dir v 5) (list (svref v 0) (svref v 4))))") == "((0 . 0) (4 . 4))\n"
+        assert result_of("(progn $sv_direct (let ((v (make-array 8 :initial-element nil))) (handler-case (sv-mask-dir v 10) (type-error () :oob))))") == ":OOB\n"
+        // Guard against initial out-of-range/non-fixnum idx variable on fast loop entry.
+        let sv_bad_init = "(defun sv-bad-init (v idx n) (dotimes (i n idx) (setq idx (logand (+ idx 1) 7)) (setf (svref v idx) i)))"
+        assert result_of("(progn $sv_bad_init (let ((v (make-array 8 :initial-element nil))) (list (sv-bad-init v -5 4) (svref v 4) (handler-case (sv-bad-init v :bad 4) (type-error () :bad)))))") == "(7 0 :BAD)\n"
+        // Fast dotimes index into simple-vector with exact length and shorter length.
+        let sv_idx = "(defun sv-fill (v n) (dotimes (i n v) (setf (svref v i) (cons i i))))"
+        assert result_of("(progn $sv_idx (let ((v (make-array 100 :initial-element nil))) (sv-fill v 100) (list (svref v 0) (svref v 99))))") == "((0 . 0) (99 . 99))\n"
+        assert result_of("(progn $sv_idx (let ((v (make-array 10 :initial-element nil))) (handler-case (sv-fill v 11) (type-error () :oob))))") == ":OOB\n"
+        // Nested block fallthrough inside pinned CONS loop must spill/reload relocated root.
+        let block_ft = "(let ((root (list 'init)) (junk nil)) (dotimes (i 50000) (block b (if (evenp i) (setq root (cons i root)) (setq junk (cons i junk)))) (when (eql (logand i 63) 0) (setq junk nil))) (list (length root) (car root) (car (last root))))"
+        assert result_of(block_ft) == "(25001 49998 INIT)\n"
+        // Fast SETF SVREF must preserve left-to-right semantics if val mutates idx.
+        assert result_of("(let ((v (vector 0 0 0 0)) (idx 1)) (dotimes (i 1) (setf (svref v idx) (progn (setq idx 3) 99))) (list (svref v 1) (svref v 3) idx))") == "(99 0 3)\n"
+        // PUSH inside pinned dotimes loop across repeated GC cycles.
+        assert result_of("(let ((lst nil) (sum 0)) (dotimes (i 200000) (push i lst)) (dolist (x lst) (incf sum x)) (list (length lst) (car lst) sum))") == "(200000 199999 19999900000)\n"
+        // Same loop under scoped call limit still interrupts cleanly.
+        assert result_of("(handler-case (arterial:with-call-limit (500) (let ((lst nil)) (dotimes (i 100000 lst) (setq lst (cons i lst))))) (arterial:call-limit-exceeded () :stopped))") == ":STOPPED\n"
+    } }
+}

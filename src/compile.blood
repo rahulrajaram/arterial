@@ -100,7 +100,7 @@ const MAX_PARAMETERS: u64 = 8191
 /// and belongs in the slot of this depth.
 @derive(Copy) enum Operands { One, Two, Pushed, Begun(u64) }
 /// An allocation: `full` is where it goes without room, and `retry` where it starts again.
-@derive(Copy) struct Room { full: x64.Label, retry: x64.Label, bytes: u64 }
+@derive(Copy) struct Room { full: x64.Label, retry: x64.Label, bytes: u64, pinned_depth: u64 = 0, pinned_depth2: u64 = 0 }
 
 /// An out-of-line call to the shared scoped call-limit check stub when `--max-calls` is not active.
 @derive(Copy) struct CallCheck { check: x64.Label, back: x64.Label, place: u64, ready: u64, pinned_depth: u64 = 0, pinned_depth2: u64 = 0 }
@@ -183,11 +183,17 @@ struct Fn {
     pinned_var4: u64 = NO_BODY
     /// An invariant local variable already proven to be a `KIND_RAW` `RAW_OCTETS` vector inside the current fast loop.
     fast_octet_var: u64 = NO_BODY
+    /// An invariant local variable already proven to be a `KIND_VECTOR` simple vector inside the current fast loop.
+    fast_sv_var: u64 = NO_BODY
+    /// When `>= 0`, `length(fast_sv_var) > fast_sv_bound` was checked on loop entry (inclusive max safe index).
+    fast_sv_bound: i64 = -1
     /// A `dotimes`-shaped index variable proven to be a fixnum in `[0, fast_idx_limit - 1]` inside the current fast loop body.
     fast_idx_var: u64 = NO_BODY
     fast_idx_limit: u64 = NO_BODY
     /// When `!= NO_BODY`, `fast_idx_limit <= RAW_LENGTH(fast_idx_octet)` was checked on loop entry.
     fast_idx_octet: u64 = NO_BODY
+    /// When `!= NO_BODY`, `fast_idx_limit <= length(fast_idx_sv)` was checked on loop entry.
+    fast_idx_sv: u64 = NO_BODY
     /// Up to two local variables proven to be non-negative fixnums in `[0, bound_max]` throughout the current fast loop.
     bound_var1: u64 = NO_BODY
     bound_max1: i64 = -1
@@ -654,7 +660,7 @@ fn compare_nil(mut f: Fn) { f.a.alu(.Cmp, .Rax, NIL) }
 /// The collector may run here. Then rax and rdx must hold values, and so must every word of the frame;
 /// rsi and rdi keep their contents but are not looked at.
 fn emit_room(mut f: Fn, bytes: u64) {
-    let room = Room { full: f.a.new_label(), retry: f.a.new_label(), bytes: bytes }
+    let room = Room { full: f.a.new_label(), retry: f.a.new_label(), bytes: bytes, pinned_depth: f.pinned_depth, pinned_depth2: f.pinned_depth2 }
     f.rooms.push(room)
     f.a.bind(room.retry)
     record(mut f)
@@ -2719,7 +2725,118 @@ fn match_incf_place_let(f: Fn, t: Tree, bindings: List, body: u64) -> Option<(u6
     .Some((av, init))
 }
 
+@derive(Copy) struct LetSetSvref {
+    vec_var: u64
+    idx_node: u64
+    val_node: u64
+}
+
+fn match_let_setf_svref(f: Fn, t: Tree, bindings: List, body: u64) -> Option<LetSetSvref> {
+    if bindings.len != 4 { return .None }
+    let g2 = t.children[bindings.at]
+    let vec_expr = t.children[bindings.at + 1]
+    let g3 = t.children[bindings.at + 2]
+    let idx_expr = t.children[bindings.at + 3]
+    if g2 == g3 { return .None }
+    if t.variables[g2].owner != f.function || t.is_boxed(g2) || t.variables[g2].special != 0 || t.variables[g2].assigned { return .None }
+    if t.variables[g3].owner != f.function || t.is_boxed(g3) || t.variables[g3].special != 0 || t.variables[g3].assigned { return .None }
+    let .Variable(vec_v) = t.nodes[vec_expr].node else { return .None }
+    if vec_v == g2 || vec_v == g3 || t.variables[vec_v].owner != f.function || t.is_boxed(vec_v) || t.variables[vec_v].special != 0 { return .None }
+    let .Let { bindings: b2, body: inner } = t.nodes[body].node else { return .None }
+    if b2.len != 2 { return .None }
+    let g1 = t.children[b2.at]
+    let val_expr = t.children[b2.at + 1]
+    if g1 == g2 || g1 == g3 || g1 == vec_v { return .None }
+    if t.variables[g1].owner != f.function || t.is_boxed(g1) || t.variables[g1].special != 0 || t.variables[g1].assigned { return .None }
+    let .Operation { operation: .SetSvref, args } = t.nodes[inner].node else { return .None }
+    if args.len != 3 { return .None }
+    let .Variable(a0) = t.nodes[t.children[args.at]].node else { return .None }
+    let .Variable(a1) = t.nodes[t.children[args.at + 1]].node else { return .None }
+    let .Variable(a2) = t.nodes[t.children[args.at + 2]].node else { return .None }
+    if a0 != g2 || a1 != g3 || a2 != g1 { return .None }
+    if node_refs_var(t, val_expr, g2) || node_refs_var(t, val_expr, g3) || node_refs_var(t, idx_expr, g2) { return .None }
+    if node_assigns_var(t, val_expr, vec_v) { return .None }
+    match t.nodes[idx_expr].node {
+        .Variable(idx_v) => {
+            if idx_v == g2 || idx_v == g3 || idx_v == g1 || t.is_boxed(idx_v) || t.variables[idx_v].special != 0 { return .None }
+            if node_assigns_var(t, val_expr, idx_v) { return .None }
+        }
+        .Literal(_) => {}
+        _ => return .None
+    }
+    .Some(LetSetSvref { vec_var: vec_v, idx_node: idx_expr, val_node: val_expr })
+}
+
+@derive(Copy) struct LetPush {
+    val_var: u64
+    dst_var: u64
+}
+
+fn match_let_push(f: Fn, t: Tree, bindings: List, body: u64) -> Option<LetPush> {
+    if bindings.len != 4 { return .None }
+    let g_val = t.children[bindings.at]
+    let val_expr = t.children[bindings.at + 1]
+    let g_cell = t.children[bindings.at + 2]
+    let cell_expr = t.children[bindings.at + 3]
+    if g_val == g_cell { return .None }
+    if t.variables[g_val].owner != f.function || t.is_boxed(g_val) || t.variables[g_val].special != 0 || t.variables[g_val].assigned { return .None }
+    if t.variables[g_cell].owner != f.function || t.is_boxed(g_cell) || t.variables[g_cell].special != 0 || t.variables[g_cell].assigned { return .None }
+    let .Variable(val_v) = t.nodes[val_expr].node else { return .None }
+    if val_v == g_val || val_v == g_cell || t.is_boxed(val_v) || t.variables[val_v].special != 0 { return .None }
+    let .Operation { operation: .Cons, args } = t.nodes[cell_expr].node else { return .None }
+    if args.len != 2 { return .None }
+    let .Variable(car_v) = t.nodes[t.children[args.at]].node else { return .None }
+    let .Variable(dst_v) = t.nodes[t.children[args.at + 1]].node else { return .None }
+    if car_v != g_val || dst_v == g_val || dst_v == g_cell || t.is_boxed(dst_v) || t.variables[dst_v].special != 0 { return .None }
+    let .Assign { variable: av, value: rhs } = t.nodes[body].node else { return .None }
+    if av != dst_v { return .None }
+    let .Variable(rv) = t.nodes[rhs].node else { return .None }
+    if rv != g_cell { return .None }
+    .Some(LetPush { val_var: val_v, dst_var: dst_v })
+}
+
 @inline(never) fn gen_let(mut f: Fn, t: Tree, bindings: List, body: u64, wants_all: bool, tail: bool) fails { Refused } {
+    if bindings.len == 4 && bindings.at != f.parameter_bindings {
+        if match_let_setf_svref(f, t, bindings, body) is .Some(m) {
+            if f.fast_sv_var != NO_BODY && m.vec_var == f.fast_sv_var && is_sv_index_in_bounds(f, t, m.idx_node) {
+                gen(mut f, t, m.val_node)?
+                emit_variable(mut f, t, .Rdx, m.vec_var)
+                match t.nodes[m.idx_node].node {
+                    .Literal(lv) => {
+                        let idx = lv.to_i64() / 2
+                        let off = idx * 8 + 8 - TAG_OBJECT.to_i64()
+                        if off >= 0 && off <= 0x7fff_ffffi64 {
+                            emit_set(mut f, x64.at(.Rdx, off), .Rax)
+                        } else {
+                            f.a.mov_imm(.Rsi, lv)
+                            emit_set(mut f, x64.at_index(.Rdx, .Rsi, .Four, 8 - TAG_OBJECT.to_i64()), .Rax)
+                        }
+                    }
+                    .Variable(iv) => {
+                        emit_variable(mut f, t, .Rsi, iv)
+                        emit_set(mut f, x64.at_index(.Rdx, .Rsi, .Four, 8 - TAG_OBJECT.to_i64()), .Rax)
+                    }
+                    _ => assert false
+                }
+                if wants_all { f.a.clear_carry() }
+                return
+            }
+        }
+        if match_let_push(f, t, bindings, body) is .Some(p) {
+            emit_variable(mut f, t, .Rdx, p.val_var)
+            emit_variable(mut f, t, .Rax, p.dst_var)
+            emit_cons(mut f)
+            if p.dst_var == f.pinned_var {
+                f.a.mov(.R15, .Rax)
+            } else if p.dst_var == f.pinned_var2 {
+                f.a.mov(.Rbx, .Rax)
+            } else {
+                f.a.store(variable_slot(f, t, p.dst_var), .Rax)
+            }
+            if wants_all { f.a.clear_carry() }
+            return
+        }
+    }
     if bindings.len == 2 && bindings.at != f.parameter_bindings {
         let tmp = t.children[bindings.at]
         let init = t.children[bindings.at + 1]
@@ -3210,10 +3327,15 @@ struct PinScan {
     weights: Vec<u64>
     assigned: Vec<bool>
     octet_uses: Vec<u64>
+    sv_uses: Vec<u64>
     bound_max: Vec<i64>
     bound_ok: Vec<bool>
     node_count: u64 = 0
     ok: bool = true
+}
+
+fn mul_fits_i60(m0: i64, m1: i64) -> bool {
+    m0 >= 0 && m1 >= 0 && (m0 == 0 || m1 <= (1i64 << 60) / m0)
 }
 
 /// If `node` is `(logand _ M)` where `M` is a non-negative fixnum literal `<= 2^30 - 1`, returns untagged `M`; else `-1`.
@@ -3265,7 +3387,7 @@ fn expr_range_max(f: Fn, t: Tree, node: u64) -> i64 {
                     if args.len != 2 { return -1 }
                     let m0 = expr_range_max(f, t, t.children[args.at])
                     let m1 = expr_range_max(f, t, t.children[args.at + 1])
-                    if m0 >= 0 && m1 >= 0 && m0 <= (1i64 << 30) && m1 <= (1i64 << 30) { m0 * m1 } else { -1 }
+                    if mul_fits_i60(m0, m1) { m0 * m1 } else { -1 }
                 }
                 _ => -1
             }
@@ -3477,7 +3599,7 @@ fn pin_scan_op_safe(op: Operator) -> bool {
         .Arithmetic(_) | .Increment | .Decrement | .Remainder | .Modulo | .Quotient | .Bits(_) => true
         .Maximum | .Minimum | .CharCode | .CodeChar => true
         .Svref | .Aref | .SetSvref | .SetAref | .VectorLength | .RawLength | .StringLength => true
-        .Car | .Cdr | .Second | .Third | .Fourth | .Caar | .Cddr | .MemberEq | .SetCar | .SetCdr => true
+        .Car | .Cdr | .Second | .Third | .Fourth | .Caar | .Cddr | .MemberEq | .SetCar | .SetCdr | .Cons => true
         _ => false
     }
 }
@@ -3511,6 +3633,21 @@ fn pin_scan_op_safe(op: Operator) -> bool {
         }
         .Cond(clauses) => pin_scan_list(mut s, f, t, clauses)
         .Let { bindings, body } => {
+            if match_let_setf_svref(f, t, bindings, body) is .Some(m) {
+                if t.variables[m.vec_var].owner == s.fn_id && !t.is_boxed(m.vec_var) && t.variables[m.vec_var].special == 0 {
+                    let idx = m.vec_var - s.first_var
+                    if idx < s.sv_uses.len() { s.sv_uses[idx] += 1 }
+                }
+                pin_scan_var(mut s, t, m.vec_var, 1, false)
+                pin_scan_node(mut s, f, t, m.idx_node)
+                pin_scan_node(mut s, f, t, m.val_node)
+                return
+            }
+            if match_let_push(f, t, bindings, body) is .Some(p) {
+                pin_scan_var(mut s, t, p.val_var, 1, false)
+                pin_scan_var(mut s, t, p.dst_var, 3, true)
+                return
+            }
             for i in 0..bindings.len / 2 {
                 pin_scan_node(mut s, f, t, t.children[bindings.at + i * 2 + 1])
             }
@@ -3550,6 +3687,14 @@ fn pin_scan_op_safe(op: Operator) -> bool {
                     }
                 }
             }
+            if (operation is .Svref || operation is .SetSvref) && args.len >= 2 {
+                if t.nodes[t.children[args.at]].node is .Variable(v) {
+                    if t.variables[v].owner == s.fn_id && !t.is_boxed(v) && t.variables[v].special == 0 {
+                        let idx = v - s.first_var
+                        if idx < s.sv_uses.len() { s.sv_uses[idx] += 1 }
+                    }
+                }
+            }
             pin_scan_list(mut s, f, t, args)
         }
         .Go(tag) => {
@@ -3559,10 +3704,88 @@ fn pin_scan_op_safe(op: Operator) -> bool {
     }
 }
 
+struct SvIndexScan {
+    need_bound: i64 = -1
+    uses_idx: bool = false
+}
+
+fn sv_index_scan_list(mut s: SvIndexScan, f: Fn, t: Tree, list: List, sv_var: u64, bv1: u64, bm1: i64, bv2: u64, bm2: i64, idx_var: u64) {
+    for i in 0..list.len {
+        sv_index_scan_node(mut s, f, t, t.children[list.at + i], sv_var, bv1, bm1, bv2, bm2, idx_var)
+    }
+}
+
+fn sv_index_record(mut s: SvIndexScan, t: Tree, idx_node: u64, bv1: u64, bm1: i64, bv2: u64, bm2: i64, idx_var: u64) {
+    match t.nodes[idx_node].node {
+        .Variable(iv) => {
+            if idx_var != NO_BODY && iv == idx_var {
+                s.uses_idx = true
+            } else if bv1 != NO_BODY && iv == bv1 && bm1 >= 0 && bm1 <= 0x3fff_ffffi64 {
+                if bm1 > s.need_bound { s.need_bound = bm1 }
+            } else if bv2 != NO_BODY && iv == bv2 && bm2 >= 0 && bm2 <= 0x3fff_ffffi64 {
+                if bm2 > s.need_bound { s.need_bound = bm2 }
+            }
+        }
+        .Literal(lv) => {
+            if is_fixnum(lv) {
+                let sv = lv.to_i64()
+                if sv >= 0 && sv / 2 <= 0x3fff_ffffi64 && sv / 2 > s.need_bound { s.need_bound = sv / 2 }
+            }
+        }
+        .Operation { operation: .Bits(.And), .. } => {
+            let m = logand_small_mask(t, idx_node)
+            if m >= 0 && m <= 0x3fff_ffffi64 && m > s.need_bound { s.need_bound = m }
+        }
+        _ => {}
+    }
+}
+
+fn sv_index_scan_node(mut s: SvIndexScan, f: Fn, t: Tree, n: u64, sv_var: u64, bv1: u64, bm1: i64, bv2: u64, bm2: i64, idx_var: u64) {
+    if n == NO_BODY { return }
+    match t.nodes[n].node {
+        .Sequence(all) | .And(all) | .Or(all) | .Cond(all) => sv_index_scan_list(mut s, f, t, all, sv_var, bv1, bm1, bv2, bm2, idx_var)
+        .Tagbody { all, .. } => sv_index_scan_list(mut s, f, t, all, sv_var, bv1, bm1, bv2, bm2, idx_var)
+        .If { condition, then, otherwise } => {
+            sv_index_scan_node(mut s, f, t, condition, sv_var, bv1, bm1, bv2, bm2, idx_var)
+            sv_index_scan_node(mut s, f, t, then, sv_var, bv1, bm1, bv2, bm2, idx_var)
+            sv_index_scan_node(mut s, f, t, otherwise, sv_var, bv1, bm1, bv2, bm2, idx_var)
+        }
+        .Let { bindings, body } => {
+            if match_let_setf_svref(f, t, bindings, body) is .Some(m) {
+                if m.vec_var == sv_var {
+                    sv_index_record(mut s, t, m.idx_node, bv1, bm1, bv2, bm2, idx_var)
+                }
+                sv_index_scan_node(mut s, f, t, m.val_node, sv_var, bv1, bm1, bv2, bm2, idx_var)
+                return
+            }
+            for i in 0..bindings.len / 2 {
+                sv_index_scan_node(mut s, f, t, t.children[bindings.at + i * 2 + 1], sv_var, bv1, bm1, bv2, bm2, idx_var)
+            }
+            sv_index_scan_node(mut s, f, t, body, sv_var, bv1, bm1, bv2, bm2, idx_var)
+        }
+        .Assign { value, .. } | .Block { body: value, .. } | .Leave { value, .. } => {
+            sv_index_scan_node(mut s, f, t, value, sv_var, bv1, bm1, bv2, bm2, idx_var)
+        }
+        .Test { args, .. } => sv_index_scan_list(mut s, f, t, args, sv_var, bv1, bm1, bv2, bm2, idx_var)
+        .Operation { operation, args } => {
+            if (operation is .Svref || operation is .SetSvref) && args.len >= 2 {
+                if t.nodes[t.children[args.at]].node is .Variable(v) && v == sv_var {
+                    sv_index_record(mut s, t, t.children[args.at + 1], bv1, bm1, bv2, bm2, idx_var)
+                }
+            }
+            sv_index_scan_list(mut s, f, t, args, sv_var, bv1, bm1, bv2, bm2, idx_var)
+        }
+        _ => {}
+    }
+}
+
 @derive(Copy) struct PinPlan {
     pin1: u64 = NO_BODY
     pin2: u64 = NO_BODY
     octet_var: u64 = NO_BODY
+    sv_var: u64 = NO_BODY
+    sv_bound: i64 = -1
+    sv_uses_idx: bool = false
     idx_var: u64 = NO_BODY
     idx_limit: u64 = NO_BODY
     bound_var1: u64 = NO_BODY
@@ -3615,11 +3838,12 @@ fn pick_pin_plan(f: Fn, t: Tree, all: List, home: Tagbody) -> PinPlan {
     let first = t.functions[f.function].variables.from
     let nvars = f.variables.len()
     if nvars == 0 { return PinPlan {} }
-    let s = PinScan { fn_id: f.function, first_var: first, tags: home.tags, weights: [], assigned: [], octet_uses: [], bound_max: [], bound_ok: [] }
+    let s = PinScan { fn_id: f.function, first_var: first, tags: home.tags, weights: [], assigned: [], octet_uses: [], sv_uses: [], bound_max: [], bound_ok: [] }
     for _ in 0..nvars {
         s.weights.push(0)
         s.assigned.push(false)
         s.octet_uses.push(0)
+        s.sv_uses.push(0)
         s.bound_max.push(-1)
         s.bound_ok.push(true)
     }
@@ -3645,6 +3869,8 @@ fn pick_pin_plan(f: Fn, t: Tree, all: List, home: Tagbody) -> PinPlan {
     }
     let octet_var = NO_BODY
     let best_oct: u64 = 0
+    let sv_var = NO_BODY
+    let best_sv: u64 = 0
     if s.node_count <= 80 {
         for i in 0..nvars {
             let uses = s.octet_uses[i]
@@ -3652,6 +3878,11 @@ fn pick_pin_plan(f: Fn, t: Tree, all: List, home: Tagbody) -> PinPlan {
             if uses > best_oct && !s.assigned[i] && f.variables[i] < 0 && !t.is_boxed(v) && t.variables[v].special == 0 {
                 best_oct = uses
                 octet_var = v
+            }
+            let sv_u = s.sv_uses[i]
+            if sv_u > best_sv && !s.assigned[i] && f.variables[i] < 0 && !t.is_boxed(v) && t.variables[v].special == 0 {
+                best_sv = sv_u
+                sv_var = v
             }
         }
     }
@@ -3697,7 +3928,21 @@ fn pick_pin_plan(f: Fn, t: Tree, all: List, home: Tagbody) -> PinPlan {
             }
         }
     }
-    PinPlan { pin1: p1, pin2: p2, octet_var: octet_var, idx_var: idx_pair.0, idx_limit: idx_pair.1, bound_var1: bound_var1, bound_max1: bound_max1, bound_step1: bound_step1, bound_var2: bound_var2, bound_max2: bound_max2, bound_step2: bound_step2, ok: true }
+    let sv_bound: i64 = -1
+    let sv_uses_idx = false
+    if sv_var != NO_BODY {
+        let bm1_arg = if bound_step1 == 0 { bound_max1 } else { -1 }
+        let bm2_arg = if bound_step2 == 0 { bound_max2 } else { -1 }
+        let svs = SvIndexScan {}
+        sv_index_scan_list(mut svs, f, t, all, sv_var, bound_var1, bm1_arg, bound_var2, bm2_arg, idx_pair.0)
+        if svs.need_bound >= 0 || svs.uses_idx {
+            sv_bound = svs.need_bound
+            sv_uses_idx = svs.uses_idx
+        } else {
+            sv_var = NO_BODY
+        }
+    }
+    PinPlan { pin1: p1, pin2: p2, octet_var: octet_var, sv_var: sv_var, sv_bound: sv_bound, sv_uses_idx: sv_uses_idx, idx_var: idx_pair.0, idx_limit: idx_pair.1, bound_var1: bound_var1, bound_max1: bound_max1, bound_step1: bound_step1, bound_var2: bound_var2, bound_max2: bound_max2, bound_step2: bound_step2, ok: true }
 }
 
 fn pin_slot_depth(f: Fn, t: Tree, v: u64) -> u64 {
@@ -4107,9 +4352,12 @@ fn pick_extra_pin(f: Fn, t: Tree, cands: [u64; 4], skip1: u64, skip2: u64, skip3
         f.landings.push(Landing { label: landing, finish: landing, depth: f.depth, wants_all: false, tags: home.tags })
     }
     let saved_octet = f.fast_octet_var
+    let saved_sv = f.fast_sv_var
+    let saved_sv_bound = f.fast_sv_bound
     let saved_idx = f.fast_idx_var
     let saved_limit = f.fast_idx_limit
     let saved_idx_octet = f.fast_idx_octet
+    let saved_idx_sv = f.fast_idx_sv
     let saved_bv1 = f.bound_var1
     let saved_bm1 = f.bound_max1
     let saved_bv2 = f.bound_var2
@@ -4128,20 +4376,36 @@ fn pick_extra_pin(f: Fn, t: Tree, cands: [u64; 4], skip1: u64, skip2: u64, skip3
     }
     if !plan.ok {
         f.fast_octet_var = NO_BODY
+        f.fast_sv_var = NO_BODY
+        f.fast_sv_bound = -1
         f.fast_idx_octet = NO_BODY
+        f.fast_idx_sv = NO_BODY
     }
     let depth = f.depth
     let need_octet_guard = plan.octet_var != NO_BODY && plan.octet_var != saved_octet
     let active_octet = if plan.octet_var != NO_BODY { plan.octet_var } else { saved_octet }
+    let need_sv_guard = plan.sv_var != NO_BODY && (plan.sv_var != saved_sv || plan.sv_bound > saved_sv_bound || (plan.sv_uses_idx && plan.sv_var != saved_idx_sv))
+    let active_sv = if plan.sv_var != NO_BODY { plan.sv_var } else { saved_sv }
     let need_idx_guard = plan.idx_var != NO_BODY
     let need_bound_guard = plan.bound_var1 != NO_BODY || plan.bound_var2 != NO_BODY
-    if need_octet_guard || need_idx_guard || need_bound_guard {
+    if need_octet_guard || need_sv_guard || need_idx_guard || need_bound_guard {
         let slow_loop = f.a.new_label()
         let end_loop = f.a.new_label()
         if need_octet_guard {
             emit_variable(mut f, t, .Rax, plan.octet_var)
             compare_raw(mut f, RAW_OCTETS)
             f.a.jump_if(.NotEqual, slow_loop)
+        }
+        if need_sv_guard {
+            emit_variable(mut f, t, .Rax, plan.sv_var)
+            compare_kind(mut f, KIND_VECTOR)
+            f.a.jump_if(.NotEqual, slow_loop)
+            if plan.sv_bound >= 0 {
+                f.a.load(.Rcx, x64.at(.Rax, 0 - TAG_OBJECT.to_i64()))
+                emit_vector_length(mut f, .Rcx)
+                f.a.alu_imm(.Cmp, .Rcx, plan.sv_bound * 2)
+                f.a.jump_if(.BelowEqual, slow_loop)
+            }
         }
         if need_idx_guard {
             emit_variable(mut f, t, .Rax, plan.idx_var)
@@ -4158,6 +4422,13 @@ fn pick_extra_pin(f: Fn, t: Tree, cands: [u64; 4], skip1: u64, skip2: u64, skip3
                 emit_variable(mut f, t, .Rdx, active_octet)
                 f.a.load(.Rcx, object_cell(.Rdx, RAW_LENGTH))
                 f.a.shift(.Right, .Rcx, 4)
+                f.a.alu(.Cmp, .Rax, .Rcx)
+                f.a.jump_if(.Above, slow_loop)
+            }
+            if active_sv != NO_BODY && plan.sv_uses_idx {
+                emit_variable(mut f, t, .Rdx, active_sv)
+                f.a.load(.Rcx, x64.at(.Rdx, 0 - TAG_OBJECT.to_i64()))
+                emit_vector_length(mut f, .Rcx)
                 f.a.alu(.Cmp, .Rax, .Rcx)
                 f.a.jump_if(.Above, slow_loop)
             }
@@ -4211,10 +4482,19 @@ fn pick_extra_pin(f: Fn, t: Tree, cands: [u64; 4], skip1: u64, skip2: u64, skip3
             f.tags_seen[idx] = false
         }
         if plan.octet_var != NO_BODY { f.fast_octet_var = plan.octet_var }
+        if plan.sv_var != NO_BODY {
+            if plan.sv_var != saved_sv {
+                f.fast_sv_bound = plan.sv_bound
+            } else if plan.sv_bound > saved_sv_bound {
+                f.fast_sv_bound = plan.sv_bound
+            }
+            f.fast_sv_var = plan.sv_var
+        }
         if need_idx_guard {
             f.fast_idx_var = plan.idx_var
             f.fast_idx_limit = plan.idx_limit
             f.fast_idx_octet = active_octet
+            f.fast_idx_sv = if active_sv != NO_BODY && plan.sv_uses_idx { active_sv } else { NO_BODY }
         }
         if plan.bound_var1 != NO_BODY {
             f.bound_var1 = plan.bound_var1
@@ -4255,9 +4535,12 @@ fn pick_extra_pin(f: Fn, t: Tree, cands: [u64; 4], skip1: u64, skip2: u64, skip3
             f.tags_bound[idx] = saved_bound[k]
         }
         f.fast_octet_var = saved_octet
+        f.fast_sv_var = saved_sv
+        f.fast_sv_bound = saved_sv_bound
         f.fast_idx_var = saved_idx
         f.fast_idx_limit = saved_limit
         f.fast_idx_octet = saved_idx_octet
+        f.fast_idx_sv = saved_idx_sv
         f.bound_var1 = saved_bv1
         f.bound_max1 = saved_bm1
         f.bound_var2 = saved_bv2
@@ -4269,9 +4552,12 @@ fn pick_extra_pin(f: Fn, t: Tree, cands: [u64; 4], skip1: u64, skip2: u64, skip3
         emit_tagbody_body(mut f, t, all, depth)?
     }
     f.fast_octet_var = saved_octet
+    f.fast_sv_var = saved_sv
+    f.fast_sv_bound = saved_sv_bound
     f.fast_idx_var = saved_idx
     f.fast_idx_limit = saved_limit
     f.fast_idx_octet = saved_idx_octet
+    f.fast_idx_sv = saved_idx_sv
     f.bound_var1 = saved_bv1
     f.bound_max1 = saved_bm1
     f.bound_var2 = saved_bv2
@@ -4419,7 +4705,7 @@ fn pick_extra_pin(f: Fn, t: Tree, cands: [u64; 4], skip1: u64, skip2: u64, skip3
                     f.a.alu(.Add, .Rax, .Rdx)
                     return
                 }
-                if a == Arithmetic.Multiply && m0 >= 0 && m1 >= 0 && m0 <= (1i64 << 30) && m1 <= (1i64 << 30) {
+                if a == Arithmetic.Multiply && mul_fits_i60(m0, m1) {
                     if t.nodes[t.children[args.at + 1]].node is .Literal(mv) && mv == 6 {
                         gen_child(mut f, t, args, 0)?
                         f.a.lea(.Rax, x64.at_index(.Rax, .Rax, .Two, 0))
@@ -4810,6 +5096,58 @@ fn emit_fast_octet_set_direct(mut f: Fn, t: Tree, args: List) fails { Refused } 
     }
 }
 
+fn is_fast_sv_var(f: Fn, t: Tree, args: List, i: u64) -> bool {
+    if f.fast_sv_var == NO_BODY || i >= args.len { return false }
+    if t.nodes[t.children[args.at + i]].node is .Variable(v) { return v == f.fast_sv_var }
+    false
+}
+
+fn is_sv_index_in_bounds(f: Fn, t: Tree, idx_node: u64) -> bool {
+    if f.fast_idx_sv != NO_BODY && f.fast_idx_sv == f.fast_sv_var {
+        if t.nodes[idx_node].node is .Variable(v) && v == f.fast_idx_var { return true }
+    }
+    if f.fast_sv_bound >= 0 {
+        let m = expr_range_max(f, t, idx_node)
+        if m >= 0 && m <= f.fast_sv_bound { return true }
+    }
+    false
+}
+
+fn can_emit_fast_sv_set_direct(f: Fn, t: Tree, args: List) -> bool {
+    if !is_fast_sv_var(f, t, args, 0) || !is_sv_index_in_bounds(f, t, t.children[args.at + 1]) { return false }
+    let val = t.children[args.at + 2]
+    let .Variable(sv_v) = t.nodes[t.children[args.at]].node else { return false }
+    if node_assigns_var(t, val, sv_v) { return false }
+    match t.nodes[t.children[args.at + 1]].node {
+        .Literal(_) => true
+        .Variable(iv) => !t.is_boxed(iv) && t.variables[iv].special == 0 && !node_assigns_var(t, val, iv)
+        _ => false
+    }
+}
+
+fn emit_fast_sv_set_direct(mut f: Fn, t: Tree, args: List) fails { Refused } {
+    let .Variable(sv_v) = t.nodes[t.children[args.at]].node else { assert false; return }
+    gen_child(mut f, t, args, 2)?
+    emit_variable(mut f, t, .Rdx, sv_v)
+    match t.nodes[t.children[args.at + 1]].node {
+        .Literal(lv) => {
+            let idx = lv.to_i64() / 2
+            let off = idx * 8 + 8 - TAG_OBJECT.to_i64()
+            if off >= 0 && off <= 0x7fff_ffffi64 {
+                emit_set(mut f, x64.at(.Rdx, off), .Rax)
+            } else {
+                f.a.mov_imm(.Rsi, lv)
+                emit_set(mut f, x64.at_index(.Rdx, .Rsi, .Four, 8 - TAG_OBJECT.to_i64()), .Rax)
+            }
+        }
+        .Variable(iv) => {
+            emit_variable(mut f, t, .Rsi, iv)
+            emit_set(mut f, x64.at_index(.Rdx, .Rsi, .Four, 8 - TAG_OBJECT.to_i64()), .Rax)
+        }
+        _ => assert false
+    }
+}
+
 @inline(never) fn gen_array_operation(mut f: Fn, t: Tree, operation: Operator, args: List) fails { Refused } {
     let depth = f.depth
     if operation is .VectorLength {
@@ -4823,9 +5161,19 @@ fn emit_fast_octet_set_direct(mut f: Fn, t: Tree, args: List) fails { Refused } 
             emit_fast_octet_set_direct(mut f, t, args)?
             return
         }
+        if operation is .SetSvref && can_emit_fast_sv_set_direct(f, t, args) {
+            emit_fast_sv_set_direct(mut f, t, args)?
+            return
+        }
         gen_pushed(mut f, t, args)?
         if operation is .SetAref {
             if is_fast_octet_var(f, t, args, 0) { emit_fast_octet_set_aref(mut f, t, args) } else { emit_set_aref(mut f, t, args) }
+        } else if is_fast_sv_var(f, t, args, 0) && is_sv_index_in_bounds(f, t, t.children[args.at + 1]) {
+            f.a.load(.Rdx, slot(f.depth - 2))
+            f.a.load(.Rax, slot(f.depth - 1))
+            f.a.load(.Rcx, slot(f.depth))
+            emit_set(mut f, x64.at_index(.Rdx, .Rax, .Four, 8 - TAG_OBJECT.to_i64()), .Rcx)
+            f.a.mov(.Rax, .Rcx)
         } else { emit_set_svref(mut f, t, args) }
         reset_depth(mut f, depth)
         return
@@ -5905,6 +6253,21 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64, gro
     for i in 0..f.rooms.len() {
         let room = f.rooms[i]
         f.a.bind(room.full)
+        if room.pinned_depth != 0 || room.pinned_depth2 != 0 {
+            let after_gc = f.a.new_label()
+            spill_pinned_depths(mut f, room.pinned_depth, room.pinned_depth2)
+            f.a.lea_label(.Rcx, after_gc)
+            if room.bytes == 16 {
+                f.a.jump_mem(field(CTX_ROOM))
+            } else {
+                emit_needed(mut f.a, room.bytes)
+                f.a.jump_mem(field(CTX_ROOM_SIZED))
+            }
+            f.a.bind(after_gc)
+            reload_pinned_depths(mut f, room.pinned_depth, room.pinned_depth2)
+            f.a.jump(room.retry)
+            continue
+        }
         f.a.lea_label(.Rcx, room.retry)
         if room.bytes == 16 { f.a.jump_mem(field(CTX_ROOM)); continue }
         emit_needed(mut f.a, room.bytes)
