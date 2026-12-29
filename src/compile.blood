@@ -182,9 +182,6 @@ struct Fn {
     handlers_sym: u64 = 0
     /// Base structure index of `STANDARD_CONDITIONS` when already initialized on the main thread (0 otherwise).
     cond_base: u64 = 0
-    /// `CL:ERROR` symbol and `.Constant` node indices proven to hold `KIND_STRING` values (populated in `generate`).
-    error_sym: u64 = 0
-    err_str_args: Vec<u64> = []
     /// Library loading disables mutable call-site constant caches to preserve image reproducibility.
     is_loading: bool = false
     /// Cached symbols and stub entries for inline `(slot-value obj 'slot)` and 1-arg reader GF call-site caches.
@@ -1797,77 +1794,12 @@ fn is_pure_handler_scan_node(t: Tree, n: u64, fn_id: u64, cond_var: u64, exit_va
     }
 }
 
-/// Whether handler test closure `fn_idx` is guaranteed to return true for a `SIMPLE-ERROR` instance.
-fn test_fn_catches_simple_error(t: Tree, fn_idx: u64, cond_base: u64) -> bool {
-    if cond_base == 0 { return false }
-    let fn_info = t.functions[fn_idx]
-    if fn_info.required != 1 || fn_info.has_rest || fn_info.has_key || fn_info.captures.len() != 0 { return false }
-    let param_var = fn_info.variables.from
-    let simple_err = cond_base + 6
-    let body = fn_info.body
-    let check = if t.nodes[body].node is .Or(all) && all.len >= 1 { t.children[all.at] } else { body }
-    match t.nodes[check].node {
-        .Test { predicate: .Exactly(ty), args } => {
-            args.len == 1
-                && ty.to_u64() == simple_err
-                && t.nodes[t.children[args.at]].node is .Variable(v)
-                && v == param_var
-        }
-        .Operation { operation: .Ask(.IsCondition), args } => {
-            if args.len != 2 { return false }
-            if !(t.nodes[t.children[args.at]].node is .Variable(v) && v == param_var) { return false }
-            let .Literal(lit) = t.nodes[t.children[args.at + 1]].node else { return false }
-            if lit & 1 != 0 { return false }
-            let n = lit / 2
-            n == cond_base || n == cond_base + 1 || n == cond_base + 2 || n == cond_base + 5 || n == simple_err
-        }
-        _ => false
-    }
-}
-
-/// Matches `(handler-case (error "literal") (error (e) (declare (ignore e)) body) ...)` where the first clause
-/// is guaranteed to catch `SIMPLE-ERROR` and ignores the condition object, returning `body` to emit directly
-/// outside the handler frame.
-fn match_direct_simple_error_body(f: Fn, t: Tree, block: u64, plan: HandlerCasePlan) -> Option<u64> {
-    if f.is_loading || f.track_calls || f.cond_base == 0 || f.error_sym == 0 { return .None }
-    if !handler_case_meta_const(t, plan) { return .None }
-    let .Call { function: fn_sym, args } = t.nodes[plan.form].node else { return .None }
-    if fn_sym != f.error_sym || args.len != 1 { return .None }
-    let arg0 = t.children[args.at]
-    if !f.err_str_args.contains(arg0) { return .None }
-    let e0 = plan.entries[0]
-    let .Closure(test_fn_idx) = t.nodes[e0.test_node].node else { return .None }
-    if !test_fn_catches_simple_error(t, test_fn_idx, f.cond_base) { return .None }
-    let .Leave { block: leave_blk, value } = t.nodes[e0.place].node else { return .None }
-    if leave_blk != block { return .None }
-    if t.nodes[value].node is .Let { bindings, body } && bindings.len == 2 {
-        let e_var = t.children[bindings.at]
-        let e_init = t.children[bindings.at + 1]
-        if t.variables[e_var].special == 0
-            && t.nodes[e_init].node is .Variable(v)
-            && v == plan.cond_var
-            && !node_refs_var(t, body, e_var)
-            && !node_refs_var(t, body, plan.cond_var)
-            && !node_refs_var(t, body, plan.exit_var) {
-            return .Some(body)
-        }
-    }
-    if !node_refs_var(t, value, plan.cond_var) && !node_refs_var(t, value, plan.exit_var) {
-        return .Some(value)
-    }
-    .None
-}
-
 @inline(never) fn gen_handler_case_stack(mut f: Fn, t: Tree, block: u64, plan: HandlerCasePlan, wants_all: bool) fails { Refused } {
     if handler_case_meta_const(t, plan)
         && !node_refs_var(t, plan.form, plan.cond_var)
         && !node_refs_var(t, plan.form, plan.exit_var)
         && is_trap_free_handler_form(f, t, plan.form) {
         gen_as(mut f, t, plan.form, wants_all)?
-        return
-    }
-    if match_direct_simple_error_body(f, t, block, plan) is .Some(clause_body) {
-        gen_as(mut f, t, clause_body, wants_all)?
         return
     }
     let depth = f.depth
@@ -5738,17 +5670,9 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64, gro
     let reader_gfs: Vec<(u64, u64)> = []
     let has_sv_call = false
     let sv_sym = if !rt.loading && !rt.is_worker { try { standard_symbol(mut rt, "SLOT-VALUE")? } catch { _ => 0 } } else { 0 }
-    let error_sym = if !rt.loading && !rt.is_worker && rt.conditions != 0 { try { standard_symbol(mut rt, "ERROR")? } catch { _ => 0 } } else { 0 }
-    let err_str_args: Vec<u64> = []
     if !rt.loading && !rt.is_worker {
         for ni in 0..t.nodes.len() {
             if t.nodes[ni].node is .Call { function: gsym, args } {
-                if error_sym != 0 && gsym == error_sym && args.len == 1 {
-                    let arg0 = t.children[args.at]
-                    if t.nodes[arg0].node is .Constant(at) && is_string(load(at)) {
-                        err_str_args.push(arg0)
-                    }
-                }
                 if sv_sym != 0 && gsym == sv_sym && args.len == 2 {
                     has_sv_call = true
                 } else if args.len == 1 && is_symbol(gsym) && !is_undefined(rt, gsym) {
@@ -5785,7 +5709,7 @@ fn generate(mut rt: Rt, t: Tree, n: u64, constants: u64, start_of_uses: u64, gro
     let trace_sym = if sv_stub != 0 || gf_pair != 0 { try { internal(mut rt, "%trace-active")? } catch { _ => 0 } } else { 0 }
     let svuc_epoch_sym = if sv_stub != 0 { try { internal(mut rt, "%svuc-epoch")? } catch { _ => 0 } } else { 0 }
     let cond_base = if !rt.is_worker && !rt.loading { rt.conditions } else { 0 }
-    let f = Fn { a: move a, entry: entry, loop_entry: loop_entry, can_tco: can_tco, function: n, place: t.functions[n].place, parameters: parameters.clone(), track_calls: rt.call_limit != 0, symbol_space: rt.symbol_space, handlers_sym: rt.handlers, cond_base: cond_base, error_sym: error_sym, err_str_args: err_str_args, is_loading: rt.loading, sv_sym: sv_sym, unbound_sym: unbound_sym, trace_sym: trace_sym, svuc_epoch_sym: svuc_epoch_sym, sv_stub: sv_stub, gf_mono_r: gf_mono_r, gf_hash_r: gf_hash_r, reader_gfs: reader_gfs }
+    let f = Fn { a: move a, entry: entry, loop_entry: loop_entry, can_tco: can_tco, function: n, place: t.functions[n].place, parameters: parameters.clone(), track_calls: rt.call_limit != 0, symbol_space: rt.symbol_space, handlers_sym: rt.handlers, cond_base: cond_base, is_loading: rt.loading, sv_sym: sv_sym, unbound_sym: unbound_sym, trace_sym: trace_sym, svuc_epoch_sym: svuc_epoch_sym, sv_stub: sv_stub, gf_mono_r: gf_mono_r, gf_hash_r: gf_hash_r, reader_gfs: reader_gfs }
     if parameters.any(|p| p.holder is .Binding(_)) && t.nodes[body].node is .Let { bindings, .. } { f.parameter_bindings = bindings.at }
     for _ in first..t.functions[n].variables.to { f.variables.push(0) }
     for _ in t.functions[n].blocks.from..t.functions[n].blocks.to { f.blocks.push(f.a.new_label()); f.blocks_all.push(false); f.blocks_bound.push(0) }
