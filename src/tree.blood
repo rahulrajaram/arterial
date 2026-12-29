@@ -1493,10 +1493,38 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
     .Some(t.add(.Operation { operation: operator, args: all }))
 }
 
+/// If `list_val` is a proper constant list (or dotted list matching before the non-cons tail),
+/// folds `(member item_val list_val)` to the exact matching tail constant (preserving `EQ` identity) or `NIL`.
+fn fold_member_eq_const(mut rt: Rt, list_val: u64, orig_addr: u64, item_val: u64) -> Option<Node> needs { std.Unsafe } fails { Refused } {
+    if list_val == rt.nil { return .Some(.Nil) }
+    let cur = list_val
+    let steps: u64 = 0
+    while is_cons(cur) {
+        if steps >= 4096 { return .None }
+        if car(cur) == item_val {
+            if cur == list_val && orig_addr != 0 { return .Some(.Constant(orig_addr)) }
+            return .Some(.Constant(add_constant(mut rt, cur)?))
+        }
+        cur = cdr(cur)
+        steps += 1
+    }
+    if cur == rt.nil { .Some(.Nil) } else { .None }
+}
+
 /// Inlines `(member item list)` when `item` is a literal fixnum, character, or symbol,
-/// emitting a fused tag-checked cons walk while preserving improper-list TYPE-ERROR behavior.
+/// folding direct constant lists and otherwise emitting a fused tag-checked cons walk.
 @inline(never) fn read_inline_member_eq(mut rt: Rt, mut t: Tree, item_val: u64, args: Parts) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     let list_node = read_part(mut rt, mut t, args, 1)?
+    match t.nodes[list_node].node {
+        .Nil => return t.add(.Nil)
+        .Literal(v) => { if v == rt.nil { return t.add(.Nil) } }
+        .Constant(addr) => {
+            if fold_member_eq_const(mut rt, load(addr), addr, item_val)? is .Some(folded) {
+                return t.add(folded)
+            }
+        }
+        _ => {}
+    }
     let item_node = t.add(.Literal(item_val))
     t.add(.Operation { operation: .MemberEq, args: t.pair(list_node, item_node) })
 }
@@ -2181,6 +2209,361 @@ fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { Sys, st
     t.add(.Sequence(all))
 }
 
+fn is_read_only_list_op(op: Operator) -> bool {
+    match op {
+        .Car | .Cdr | .Second | .Third | .Fourth | .Caar | .Cddr | .Last | .Conses | .Steps => true
+        _ => false
+    }
+}
+
+fn is_read_only_list_pred(p: Predicate) -> bool {
+    match p {
+        .Null | .Consp | .Atom | .Listp | .Eq | .Eql => true
+        _ => false
+    }
+}
+
+fn node_is_watched(t: Tree, n: u64, watched: Vec<u64>) -> bool {
+    if t.nodes[n].node is .Variable(v) {
+        for w in watched { if v == w { return true } }
+    }
+    false
+}
+
+/// Conservatively verifies that `v` (and any direct alias bound to `(member ... v)` or a reader of it)
+/// is never assigned, mutated via `rplaca`/`rplacd`/`setf`, or passed to an unknown function/call.
+@inline(never) fn const_list_var_clean(t: Tree, n: u64, mut watched: Vec<u64>, allow_read: bool) -> bool {
+    if n == NO_BODY { return true }
+    match t.nodes[n].node {
+        .Nil | .Literal(_) | .Constant(_) | .Tag(_) | .Go(_) | .Function(_) | .SymbolValue(_) => true
+        .Variable(v) => {
+            for w in watched {
+                if v == w { return allow_read }
+            }
+            true
+        }
+        .Assign { variable, value } => {
+            for w in watched { if variable == w { return false } }
+            const_list_var_clean(t, value, mut watched, false)
+        }
+        .Sequence(all) | .And(all) | .Or(all) | .Cond(all) | .Tagbody { all, .. } | .Values(all) => {
+            for i in 0..all.len {
+                if !const_list_var_clean(t, t.children[all.at + i], mut watched, false) { return false }
+            }
+            true
+        }
+        .If { condition, then, otherwise } => {
+            const_list_var_clean(t, condition, mut watched, true)
+                && const_list_var_clean(t, then, mut watched, false)
+                && const_list_var_clean(t, otherwise, mut watched, false)
+        }
+        .Block { body, .. } | .Leave { value: body, .. } | .LeaveOut { value: body, .. } | .ValuesList(body) | .ListOfValues(body) | .NthValue { form: body, .. } | .Checked { form: body, .. } => {
+            const_list_var_clean(t, body, mut watched, false)
+        }
+        .Let { bindings, body } => {
+            let saved = watched.len()
+            for i in 0..bindings.len / 2 {
+                let bv = t.children[bindings.at + i * 2]
+                let bi = t.children[bindings.at + i * 2 + 1]
+                let aliases_watched = match t.nodes[bi].node {
+                    .Variable(_) => node_is_watched(t, bi, watched)
+                    .Operation { operation: .MemberEq, args } => args.len == 2 && node_is_watched(t, t.children[args.at], watched)
+                    .Operation { operation, args } => is_read_only_list_op(operation) && args.len >= 1 && node_is_watched(t, t.children[args.at], watched)
+                    _ => false
+                }
+                if !const_list_var_clean(t, bi, mut watched, aliases_watched) {
+                    watched.truncate(saved)
+                    return false
+                }
+                if aliases_watched {
+                    if t.variables[bv].assigned || t.variables[bv].captured || t.variables[bv].special != 0 {
+                        watched.truncate(saved)
+                        return false
+                    }
+                    watched.push(bv)
+                }
+            }
+            let ok = const_list_var_clean(t, body, mut watched, false)
+            watched.truncate(saved)
+            ok
+        }
+        .Test { predicate, args } => {
+            let ok_read = is_read_only_list_pred(predicate)
+            for i in 0..args.len {
+                if !const_list_var_clean(t, t.children[args.at + i], mut watched, ok_read) { return false }
+            }
+            true
+        }
+        .Operation { operation, args } => {
+            if operation is .MemberEq && args.len == 2 {
+                return const_list_var_clean(t, t.children[args.at], mut watched, true)
+                    && const_list_var_clean(t, t.children[args.at + 1], mut watched, false)
+            }
+            if is_read_only_list_op(operation) {
+                for i in 0..args.len {
+                    if !const_list_var_clean(t, t.children[args.at + i], mut watched, i == 0) { return false }
+                }
+                return true
+            }
+            let ok_scalar = match operation {
+                .Arithmetic(_) | .Bits(_) | .Increment | .Decrement | .Remainder | .Modulo | .Quotient | .Maximum | .Minimum | .CharCode | .CodeChar => true
+                _ => false
+            }
+            for i in 0..args.len {
+                if !const_list_var_clean(t, t.children[args.at + i], mut watched, ok_scalar) { return false }
+            }
+            true
+        }
+        .Call { args, .. } | .GetHash { args, .. } => {
+            for i in 0..args.len {
+                if !const_list_var_clean(t, t.children[args.at + i], mut watched, false) { return false }
+            }
+            true
+        }
+        .CallValue { function, args } | .Apply { function, args } => {
+            if !const_list_var_clean(t, function, mut watched, false) { return false }
+            for i in 0..args.len {
+                if !const_list_var_clean(t, t.children[args.at + i], mut watched, false) { return false }
+            }
+            true
+        }
+        .CallLocal { args, .. } => {
+            for i in 0..args.len {
+                if !const_list_var_clean(t, t.children[args.at + i], mut watched, false) { return false }
+            }
+            true
+        }
+        .SetSymbol { value, .. } | .Eval(value) => const_list_var_clean(t, value, mut watched, false)
+        .CallWithValues { function, form } => const_list_var_clean(t, function, mut watched, false) && const_list_var_clean(t, form, mut watched, false)
+        .BindValues { form, body, .. } => const_list_var_clean(t, form, mut watched, false) && const_list_var_clean(t, body, mut watched, false)
+        .Catch { tag, body } => const_list_var_clean(t, tag, mut watched, false) && const_list_var_clean(t, body, mut watched, false)
+        .Throw { tag, value } => const_list_var_clean(t, tag, mut watched, false) && const_list_var_clean(t, value, mut watched, false)
+        .Protect { form, cleanup } => const_list_var_clean(t, form, mut watched, false) && const_list_var_clean(t, cleanup, mut watched, false)
+        .Rebind { old, set, body } => const_list_var_clean(t, old, mut watched, false) && const_list_var_clean(t, set, mut watched, false) && const_list_var_clean(t, body, mut watched, false)
+        .Closure(fn_idx) => {
+            for cap in t.functions[fn_idx].captures {
+                for w in watched {
+                    if cap == w { return false }
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Converts a constant Lisp value to a literal or constant-table `Node` when safe.
+fn node_for_const_val(mut rt: Rt, v: u64) -> Node needs { std.Unsafe } fails { Refused } {
+    if v == rt.nil { return .Nil }
+    if is_symbol(v) || is_fixnum(v) || is_character(v) { return .Literal(v) }
+    .Constant(add_constant(mut rt, v)?)
+}
+
+fn node_uses_var(t: Tree, n: u64, target_var: u64) -> bool {
+    if n == NO_BODY { return false }
+    match t.nodes[n].node {
+        .Nil | .Literal(_) | .Constant(_) | .Tag(_) | .Go(_) | .Function(_) | .SymbolValue(_) => false
+        .Variable(v) => v == target_var
+        .Assign { variable, value } => variable == target_var || node_uses_var(t, value, target_var)
+        .Sequence(all) | .And(all) | .Or(all) | .Cond(all) | .Tagbody { all, .. } | .Values(all) => {
+            for i in 0..all.len { if node_uses_var(t, t.children[all.at + i], target_var) { return true } }
+            false
+        }
+        .If { condition, then, otherwise } => node_uses_var(t, condition, target_var) || node_uses_var(t, then, target_var) || node_uses_var(t, otherwise, target_var)
+        .Let { bindings, body } => {
+            for i in 0..bindings.len / 2 { if node_uses_var(t, t.children[bindings.at + i * 2 + 1], target_var) { return true } }
+            node_uses_var(t, body, target_var)
+        }
+        .Block { body, .. } | .Leave { value: body, .. } | .LeaveOut { value: body, .. } | .ValuesList(body) | .ListOfValues(body) | .NthValue { form: body, .. } | .Checked { form: body, .. } | .Eval(body) | .SetSymbol { value: body, .. } => node_uses_var(t, body, target_var)
+        .Test { args, .. } | .Operation { args, .. } | .Call { args, .. } | .CallLocal { args, .. } | .GetHash { args, .. } => {
+            for i in 0..args.len { if node_uses_var(t, t.children[args.at + i], target_var) { return true } }
+            false
+        }
+        .CallValue { function, args } | .Apply { function, args } => {
+            if node_uses_var(t, function, target_var) { return true }
+            for i in 0..args.len { if node_uses_var(t, t.children[args.at + i], target_var) { return true } }
+            false
+        }
+        .CallWithValues { function, form } => node_uses_var(t, function, target_var) || node_uses_var(t, form, target_var)
+        .BindValues { form, body, .. } => node_uses_var(t, form, target_var) || node_uses_var(t, body, target_var)
+        .Catch { tag, body } => node_uses_var(t, tag, target_var) || node_uses_var(t, body, target_var)
+        .Throw { tag, value } => node_uses_var(t, tag, target_var) || node_uses_var(t, value, target_var)
+        .Protect { form, cleanup } => node_uses_var(t, form, target_var) || node_uses_var(t, cleanup, target_var)
+        .Rebind { old, set, body } => node_uses_var(t, old, target_var) || node_uses_var(t, set, target_var) || node_uses_var(t, body, target_var)
+        .Closure(fn_idx) => {
+            for cap in t.functions[fn_idx].captures { if cap == target_var { return true } }
+            false
+        }
+        _ => true
+    }
+}
+
+/// Folds read-only truth tests and `CAR` on an immutable binding proven to hold a constant cons (or `NIL`).
+@inline(never) fn fold_const_cons_uses_in_node(mut rt: Rt, mut t: Tree, n: u64, target_var: u64, val: u64) needs { std.Unsafe } fails { Refused } {
+    if n == NO_BODY { return }
+    let is_c = is_cons(val)
+    let is_n = val == rt.nil
+    if !is_c && !is_n { return }
+    match t.nodes[n].node {
+        .If { condition, then, otherwise } => {
+            if t.nodes[condition].node is .Variable(v) && v == target_var {
+                let kept = if is_c { then } else { otherwise }
+                fold_const_cons_uses_in_node(mut rt, mut t, kept, target_var, val)?
+                t.nodes[n].node = t.nodes[kept].node
+                t.nodes[n].place = t.nodes[kept].place
+                t.nodes[n].safe = t.nodes[kept].safe
+                return
+            }
+            fold_const_cons_uses_in_node(mut rt, mut t, condition, target_var, val)?
+            fold_const_cons_uses_in_node(mut rt, mut t, then, target_var, val)?
+            fold_const_cons_uses_in_node(mut rt, mut t, otherwise, target_var, val)?
+        }
+        .Operation { operation: .Car, args } => {
+            if is_c && args.len == 1 {
+                if t.nodes[t.children[args.at]].node is .Variable(v) && v == target_var {
+                    t.nodes[n].node = node_for_const_val(mut rt, car(val))?
+                    return
+                }
+            }
+            for i in 0..args.len { fold_const_cons_uses_in_node(mut rt, mut t, t.children[args.at + i], target_var, val)? }
+        }
+        .Sequence(all) | .And(all) | .Or(all) | .Cond(all) | .Tagbody { all, .. } | .Values(all) => {
+            for i in 0..all.len { fold_const_cons_uses_in_node(mut rt, mut t, t.children[all.at + i], target_var, val)? }
+        }
+        .Let { bindings, body } => {
+            for i in 0..bindings.len / 2 { fold_const_cons_uses_in_node(mut rt, mut t, t.children[bindings.at + i * 2 + 1], target_var, val)? }
+            fold_const_cons_uses_in_node(mut rt, mut t, body, target_var, val)?
+        }
+        .Block { body, .. } | .Leave { value: body, .. } | .LeaveOut { value: body, .. } | .ValuesList(body) | .ListOfValues(body) | .NthValue { form: body, .. } | .Checked { form: body, .. } => {
+            fold_const_cons_uses_in_node(mut rt, mut t, body, target_var, val)?
+        }
+        .Assign { value, .. } => fold_const_cons_uses_in_node(mut rt, mut t, value, target_var, val)?
+        .Test { args, .. } | .Operation { args, .. } => {
+            for i in 0..args.len { fold_const_cons_uses_in_node(mut rt, mut t, t.children[args.at + i], target_var, val)? }
+        }
+        _ => {}
+    }
+}
+
+/// Rewrites `(member literal target_var)` to its folded constant tail (or `NIL`) within `n`,
+/// and propagates the resulting constant cons/nil into clean direct `let` bindings of it.
+@inline(never) fn fold_member_var_in_node(mut rt: Rt, mut t: Tree, n: u64, target_var: u64, list_val: u64, orig_addr: u64) needs { std.Unsafe } fails { Refused } {
+    if n == NO_BODY { return }
+    match t.nodes[n].node {
+        .Operation { operation: .MemberEq, args } => {
+            if args.len == 2 {
+                let ln = t.children[args.at]
+                let it = t.children[args.at + 1]
+                if t.nodes[ln].node is .Variable(v) && v == target_var {
+                    if t.nodes[it].node is .Literal(item_val) {
+                        if fold_member_eq_const(mut rt, list_val, orig_addr, item_val)? is .Some(folded) {
+                            t.nodes[n].node = folded
+                            return
+                        }
+                    }
+                }
+            }
+            for i in 0..args.len { fold_member_var_in_node(mut rt, mut t, t.children[args.at + i], target_var, list_val, orig_addr)? }
+        }
+        .Sequence(all) | .And(all) | .Or(all) | .Cond(all) | .Tagbody { all, .. } | .Values(all) => {
+            for i in 0..all.len { fold_member_var_in_node(mut rt, mut t, t.children[all.at + i], target_var, list_val, orig_addr)? }
+        }
+        .If { condition, then, otherwise } => {
+            fold_member_var_in_node(mut rt, mut t, condition, target_var, list_val, orig_addr)?
+            fold_member_var_in_node(mut rt, mut t, then, target_var, list_val, orig_addr)?
+            fold_member_var_in_node(mut rt, mut t, otherwise, target_var, list_val, orig_addr)?
+        }
+        .Let { bindings, body } => {
+            for i in 0..bindings.len / 2 {
+                let bv = t.children[bindings.at + i * 2]
+                let bi = t.children[bindings.at + i * 2 + 1]
+                let was_member = t.nodes[bi].node is .Operation { operation: .MemberEq, .. }
+                fold_member_var_in_node(mut rt, mut t, bi, target_var, list_val, orig_addr)?
+                if was_member && !t.variables[bv].assigned && !t.variables[bv].captured && t.variables[bv].special == 0 {
+                    let tail_val = match t.nodes[bi].node {
+                        .Nil => rt.nil
+                        .Constant(addr) => load(addr)
+                        _ => 0u64
+                    }
+                    if tail_val != 0 {
+                        fold_const_cons_uses_in_node(mut rt, mut t, body, bv, tail_val)?
+                        if bindings.len == 2 && !node_uses_var(t, body, bv) {
+                            fold_member_var_in_node(mut rt, mut t, body, target_var, list_val, orig_addr)?
+                            t.nodes[n].node = t.nodes[body].node
+                            t.nodes[n].place = t.nodes[body].place
+                            t.nodes[n].safe = t.nodes[body].safe
+                            return
+                        }
+                    }
+                }
+            }
+            fold_member_var_in_node(mut rt, mut t, body, target_var, list_val, orig_addr)?
+        }
+        .Block { body, .. } | .Leave { value: body, .. } | .LeaveOut { value: body, .. } | .ValuesList(body) | .ListOfValues(body) | .NthValue { form: body, .. } | .Checked { form: body, .. } => {
+            fold_member_var_in_node(mut rt, mut t, body, target_var, list_val, orig_addr)?
+        }
+        .Assign { value, .. } => fold_member_var_in_node(mut rt, mut t, value, target_var, list_val, orig_addr)?
+        .Test { args, .. } | .Operation { args, .. } => {
+            for i in 0..args.len { fold_member_var_in_node(mut rt, mut t, t.children[args.at + i], target_var, list_val, orig_addr)? }
+        }
+        _ => {}
+    }
+}
+
+/// Folds `MemberEq` calls over immutable `let`/`let*` bindings initialized to quoted lists.
+@inline(never) fn fold_let_const_members(mut rt: Rt, mut t: Tree, all: List, body: u64, sequential: bool) needs { std.Unsafe } fails { Refused } {
+    let pairs = all.len / 2
+    for i in 0..pairs {
+        let v = t.children[all.at + i * 2]
+        let vi = t.variables[v]
+        if vi.assigned || vi.captured || vi.special != 0 || vi.function != NO_BODY { continue }
+        let init_node = t.children[all.at + i * 2 + 1]
+        let (list_val, orig_addr, ok) = match t.nodes[init_node].node {
+            .Nil => (rt.nil, 0u64, true)
+            .Literal(lv) => (lv, 0u64, lv == rt.nil)
+            .Constant(addr) => {
+                let cv = load(addr)
+                (cv, addr, is_cons(cv) || cv == rt.nil)
+            }
+            _ => (0u64, 0u64, false)
+        }
+        if !ok { continue }
+        let watched: Vec<u64> = [v]
+        let clean = true
+        if sequential {
+            for j in (i + 1)..pairs {
+                let bv = t.children[all.at + j * 2]
+                let bi = t.children[all.at + j * 2 + 1]
+                let aliases_watched = match t.nodes[bi].node {
+                    .Variable(_) => node_is_watched(t, bi, watched)
+                    .Operation { operation: .MemberEq, args } => args.len == 2 && node_is_watched(t, t.children[args.at], watched)
+                    .Operation { operation, args } => is_read_only_list_op(operation) && args.len >= 1 && node_is_watched(t, t.children[args.at], watched)
+                    _ => false
+                }
+                if !const_list_var_clean(t, bi, mut watched, aliases_watched) {
+                    clean = false
+                    break
+                }
+                if aliases_watched {
+                    if t.variables[bv].assigned || t.variables[bv].captured || t.variables[bv].special != 0 {
+                        clean = false
+                        break
+                    }
+                    watched.push(bv)
+                }
+            }
+        }
+        if clean { clean = const_list_var_clean(t, body, mut watched, false) }
+        if !clean { continue }
+        fold_member_var_in_node(mut rt, mut t, body, v, list_val, orig_addr)?
+        if sequential {
+            for j in (i + 1)..pairs {
+                fold_member_var_in_node(mut rt, mut t, t.children[all.at + j * 2 + 1], v, list_val, orig_addr)?
+            }
+        }
+    }
+}
+
 @inline(never) fn read_let(mut rt: Rt, mut t: Tree, args: Parts, sequential: bool) -> u64 needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
     if args.len == 0 { fail malformed("LET needs a list of variables") }
     let scope = t.names()
@@ -2188,6 +2571,7 @@ fn missing_setter_form(mut rt: Rt, place: u64, form: u64) -> u64 needs { Sys, st
     let all = read_bindings(mut rt, mut t, args, sequential, mut declarations)?
     let body = read_body(mut rt, mut t, rest_of(args, 1 + declarations))?
     t.leave(mut rt, scope)
+    fold_let_const_members(mut rt, mut t, all, body, sequential)?
     t.add(.Let { bindings: all, body: body })
 }
 

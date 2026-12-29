@@ -187,3 +187,54 @@ test "inline %make-vector and %make-string preserve exact values, padding, GC sa
         assert result_of("(handler-case (make-string 3 :initial-element 42) (type-error () :not-char))") == ":NOT-CHAR\n"
     } }
 }
+
+test "quoted-list member constant folding preserves EQ identity, improper lists, and mutation guards" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        // Basic hits (head, middle, tail), misses, symbols, chars, nil, empty list.
+        assert result_of("(let ((lst '(1 2 3 4 5))) (list (member 1 lst) (member 3 lst) (member 5 lst) (member 9 lst) (eq (member 1 lst) lst) (eq (member 3 lst) (cddr lst))))") == "((1 2 3 4 5) (3 4 5) (5) NIL T T)\n"
+        assert result_of("(let* ((lst '(10 20 30 40)) (m (member 30 lst))) (list m (eq m (cddr lst))))") == "((30 40) T)\n"
+        assert result_of("(let ((lst '())) (member 1 lst))") == "NIL\n"
+        assert result_of("(let ((lst '(a b c))) (list (member 'b lst) (member 'z lst)))") == "((B C) NIL)\n"
+        assert result_of("(let ((lst '(#\\a #\\b #\\c))) (list (member #\\b lst) (member #\\z lst)))") == "((#\\b #\\c) NIL)\n"
+        assert result_of("(let ((lst '(1 nil 2))) (member nil lst))") == "(NIL 2)\n"
+        // Improper list: hit before dotted tail folds cleanly; miss still signals TYPE-ERROR.
+        assert result_of("(let ((lst '(1 2 . 3))) (list (member 1 lst) (member 2 lst) (handler-case (member 9 lst) (type-error () :improper))))") == "((1 2 . 3) (2 . 3) :IMPROPER)\n"
+        // GC keeps folded constant tail EQ to original list tail.
+        assert result_with("(let ((lst '(1 2 3 4 5 6))) (dotimes (i 5000) (cons i i)) (eq (member 4 lst) (cdddr lst)))", Memory { bytes: 1048576 }) == "T\n"
+        // Direct mutation, assignment, capture/box, aliased mutation, and escaping calls disable folding.
+        assert result_of("(let ((lst (list 1 2 3))) (setq lst (list 4 5 6)) (member 1 lst))") == "NIL\n"
+        assert result_of("(let ((lst '(1 2 3))) (setq lst '(4 5 6)) (member 1 lst))") == "NIL\n"
+        assert result_of("(let ((lst '(1 2 3))) (rplaca lst 99) (member 1 lst))") == "NIL\n"
+        assert result_of("(let ((lst '(1 2 3))) (rplacd lst nil) (member 2 lst))") == "NIL\n"
+        assert result_of("(let ((lst '(1 2 3))) (setf (car lst) 99) (member 1 lst))") == "NIL\n"
+        assert result_of("(let* ((lst '(1 2 3)) (m (member 2 lst))) (rplaca m 99) (member 2 lst))") == "NIL\n"
+        assert result_of("(let ((lst '(1 2 3))) (labels ((f () (rplaca lst 99))) (f) (member 1 lst)))") == "NIL\n"
+        assert result_of("(progn (defun qm-mut (x) (rplaca x 99)) (let ((lst '(1 2 3))) (qm-mut lst) (member 1 lst)))") == "NIL\n"
+        // Restore constant list sanity after mutation-guard tests (each literal above was fresh in its own eval).
+        assert result_of("(let ((lst '(10 20 30)) (acc 0)) (dotimes (i 10 acc) (let ((m (member 20 lst))) (when m (incf acc (car m))))))") == "200\n"
+    } }
+}
+
+test "SSE2 octet add-and-sum loop and pure fixnum loop handle edge lengths, negative addends, overflow, and fallbacks" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let def = "(defun sse-oct (v n r) (let ((acc 0)) (dotimes (i n acc) (let ((b (aref v i))) (setf (aref v i) (logand (+ b r) 255)) (incf acc b)))))"
+        // Edge lengths: 0, 1, 15, 16, 17, 31, 32, 33, 4095, 4096, 4097.
+        assert result_of("(progn $def (mapcar (lambda (n) (let ((v (make-array n :element-type '(unsigned-byte 8) :initial-element 0))) (dotimes (i n) (setf (aref v i) (logand i 255))) (let ((s (sse-oct v n 5))) (list s (if (> n 0) (aref v 0) -1) (if (> n 0) (aref v (1- n)) -1))))) '(0 1 15 16 17 31 32 33 4095 4096 4097)))") == "((0 -1 -1) (0 5 5) (105 5 19) (120 5 20) (136 5 21) (465 5 35) (496 5 36) (528 5 37) (521985 5 3) (522240 5 4) (522240 5 5))\n"
+        // Multi-rep wraparound and negative/large addends match exact byte arithmetic.
+        assert result_of("(progn $def (let ((v (make-array 20 :element-type '(unsigned-byte 8) :initial-element 0))) (dotimes (i 20) (setf (aref v i) (* i 10))) (list (sse-oct v 20 -3) (aref v 0) (aref v 1) (sse-oct v 20 1000) (aref v 0))))") == "(1900 253 7 2096 229)\n"
+        // Non-octet vector, bounds error, and negative length fall back cleanly.
+        assert result_of("(progn $def (let ((v (vector 1 2 3 4 5))) (list (sse-oct v 5 10) (aref v 0) (aref v 4))))") == "(15 11 15)\n"
+        assert result_of("(progn $def (let ((v (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))) (handler-case (sse-oct v 17 1) (type-error () :oob))))") == ":OOB\n"
+        assert result_of("(progn $def (let ((v (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))) (sse-oct v -1 1)))") == "0\n"
+        // Overflow risk on acc falls back to slow path and produces exact bignum.
+        let ovf = "(defun sse-ovf (v n r acc) (dotimes (i n acc) (let ((b (aref v i))) (setf (aref v i) (logand (+ b r) 255)) (incf acc b))))"
+        assert result_of("(progn $ovf (let ((v (make-array 16 :element-type '(unsigned-byte 8) :initial-element 10))) (= (sse-ovf v 16 1 most-positive-fixnum) (+ most-positive-fixnum 160))))") == "T\n"
+        // Call-limit still interrupts the octet loop (uses slow fallback when track_calls is enabled).
+        assert result_of("(progn $def (let ((v (make-array 4096 :element-type '(unsigned-byte 8) :initial-element 1))) (handler-case (arterial:with-call-limit (200) (sse-oct v 4096 1)) (arterial:call-limit-exceeded () :stopped))))") == ":STOPPED\n"
+        // Pure fixnum loop with 4 pinned vars (i, x, acc, n) and fused (+ (* x 3) 17).
+        let fx4 = "(defun fx4-test (n) (let ((acc 0) (x 1)) (dotimes (i n acc) (setq x (logand (+ (* x 3) 17) 1073741823)) (setq acc (logand (+ acc x) 1073741823)))))"
+        assert result_of("(progn $fx4 (list (fx4-test 0) (fx4-test 1) (fx4-test 100) (fx4-test 1000)))") == "(0 20 148838146 151187796)\n"
+        // Also verify same loop works when n is non-fixnum (TYPE-ERROR from EVENP) or negative (returns 0).
+        assert result_of("(progn $fx4 (list (fx4-test -5) (handler-case (fx4-test :bad) (type-error () :bad))))") == "(0 :BAD)\n"
+    } }
+}
