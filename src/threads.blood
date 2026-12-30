@@ -587,11 +587,6 @@ fn prewarm_thread_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fai
         let kw_ext = intern_keyword(mut rt, "EXTERNAL")?
         let kw_inh = intern_keyword(mut rt, "INHERITED")?
         Sys.pkg_set_keywords(rt.shared, kw_int, kw_ext, kw_inh)
-        sync_conditions_to_shared(mut rt)?
-        for i in 1..rt.packages.len() {
-            sync_pkg_to_shared(rt, i)
-            sync_pkg_symbols_to_shared(rt, i)
-        }
     }
     let rsp = ctx_get(rt, CTX_SAVED_RSP)
     let rbp = ctx_get(rt, CTX_SAVED_RBP)
@@ -695,13 +690,23 @@ fn prewarm_thread_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fai
             prewarm_one(mut rt, sym, rsp, rbp, count, top)?
         }
     }
-    // Sweep all already-interned LIBRARY_FUNCTION symbols across packages and lazy setters so
-    // worker threads never race on lazy `compile_library` (e.g. WAIT-READABLE, SLOT-BOUNDP,
-    // GET-INTERNAL-REAL-TIME, and CLOS/stream/ASDF/UIOP helpers).
-    for _pass in 0..8 {
+    // Sweep already-interned LIBRARY_FUNCTION symbols across packages and lazy setters so
+    // worker threads never race on lazy `compile_library`. Only rescan packages/setters
+    // whose size grew during the previous pass.
+    let pkg_lens: Vec<u64> = []
+    let setters_len: u64 = 0
+    for pass in 0..8 {
         let pending: Vec<u64> = []
-        for i in 1..rt.packages.len() {
-            if rt.packages[i].is_deleted { continue }
+        let n_pkgs = rt.packages.len()
+        for i in 1..n_pkgs {
+            if rt.packages[i].is_deleted {
+                if i - 1 >= pkg_lens.len() { pkg_lens.push(0) } else { pkg_lens[i - 1] = 0 }
+                continue
+            }
+            let cur_len = rt.packages[i].names.len()
+            let need_scan = pass == 0 || (i - 1 >= pkg_lens.len()) || pkg_lens[i - 1] != cur_len
+            if i - 1 >= pkg_lens.len() { pkg_lens.push(cur_len) } else { pkg_lens[i - 1] = cur_len }
+            if !need_scan { continue }
             for v in rt.packages[i].names.values_view() {
                 let sym = entry_symbol(v)
                 if is_undefined(rt, sym) && flags(sym) & LIBRARY_FUNCTION != 0 {
@@ -709,9 +714,13 @@ fn prewarm_thread_library(mut rt: Rt) needs { Sys, execmem.Sys, std.Unsafe } fai
                 }
             }
         }
-        for sym in rt.setters.values_view() {
-            if is_undefined(rt, sym) && flags(sym) & LIBRARY_FUNCTION != 0 {
-                pending.push(sym)
+        let cur_setters = rt.setters.len()
+        if pass == 0 || cur_setters != setters_len {
+            setters_len = cur_setters
+            for sym in rt.setters.values_view() {
+                if is_undefined(rt, sym) && flags(sym) & LIBRARY_FUNCTION != 0 {
+                    pending.push(sym)
+                }
             }
         }
         if pending.len() == 0 { break }
