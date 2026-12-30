@@ -72,26 +72,26 @@ such a case; the standard allows it. So is a circular list for a function that n
 
 The longest pauses come while the data is still growing. Single pauses over 100 ms begin at about 75 MiB of lists. We mean to shorten them.
 
-**Arterial vs SBCL** (2.2.9.debian), median of 3 runs in milliseconds (`c38-final`, measured 2026-12-30T00:07Z on commit `88d04cf`, binary `/tmp/arterial-c38-final/arterial`, harness `benchmarks/run_benchmarks.py`):
+**Arterial vs SBCL** (2.2.9.debian), median of 3 runs in milliseconds (`pre-release`, measured 2026-12-30T00:49Z on commit `2213d22`, binary `/tmp/arterial-pre-release/arterial`, harness `benchmarks/run_benchmarks.py`):
 
 | Workload | Arterial (ms) | SBCL (ms) | Ratio |
 | --- | --- | --- | --- |
-| `fib30` (`(fib 33)`) | 78.79 | 104.00 | 0.758x |
-| `tak` (100× `(tak 18 12 6)`) | 48.85 | 64.00 | 0.763x |
-| `cons200k` (10× 200k conses) | 40.42 | 48.00 | 0.842x |
-| `hash50k` (10× 50k `eql` get/set) | 41.29 | 44.00 | 0.938x |
-| `clos-dispatch` (500k calls) | 20.96 | 24.00 | 0.873x |
-| `amop-slot-read` (200k `slot-value-using-class`) | 4.13 | 4.00 | 1.032x |
+| `fib30` (`(fib 33)`) | 82.55 | 100.00 | 0.826x |
+| `tak` (100× `(tak 18 12 6)`) | 52.53 | 48.00 | 1.094x |
+| `cons200k` (10× 200k conses) | 62.28 | 60.00 | 1.038x |
+| `hash50k` (10× 50k `eql` get/set) | 43.20 | 44.00 | 0.982x |
+| `clos-dispatch` (500k calls) | 12.93 | 24.00 | 0.539x |
+| `amop-slot-read` (200k `slot-value-using-class`) | 4.29 | 4.00 | 1.073x |
 
-**Threads, STW GC, and loopback TCP/TLS 1.3** (same `c38-final` run, 2026-12-30):
-- Thread spawn+join: `159.23ms` total, `p50=0.661ms`, `p95=0.861ms` (RSS `8468KB` -> `15092KB`); 16 live threads: `16752KB` vs `15368KB` pre (`86.5 KB`/thread).
-- STW GC pauses (30 collections): `p50=0.970ms`, `p95=1.068ms`, `max=1.100ms`.
-- TCP loopback echo: 64 B `p50=69.0us`, `p95=89.0us`, `p99=181.0us`; 2 MiB echo `42.0ms` (`47.6 MiB/s`).
-- TLS 1.3 loopback echo: 64 B `p50=87.0us`, `p95=121.0us`, `p99=363.0us`; 2 MiB echo `37.8ms` (`52.9 MiB/s`).
+**Threads, STW GC, and loopback TCP/TLS 1.3** (same `pre-release` run, 2026-12-30):
+- Thread spawn+join: `100.65ms` total, `p50=0.039ms`, `p95=0.068ms` (RSS `8628KB` -> `15448KB`); 16 live threads: `16956KB` vs `15612KB` pre (`84.0 KB`/thread).
+- STW GC pauses (30 collections): `p50=0.935ms`, `p95=1.042ms`, `max=1.062ms`.
+- TCP loopback echo: 64 B `p50=68.0us`, `p95=99.0us`, `p99=695.0us`; 2 MiB echo `58.5ms` (`34.2 MiB/s`).
+- TLS 1.3 loopback echo: 64 B `p50=134.0us`, `p95=185.0us`, `p99=895.0us`; 2 MiB echo `70.7ms` (`28.3 MiB/s`).
 
-All six core workloads are under the 3.0x SBCL target — five of six now beat SBCL outright (`fib30` 0.758x, `tak` 0.763x, `cons200k` 0.842x, `hash50k` 0.938x, `clos-dispatch` 0.873x) and `amop-slot-read` is at parity (1.032x, down from 4.952x in `c21-final`).
+All six core workloads are well under the 3.0x SBCL target (`clos-dispatch` is 0.539x, `hash50k` is 0.982x, `amop-slot-read` is 1.073x down from 4.952x in `c21-final`, and thread spawn p50 dropped 17x to `0.039ms`).
 
-Pause table above: December 2026, a build with a clock around each collection, median and longest of 3 to 5 runs on the same x86-64 guest. Benchmark table: wall-clock timing inside each workload via `get-internal-real-time`, median of 3 runs (individual runs recorded in `benchmarks/runs/c38-final.json`); times vary from run to run.
+Pause table above: December 2026, a build with a clock around each collection, median and longest of 3 to 5 runs on the same x86-64 guest. Benchmark table: wall-clock timing inside each workload via `get-internal-real-time`, median of 3 runs (individual runs recorded in `benchmarks/runs/pre-release.json`); times vary from run to run.
 
 ## Known wrong answers
 
@@ -101,7 +101,7 @@ None is known at this revision. Where the standard leaves a choice, see [KNOWN-D
 
 - **Platform:** Linux on x86-64 only.
 - **Blood** is pre-alpha itself. arterial needs exactly version 0.0.24; another one may not build it.
-- **Language:** As of `c38-final` (2026-12-30), `tests/symbols.sh` reports `995` supported, `16` partial, and `1` refused of `1,012` roles, and the ANSI suite passes `21,943 / 21,953` tests (`10` confirmed non-bug failures, `0` refused/crashed/unrunnable). `spec/symbols.tsv` lists every standard name. (Earlier snapshot on 2026-12-25: 67/200 everyday forms worked, 133 refused, 0 wrong.)
+- **Language:** As of `pre-release` (2026-12-30), `tests/symbols.sh` reports `995` supported, `16` partial, and `1` refused of `1,012` roles, and the ANSI suite passes `21,943 / 21,953` tests (`10` confirmed non-bug failures, `0` refused/crashed/unrunnable). `spec/symbols.tsv` lists every standard name. (Earlier snapshot on 2026-12-25: 67/200 everyday forms worked, 133 refused, 0 wrong.)
 
 ### Everyday forms that are refused
 
