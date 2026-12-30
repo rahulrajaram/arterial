@@ -547,3 +547,97 @@ test "net reactor validation: blocking accept-nb, non-fixnum args, stale/foreign
         assert net_last_line(prog) == "(:BLK-ERR :BAD-EPOLL :BAD-READ :BAD-URING :FOREIGN-ERR T T :STALE-ERR)"
     } }
 }
+
+test "io_uring fixed files, multishot accept, and single-transition exec-batch" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(let* ((srv (arterial:tcp-listen 0 :host "127.0.0.1" :backlog 16))
+       (lfd (arterial:socket-fd srv))
+       (port (arterial:socket-local-port srv))
+       (ring (arterial:uring-open :entries 64 :max-slots 64 :buf-size 512))
+       (ops (make-array 60 :initial-element 0))
+       (cqes (make-array 64 :initial-element 0))
+       (fls (make-array 32 :initial-element 0))
+       (resp "PONG!")
+       (c1 nil)
+       (c2 nil)
+       (ff-ok nil)
+       (bad-op-err nil)
+       (acc-more-ok nil)
+       (echo-ok nil))
+  (unwind-protect
+      (progn
+        (arterial:socket-set-nodelay lfd t)
+        (setq ff-ok (arterial:uring-enable-fixed-files ring 64))
+        (arterial:uring-buf-put ring 63 0 resp)
+        ;; Invalid op code must be rejected cleanly.
+        (setf (svref ops 0) 99)
+        (setq bad-op-err
+              (handler-case
+                  (progn (arterial:uring-exec-batch ring ops 1 cqes 16 0 fls) :no-err)
+                (error () :bad-op)))
+        ;; Arm multishot direct fixed-file accept (op=1, off=1).
+        (setf (svref ops 0) 1 (svref ops 1) 0 (svref ops 2) lfd (svref ops 3) 1 (svref ops 4) 0 (svref ops 5) 100)
+        (arterial:uring-exec-batch ring ops 1 cqes 16 0 fls)
+        (setq c1 (arterial:tcp-connect "127.0.0.1" port :timeout-ms 2000))
+        (setq c2 (arterial:tcp-connect "127.0.0.1" port :timeout-ms 2000))
+        (let ((accepted 0)
+              (idxs (make-array 2 :initial-element -1)))
+          (tagbody acc-lp
+            (when (< accepted 2)
+              (let ((n (arterial:uring-exec-batch ring ops 0 cqes 16 1 fls)))
+                (dotimes (i n)
+                  (let ((res (svref cqes (* i 2)))
+                        (tag (svref cqes (+ (* i 2) 1)))
+                        (fl (svref fls i)))
+                    (when (= tag 100)
+                      (when (< res 0) (error (format nil "multishot accept failed: ~D" res)))
+                      (setf (svref idxs accepted) res)
+                      (when (= accepted 0)
+                        (setq acc-more-ok (/= (logand fl 2) 0)))
+                      (incf accepted)))))
+              (go acc-lp)))
+          ;; Send recv on both fixed-file indices in ONE batch transition.
+          (dotimes (k 2)
+            (let ((b (* k 6))
+                  (fx (svref idxs k)))
+              (setf (svref ops b) 2 (svref ops (+ b 1)) k (svref ops (+ b 2)) fx
+                    (svref ops (+ b 3)) 0 (svref ops (+ b 4)) 64 (svref ops (+ b 5)) (+ 200 k))))
+          (arterial:uring-exec-batch ring ops 2 cqes 16 0 fls)
+          (write-string "hi1" c1) (finish-output c1)
+          (write-string "hi2" c2) (finish-output c2)
+          (let ((got 0))
+            (tagbody rcv-lp
+              (when (< got 2)
+                (let ((n (arterial:uring-exec-batch ring ops 0 cqes 16 1 fls)))
+                  (dotimes (i n)
+                    (when (>= (svref cqes (+ (* i 2) 1)) 200) (incf got))))
+                (go rcv-lp))))
+          ;; Send response + close both fixed-file indices in ONE batch transition.
+          (dotimes (k 2)
+            (let ((b (* k 6))
+                  (fx (svref idxs k)))
+              (setf (svref ops b) 3 (svref ops (+ b 1)) 63 (svref ops (+ b 2)) fx
+                    (svref ops (+ b 3)) 0 (svref ops (+ b 4)) (length resp) (svref ops (+ b 5)) (+ 300 k))))
+          (arterial:uring-exec-batch ring ops 2 cqes 16 2 fls)
+          (dotimes (k 2)
+            (let ((b (* k 6))
+                  (fx (svref idxs k)))
+              (setf (svref ops b) 4 (svref ops (+ b 1)) 0 (svref ops (+ b 2)) fx
+                    (svref ops (+ b 3)) 0 (svref ops (+ b 4)) 0 (svref ops (+ b 5)) (+ 400 k))))
+          (arterial:uring-exec-batch ring ops 2 cqes 16 2 fls)
+          (let ((b1 (make-array 5 :element-type '(unsigned-byte 8) :initial-element 0))
+                (b2 (make-array 5 :element-type '(unsigned-byte 8) :initial-element 0)))
+            (read-sequence b1 c1)
+            (read-sequence b2 c2)
+            (setq echo-ok (and (= (aref b1 0) 80) (= (aref b1 4) 33)
+                               (= (aref b2 0) 80) (= (aref b2 4) 33))))))
+    (when c1 (ignore-errors (close c1)))
+    (when c2 (ignore-errors (close c2)))
+    (ignore-errors (arterial:uring-close ring))
+    (ignore-errors (arterial:socket-close srv)))
+  (list ff-ok bad-op-err acc-more-ok echo-ok))
+"#
+        assert net_last_line(prog) == "(T :BAD-OP T T)"
+    } }
+}

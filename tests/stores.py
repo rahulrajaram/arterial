@@ -77,7 +77,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('weak','update_weak_tables',r'entries\.(key|value)_at\(i\)|table - TAG_OBJECT \+ TABLE_(COUNT|INDEXED)','the collector'),
  ('net','net_put_cstr|net_clear_err|net_put_data','.*','bytes for the system, outside the heap'),
  ('net','net_make_byte_vector',r'at \+ 8 \+ i \* 8','an object being made'),
- ('net','net_request',r'vec_at \+ 8 \+ i \* 8','an object being made'),
+ ('net','net_request',r'vec_at \+ 8 \+ i \* 8|std\.ffi\.MutPtr\.from_raw<i64>\(databuf \+ k \* 8\)\.write\(val\)','an object being made or scratch buffer outside the heap'),
  ('ffi','ffi_clear_err|ffi_put_cstr|ffi_alloc_cstr|ffi_request|ffi_callback_dispatch_inner','.*','bytes for the system, outside the heap'),
  ('ffi','ffi_make_ptr_with_tag',r'at \+ (8|16)','an object being made'),
  ('compile|exits','.*',r'x64\.at_index\((tmp2|\.Rsi|\.R11|\.R10), (tmp1|\.Rdx|\.R10|\.Rsi), \.Eight, 0\)','per-thread TLS dynamic binding array'),

@@ -46,7 +46,7 @@ fn net_mark(name: str) -> u64 {
         | "URING-OPEN" | "URING-CLOSE"
         | "URING-BUF-PUT" | "URING-BUF-MEMMOVE" | "URING-BUF-FIND4"
         | "URING-PREP-ACCEPT" | "URING-PREP-RECV" | "URING-PREP-SEND"
-        | "URING-PREP-CLOSE" | "URING-SUBMIT-WAIT"
+        | "URING-PREP-CLOSE" | "URING-SUBMIT-WAIT" | "URING-ENABLE-FIXED-FILES" | "URING-EXEC-BATCH"
         | "TLS-CONNECT" | "TLS-ACCEPT" | "TLS-CLOSE" => LIBRARY_FUNCTION
         _ => 0
     }
@@ -729,6 +729,76 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             }
             .Value(n * 2)
         }
+        .UringEnableFixedFiles => {
+            let handle = net_fixnum(argument(rt, 2, 0)) ?? return net_error(mut rt, "uring-enable-fixed-files: handle must be a fixnum")?
+            let max_files = net_fixnum_i32(argument(rt, 2, 1)) ?? return net_error(mut rt, "uring-enable-fixed-files: max-files must be a fixnum")?
+            let rc = Sys.uring_enable_fixed_files(handle, max_files, errbuf, NET_ERR_LEN)
+            if rc < 0 { return net_buf_error(mut rt, "uring-enable-fixed-files failed")? }
+            .Value(rt.t)
+        }
+        .UringExecBatch => {
+            let handle = net_fixnum(argument(rt, 7, 0)) ?? return net_error(mut rt, "uring-exec-batch: handle must be a fixnum")?
+            let ops_vec = argument(rt, 7, 1)
+            let op_count_i = net_fixnum_i32(argument(rt, 7, 2)) ?? return net_error(mut rt, "uring-exec-batch: op-count must be a fixnum")?
+            let ev_vec = argument(rt, 7, 3)
+            let max_raw = net_fixnum(argument(rt, 7, 4)) ?? return net_error(mut rt, "uring-exec-batch: max-cqes must be a fixnum")?
+            let min_c = net_fixnum_i32(argument(rt, 7, 5)) ?? return net_error(mut rt, "uring-exec-batch: min-complete must be a fixnum")?
+            let flags_vec = argument(rt, 7, 6)
+            if !is_row(ops_vec) { return net_error(mut rt, "uring-exec-batch: ops must be a vector")? }
+            if !is_row(ev_vec) { return net_error(mut rt, "uring-exec-batch: cqe buffer must be a vector")? }
+            if op_count_i < 0 || op_count_i > 512 { return net_error(mut rt, "uring-exec-batch: op-count must be in 0..512")? }
+            if max_raw < 0 { return net_error(mut rt, "uring-exec-batch: max-cqes must be non-negative")? }
+            let op_count = op_count_i.to_u64()
+            if row_length(ops_vec) < op_count * 6 { return net_error(mut rt, "uring-exec-batch: ops vector too short")? }
+            let cap_pairs = row_length(ev_vec) / 2
+            let max_ev = std.num.min(std.num.min(max_raw.to_u64(), cap_pairs), 1024u64)
+            let want_flags = flags_vec != rt.nil
+            if want_flags {
+                if !is_row(flags_vec) || row_length(flags_vec) < max_ev {
+                    return net_error(mut rt, "uring-exec-batch: flags-vec must be NIL or a vector of length >= max-cqes")?
+                }
+            }
+            // Copy ops tuples into databuf (512 * 48 = 24576 bytes <= 49152 bytes available).
+            let ops_base = if is_vector(ops_vec) { ops_vec } else { storage_of(ops_vec) }
+            let ops_off = if is_vector(ops_vec) { 0u64 } else { vector_offset(ops_vec) }
+            let k: u64 = 0
+            while k < op_count * 6 {
+                let elem = load(ops_base - TAG_OBJECT + 8 + (ops_off + k) * 8)
+                let val = net_fixnum(elem) ?? return net_error(mut rt, "uring-exec-batch: op tuple element must be a fixnum")?
+                std.ffi.MutPtr.from_raw<i64>(databuf + k * 8).write(val)
+                k += 1
+            }
+            let out_flags_ptr: u64 = if want_flags { databuf + 24576 } else { 0 }
+            if min_c > 0 { net_enter_blocked(rt) }
+            let got = Sys.uring_exec_batch(handle, databuf, op_count_i, databuf, out_flags_ptr, max_ev.to_i32(), min_c, errbuf, NET_ERR_LEN)
+            if min_c > 0 { net_leave_blocked(mut rt) }
+            if got < 0 { return net_buf_error(mut rt, "uring-exec-batch failed")? }
+            let n = got.to_u64()
+            let dst_vec = argument(rt, 7, 3)
+            let base_vec = if is_vector(dst_vec) { dst_vec } else { storage_of(dst_vec) }
+            let off = if is_vector(dst_vec) { 0u64 } else { vector_offset(dst_vec) }
+            let fbase_vec: u64 = if want_flags {
+                let fv = argument(rt, 7, 6)
+                if is_vector(fv) { fv } else { storage_of(fv) }
+            } else { 0 }
+            let foff: u64 = if want_flags {
+                let fv = argument(rt, 7, 6)
+                if is_vector(fv) { 0u64 } else { vector_offset(fv) }
+            } else { 0 }
+            let i: u64 = 0
+            while i < n {
+                let res_v = load(databuf + i * 16)
+                let tag_v = load(databuf + i * 16 + 8)
+                set_cell(base_vec - TAG_OBJECT + 8 + (off + i * 2) * 8, (res_v.to_i64() * 2).to_u64())
+                set_cell(base_vec - TAG_OBJECT + 8 + (off + i * 2 + 1) * 8, (tag_v.to_i64() * 2).to_u64())
+                if want_flags {
+                    let fl = std.ffi.MutPtr.from_raw<u32>(out_flags_ptr + i * 4).read().to_u64()
+                    set_cell(fbase_vec - TAG_OBJECT + 8 + (foff + i) * 8, (fl.to_i64() * 2).to_u64())
+                }
+                i += 1
+            }
+            .Value(n * 2)
+        }
         _ => {
             assert false
             .Value(rt.nil)
@@ -1218,6 +1288,10 @@ fn net_symbol_text(rt: Rt, s: u64) -> Option<str> needs { std.Unsafe } {
   (%net-ok (%uring-prep-close ring fd tag)))"#)
         "URING-SUBMIT-WAIT" => .Some(r#"(defun arterial:uring-submit-wait (ring cqe-vec max-cqes &optional (min-complete 1))
   (%net-ok (%uring-submit-wait ring cqe-vec max-cqes min-complete)))"#)
+        "URING-ENABLE-FIXED-FILES" => .Some(r#"(defun arterial:uring-enable-fixed-files (ring max-files)
+  (%net-ok (%uring-enable-fixed-files ring max-files)))"#)
+        "URING-EXEC-BATCH" => .Some(r#"(defun arterial:uring-exec-batch (ring ops op-count cqe-vec max-cqes &optional (min-complete 1) flags-vec)
+  (%net-ok (%uring-exec-batch ring ops op-count cqe-vec max-cqes min-complete flags-vec)))"#)
         _ => .None
     }
 }

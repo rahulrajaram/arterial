@@ -1390,6 +1390,7 @@ typedef struct {
     struct io_uring_cqe *cqes;
     uint32_t pending;
     uint64_t in_flight;
+    int32_t fixed_files;
     uint64_t max_slots;
     uint64_t buf_size;
     uint8_t *bufs;
@@ -1577,6 +1578,7 @@ int64_t art_uring_open(int32_t entries, int32_t max_slots, int32_t buf_size, cha
     u->cqes = (struct io_uring_cqe *)((char *)cq_ptr + p.cq_off.cqes);
     u->pending = 0;
     u->in_flight = 0;
+    u->fixed_files = 0;
     u->max_slots = (uint64_t)max_slots;
     u->buf_size = (uint64_t)buf_size;
     u->bufs = bufs;
@@ -1646,6 +1648,7 @@ int32_t art_uring_close(int64_t handle, char *errbuf, uint64_t errlen) {
     u->bufs = NULL;
     u->pending = 0;
     u->in_flight = 0;
+    u->fixed_files = 0;
     atomic_store_explicit(&u->gen, 0, memory_order_release);
     atomic_store_explicit(&u->owner_tid, 0, memory_order_release);
     atomic_store_explicit(&u->closing, 0, memory_order_release);
@@ -1735,6 +1738,7 @@ int32_t art_uring_prep_recv(int64_t handle, int32_t slot, int32_t fd, uint64_t o
     }
     sqe->opcode = IORING_OP_RECV;
     sqe->fd = fd;
+    if (u->fixed_files > 0) sqe->flags = IOSQE_FIXED_FILE;
     sqe->addr = (uint64_t)(uintptr_t)(u->bufs + (uint64_t)slot * u->buf_size + offset);
     sqe->len = (uint32_t)len;
     sqe->user_data = tag;
@@ -1756,6 +1760,7 @@ int32_t art_uring_prep_send(int64_t handle, int32_t slot, int32_t fd, uint64_t o
     }
     sqe->opcode = IORING_OP_SEND;
     sqe->fd = fd;
+    if (u->fixed_files > 0) sqe->flags = IOSQE_FIXED_FILE;
     sqe->addr = (uint64_t)(uintptr_t)(u->bufs + (uint64_t)slot * u->buf_size + offset);
     sqe->len = (uint32_t)len;
     sqe->msg_flags = MSG_NOSIGNAL;
@@ -1770,6 +1775,10 @@ int32_t art_uring_prep_close(int64_t handle, int32_t fd, uint64_t tag, char *err
         art_set_err(errbuf, errlen, "uring-prep-close: invalid ring or fd");
         return ART_ERR;
     }
+    if (u->fixed_files > 0 && fd >= u->fixed_files) {
+        art_set_err(errbuf, errlen, "uring-prep-close: fixed file index out of range");
+        return ART_ERR;
+    }
     struct io_uring_sqe *sqe = NULL;
     uint32_t idx = 0, tail = 0;
     if (art_uring_reserve_sqe(u, &sqe, &idx, &tail) != 0) {
@@ -1777,7 +1786,12 @@ int32_t art_uring_prep_close(int64_t handle, int32_t fd, uint64_t tag, char *err
         return ART_ERR;
     }
     sqe->opcode = IORING_OP_CLOSE;
-    sqe->fd = fd;
+    if (u->fixed_files > 0) {
+        sqe->fd = 0;
+        sqe->file_index = (uint32_t)fd + 1;
+    } else {
+        sqe->fd = fd;
+    }
     sqe->user_data = tag;
     art_uring_commit_sqe(u, idx, tail);
     return ART_OK;
@@ -1835,6 +1849,194 @@ int64_t art_uring_submit_wait(int64_t handle, uint64_t *out_pairs, int32_t max_c
     }
     atomic_store_explicit((_Atomic uint32_t *)u->cq_head, head, memory_order_release);
     if ((uint64_t)n <= u->in_flight) u->in_flight -= (uint64_t)n;
+    else u->in_flight = 0;
+    return (int64_t)n;
+}
+
+int32_t art_uring_enable_fixed_files(int64_t handle, int32_t max_files, char *errbuf, uint64_t errlen) {
+    art_uring *u = art_uring_get_owned(handle);
+    if (!u) {
+        art_set_err(errbuf, errlen, "uring-enable-fixed-files: invalid, stale, or foreign ring handle");
+        return ART_ERR;
+    }
+    if (max_files <= 0 || max_files > 65536) {
+        art_set_err(errbuf, errlen, "uring-enable-fixed-files: max-files must be in 1..65536");
+        return ART_ERR;
+    }
+    if (u->fixed_files != 0) {
+        art_set_err(errbuf, errlen, "uring-enable-fixed-files: fixed files already enabled");
+        return ART_ERR;
+    }
+    if (u->pending != 0 || u->in_flight != 0) {
+        art_set_err(errbuf, errlen, "uring-enable-fixed-files: ring must be idle before registering files");
+        return ART_ERR;
+    }
+    struct io_uring_rsrc_register reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.nr = (uint32_t)max_files;
+    reg.flags = IORING_RSRC_REGISTER_SPARSE;
+    if (art_sys_io_uring_register(u->ring_fd, IORING_REGISTER_FILES2, &reg, sizeof(reg)) != 0) {
+        art_set_errno_err(errbuf, errlen, "uring-enable-fixed-files", errno);
+        return ART_ERR;
+    }
+    u->fixed_files = max_files;
+    return ART_OK;
+}
+
+// Single-transition batch prep + submit + wait.
+// `ops` holds `op_count` 6-tuples of int64: [op, slot, fd, offset, len, tag].
+// op: 1=accept (offset=1 enables multishot; direct fixed-file when enabled), 2=recv, 3=send, 4=close.
+int64_t art_uring_exec_batch(
+    int64_t handle, const int64_t *ops, int32_t op_count,
+    uint64_t *out_pairs, uint32_t *out_flags, int32_t max_cqes, int32_t min_complete,
+    char *errbuf, uint64_t errlen
+) {
+    art_uring *u = art_uring_get_owned(handle);
+    if (!u) {
+        art_set_err(errbuf, errlen, "uring-exec-batch: invalid, stale, or foreign ring handle");
+        return ART_ERR;
+    }
+    if (op_count < 0 || op_count > 512) {
+        art_set_err(errbuf, errlen, "uring-exec-batch: op-count must be in 0..512");
+        return ART_ERR;
+    }
+    if (max_cqes < 0) max_cqes = 0;
+    if (max_cqes > 1024) max_cqes = 1024;
+    if (min_complete < 0) min_complete = 0;
+
+    // Validate every op before mutating SQEs so a bad tuple leaves the ring unchanged.
+    uint64_t max_slots = u->max_slots;
+    uint64_t buf_size = u->buf_size;
+    int32_t fixed = u->fixed_files;
+    for (int32_t i = 0; i < op_count; i++) {
+        const int64_t *t = ops + (size_t)i * 6;
+        int64_t op = t[0], slot = t[1], fd = t[2], off = t[3], len = t[4];
+        if (op == 1) {
+            if (fd < 0) { art_set_err(errbuf, errlen, "uring-exec-batch: accept fd invalid"); return ART_ERR; }
+        } else if (op == 2 || op == 3) {
+            if (slot < 0 || (uint64_t)slot >= max_slots || fd < 0 || (fixed > 0 && fd >= fixed) ||
+                off < 0 || len < 0 || (uint64_t)off > buf_size || (uint64_t)len > buf_size - (uint64_t)off) {
+                art_set_err(errbuf, errlen, "uring-exec-batch: recv/send slot, fd, or range invalid");
+                return ART_ERR;
+            }
+        } else if (op == 4) {
+            if (fd < 0 || (fixed > 0 && fd >= fixed)) {
+                art_set_err(errbuf, errlen, "uring-exec-batch: close fd invalid");
+                return ART_ERR;
+            }
+        } else {
+            art_set_err(errbuf, errlen, "uring-exec-batch: unknown op code");
+            return ART_ERR;
+        }
+    }
+
+    if (op_count > 0) {
+        uint32_t sq_cap = *u->sq_mask + 1;
+        uint32_t head = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
+        uint32_t tail = *u->sq_tail;
+        if (tail - head + (uint32_t)op_count > sq_cap) {
+            if (art_uring_flush_pending(u) < 0) {
+                art_set_errno_err(errbuf, errlen, "uring-exec-batch flush", errno);
+                return ART_ERR;
+            }
+            head = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
+            tail = *u->sq_tail;
+            if (tail - head + (uint32_t)op_count > sq_cap) {
+                art_set_err(errbuf, errlen, "uring-exec-batch: submission queue full");
+                return ART_ERR;
+            }
+        }
+        uint32_t mask = *u->sq_mask;
+        uint8_t *bufs = u->bufs;
+        for (int32_t i = 0; i < op_count; i++) {
+            const int64_t *t = ops + (size_t)i * 6;
+            uint32_t idx = tail & mask;
+            struct io_uring_sqe *sqe = &u->sqes[idx];
+            memset(sqe, 0, sizeof(*sqe));
+            int64_t op = t[0];
+            if (op == 1) {
+                sqe->opcode = IORING_OP_ACCEPT;
+                sqe->fd = (int32_t)t[2];
+                sqe->accept_flags = (fixed > 0) ? SOCK_NONBLOCK : (SOCK_NONBLOCK | SOCK_CLOEXEC);
+                if (t[3] != 0) sqe->ioprio = IORING_ACCEPT_MULTISHOT;
+                if (fixed > 0) sqe->file_index = IORING_FILE_INDEX_ALLOC;
+            } else if (op == 2) {
+                sqe->opcode = IORING_OP_RECV;
+                sqe->fd = (int32_t)t[2];
+                if (fixed > 0) sqe->flags = IOSQE_FIXED_FILE;
+                sqe->addr = (uint64_t)(uintptr_t)(bufs + (uint64_t)t[1] * buf_size + (uint64_t)t[3]);
+                sqe->len = (uint32_t)t[4];
+            } else if (op == 3) {
+                sqe->opcode = IORING_OP_SEND;
+                sqe->fd = (int32_t)t[2];
+                if (fixed > 0) sqe->flags = IOSQE_FIXED_FILE;
+                sqe->addr = (uint64_t)(uintptr_t)(bufs + (uint64_t)t[1] * buf_size + (uint64_t)t[3]);
+                sqe->len = (uint32_t)t[4];
+                sqe->msg_flags = MSG_NOSIGNAL;
+            } else {
+                sqe->opcode = IORING_OP_CLOSE;
+                if (fixed > 0) {
+                    sqe->fd = 0;
+                    sqe->file_index = (uint32_t)t[2] + 1;
+                } else {
+                    sqe->fd = (int32_t)t[2];
+                }
+            }
+            sqe->user_data = (uint64_t)t[5];
+            u->sq_array[idx] = idx;
+            tail++;
+        }
+        atomic_store_explicit((_Atomic uint32_t *)u->sq_tail, tail, memory_order_release);
+        u->pending += (uint32_t)op_count;
+        u->in_flight += (uint64_t)op_count;
+    }
+
+    int rfd = u->ring_fd;
+    uint32_t to_sub = u->pending;
+    uint32_t flags = (min_complete > 0) ? IORING_ENTER_GETEVENTS : 0;
+    uint32_t submitted = 0;
+    if (to_sub > 0 || min_complete > 0) {
+        for (;;) {
+            int rc = art_sys_io_uring_enter(rfd, to_sub - submitted, (uint32_t)min_complete, flags);
+            if (rc >= 0) {
+                submitted += (uint32_t)rc;
+                if (submitted >= to_sub) break;
+                if (min_complete > 0) break;
+                continue;
+            }
+            if (errno == EINTR) {
+                if (min_complete > 0) break;
+                continue;
+            }
+            if (errno == EAGAIN) break;
+            int e = errno;
+            if (submitted > 0) {
+                u->pending = (submitted >= u->pending) ? 0 : (u->pending - submitted);
+            }
+            art_set_errno_err(errbuf, errlen, "uring-exec-batch enter", e);
+            return ART_ERR;
+        }
+    }
+    if (submitted > 0) {
+        u->pending = (submitted >= u->pending) ? 0 : (u->pending - submitted);
+    }
+    if (max_cqes == 0) return 0;
+    uint32_t head = *u->cq_head;
+    uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)u->cq_tail, memory_order_acquire);
+    uint32_t mask = *u->cq_mask;
+    int32_t n = 0;
+    uint64_t finished = 0;
+    while (head != tail && n < max_cqes) {
+        struct io_uring_cqe *cqe = &u->cqes[head & mask];
+        out_pairs[2 * n] = (uint64_t)(int64_t)cqe->res;
+        out_pairs[2 * n + 1] = cqe->user_data;
+        if (out_flags) out_flags[n] = cqe->flags;
+        if (!(cqe->flags & IORING_CQE_F_MORE)) finished++;
+        head++;
+        n++;
+    }
+    atomic_store_explicit((_Atomic uint32_t *)u->cq_head, head, memory_order_release);
+    if (finished <= u->in_flight) u->in_flight -= finished;
     else u->in_flight = 0;
     return (int64_t)n;
 }
