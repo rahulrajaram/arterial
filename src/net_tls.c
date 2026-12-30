@@ -220,7 +220,7 @@ static int art_resolve_addr(const char *host, int32_t port, int socktype, int pa
     return 0;
 }
 
-int64_t art_tcp_listen(const char *host, int32_t port, int32_t backlog, char *errbuf, uint64_t errlen) {
+int64_t art_tcp_listen(const char *host, int32_t port, int32_t backlog, int32_t reuseport, char *errbuf, uint64_t errlen) {
     if (backlog <= 0) backlog = 128;
     struct addrinfo *res = NULL;
     if (art_resolve_addr(host, port, SOCK_STREAM, 1, &res, errbuf, errlen) != 0) {
@@ -236,6 +236,9 @@ int64_t art_tcp_listen(const char *host, int32_t port, int32_t backlog, char *er
         }
         int one = 1;
         (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (reuseport) {
+            (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+        }
         if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, backlog) == 0) {
             break;
         }
