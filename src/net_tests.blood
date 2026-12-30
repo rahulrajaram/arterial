@@ -408,3 +408,60 @@ test "epoll multiplexes nonblocking TCP accept, zero-copy read/write, EAGAIN, an
         assert net_last_line(prog) == "(NIL 0 NIL 8 8 T 8)"
     } }
 }
+
+test "io_uring reactor handles nonblocking TCP accept, pinned-buffer recv/send, find4, memmove, and close" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(let* ((srv (arterial:tcp-listen 0 :host "127.0.0.1" :backlog 64))
+       (lfd (arterial:socket-fd srv))
+       (port (arterial:socket-local-port srv))
+       (ring (arterial:uring-open :entries 64 :max-slots 16 :buf-size 1024))
+       (cqes (make-array 64 :initial-element 0))
+       (req "GET /ping")
+       (delim #x0d0a0d0a)
+       (resp (concatenate 'string "OK!" (string #\Return) (string #\Newline)))
+       (cli nil)
+       (cfd -1)
+       (find-res -9)
+       (got-bytes "")
+       (op-accept 1)
+       (op-recv 2)
+       (op-send 3)
+       (op-close 4))
+  (unwind-protect
+      (progn
+        (arterial:uring-buf-put ring 15 0 resp)
+        (arterial:uring-prep-accept ring lfd (logior (ash op-accept 32) lfd))
+        (setq cli (arterial:tcp-connect "127.0.0.1" port :timeout-ms 2000))
+        (let ((n (arterial:uring-submit-wait ring cqes 16 1)))
+          (when (= n 1)
+            (setq cfd (svref cqes 0))))
+        (arterial:uring-prep-recv ring 0 cfd 0 1024 (logior (ash op-recv 32) cfd))
+        (arterial:uring-submit-wait ring cqes 16 0)
+        (write-string (concatenate 'string req (string #\Return) (string #\Newline) (string #\Return) (string #\Newline) "xy") cli)
+        (finish-output cli)
+        (let ((nr 0))
+          (let ((n (arterial:uring-submit-wait ring cqes 16 1)))
+            (when (= n 1) (setq nr (svref cqes 0))))
+          (setq find-res (arterial:uring-buf-find4 ring 0 0 nr delim))
+          (when (> find-res 0)
+            (arterial:uring-buf-memmove ring 0 0 find-res (- nr find-res)))
+          (arterial:uring-prep-send ring 15 cfd 0 (length resp) (logior (ash op-send 32) cfd))
+          (arterial:uring-submit-wait ring cqes 16 1)
+          (let ((rbuf (make-array (length resp) :element-type '(unsigned-byte 8) :initial-element 0)))
+            (read-sequence rbuf cli)
+            (let ((s (make-string (length resp))))
+              (dotimes (i (length resp)) (setf (char s i) (code-char (aref rbuf i))))
+              (setq got-bytes s)))
+          (arterial:uring-prep-close ring cfd (logior (ash op-close 32) cfd))
+          (arterial:uring-submit-wait ring cqes 16 1)
+          (setq cfd -1)
+          (list (> nr 0) find-res (equal got-bytes resp))))
+    (when (>= cfd 0) (ignore-errors (arterial:socket-close cfd)))
+    (when cli (ignore-errors (close cli)))
+    (ignore-errors (arterial:uring-close ring))
+    (ignore-errors (arterial:socket-close srv))))
+"#
+        assert net_last_line(prog) == "(T 13 T)"
+    } }
+}
