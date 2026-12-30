@@ -6316,11 +6316,13 @@ fn unwrap_vector(mut f: Fn, t: Tree, args: List) {
 ///
 /// Leaves the table in r8, the key in r9, the store in r10, the number of slots less 1 in r11, the index in rax, the
 /// hash in rdx, the number of the last slot looked at in rsi and, if there is an entry, twice its number plus 2 in rdi.
-fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
-    f.a.load(.Rax, slot(f.depth - 1))
+/// Probes a table in `r8` for key in `r9` when compared as a word. Goes to `slow` if the host has to do it,
+/// and to `absent` without an entry. Leaves `r8`/`r9`/`r10` (store)/`r11` (mask)/`rax` (index)/`rdx` (hash)/
+/// `rsi` (slot)/`rdi` (2*entry+2 on hit).
+fn emit_probe_regs(mut f: Fn, slow: x64.Label, absent: x64.Label) {
+    f.a.mov(.Rax, .R8)
     compare_tag(mut f, TAG_OBJECT)
     f.a.jump_if(.NotEqual, slow)
-    f.a.mov(.R8, .Rax)
     // Load the full 64-bit table header once to check KIND_TABLE and reject weak tables (non-zero header_bytes).
     f.a.load(.Rcx, object_cell(.R8, 0))
     f.a.mov32(.Rdx, .Rcx)
@@ -6330,7 +6332,6 @@ fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
     f.a.shift(.Right, .Rcx, 36)
     f.a.test(.Rcx, .Rcx)
     f.a.jump_if(.NotEqual, slow)
-    f.a.load(.R9, slot(f.depth - 2))
     // Fixnums are hashed and compared identically as a word under EQ, EQL, EQUAL and EQUALP
     // (on mismatch under EQUALP, the probe loop falls back to `slow` for e.g. 1 vs 1.0).
     let is_word = f.a.new_label()
@@ -6412,12 +6413,33 @@ fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
     f.a.bind(found)
 }
 
+fn emit_probe(mut f: Fn, slow: x64.Label, absent: x64.Label) {
+    f.a.load(.R8, slot(f.depth - 1))
+    f.a.load(.R9, slot(f.depth - 2))
+    emit_probe_regs(mut f, slow, absent)
+}
+
 /// The key, at 0, or the value, at 8, of the entry that `emit_probe` found.
 fn probed_cell(part: u64) -> x64.Mem { x64.at_index(.R10, .Rdi, .Eight, (STORE_ENTRIES + part).to_i64() - TAG_OBJECT.to_i64() - 16) }
+
+fn emit_probe_leaf(mut f: Fn, t: Tree, dst: x64.Reg, node: u64) {
+    match t.nodes[node].node {
+        .Nil => f.a.mov(dst, NIL)
+        .Literal(v) => emit_literal_to(mut f, dst, v)
+        .Constant(at) => f.a.load_absolute(dst, at)
+        .Variable(v) => {
+            emit_variable(mut f, t, dst, v)
+            if t.is_boxed(v) { f.a.load(dst, box_value(dst)) }
+        }
+        _ => assert false
+    }
+}
 
 /// Inline GETHASH with 2 or 3 arguments. Preserves exact multiple values and delegates non-tables to the GETHASH function.
 @inline(never) fn gen_gethash(mut f: Fn, t: Tree, args: List, function: u64, wants_all: bool) fails { Refused } {
     let depth = f.depth
+    let table_is_leaf = is_reg_safe_leaf(t, args, 1)
+    let key_is_leaf = is_reg_safe_leaf(t, args, 0)
     gen_child(mut f, t, args, 0)?
     push_value(mut f)?
     gen_child(mut f, t, args, 1)?
@@ -6434,7 +6456,13 @@ fn probed_cell(part: u64) -> x64.Mem { x64.at_index(.R10, .Rdi, .Eight, (STORE_E
     let found_val = f.a.new_label()
     let absent_val = f.a.new_label()
     let done = f.a.new_label()
-    emit_probe(mut f, slow, absent)
+    if table_is_leaf && key_is_leaf {
+        emit_probe_leaf(mut f, t, .R8, t.children[args.at + 1])
+        emit_probe_leaf(mut f, t, .R9, t.children[args.at])
+        emit_probe_regs(mut f, slow, absent)
+    } else {
+        emit_probe(mut f, slow, absent)
+    }
     f.a.load(.Rax, probed_cell(8))
     f.a.jump(found_val)
     f.a.bind(slow)
@@ -6550,8 +6578,7 @@ fn probed_cell(part: u64) -> x64.Mem { x64.at_index(.R10, .Rdi, .Eight, (STORE_E
     f.a.store(object_cell(.R8, TABLE_INDEXED), .Rcx)
     f.a.bind(is_lasting)
     // slot32(hash, entry): (hash & 0xff00_0000) | (entry + 1)
-    f.a.shift(.Right, .Rdx, 24)
-    f.a.shift(.Left, .Rdx, 24)
+    f.a.alu32_imm(.And, .Rdx, -16777216)
     f.a.mov(.Rcx, .Rdi)
     f.a.shift(.Right, .Rcx, 1)
     f.a.alu_imm(.Add, .Rcx, 1)
