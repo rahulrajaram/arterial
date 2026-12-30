@@ -33,6 +33,16 @@
 #define ARTERIAL_MAX_THREADS     4096ULL
 #define ARTERIAL_MAX_VALUES      64ULL
 #define ARTERIAL_ERR_MSG_CAP     256ULL
+#define ARTERIAL_POOL_CAP        16u
+#define ARTERIAL_POOL_IDLE_NS    (2000000000ULL)
+#define ARTERIAL_SPIN_ITERS      500u
+#define ARTERIAL_MUTEX_SPIN_ITERS 100u
+
+#if defined(__x86_64__) || defined(_M_X64)
+#define ARTERIAL_CPU_PAUSE() __builtin_ia32_pause()
+#else
+#define ARTERIAL_CPU_PAUSE() ((void)0)
+#endif
 
 // Symbol layout constants (must match src/object.blood & src/standard.blood & src/heap.blood).
 #define ARTERIAL_TAG_SYMBOL      3ULL
@@ -146,6 +156,7 @@ typedef struct ArterialCondType {
 } ArterialCondType;
 
 typedef struct ArterialShared ArterialShared;
+typedef struct ArterialPoolWorker ArterialPoolWorker;
 
 typedef struct ArterialThread {
     ArterialShared *shared;
@@ -160,13 +171,14 @@ typedef struct ArterialThread {
 
     _Atomic uint32_t state;
     _Atomic uint32_t alive;
-    uint32_t finished;
+    _Atomic uint32_t finished;
     uint32_t joined;
     uint32_t freed;
     uint32_t resources_freed;
     uint32_t join_waiters;
     uint32_t waiting;
     uint32_t is_main;
+    uint32_t is_pooled;
 
     // GC-traced per-thread roots.
     uint64_t entry_fn;
@@ -232,6 +244,23 @@ typedef struct CtxLayout {
     uint64_t near_exits;
     uint64_t far_exits;
 } CtxLayout;
+
+struct ArterialPoolWorker {
+    pthread_t tid;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    uint64_t ctx;
+    uint64_t ctx_size;
+    uint64_t stack_base;
+    uint64_t stack_end;
+    uint64_t *tls;
+    uint64_t *held_base;
+    ArterialThread *active_thread;
+    uint32_t shutdown;
+    uint32_t has_job;
+    ArterialShared *shared;
+    struct ArterialPoolWorker *next_idle;
+};
 
 struct ArterialShared {
     // Heap geometry (guarded by gc_mutex during GC; bump is atomic for TLAB refills).
@@ -330,7 +359,18 @@ struct ArterialShared {
     pthread_cond_t gc_resume_cond;
     pthread_cond_t thread_done_cond;
     _Atomic uint32_t safepoint_requested;
+    _Atomic uint32_t gc_active;
+    _Atomic uint32_t gc_coord_sleeping;
+    uint32_t gc_resume_waiters;
+    uint32_t join_sleeping_count;
     uint32_t gc_in_progress;
+
+    // Reusable idle OS-thread pool (leaf mutex; never acquire gc_mutex while holding pool_mutex).
+    pthread_mutex_t pool_mutex;
+    ArterialPoolWorker *idle_pool_head;
+    uint32_t idle_pool_count;
+    uint32_t pool_shutting_down;
+    struct ArterialShared *shared_next;
 
     // Metadata & IO mutexes.
     pthread_mutex_t meta_mutex;
@@ -436,11 +476,21 @@ static void copy_name(char *dst, uint64_t *len_out, uint64_t src_ptr, uint64_t s
     *len_out = src_len;
 }
 
+static void arterial_timespec_add_ns(struct timespec *ts, uint64_t timeout_ns);
+
+static inline void gc_mutex_lock_spin(pthread_mutex_t *m) {
+    for (uint32_t i = 0; i < ARTERIAL_MUTEX_SPIN_ITERS; i++) {
+        if (pthread_mutex_trylock(m) == 0) return;
+        ARTERIAL_CPU_PAUSE();
+    }
+    pthread_mutex_lock(m);
+}
+
 static uint64_t count_unparked_others_locked(ArterialShared *s, ArterialThread *self) {
     uint64_t count = 0;
     for (ArterialThread *t = s->threads_head; t != NULL; t = t->next) {
         if (t == self) continue;
-        uint32_t st = atomic_load_explicit(&t->state, memory_order_acquire);
+        uint32_t st = atomic_load_explicit(&t->state, memory_order_seq_cst);
         if (st == ARTERIAL_STATE_RUNNING) count++;
     }
     return count;
@@ -474,10 +524,127 @@ static void reset_all_tlabs_locked(ArterialShared *s, uint64_t epoch) {
     }
 }
 
-static void *pthread_trampoline(void *arg) {
-    ArterialThread *t = (ArterialThread *)arg;
-    (void)arterial_thread_entry((uint64_t)(uintptr_t)t);
-    return NULL;
+static void destroy_pool_worker(ArterialPoolWorker *w) {
+    if (!w) return;
+    if (w->stack_base) munmap((void *)(uintptr_t)w->stack_base, (size_t)ARTERIAL_WORKER_STACK);
+    if (w->ctx && w->ctx_size) munmap((void *)(uintptr_t)w->ctx, (size_t)w->ctx_size);
+    if (w->tls) munmap(w->tls, (size_t)(ARTERIAL_MAX_TLS_SLOTS * sizeof(uint64_t)));
+    if (w->held_base) munmap(w->held_base, (size_t)(ARTERIAL_HELD_CAP * sizeof(uint64_t)));
+    pthread_cond_destroy(&w->cond);
+    pthread_mutex_destroy(&w->mutex);
+    free(w);
+}
+
+static int unlink_idle_worker_locked(ArterialShared *s, ArterialPoolWorker *target) {
+    ArterialPoolWorker **pp = &s->idle_pool_head;
+    while (*pp) {
+        if (*pp == target) {
+            *pp = target->next_idle;
+            target->next_idle = NULL;
+            if (s->idle_pool_count > 0) s->idle_pool_count--;
+            return 1;
+        }
+        pp = &(*pp)->next_idle;
+    }
+    return 0;
+}
+
+static void drain_idle_pool(ArterialShared *s, int mark_shutting_down) {
+    while (1) {
+        pthread_mutex_lock(&s->pool_mutex);
+        if (mark_shutting_down) s->pool_shutting_down = 1;
+        ArterialPoolWorker *w = s->idle_pool_head;
+        if (w) {
+            s->idle_pool_head = w->next_idle;
+            w->next_idle = NULL;
+            if (s->idle_pool_count > 0) s->idle_pool_count--;
+        }
+        pthread_mutex_unlock(&s->pool_mutex);
+        if (!w) break;
+
+        pthread_mutex_lock(&w->mutex);
+        w->shutdown = 1;
+        pthread_cond_signal(&w->cond);
+        pthread_mutex_unlock(&w->mutex);
+        pthread_join(w->tid, NULL);
+        destroy_pool_worker(w);
+    }
+}
+
+static pthread_mutex_t g_shared_list_mutex = PTHREAD_MUTEX_INITIALIZER;
+static ArterialShared *g_shared_list_head = NULL;
+static pthread_once_t g_atexit_once = PTHREAD_ONCE_INIT;
+
+static void arterial_pool_shutdown_all(void) {
+    pthread_mutex_lock(&g_shared_list_mutex);
+    ArterialShared *s = g_shared_list_head;
+    g_shared_list_head = NULL;
+    pthread_mutex_unlock(&g_shared_list_mutex);
+    while (s) {
+        ArterialShared *next = s->shared_next;
+        s->shared_next = NULL;
+        drain_idle_pool(s, 1);
+        s = next;
+    }
+}
+
+static void register_pool_atexit(void) {
+    atexit(arterial_pool_shutdown_all);
+}
+
+static void *pool_worker_trampoline(void *arg) {
+    ArterialPoolWorker *w = (ArterialPoolWorker *)arg;
+    ArterialShared *s = w->shared;
+    ArterialThread *t = w->active_thread;
+    w->tid = pthread_self();
+
+    while (1) {
+        (void)arterial_thread_entry((uint64_t)(uintptr_t)t);
+
+        // Return to idle pool ONLY after arterial_thread_entry has completely returned
+        // so the C stack frame is clean and no stale pointers remain active.
+        pthread_mutex_lock(&s->pool_mutex);
+        if (s->pool_shutting_down || s->idle_pool_count >= ARTERIAL_POOL_CAP) {
+            pthread_mutex_unlock(&s->pool_mutex);
+            pthread_detach(pthread_self());
+            destroy_pool_worker(w);
+            return NULL;
+        }
+        pthread_mutex_lock(&w->mutex);
+        w->active_thread = NULL;
+        w->has_job = 0;
+        w->next_idle = s->idle_pool_head;
+        s->idle_pool_head = w;
+        s->idle_pool_count++;
+        pthread_mutex_unlock(&s->pool_mutex);
+
+        while (!w->has_job && !w->shutdown) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            arterial_timespec_add_ns(&ts, ARTERIAL_POOL_IDLE_NS);
+            int rc = pthread_cond_timedwait(&w->cond, &w->mutex, &ts);
+            if (rc == ETIMEDOUT && !w->has_job && !w->shutdown) {
+                pthread_mutex_unlock(&w->mutex);
+                pthread_mutex_lock(&s->pool_mutex);
+                pthread_mutex_lock(&w->mutex);
+                if (!w->has_job && !w->shutdown && unlink_idle_worker_locked(s, w)) {
+                    pthread_mutex_unlock(&w->mutex);
+                    pthread_mutex_unlock(&s->pool_mutex);
+                    pthread_detach(pthread_self());
+                    destroy_pool_worker(w);
+                    return NULL;
+                }
+                pthread_mutex_unlock(&s->pool_mutex);
+            }
+        }
+        if (w->shutdown) {
+            pthread_mutex_unlock(&w->mutex);
+            // Caller (drain_idle_pool) owns pthread_join and destroy_pool_worker(w).
+            return NULL;
+        }
+        t = w->active_thread;
+        pthread_mutex_unlock(&w->mutex);
+    }
 }
 
 // =========================================================================
@@ -529,7 +696,23 @@ uint64_t arterial_shared_new(uint64_t heap, uint64_t heap_end, uint64_t space_by
     pthread_cond_init(&s->gc_resume_cond, NULL);
     pthread_cond_init(&s->thread_done_cond, NULL);
     atomic_init(&s->safepoint_requested, 0);
+    atomic_init(&s->gc_active, 0);
+    atomic_init(&s->gc_coord_sleeping, 0);
+    s->gc_resume_waiters = 0;
+    s->join_sleeping_count = 0;
     s->gc_in_progress = 0;
+
+    pthread_mutex_init(&s->pool_mutex, NULL);
+    s->idle_pool_head = NULL;
+    s->idle_pool_count = 0;
+    s->pool_shutting_down = 0;
+    s->shared_next = NULL;
+
+    pthread_once(&g_atexit_once, register_pool_atexit);
+    pthread_mutex_lock(&g_shared_list_mutex);
+    s->shared_next = g_shared_list_head;
+    g_shared_list_head = s;
+    pthread_mutex_unlock(&g_shared_list_mutex);
 
     pthread_mutex_init(&s->meta_mutex, NULL);
     pthread_mutex_init(&s->io_mutex, NULL);
@@ -546,6 +729,23 @@ uint64_t arterial_shared_new(uint64_t heap, uint64_t heap_end, uint64_t space_by
     s->next_cv_id = 1;
 
     return (uint64_t)(uintptr_t)s;
+}
+
+void arterial_shared_destroy(uint64_t sp) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    if (!s) return;
+    pthread_mutex_lock(&g_shared_list_mutex);
+    ArterialShared **pp = &g_shared_list_head;
+    while (*pp) {
+        if (*pp == s) {
+            *pp = s->shared_next;
+            s->shared_next = NULL;
+            break;
+        }
+        pp = &(*pp)->shared_next;
+    }
+    pthread_mutex_unlock(&g_shared_list_mutex);
+    drain_idle_pool(s, 1);
 }
 
 void arterial_shared_set_layout_a(uint64_t sp, uint64_t ctx_alloc, uint64_t ctx_heap_limit,
@@ -906,13 +1106,14 @@ uint64_t arterial_thread_register_main(uint64_t sp, uint64_t ctx, uint64_t stack
     t->tid = pthread_self();
     atomic_init(&t->state, ARTERIAL_STATE_RUNNING);
     atomic_init(&t->alive, 1);
-    t->finished = 0;
+    atomic_init(&t->finished, 0);
     t->joined = 0;
     t->freed = 0;
     t->resources_freed = 0;
     t->join_waiters = 0;
     t->waiting = 0;
     t->is_main = 1;
+    t->is_pooled = 0;
     t->entry_fn = s->nil;
     t->result = s->nil;
     t->result_count = 1;
@@ -946,23 +1147,75 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
 
     ArterialThread *t = (ArterialThread *)calloc(1, sizeof(ArterialThread));
     if (!t) return 0;
-    uint64_t ctx_size = s->layout.parents_offset + (s->layout.max_structures + 2ULL) * 8ULL;
-    void *ctx_mem = map_anon(ctx_size);
-    void *stack_mem = map_anon(ARTERIAL_WORKER_STACK);
-    uint64_t *tls = alloc_tls_array();
-    uint64_t *held = (uint64_t *)map_anon(ARTERIAL_HELD_CAP * sizeof(uint64_t));
-    if (!ctx_mem || !stack_mem || !tls || !held) {
-        if (ctx_mem) munmap(ctx_mem, (size_t)ctx_size);
-        if (stack_mem) munmap(stack_mem, (size_t)ARTERIAL_WORKER_STACK);
-        if (tls) munmap(tls, (size_t)(ARTERIAL_MAX_TLS_SLOTS * sizeof(uint64_t)));
-        if (held) munmap(held, (size_t)(ARTERIAL_HELD_CAP * sizeof(uint64_t)));
-        free(t);
-        return 0;
-    }
 
-    uint64_t ctx = (uint64_t)(uintptr_t)ctx_mem;
-    uint64_t stack_base = (uint64_t)(uintptr_t)stack_mem;
-    uint64_t stack_end = stack_base + ARTERIAL_WORKER_STACK;
+    // Try to reuse an idle pooled OS worker thread and its mmap'd ctx/stack/tls/held blocks.
+    ArterialPoolWorker *w = NULL;
+    pthread_mutex_lock(&s->pool_mutex);
+    if (s->idle_pool_head && !s->pool_shutting_down) {
+        w = s->idle_pool_head;
+        s->idle_pool_head = w->next_idle;
+        w->next_idle = NULL;
+        if (s->idle_pool_count > 0) s->idle_pool_count--;
+    }
+    pthread_mutex_unlock(&s->pool_mutex);
+
+    int reused = (w != NULL);
+    uint64_t ctx_size = 0;
+    uint64_t ctx = 0;
+    uint64_t stack_base = 0;
+    uint64_t stack_end = 0;
+    uint64_t *tls = NULL;
+    uint64_t *held = NULL;
+
+    if (reused) {
+        ctx = w->ctx;
+        ctx_size = w->ctx_size;
+        stack_base = w->stack_base;
+        stack_end = w->stack_end;
+        tls = w->tls;
+        held = w->held_base;
+        // Reset every TLS slot that could have been assigned to a prior job.
+        uint64_t tls_used = atomic_load_explicit(&s->tls_next_index, memory_order_acquire);
+        if (tls_used > ARTERIAL_MAX_TLS_SLOTS) tls_used = ARTERIAL_MAX_TLS_SLOTS;
+        for (uint64_t i = 0; i < tls_used; i++) {
+            tls[i] = ARTERIAL_NO_TLS_BINDING;
+        }
+    } else {
+        w = (ArterialPoolWorker *)calloc(1, sizeof(ArterialPoolWorker));
+        ctx_size = s->layout.parents_offset + (s->layout.max_structures + 2ULL) * 8ULL;
+        void *ctx_mem = map_anon(ctx_size);
+        void *stack_mem = map_anon(ARTERIAL_WORKER_STACK);
+        tls = alloc_tls_array();
+        held = (uint64_t *)map_anon(ARTERIAL_HELD_CAP * sizeof(uint64_t));
+        if (!w || !ctx_mem || !stack_mem || !tls || !held) {
+            if (ctx_mem) munmap(ctx_mem, (size_t)ctx_size);
+            if (stack_mem) munmap(stack_mem, (size_t)ARTERIAL_WORKER_STACK);
+            if (tls) munmap(tls, (size_t)(ARTERIAL_MAX_TLS_SLOTS * sizeof(uint64_t)));
+            if (held) munmap(held, (size_t)(ARTERIAL_HELD_CAP * sizeof(uint64_t)));
+            free(w);
+            free(t);
+            return 0;
+        }
+        pthread_mutex_init(&w->mutex, NULL);
+        pthread_condattr_t cattr;
+        pthread_condattr_init(&cattr);
+        pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+        pthread_cond_init(&w->cond, &cattr);
+        pthread_condattr_destroy(&cattr);
+        ctx = (uint64_t)(uintptr_t)ctx_mem;
+        stack_base = (uint64_t)(uintptr_t)stack_mem;
+        stack_end = stack_base + ARTERIAL_WORKER_STACK;
+        w->ctx = ctx;
+        w->ctx_size = ctx_size;
+        w->stack_base = stack_base;
+        w->stack_end = stack_end;
+        w->tls = tls;
+        w->held_base = held;
+        w->shared = s;
+        w->shutdown = 0;
+        w->has_job = 1;
+        w->next_idle = NULL;
+    }
 
     t->shared = s;
     t->ctx = ctx;
@@ -974,13 +1227,14 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
     // Start in BLOCKED so STW GC can trace entry_fn immediately without waiting for OS thread startup.
     atomic_init(&t->state, ARTERIAL_STATE_BLOCKED);
     atomic_init(&t->alive, 1);
-    t->finished = 0;
+    atomic_init(&t->finished, 0);
     t->joined = 0;
     t->freed = 0;
     t->resources_freed = 0;
     t->join_waiters = 0;
     t->waiting = 0;
     t->is_main = 0;
+    t->is_pooled = 1;
     t->entry_fn = entry_fn;
     t->result = s->nil;
     t->result_count = 1;
@@ -996,50 +1250,71 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
     t->seg_len = 0;
     copy_name(t->name, &t->name_len, name_ptr, name_len);
 
-    // Populate worker ctx block from shared layout & main ctx stubs.
-    uint64_t mctx = s->main_ctx;
+    // Populate dynamic worker ctx fields (static fields/stubs are already set on reused ctx).
     ctx_write(ctx, s->layout.ctx_alloc, 0);
     ctx_write(ctx, s->layout.ctx_heap_limit, 0);
     ctx_write(ctx, s->layout.ctx_tlab_end, 0);
-    ctx_write(ctx, s->layout.ctx_stack_limit, stack_base + ARTERIAL_STACK_MARGIN);
-    ctx_write(ctx, s->layout.ctx_stack_top, stack_end);
-    ctx_write(ctx, s->layout.ctx_nil, s->nil);
-    ctx_write(ctx, s->layout.ctx_t, s->t);
-    ctx_write(ctx, s->layout.ctx_undefined, s->undefined);
     ctx_write(ctx, s->layout.ctx_collections, atomic_load_explicit(&s->gc_epoch, memory_order_acquire) * 2ULL);
-    ctx_write(ctx, s->layout.ctx_tls, (uint64_t)(uintptr_t)tls);
-    ctx_write(ctx, s->layout.ctx_tls_next, (uint64_t)(uintptr_t)&s->tls_next_index);
     ctx_write(ctx, s->layout.ctx_safepoint, 0);
-    ctx_write(ctx, s->layout.ctx_safepoint_stub, ctx_read(mctx, s->layout.ctx_safepoint_stub));
-    ctx_write(ctx, s->layout.ctx_bind_slow, ctx_read(mctx, s->layout.ctx_bind_slow));
-    ctx_write(ctx, s->layout.ctx_shared, sp);
     ctx_write(ctx, s->layout.ctx_thread, (uint64_t)(uintptr_t)t);
-    ctx_write(ctx, s->layout.ctx_raise, ctx_read(mctx, s->layout.ctx_raise));
-    ctx_write(ctx, s->layout.ctx_room, ctx_read(mctx, s->layout.ctx_room));
-    ctx_write(ctx, s->layout.ctx_room_sized, ctx_read(mctx, s->layout.ctx_room_sized));
-    ctx_write(ctx, s->layout.ctx_ask, ctx_read(mctx, s->layout.ctx_ask));
-    ctx_write(ctx, s->layout.ctx_calculate, ctx_read(mctx, s->layout.ctx_calculate));
-    ctx_write(ctx, s->layout.ctx_call_check, ctx_read(mctx, s->layout.ctx_call_check));
-    ctx_write(ctx, s->layout.ctx_unwind, ctx_read(mctx, s->layout.ctx_unwind));
-    ctx_write(ctx, s->layout.ctx_throw, ctx_read(mctx, s->layout.ctx_throw));
-    ctx_write(ctx, s->layout.ctx_undo, ctx_read(mctx, s->layout.ctx_undo));
-    for (uint64_t i = 0; i < s->layout.near_exits; i++) {
-        uint64_t off = s->layout.ctx_exits + i * 8ULL;
-        ctx_write(ctx, off, ctx_read(mctx, off));
-    }
-    for (uint64_t i = 0; i < s->layout.far_exits; i++) {
-        uint64_t off = s->layout.ctx_more_exits + i * 8ULL;
-        ctx_write(ctx, off, ctx_read(mctx, off));
+    if (!reused) {
+        uint64_t mctx = s->main_ctx;
+        ctx_write(ctx, s->layout.ctx_stack_limit, stack_base + ARTERIAL_STACK_MARGIN);
+        ctx_write(ctx, s->layout.ctx_stack_top, stack_end);
+        ctx_write(ctx, s->layout.ctx_nil, s->nil);
+        ctx_write(ctx, s->layout.ctx_t, s->t);
+        ctx_write(ctx, s->layout.ctx_undefined, s->undefined);
+        ctx_write(ctx, s->layout.ctx_tls, (uint64_t)(uintptr_t)tls);
+        ctx_write(ctx, s->layout.ctx_tls_next, (uint64_t)(uintptr_t)&s->tls_next_index);
+        ctx_write(ctx, s->layout.ctx_safepoint_stub, ctx_read(mctx, s->layout.ctx_safepoint_stub));
+        ctx_write(ctx, s->layout.ctx_bind_slow, ctx_read(mctx, s->layout.ctx_bind_slow));
+        ctx_write(ctx, s->layout.ctx_shared, sp);
+        ctx_write(ctx, s->layout.ctx_raise, ctx_read(mctx, s->layout.ctx_raise));
+        ctx_write(ctx, s->layout.ctx_room, ctx_read(mctx, s->layout.ctx_room));
+        ctx_write(ctx, s->layout.ctx_room_sized, ctx_read(mctx, s->layout.ctx_room_sized));
+        ctx_write(ctx, s->layout.ctx_ask, ctx_read(mctx, s->layout.ctx_ask));
+        ctx_write(ctx, s->layout.ctx_calculate, ctx_read(mctx, s->layout.ctx_calculate));
+        ctx_write(ctx, s->layout.ctx_call_check, ctx_read(mctx, s->layout.ctx_call_check));
+        ctx_write(ctx, s->layout.ctx_unwind, ctx_read(mctx, s->layout.ctx_unwind));
+        ctx_write(ctx, s->layout.ctx_throw, ctx_read(mctx, s->layout.ctx_throw));
+        ctx_write(ctx, s->layout.ctx_undo, ctx_read(mctx, s->layout.ctx_undo));
+        for (uint64_t i = 0; i < s->layout.near_exits; i++) {
+            uint64_t off = s->layout.ctx_exits + i * 8ULL;
+            ctx_write(ctx, off, ctx_read(mctx, off));
+        }
+        for (uint64_t i = 0; i < s->layout.far_exits; i++) {
+            uint64_t off = s->layout.ctx_more_exits + i * 8ULL;
+            ctx_write(ctx, off, ctx_read(mctx, off));
+        }
     }
 
-    pthread_mutex_lock(&s->gc_mutex);
+    gc_mutex_lock_spin(&s->gc_mutex);
     uint64_t tid_num = alloc_thread_slot_locked(s);
     if (tid_num == 0) {
         pthread_mutex_unlock(&s->gc_mutex);
-        munmap(stack_mem, (size_t)ARTERIAL_WORKER_STACK);
-        munmap(ctx_mem, (size_t)ctx_size);
-        munmap(tls, (size_t)(ARTERIAL_MAX_TLS_SLOTS * sizeof(uint64_t)));
-        munmap(held, (size_t)(ARTERIAL_HELD_CAP * sizeof(uint64_t)));
+        if (reused) {
+            pthread_mutex_lock(&s->pool_mutex);
+            if (!s->pool_shutting_down && s->idle_pool_count < ARTERIAL_POOL_CAP) {
+                pthread_mutex_lock(&w->mutex);
+                w->active_thread = NULL;
+                w->has_job = 0;
+                w->next_idle = s->idle_pool_head;
+                s->idle_pool_head = w;
+                s->idle_pool_count++;
+                pthread_mutex_unlock(&w->mutex);
+                pthread_mutex_unlock(&s->pool_mutex);
+            } else {
+                pthread_mutex_unlock(&s->pool_mutex);
+                pthread_mutex_lock(&w->mutex);
+                w->shutdown = 1;
+                pthread_cond_signal(&w->cond);
+                pthread_mutex_unlock(&w->mutex);
+                pthread_join(w->tid, NULL);
+                destroy_pool_worker(w);
+            }
+        } else {
+            destroy_pool_worker(w);
+        }
         free(t);
         return 0;
     }
@@ -1047,28 +1322,30 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
     if (atomic_load_explicit(&s->multi_threaded, memory_order_relaxed) == 0) {
         // Transition from single-threaded bump pointer to shared atomic TLAB bump.
         atomic_store_explicit(&s->bump, main_alloc, memory_order_release);
-        // Invalidate main thread's remaining heap limit so its next alloc goes through TLAB refill.
-        // Note: main_alloc is passed in; keep main thread's CTX_ALLOC at main_alloc so it can finish cleanly.
         atomic_store_explicit(&s->multi_threaded, 1u, memory_order_release);
     }
     link_thread_locked(s, t);
     pthread_mutex_unlock(&s->gc_mutex);
 
-    // Spawn the OS thread detached so glibc/OS reclaims the pthread stack immediately on exit;
-    // join-thread synchronizes via s->gc_mutex + s->thread_done_cond + t->finished.
-    // Use a local pthread_t: `t` is already linked and gc_mutex is released, so the
-    // child may finish and be reaped/freed before pthread_create stores *thread.
+    if (reused) {
+        pthread_mutex_lock(&w->mutex);
+        w->active_thread = t;
+        w->has_job = 1;
+        pthread_cond_signal(&w->cond);
+        pthread_mutex_unlock(&w->mutex);
+        return tid_num;
+    }
+
+    // Spawn a fresh joinable pool worker thread; overflow/timeout threads detach themselves.
+    w->active_thread = t;
+    w->has_job = 1;
     pthread_t pt;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    int rc = pthread_create(&pt, &attr, pthread_trampoline, t);
-    pthread_attr_destroy(&attr);
+    int rc = pthread_create(&pt, NULL, pool_worker_trampoline, w);
     if (rc != 0) {
-        pthread_mutex_lock(&s->gc_mutex);
+        gc_mutex_lock_spin(&s->gc_mutex);
         atomic_store_explicit(&t->state, ARTERIAL_STATE_EXITED, memory_order_release);
         atomic_store_explicit(&t->alive, 0, memory_order_release);
-        t->finished = 1;
+        atomic_store_explicit(&t->finished, 1, memory_order_release);
         t->joined = 1;
         t->freed = 1;
         t->resources_freed = 1;
@@ -1086,14 +1363,12 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
         if (s->num_live_threads > 0) s->num_live_threads--;
         atomic_fetch_add_explicit(&s->reclaimed_threads, 1ULL, memory_order_release);
         pthread_mutex_unlock(&s->gc_mutex);
-        munmap(stack_mem, (size_t)ARTERIAL_WORKER_STACK);
-        munmap(ctx_mem, (size_t)ctx_size);
-        munmap(tls, (size_t)(ARTERIAL_MAX_TLS_SLOTS * sizeof(uint64_t)));
-        munmap(held, (size_t)(ARTERIAL_HELD_CAP * sizeof(uint64_t)));
+        destroy_pool_worker(w);
         free(t);
         return 0;
     }
-
+    // Do NOT touch `w` after pthread_create succeeds: child sets w->tid = pthread_self()
+    // before it can ever publish itself to idle_pool_head, and may self-destroy on overflow.
     return tid_num;
 }
 
@@ -1106,7 +1381,8 @@ void arterial_thread_finish_full(uint64_t tp, uint64_t result, uint64_t result_c
     uint64_t free_stack = 0, free_ctx = 0, free_ctx_size = 0;
     uint64_t *free_tls = NULL, *free_held = NULL;
 
-    pthread_mutex_lock(&s->gc_mutex);
+    gc_mutex_lock_spin(&s->gc_mutex);
+    int is_pooled = (t->is_pooled != 0);
     t->result = result;
     uint64_t n = (result_count > ARTERIAL_MAX_VALUES) ? ARTERIAL_MAX_VALUES : result_count;
     t->result_count = n;
@@ -1132,9 +1408,8 @@ void arterial_thread_finish_full(uint64_t tp, uint64_t result, uint64_t result_c
     t->seg_len = 0;
     t->held_len = 0;
 
-    // Immediately reclaim heavy per-thread mmap regions (Lisp stack, ctx, TLS, held roots)
-    // so unjoined worker threads (e.g. Hunchentoot per-request threads) do not leak RSS.
-    // All vals_ptr/msg_ptr data has already been copied into t above.
+    // Detach heavy per-thread mmap regions from the exited logical thread descriptor.
+    // Pooled workers retain ownership of their buffers for reuse (or munmap on eviction/shutdown).
     free_stack = t->stack_base;
     free_ctx = t->ctx;
     free_ctx_size = t->ctx_size;
@@ -1153,21 +1428,27 @@ void arterial_thread_finish_full(uint64_t tp, uint64_t result, uint64_t result_c
         }
     }
 
-    t->joined = 1; // Detached OS thread needs no pthread_join.
+    t->joined = 1; // Pool worker handles reuse or self-detach/munmap after return.
     atomic_store_explicit(&t->state, ARTERIAL_STATE_EXITED, memory_order_release);
     atomic_store_explicit(&t->alive, 0, memory_order_release);
-    t->finished = 1;
+    atomic_store_explicit(&t->finished, 1, memory_order_release);
     if (s->num_live_threads > 0) s->num_live_threads--;
-    // Wake GC coordinator if waiting to park, and wake any join-thread waiters.
-    pthread_cond_signal(&s->gc_parked_cond);
-    pthread_cond_broadcast(&s->thread_done_cond);
+    // Wake GC coordinator only if sleeping, and wake join-thread waiters only if sleeping.
+    if (atomic_load_explicit(&s->gc_coord_sleeping, memory_order_relaxed)) {
+        pthread_cond_signal(&s->gc_parked_cond);
+    }
+    if (s->join_sleeping_count > 0) {
+        pthread_cond_broadcast(&s->thread_done_cond);
+    }
     pthread_mutex_unlock(&s->gc_mutex);
 
     // Do NOT touch `t` after releasing gc_mutex — a joiner or STW GC may free it immediately.
-    if (free_stack) munmap((void *)(uintptr_t)free_stack, (size_t)ARTERIAL_WORKER_STACK);
-    if (free_ctx && free_ctx_size) munmap((void *)(uintptr_t)free_ctx, (size_t)free_ctx_size);
-    if (free_tls) munmap(free_tls, (size_t)(ARTERIAL_MAX_TLS_SLOTS * sizeof(uint64_t)));
-    if (free_held) munmap(free_held, (size_t)(ARTERIAL_HELD_CAP * sizeof(uint64_t)));
+    if (!is_pooled) {
+        if (free_stack) munmap((void *)(uintptr_t)free_stack, (size_t)ARTERIAL_WORKER_STACK);
+        if (free_ctx && free_ctx_size) munmap((void *)(uintptr_t)free_ctx, (size_t)free_ctx_size);
+        if (free_tls) munmap(free_tls, (size_t)(ARTERIAL_MAX_TLS_SLOTS * sizeof(uint64_t)));
+        if (free_held) munmap(free_held, (size_t)(ARTERIAL_HELD_CAP * sizeof(uint64_t)));
+    }
 }
 
 void arterial_thread_finish(uint64_t tp, uint64_t result, uint64_t error_code) {
@@ -1191,7 +1472,7 @@ uint64_t arterial_thread_join_full(uint64_t sp, uint64_t caller_tp, uint64_t tar
     (void)caller;
     uint64_t *out = (uint64_t *)(uintptr_t)out_ptr;
 
-    pthread_mutex_lock(&s->gc_mutex);
+    gc_mutex_lock_spin(&s->gc_mutex);
     ArterialThread *target = lookup_thread_locked(s, target_id);
     if (!target || target->is_main) {
         pthread_mutex_unlock(&s->gc_mutex);
@@ -1205,25 +1486,41 @@ uint64_t arterial_thread_join_full(uint64_t sp, uint64_t caller_tp, uint64_t tar
         return s->nil;
     }
     target->join_waiters++;
-    pthread_mutex_unlock(&s->gc_mutex);
+    int already_done = (atomic_load_explicit(&target->finished, memory_order_acquire) != 0);
+    if (!already_done) {
+        pthread_mutex_unlock(&s->gc_mutex);
 
-    extern void arterial_gc_enter_blocked(uint64_t tp, uint64_t waiting);
-    extern void arterial_gc_leave_blocked(uint64_t tp);
+        extern void arterial_gc_enter_blocked(uint64_t tp, uint64_t waiting);
+        extern void arterial_gc_leave_blocked(uint64_t tp);
 
-    arterial_gc_enter_blocked(caller_tp, 1);
+        arterial_gc_enter_blocked(caller_tp, 1);
 
-    pthread_mutex_lock(&s->gc_mutex);
-    while (!target->finished) {
-        pthread_cond_wait(&s->thread_done_cond, &s->gc_mutex);
+        // Spin briefly in user space while BLOCKED (so STW GC never waits on us).
+        int done = 0;
+        for (uint32_t i = 0; i < ARTERIAL_SPIN_ITERS; i++) {
+            if (atomic_load_explicit(&target->finished, memory_order_acquire)) {
+                done = 1;
+                break;
+            }
+            ARTERIAL_CPU_PAUSE();
+        }
+        if (!done) {
+            gc_mutex_lock_spin(&s->gc_mutex);
+            while (!atomic_load_explicit(&target->finished, memory_order_acquire)) {
+                s->join_sleeping_count++;
+                pthread_cond_wait(&s->thread_done_cond, &s->gc_mutex);
+                s->join_sleeping_count--;
+            }
+            pthread_mutex_unlock(&s->gc_mutex);
+        }
+
+        arterial_gc_leave_blocked(caller_tp);
+        gc_mutex_lock_spin(&s->gc_mutex);
     }
-    pthread_mutex_unlock(&s->gc_mutex);
-
-    arterial_gc_leave_blocked(caller_tp);
 
     uint64_t free_stack = 0, free_ctx = 0, free_ctx_size = 0;
     uint64_t *free_tls = NULL, *free_held = NULL;
     int do_destroy = 0;
-    pthread_mutex_lock(&s->gc_mutex);
     uint64_t res = target->result;
     uint64_t err = target->error_code;
     uint64_t rcount = target->result_count;
@@ -1243,7 +1540,7 @@ uint64_t arterial_thread_join_full(uint64_t sp, uint64_t caller_tp, uint64_t tar
         memcpy((void *)(uintptr_t)msg_ptr, target->error_msg, (size_t)mlen);
     }
     target->join_waiters--;
-    if (target->finished && target->join_waiters == 0 && !target->freed) {
+    if (atomic_load_explicit(&target->finished, memory_order_relaxed) && target->join_waiters == 0 && !target->freed) {
         // Reclaim any remaining per-thread mmap blocks, unlink descriptor, and recycle slot with
         // bumped generation so stale joined handles always see thread-alive-p == NIL.
         free_stack = target->stack_base;
@@ -1290,7 +1587,7 @@ uint64_t arterial_thread_join_full(uint64_t sp, uint64_t caller_tp, uint64_t tar
 void arterial_thread_reap_exited(uint64_t sp, uint64_t tp) {
     ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
     ArterialThread *t = (ArterialThread *)(uintptr_t)tp;
-    if (!t || t->is_main || t->freed || !t->finished || t->join_waiters != 0) return;
+    if (!t || t->is_main || t->freed || !atomic_load_explicit(&t->finished, memory_order_acquire) || t->join_waiters != 0) return;
     if (atomic_load_explicit(&t->state, memory_order_relaxed) != ARTERIAL_STATE_EXITED) return;
     uint64_t free_stack = t->stack_base;
     uint64_t free_ctx = t->ctx;
@@ -1416,7 +1713,7 @@ uint64_t arterial_thread_get_field(uint64_t tp, uint64_t which) {
         case 19: return t->result_count;
         case 20: return (uint64_t)(uintptr_t)t->results;
         case 21: return (uint64_t)t->join_waiters;
-        case 22: return (uint64_t)t->finished;
+        case 22: return (uint64_t)atomic_load_explicit(&t->finished, memory_order_acquire);
         default: return 0;
     }
 }
@@ -1468,16 +1765,26 @@ void arterial_gc_enter_blocked(uint64_t tp, uint64_t waiting) {
     ArterialShared *s = t->shared;
     if (atomic_load_explicit(&s->multi_threaded, memory_order_acquire) == 0) return;
 
-    pthread_mutex_lock(&s->gc_mutex);
+    // Lock-free BLOCKED transition paired with coordinator's seq_cst gc_coord_sleeping check.
     t->waiting = (uint32_t)waiting;
-    atomic_store_explicit(&t->state, ARTERIAL_STATE_BLOCKED, memory_order_release);
-    if (atomic_load_explicit(&s->safepoint_requested, memory_order_relaxed)) {
+    atomic_store_explicit(&t->state, ARTERIAL_STATE_BLOCKED, memory_order_seq_cst);
+    if (atomic_load_explicit(&s->gc_coord_sleeping, memory_order_seq_cst)) {
+        gc_mutex_lock_spin(&s->gc_mutex);
         pthread_cond_signal(&s->gc_parked_cond);
+        pthread_mutex_unlock(&s->gc_mutex);
     }
-    pthread_mutex_unlock(&s->gc_mutex);
 }
 
 uint64_t arterial_tlab_refill(uint64_t sp, uint64_t tp, uint64_t needed, uint64_t force);
+
+static inline void spin_wait_gc_done(ArterialShared *s) {
+    for (uint32_t i = 0; i < ARTERIAL_SPIN_ITERS; i++) {
+        if (atomic_load_explicit(&s->gc_active, memory_order_acquire) == 0) {
+            break;
+        }
+        ARTERIAL_CPU_PAUSE();
+    }
+}
 
 // Returns caller from BLOCKED to RUNNING, waiting if a STW GC is in progress.
 void arterial_gc_leave_blocked(uint64_t tp) {
@@ -1486,10 +1793,16 @@ void arterial_gc_leave_blocked(uint64_t tp) {
     ArterialShared *s = t->shared;
     if (atomic_load_explicit(&s->multi_threaded, memory_order_acquire) == 0) return;
 
-    pthread_mutex_lock(&s->gc_mutex);
+    if (atomic_load_explicit(&s->gc_active, memory_order_acquire)) {
+        spin_wait_gc_done(s);
+    }
+
+    gc_mutex_lock_spin(&s->gc_mutex);
     while (atomic_load_explicit(&s->safepoint_requested, memory_order_acquire) || s->gc_in_progress) {
         atomic_store_explicit(&t->state, ARTERIAL_STATE_SAFEPOINT, memory_order_release);
+        s->gc_resume_waiters++;
         pthread_cond_wait(&s->gc_resume_cond, &s->gc_mutex);
+        s->gc_resume_waiters--;
     }
     // Sync epoch on resume (in case GC happened while blocked).
     ctx_write(t->ctx, s->layout.ctx_collections,
@@ -1507,12 +1820,30 @@ void arterial_gc_safepoint(uint64_t tp, uint64_t waiting) {
     if (!t) return;
     ArterialShared *s = t->shared;
 
-    pthread_mutex_lock(&s->gc_mutex);
+    // Park lock-free (paired with coordinator's seq_cst gc_coord_sleeping check) so
+    // workers do not contend on gc_mutex just to acknowledge a safepoint.
+    t->waiting = (uint32_t)waiting;
+    atomic_store_explicit(&t->state, ARTERIAL_STATE_SAFEPOINT, memory_order_seq_cst);
+    if (atomic_load_explicit(&s->gc_coord_sleeping, memory_order_seq_cst)) {
+        gc_mutex_lock_spin(&s->gc_mutex);
+        pthread_cond_signal(&s->gc_parked_cond);
+        pthread_mutex_unlock(&s->gc_mutex);
+    }
+
+    if (atomic_load_explicit(&s->gc_active, memory_order_acquire)) {
+        spin_wait_gc_done(s);
+    }
+
+    gc_mutex_lock_spin(&s->gc_mutex);
     t->waiting = (uint32_t)waiting;
     while (atomic_load_explicit(&s->safepoint_requested, memory_order_acquire) || s->gc_in_progress) {
         atomic_store_explicit(&t->state, ARTERIAL_STATE_SAFEPOINT, memory_order_release);
-        pthread_cond_signal(&s->gc_parked_cond);
+        if (atomic_load_explicit(&s->gc_coord_sleeping, memory_order_relaxed)) {
+            pthread_cond_signal(&s->gc_parked_cond);
+        }
+        s->gc_resume_waiters++;
         pthread_cond_wait(&s->gc_resume_cond, &s->gc_mutex);
+        s->gc_resume_waiters--;
     }
     ctx_write(t->ctx, s->layout.ctx_collections,
               atomic_load_explicit(&s->gc_epoch, memory_order_acquire) * 2ULL);
@@ -1531,32 +1862,75 @@ uint64_t arterial_gc_begin(uint64_t sp, uint64_t tp, uint64_t waiting) {
     ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
     ArterialThread *self = (ArterialThread *)(uintptr_t)tp;
 
-    pthread_mutex_lock(&s->gc_mutex);
-    self->waiting = (uint32_t)waiting;
-
-    if (s->gc_in_progress || atomic_load_explicit(&s->safepoint_requested, memory_order_acquire)) {
-        // Another thread already initiated STW GC — park until it finishes.
-        while (s->gc_in_progress || atomic_load_explicit(&s->safepoint_requested, memory_order_acquire)) {
-            atomic_store_explicit(&self->state, ARTERIAL_STATE_SAFEPOINT, memory_order_release);
+    // Fast path: if another thread already initiated STW GC, park lock-free and spin briefly.
+    if (atomic_load_explicit(&s->gc_active, memory_order_acquire)) {
+        uint64_t start_epoch = atomic_load_explicit(&s->gc_epoch, memory_order_acquire);
+        self->waiting = (uint32_t)waiting;
+        atomic_store_explicit(&self->state, ARTERIAL_STATE_SAFEPOINT, memory_order_seq_cst);
+        if (atomic_load_explicit(&s->gc_coord_sleeping, memory_order_seq_cst)) {
+            gc_mutex_lock_spin(&s->gc_mutex);
             pthread_cond_signal(&s->gc_parked_cond);
-            pthread_cond_wait(&s->gc_resume_cond, &s->gc_mutex);
+            pthread_mutex_unlock(&s->gc_mutex);
         }
-        ctx_write(self->ctx, s->layout.ctx_collections,
-                  atomic_load_explicit(&s->gc_epoch, memory_order_acquire) * 2ULL);
-        atomic_store_explicit(&self->state, ARTERIAL_STATE_RUNNING, memory_order_release);
-        pthread_mutex_unlock(&s->gc_mutex);
-        return 0;
+        spin_wait_gc_done(s);
+        gc_mutex_lock_spin(&s->gc_mutex);
+        if (s->gc_in_progress || atomic_load_explicit(&s->safepoint_requested, memory_order_acquire) ||
+            atomic_load_explicit(&s->gc_epoch, memory_order_acquire) != start_epoch) {
+            while (s->gc_in_progress || atomic_load_explicit(&s->safepoint_requested, memory_order_acquire)) {
+                atomic_store_explicit(&self->state, ARTERIAL_STATE_SAFEPOINT, memory_order_release);
+                if (atomic_load_explicit(&s->gc_coord_sleeping, memory_order_relaxed)) {
+                    pthread_cond_signal(&s->gc_parked_cond);
+                }
+                s->gc_resume_waiters++;
+                pthread_cond_wait(&s->gc_resume_cond, &s->gc_mutex);
+                s->gc_resume_waiters--;
+            }
+            ctx_write(self->ctx, s->layout.ctx_collections,
+                      atomic_load_explicit(&s->gc_epoch, memory_order_acquire) * 2ULL);
+            atomic_store_explicit(&self->state, ARTERIAL_STATE_RUNNING, memory_order_release);
+            pthread_mutex_unlock(&s->gc_mutex);
+            return 0;
+        }
+        self->waiting = (uint32_t)waiting;
+    } else {
+        gc_mutex_lock_spin(&s->gc_mutex);
+        self->waiting = (uint32_t)waiting;
+        if (s->gc_in_progress || atomic_load_explicit(&s->safepoint_requested, memory_order_acquire)) {
+            while (s->gc_in_progress || atomic_load_explicit(&s->safepoint_requested, memory_order_acquire)) {
+                atomic_store_explicit(&self->state, ARTERIAL_STATE_SAFEPOINT, memory_order_release);
+                if (atomic_load_explicit(&s->gc_coord_sleeping, memory_order_relaxed)) {
+                    pthread_cond_signal(&s->gc_parked_cond);
+                }
+                s->gc_resume_waiters++;
+                pthread_cond_wait(&s->gc_resume_cond, &s->gc_mutex);
+                s->gc_resume_waiters--;
+            }
+            ctx_write(self->ctx, s->layout.ctx_collections,
+                      atomic_load_explicit(&s->gc_epoch, memory_order_acquire) * 2ULL);
+            atomic_store_explicit(&self->state, ARTERIAL_STATE_RUNNING, memory_order_release);
+            pthread_mutex_unlock(&s->gc_mutex);
+            return 0;
+        }
     }
 
-    // Become the GC coordinator.
+    // Become the GC coordinator (gc_mutex is held).
     s->gc_in_progress = 1;
+    atomic_store_explicit(&s->gc_active, 1u, memory_order_release);
     atomic_store_explicit(&s->safepoint_requested, 1u, memory_order_seq_cst);
     atomic_store_explicit(&self->state, ARTERIAL_STATE_SAFEPOINT, memory_order_release);
     mark_all_safepoints_locked(s, 1u);
 
-    // Wait until every other thread is parked in SAFEPOINT, BLOCKED, or EXITED.
-    while (count_unparked_others_locked(s, self) > 0) {
-        pthread_cond_wait(&s->gc_parked_cond, &s->gc_mutex);
+    // Brief user-space spin for fast safepoint parking; workers park lock-free.
+    for (uint32_t i = 0; i < ARTERIAL_SPIN_ITERS; i++) {
+        if (count_unparked_others_locked(s, self) == 0) break;
+        ARTERIAL_CPU_PAUSE();
+    }
+    if (count_unparked_others_locked(s, self) > 0) {
+        atomic_store_explicit(&s->gc_coord_sleeping, 1u, memory_order_seq_cst);
+        while (count_unparked_others_locked(s, self) > 0) {
+            pthread_cond_wait(&s->gc_parked_cond, &s->gc_mutex);
+        }
+        atomic_store_explicit(&s->gc_coord_sleeping, 0u, memory_order_release);
     }
 
     // Return with gc_mutex HELD. All other threads are strictly stopped or blocked.
@@ -1585,8 +1959,11 @@ void arterial_gc_end(uint64_t sp, uint64_t tp, uint64_t new_heap, uint64_t new_h
     reset_all_tlabs_locked(s, epoch);
     atomic_store_explicit(&s->safepoint_requested, 0u, memory_order_release);
     s->gc_in_progress = 0;
+    atomic_store_explicit(&s->gc_active, 0u, memory_order_release);
     atomic_store_explicit(&self->state, ARTERIAL_STATE_RUNNING, memory_order_release);
-    pthread_cond_broadcast(&s->gc_resume_cond);
+    if (s->gc_resume_waiters > 0) {
+        pthread_cond_broadcast(&s->gc_resume_cond);
+    }
     pthread_mutex_unlock(&s->gc_mutex);
 }
 

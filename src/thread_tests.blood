@@ -1413,3 +1413,86 @@ test "concurrent writes into shared traced LOS vector survive STW GCs" {
         }
     }
 }
+
+test "pooled worker reuse isolates TLS, errors, names, hides idle threads from all-threads, and handles >16 overflow" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(defvar *pool-iso* :global)
+(let* ((main-t (arterial:current-thread))
+       ;; 1. Job 1 mutates a dynamic special and throws an unhandled error.
+       (t1 (arterial:make-thread
+             (lambda ()
+               (let ((*pool-iso* :leaked-from-t1))
+                 (error "boom-from-t1")))
+             :name "pool-err"))
+       (e1 (handler-case
+               (progn (arterial:join-thread t1) :no-err)
+             (simple-error (c) (car (simple-condition-format-arguments c)))))
+       ;; 2. Job 2 (likely reusing same pooled OS thread) must see clean :GLOBAL, fresh name, fresh handle.
+       (t2 (arterial:make-thread
+             (lambda ()
+               (list *pool-iso*
+                     (arterial:thread-name (arterial:current-thread))
+                     (eq (arterial:current-thread) t1)))
+             :name "pool-clean"))
+       (r2 (arterial:join-thread t2))
+       ;; 3. STW GC while idle worker(s) sit in the pool, and all-threads hides idle pool threads.
+       (idle-all-1 (progn (arterial:gc) (arterial:all-threads)))
+       (idle-len-1 (length idle-all-1))
+       (idle-has-main-1 (if (member main-t idle-all-1) t nil))
+       ;; 4. Overflow > ARTERIAL_POOL_CAP (16) with 24 concurrent threads at a barrier.
+       (lk (arterial:make-lock "ovf-lk"))
+       (ready-cv (arterial:make-condition-variable :name "ovf-ready-cv"))
+       (go-cv (arterial:make-condition-variable :name "ovf-go-cv"))
+       (ready (vector 0))
+       (go-flag (vector nil))
+       (batch nil))
+  (dotimes (i 24)
+    (let ((id i))
+      (push (arterial:make-thread
+              (lambda ()
+                (let ((seen-before *pool-iso*))
+                  (let ((*pool-iso* id))
+                    (arterial:with-lock-held (lk)
+                      (setf (svref ready 0) (1+ (svref ready 0)))
+                      (when (= (svref ready 0) 24)
+                        (arterial:condition-notify ready-cv))
+                      (tagbody wait-go
+                        (unless (svref go-flag 0)
+                          (arterial:condition-wait go-cv lk)
+                          (go wait-go))))
+                    (if (and (eq seen-before :global) (= *pool-iso* id)) id -1))))
+              :name "ovf")
+            batch)))
+  (arterial:with-lock-held (lk)
+    (tagbody wait-all
+      (unless (= (svref ready 0) 24)
+        (arterial:condition-wait ready-cv lk)
+        (go wait-all)))
+    (arterial:gc)
+    (setf (svref go-flag 0) t)
+    (arterial:condition-broadcast go-cv))
+  (let ((sum 0))
+    (dolist (th batch)
+      (setq sum (+ sum (arterial:join-thread th))))
+    (arterial:gc)
+    (let* ((idle-all-2 (arterial:all-threads))
+           (t3 (arterial:make-thread
+                 (lambda () (list *pool-iso* (arterial:thread-name (arterial:current-thread))))
+                 :name "post-ovf"))
+           (r3 (arterial:join-thread t3)))
+      (list e1 r2 idle-len-1 idle-has-main-1 sum (length idle-all-2)
+            (arterial:thread-alive-p t1)
+            (arterial:thread-alive-p t2)
+            r3))))
+"#
+                // sum(0..23) = 23*24/2 = 276
+                let out = run_thread_program(code, Memory { bytes: 8388608 })?
+                assert out.len() == 2
+                assert out[1] == "(\"boom-from-t1\" (:GLOBAL \"pool-clean\" NIL) 1 T 276 1 NIL NIL (:GLOBAL \"post-ovf\"))"
+            }
+        }
+    }
+}
