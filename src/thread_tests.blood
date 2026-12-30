@@ -1393,3 +1393,23 @@ test "concurrent TLAB refills and LOS allocations preserve budget and data integ
         }
     }
 }
+
+test "concurrent writes into shared traced LOS vector survive STW GCs" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let s = Session.with("", Memory { bytes: 8388608 })?
+                assert eval_str(mut s, "(defvar *mt-tv* (make-array 16384 :initial-element nil))") == "*MT-TV*"
+                assert eval_str(mut s, "(defvar *mt-tv-th* nil)") == "*MT-TV-TH*"
+                // 4 workers each populate a disjoint 4096-slot region with fresh conses across STW GCs.
+                let spawn = "(dotimes (w 4) (let ((base (* w 4096)) (id w)) (push (arterial:make-thread (lambda () (dotimes (i 4096) (let ((idx (+ base i))) (setf (svref *mt-tv* idx) (cons id i)) (when (= (mod i 256) 0) (let ((j nil)) (dotimes (k 4000) (setq j (cons k j)))))))) :name \"traced-los-w\") *mt-tv-th*)))"
+                assert eval_str(mut s, spawn) == "NIL"
+                assert eval_str(mut s, "(progn (arterial:gc) (dolist (th *mt-tv-th*) (arterial:join-thread th)) (arterial:gc))") == "NIL"
+                let check = "(let ((ok t)) (dotimes (w 4) (dotimes (i 4096) (let ((cell (svref *mt-tv* (+ (* w 4096) i)))) (unless (and (consp cell) (= (car cell) w) (= (cdr cell) i)) (setq ok nil))))) ok)"
+                assert eval_str(mut s, check) == "T"
+                assert eval_str(mut s, "(progn (setq *mt-tv* nil *mt-tv-th* nil) (arterial:gc))") == "NIL"
+                assert los_bytes_used(s.rt.shared) == 0
+            }
+        }
+    }
+}

@@ -27,7 +27,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('conditions','new_condition','.*','an object being made'),
  ('entries','new_environment','.*','an object being made'),
  ('entries','call_worker_reader_callback',r'args_buf( \+ (8|16))?','scratch buffer outside the heap for worker reader callback arguments'),
- ('heap','alloc_object|alloc_string|new_function|cons|new_string|new_symbol_unlocked|alloc_symbol_space_bytes|los_alloc_raw|los_sweep','.*','an object being made'),
+ ('heap','alloc_object|alloc_string|new_function|cons|new_string|new_symbol_unlocked|alloc_symbol_space_bytes|los_map_and_link|los_alloc_raw|los_alloc_vector|los_mark_all_cards|los_mark_card_for_object|los_sweep','.*','an object being made'),
  ('image','copy_object',r'to \+ i \* 8','an object being made'),
  ('ready_cache','cached_image',r'.*\(name.*','a C path buffer in mapped memory'),
  ('functions','make_generic','at','the header of a function just made, no value'),

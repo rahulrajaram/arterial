@@ -686,3 +686,107 @@ test "large simple vectors survive ST GC with deferred memcpy and blockwise OR s
         assert result_with(program, STRESS) == "(3 42 9 (A 1) NIL #\\Z 1.5 T T T 11)\n"
     } }
 }
+
+test "traced LOS vectors keep clean cards for zero/fixnum/nil init and never move across GCs" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.with("", SMALL) catch { _ => { assert false; return } }
+        assert eval_str(mut s, "(defvar *vz* (make-array 16384 :initial-element 0))") == "*VZ*"
+        assert eval_str(mut s, "(defvar *vf* (make-array 16384 :initial-element 42))") == "*VF*"
+        assert eval_str(mut s, "(defvar *vn* (make-array 16384 :initial-element nil))") == "*VN*"
+        assert los_bytes_used(s.rt.shared) >= 3 * 131072
+        let head = Sys.shared_get_field(s.rt.shared, 43)
+        let n = head
+        let count: u64 = 0
+        while n != 0 {
+            assert load(n + LOS_CARDS_OFF) != 0
+            assert load(n + LOS_DIRTY) == 0
+            count += 1
+            n = load(n + LOS_NEXT)
+        }
+        assert count == 3
+        assert eval_str(mut s, "(progn (setf (svref *vz* 0) 7) (setf (svref *vz* 16383) 9) (svref *vz* 511))") == "0"
+        let _ = eval_str(mut s, "*vz*")
+        let vz_ptr = s.rt.result
+        assert collect(mut s.rt, false, 0)
+        assert collect(mut s.rt, false, 0)
+        let _ = eval_str(mut s, "*vz*")
+        assert s.rt.result == vz_ptr
+        assert eval_str(mut s, "(list (svref *vz* 0) (svref *vz* 1000) (svref *vz* 16383) (svref *vf* 510) (svref *vf* 511) (svref *vn* 16383))") == "(7 0 9 42 42 NIL)"
+        // Still clean after fixnum writes and multiple GCs.
+        let n2 = Sys.shared_get_field(s.rt.shared, 43)
+        while n2 != 0 {
+            assert load(n2 + LOS_DIRTY) == 0
+            n2 = load(n2 + LOS_NEXT)
+        }
+        assert eval_str(mut s, "(progn (setq *vz* nil *vf* nil *vn* nil) (arterial:gc))") == "NIL"
+        assert los_bytes_used(s.rt.shared) == 0
+    } }
+}
+
+test "traced LOS vectors forward mutated conses across 6 GCs and clean cards when overwritten" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.with("", SMALL) catch { _ => { assert false; return } }
+        assert eval_str(mut s, "(defvar *vm* (make-array 16384 :initial-element 0))") == "*VM*"
+        let _ = eval_str(mut s, "*vm*")
+        let vm_ptr = s.rt.result
+        let node = vm_ptr - TAG_OBJECT - LOS_HEADER_SIZE
+        assert load(node + LOS_CARDS_OFF) != 0
+        assert load(node + LOS_DIRTY) == 0
+        // Mutate card-boundary slots 510/511 (card 0/1), 1022/1023 (card 1/2), and tail 16383 (last card).
+        assert eval_str(mut s, "(progn (setf (svref *vm* 0) (cons 'k0 100)) (setf (svref *vm* 510) (cons 'k510 510)) (setf (svref *vm* 511) (cons 'k511 511)) (setf (svref *vm* 1022) (cons 'k1022 1022)) (setf (svref *vm* 1023) (cons 'k1023 1023)) (setf (svref *vm* 16383) (cons 'ktail 16383)) nil)") == "NIL"
+        assert load(node + LOS_DIRTY) == 1
+        // Force 6 GCs interleaved with young cons churn.
+        for _ in 0..6 {
+            assert eval_str(mut s, "(let ((acc nil)) (dotimes (i 50000) (setq acc (cons i acc))) (length acc))") == "50000"
+            assert collect(mut s.rt, false, 0)
+        }
+        let _ = eval_str(mut s, "*vm*")
+        assert s.rt.result == vm_ptr
+        assert load(node + LOS_DIRTY) == 1
+        assert eval_str(mut s, "(list (svref *vm* 0) (svref *vm* 510) (svref *vm* 511) (svref *vm* 1022) (svref *vm* 1023) (svref *vm* 16383))") == "((K0 . 100) (K510 . 510) (K511 . 511) (K1022 . 1022) (K1023 . 1023) (KTAIL . 16383))"
+        // Overwrite every mutated slot with fixnums/nil -> cards must return clean after GC.
+        assert eval_str(mut s, "(progn (setf (svref *vm* 0) 1) (setf (svref *vm* 510) nil) (setf (svref *vm* 511) 2) (setf (svref *vm* 1022) #\\a) (setf (svref *vm* 1023) 3.5f0) (setf (svref *vm* 16383) 0) (arterial:gc))") == "NIL"
+        assert load(node + LOS_DIRTY) == 0
+        assert eval_str(mut s, "(progn (setq *vm* nil) (arterial:gc))") == "NIL"
+        assert los_bytes_used(s.rt.shared) == 0
+    } }
+}
+
+test "chained traced LOS vectors mark transitively, survive weak tables, and collect when dropped" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let s = Session.with("", SMALL) catch { _ => { assert false; return } }
+        assert eval_str(mut s, "(defvar *v1* (make-array 10000 :initial-element nil))") == "*V1*"
+        assert eval_str(mut s, "(defvar *wp* nil)") == "*WP*"
+        assert eval_str(mut s, "(defvar *wt* (arterial:make-weak-hash-table :weakness :key))") == "*WT*"
+        assert eval_str(mut s, "(defvar *wk* (list 'keep))") == "*WK*"
+        assert eval_str(mut s, "(let ((v2 (make-array 10000 :initial-element (cons 'shared 77))) (g (gensym \"LOS-SYM\"))) (set g (cons 'sym-val 88)) (setf (svref v2 5000) g) (setf (svref v2 9999) (cons 'tail 99)) (setf (svref *v1* 4096) v2) (setq *wp* (arterial:make-weak-pointer v2)) (let ((v3 (make-array 10000 :initial-element nil))) (setf (svref v3 1234) (cons 'ephem 55)) (setf (gethash *wk* *wt*) v3)) nil)") == "NIL"
+        // v2 and v3 have no direct strong roots; v2 is reachable only via v1, v3 only via weak-table ephemeron.
+        for _ in 0..4 {
+            assert eval_str(mut s, "(let ((acc nil)) (dotimes (i 20000) (setq acc (cons i acc))) (car acc))") == "19999"
+            assert collect(mut s.rt, false, 0)
+        }
+        assert los_bytes_used(s.rt.shared) >= 3 * 80000
+        assert eval_str(mut s, "(let ((v2 (svref *v1* 4096))) (list (car (svref v2 0)) (symbol-value (svref v2 5000)) (svref v2 9999) (svref (gethash *wk* *wt*) 1234)))") == "(SHARED (SYM-VAL . 88) (TAIL . 99) (EPHEM . 55))"
+        assert eval_str(mut s, "(multiple-value-bind (val ok) (arterial:weak-pointer-value *wp*) (list ok (arrayp val)))") == "(T T)"
+        // Drop *v1* and *wk*: v2, v3, and their LOS memory must be swept and weak pointer cleared.
+        assert eval_str(mut s, "(progn (setq *v1* nil *wk* nil) (arterial:gc))") == "NIL"
+        assert los_bytes_used(s.rt.shared) == 0
+        assert eval_str(mut s, "(multiple-value-bind (val ok) (arterial:weak-pointer-value *wp*) (list val ok))") == "(NIL NIL)"
+    } }
+}
+
+test "traced LOS vectors pass STRESS GC verifier across mutations and chained refs" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = "(let ((v1 (make-array 9000 :initial-element nil))
+      (v2 (make-array 9000 :initial-element 0)))
+  (dotimes (i 40)
+    (setf (svref v2 (* i 200)) (cons i (+ i 1))))
+  (setf (svref v1 0) v2)
+  (setf (svref v1 8999) (cons 'end 42))
+  (let ((acc nil)) (dotimes (i 2000) (setq acc (cons i acc))))
+  (setf (svref v2 0) 123)
+  (arterial:gc)
+  (list (svref v2 0) (svref v2 200) (svref v2 7800) (eq (svref v1 0) v2) (svref v1 8999)))"
+        assert result_with(program, STRESS) == "(123 (1 . 2) (39 . 40) T (END . 42))\n"
+    } }
+}

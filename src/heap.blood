@@ -216,7 +216,8 @@ const PROT_READ_WRITE: i32 = 3
 const MADV_DONTNEED: i32 = 4
 const MADV_NOHUGEPAGE: i32 = 15
 /// Minimum object size (bytes, including 8-byte header) routed to the nonmoving Large-Object Space.
-/// Only pointer-free payloads (`KIND_RAW`, and `KIND_STRING` with `header_values == 0`) enter LOS.
+/// Pointer-free payloads (`KIND_RAW`, `KIND_STRING` with `header_values == 0`) enter untagged LOS;
+/// large `KIND_VECTOR` objects enter traced LOS with an appended 4 KiB-card dirty table.
 const LOS_THRESHOLD: u64 = 65536
 /// Metadata prefix immediately preceding each LOS object header (64 bytes keeps 16-byte alignment).
 const LOS_HEADER_SIZE: u64 = 64
@@ -225,7 +226,17 @@ const LOS_MAP_LEN: u64 = 8
 const LOS_OBJ_SIZE: u64 = 16
 const LOS_MARK: u64 = 24
 const LOS_MAGIC: u64 = 32
+/// Byte offset from `node` to the card table (0 for untagged `KIND_RAW` / `KIND_STRING` LOS nodes).
+const LOS_CARDS_OFF: u64 = 40
+/// Number of 4 KiB cards covering `[obj_at, obj_at + LOS_OBJ_SIZE)`.
+const LOS_CARDS_LEN: u64 = 48
+/// Summary flag: 0 means every card is clean (immediate-only or non-collectible NIL/T); 1 means scan cards.
+const LOS_DIRTY: u64 = 56
 const LOS_MAGIC_VAL: u64 = 0x4152_544C_4F53_3031
+const LOS_CARD_SHIFT: u64 = 12
+const LOS_CARD_SIZE: u64 = 4096
+/// Smallest `KIND_VECTOR` element count whose `object_size` reaches `LOS_THRESHOLD` (8190 -> 65536 bytes).
+const LOS_MIN_VECTOR_LEN: u64 = (LOS_THRESHOLD - 16) / 8
 /// Room below the checked stack limit for one frame's pushes.
 const STACK_MARGIN: u64 = 65536
 
@@ -1062,12 +1073,18 @@ fn alloc_string(mut rt: Rt, length: u64) -> u64 needs { std.Unsafe } fails { Ref
     if sp == 0 { 0 } else { Sys.shared_get_field(sp, 44) }
 }
 
-/// Allocates a pointer-free `KIND_RAW` or `KIND_STRING` object directly in the nonmoving Large-Object Space.
-/// Anonymous `mmap` pages are already zero-initialized by the OS, so no memset is needed.
+/// Maps and links a new LOS node (with an optional 4 KiB card table when `traced` is true).
+/// Anonymous `mmap` pages are already OS zero-initialized, so elements and cards start at 0.
 /// Returns the untagged object start address (`base + LOS_HEADER_SIZE`).
-fn los_alloc_raw(mut rt: Rt, h: u64, size: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+fn los_map_and_link(mut rt: Rt, h: u64, size: u64, traced: bool) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
     assert rt.shared != 0
-    let map_len = (LOS_HEADER_SIZE + size + PAGE - 1) / PAGE * PAGE
+    let cards_off: u64 = if traced { (LOS_HEADER_SIZE + size + 7) / 8 * 8 } else { 0 }
+    let cards_len: u64 = if traced { (size + LOS_CARD_SIZE - 1) / LOS_CARD_SIZE } else { 0 }
+    let map_len = if traced {
+        (cards_off + cards_len + PAGE - 1) / PAGE * PAGE
+    } else {
+        (LOS_HEADER_SIZE + size + PAGE - 1) / PAGE * PAGE
+    }
     let base = Sys.map(0, map_len, PROT_READ_WRITE, 0x4022, -1, 0) // MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
     if base == std.u64.MAX {
         if rt.los_reserved > 0 {
@@ -1085,6 +1102,9 @@ fn los_alloc_raw(mut rt: Rt, h: u64, size: u64) -> u64 needs { Sys, std.Unsafe }
     store(base + LOS_OBJ_SIZE, size)
     store(base + LOS_MARK, 0)
     store(base + LOS_MAGIC, LOS_MAGIC_VAL)
+    store(base + LOS_CARDS_OFF, cards_off)
+    store(base + LOS_CARDS_LEN, cards_len)
+    store(base + LOS_DIRTY, 0)
     let mt = is_mt(rt)
     if mt { Sys.meta_lock(rt.shared) }
     let head = Sys.shared_get_field(rt.shared, 43)
@@ -1101,6 +1121,61 @@ fn los_alloc_raw(mut rt: Rt, h: u64, size: u64) -> u64 needs { Sys, std.Unsafe }
     let obj_at = base + LOS_HEADER_SIZE
     store(obj_at, h)
     obj_at
+}
+
+/// Allocates a pointer-free `KIND_RAW` or `KIND_STRING` object directly in the nonmoving Large-Object Space.
+/// Anonymous `mmap` pages are already zero-initialized by the OS, so no memset is needed.
+/// Returns the untagged object start address (`base + LOS_HEADER_SIZE`).
+fn los_alloc_raw(mut rt: Rt, h: u64, size: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    los_map_and_link(mut rt, h, size, false)?
+}
+
+/// Allocates a traced `KIND_VECTOR` directly in the nonmoving Large-Object Space with an appended
+/// 4 KiB-card dirty table in the same `mmap` region.
+/// Returns the untagged object start address (`base + LOS_HEADER_SIZE`).
+fn los_alloc_vector(mut rt: Rt, h: u64, size: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
+    los_map_and_link(mut rt, h, size, true)?
+}
+
+/// Whether `v` may point to a movable heap object, collectible uninterned symbol, or LOS object.
+/// Fixnums, characters, single-floats, NIL, and T never require tracing or card marking.
+@inline(always) fn needs_trace_word(rt: Rt, v: u64) -> bool {
+    (v & 1) != 0 && (v & 15) != 9 && v != rt.nil && v != rt.t
+}
+
+/// Marks every card of the traced LOS node at `node` dirty (and sets `LOS_DIRTY = 1`).
+fn los_mark_all_cards(node: u64) needs { std.Unsafe } {
+    let cards_off = load(node + LOS_CARDS_OFF)
+    if cards_off == 0 { return }
+    let cards_base = node + cards_off
+    let cards_len = load(node + LOS_CARDS_LEN)
+    let i: u64 = 0
+    while i + 8 <= cards_len {
+        store(cards_base + i, 0x0101_0101_0101_0101)
+        i += 8
+    }
+    while i < cards_len {
+        std.ffi.MutPtr.from_raw<u8>(cards_base + i).write(1u8)
+        i += 1
+    }
+    store(node + LOS_DIRTY, 1)
+}
+
+/// Host-side card-mark write barrier for storing `v` at byte offset `byte_off` inside tagged vector `vec`.
+fn los_mark_card_for_object(rt: Rt, vec: u64, byte_off: u64, v: u64) needs { std.Unsafe } {
+    if !needs_trace_word(rt, v) { return }
+    let obj_at = vec - TAG_OBJECT
+    if header_values(load(obj_at)) < LOS_MIN_VECTOR_LEN { return }
+    if (obj_at & (PAGE - 1)) != LOS_HEADER_SIZE { return }
+    let node = obj_at - LOS_HEADER_SIZE
+    if load(node + LOS_MAGIC) != LOS_MAGIC_VAL { return }
+    let cards_off = load(node + LOS_CARDS_OFF)
+    if cards_off == 0 { return }
+    let card_addr = node + cards_off + (byte_off >> LOS_CARD_SHIFT)
+    if std.ffi.MutPtr.from_raw<u8>(card_addr).read() == 0u8 {
+        std.ffi.MutPtr.from_raw<u8>(card_addr).write(1u8)
+        store(node + LOS_DIRTY, 1)
+    }
 }
 
 /// Allocates a `KIND_RAW` object in LOS if `object_size >= LOS_THRESHOLD`, otherwise in the copying heap.
@@ -1221,24 +1296,29 @@ fn has_room_for_string_los(mut rt: Rt, length: u64) -> bool needs { Sys, std.Uns
 
 /// Sweeps unmarked LOS allocations, unmapping dead objects immediately to return memory to the OS.
 /// Caller must hold exclusive collector ownership (single-threaded `collect` or STW coordinator).
-/// Returns `(live_bytes, live_count, reclaimed_count)`.
-fn los_sweep(sp: u64, stress: bool) -> (u64, u64, u64) needs { Sys, std.Unsafe } {
-    if sp == 0 { return (0, 0, 0) }
+/// Returns `(live_bytes, live_count, reclaimed_count, dirty_traced_bytes)`.
+fn los_sweep(sp: u64, stress: bool) -> (u64, u64, u64, u64) needs { Sys, std.Unsafe } {
+    if sp == 0 { return (0, 0, 0, 0) }
     let node = Sys.shared_get_field(sp, 43)
-    if node == 0 { return (0, 0, 0) }
+    if node == 0 { return (0, 0, 0, 0) }
     let kept_head: u64 = 0
     let kept_tail: u64 = 0
     let live_bytes: u64 = 0
     let live_count: u64 = 0
     let reclaimed: u64 = 0
+    let dirty_bytes: u64 = 0
     while node != 0 {
         let next = load(node + LOS_NEXT)
         if load(node + LOS_MARK) != 0 {
+            let sz = load(node + LOS_OBJ_SIZE)
+            if load(node + LOS_CARDS_OFF) != 0 && load(node + LOS_DIRTY) != 0 {
+                dirty_bytes += sz
+            }
             store(node + LOS_MARK, 0)
             store(node + LOS_NEXT, 0)
             if kept_head == 0 { kept_head = node } else { store(kept_tail + LOS_NEXT, node) }
             kept_tail = node
-            live_bytes += load(node + LOS_OBJ_SIZE)
+            live_bytes += sz
             live_count += 1
         } else {
             let map_len = load(node + LOS_MAP_LEN)
@@ -1252,7 +1332,7 @@ fn los_sweep(sp: u64, stress: bool) -> (u64, u64, u64) needs { Sys, std.Unsafe }
     Sys.shared_set_field(sp, 45, live_count)
     let next_limit = if stress { 0 } else { std.num.max(COLLECT_AFTER, live_bytes * 2) }
     Sys.shared_set_field(sp, 46, next_limit)
-    (live_bytes, live_count, reclaimed)
+    (live_bytes, live_count, reclaimed, dirty_bytes)
 }
 
 /// Unmaps all remaining LOS allocations on runtime shutdown.

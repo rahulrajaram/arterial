@@ -58,12 +58,17 @@ struct Copier {
     los_min: u64 = 0xffff_ffff_ffff_ffff
     los_max: u64 = 0
     los_objs: Set<u64> = Set.new()
+    los_work: Vec<u64> = []
+    nil_v: u64 = 0
+    t_v: u64 = 0
 }
 
 /// Populates `c`'s LOS lookup set and clears every LOS node's mark bit before tracing.
 /// When no LOS objects exist, does zero allocations and leaves `c.los_count == 0`.
 fn init_copier_los(mut c: Copier, sp: u64) needs { Sys, std.Unsafe } {
     if sp == 0 { return }
+    c.nil_v = Sys.shared_get_field(sp, 17)
+    c.t_v = Sys.shared_get_field(sp, 18)
     let node = Sys.shared_get_field(sp, 43)
     if node == 0 { return }
     let count: u64 = 0
@@ -96,10 +101,82 @@ fn init_copier_los(mut c: Copier, sp: u64) needs { Sys, std.Unsafe } {
     load(v - TAG_OBJECT - LOS_HEADER_SIZE + LOS_MARK) != 0
 }
 
-/// Marks `v` live if it is a tracked LOS object.
-@inline(always) fn mark_los_if_member(c: Copier, v: u64) needs { std.Unsafe } {
+/// Marks a LOS node live and enqueues it onto `c.los_work` if it is a traced vector with dirty cards.
+@inline(always) fn mark_los_node(mut c: Copier, node: u64) needs { std.Unsafe } {
+    if load(node + LOS_MARK) == 0 {
+        store(node + LOS_MARK, 1)
+        if load(node + LOS_CARDS_OFF) != 0 && load(node + LOS_DIRTY) != 0 {
+            c.los_work.push(node)
+        }
+    }
+}
+
+/// Marks `v` live if it is a tracked LOS object (and enqueues it if it has dirty cards to scan).
+@inline(always) fn mark_los_if_member(mut c: Copier, v: u64) needs { std.Unsafe } {
     if is_los_object(c, v) {
-        store(v - TAG_OBJECT - LOS_HEADER_SIZE + LOS_MARK, 1)
+        mark_los_node(mut c, v - TAG_OBJECT - LOS_HEADER_SIZE)
+    }
+}
+
+/// Scans all dirty 4 KiB cards of a marked traced LOS vector node, forwarding any movable
+/// pointers, collectible symbols, or child LOS objects in place. Cards holding only immediates
+/// or non-collectible symbols return to clean (0); if all cards are clean, `LOS_DIRTY` resets to 0.
+fn scan_los_vector(mut c: Copier, node: u64) needs { std.Unsafe } {
+    let obj_at = node + LOS_HEADER_SIZE
+    let vals = header_values(load(obj_at))
+    let obj_size = load(node + LOS_OBJ_SIZE)
+    let cards_base = node + load(node + LOS_CARDS_OFF)
+    let cards_len = load(node + LOS_CARDS_LEN)
+    let any_card_still_dirty = false
+    let nil_v = c.nil_v
+    let t_v = c.t_v
+    let ci: u64 = 0
+    while ci < cards_len {
+        while ci + 8 <= cards_len && load(cards_base + ci) == 0 {
+            ci += 8
+        }
+        if ci >= cards_len { break }
+        if std.ffi.MutPtr.from_raw<u8>(cards_base + ci).read() == 0u8 {
+            ci += 1
+            continue
+        }
+        let byte_lo = ci << LOS_CARD_SHIFT
+        let byte_hi = std.num.min(byte_lo + LOS_CARD_SIZE, obj_size)
+        let idx_lo = if byte_lo <= 8 { 0 } else { (byte_lo - 8) / 8 }
+        let idx_hi = if byte_hi <= 8 { 0 } else { std.num.min((byte_hi - 8) / 8, vals) }
+        let card_has_ref = false
+        let i = idx_lo
+        while i < idx_hi {
+            let cell = obj_at + 8 + i * 8
+            let v = load(cell)
+            if (v & 1) != 0 && (v & 15) != 9 && v != nil_v && v != t_v {
+                if v >= c.from && v < c.from_end {
+                    if is_movable(v) {
+                        let nv = forward_from(mut c, v)
+                        store(cell, nv)
+                        card_has_ref = true
+                    }
+                } else if is_symbol(v) {
+                    mark_symbol(mut c, v)
+                    if is_collectible_symbol(v) {
+                        card_has_ref = true
+                    }
+                } else if is_los_object(c, v) {
+                    mark_los_node(mut c, v - TAG_OBJECT - LOS_HEADER_SIZE)
+                    card_has_ref = true
+                }
+            }
+            i += 1
+        }
+        if card_has_ref {
+            any_card_still_dirty = true
+        } else {
+            std.ffi.MutPtr.from_raw<u8>(cards_base + ci).write(0u8)
+        }
+        ci += 1
+    }
+    if !any_card_still_dirty {
+        store(node + LOS_DIRTY, 0)
     }
 }
 
@@ -345,7 +422,7 @@ fn forward(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
     if is_symbol(v) {
         mark_symbol(mut c, v)
     } else if c.los_count > 0 {
-        mark_los_if_member(c, v)
+        mark_los_if_member(mut c, v)
     }
     v
 }
@@ -362,7 +439,7 @@ fn forward(mut c: Copier, v: u64) -> u64 needs { std.Unsafe } {
     } else if is_symbol(v) {
         mark_symbol(mut c, v)
     } else if c.los_count > 0 {
-        mark_los_if_member(c, v)
+        mark_los_if_member(mut c, v)
     }
 }
 
@@ -514,7 +591,7 @@ fn scan_to_space_fast(
     at
 }
 
-/// Alternates draining marked uninterned symbols and running `scan_to_space_fast` until fixpoint.
+/// Alternates draining marked uninterned symbols, dirty traced LOS vectors, and running `scan_to_space_fast` until fixpoint.
 fn drain_scan_and_symbols_fast(
     mut c: Copier,
     scan_at: u64,
@@ -524,12 +601,17 @@ fn drain_scan_and_symbols_fast(
     mut weak_tables: Vec<u64>
 ) -> u64 needs { std.Unsafe } {
     let at = scan_at
-    while at < c.free || c.sym_work.len() > 0 {
+    while at < c.free || c.sym_work.len() > 0 || c.los_work.len() > 0 {
         while c.sym_work.len() > 0 {
             let s = c.sym_work[c.sym_work.len() - 1]
             c.sym_work.truncate(c.sym_work.len() - 1)
             let sym_at = s - TAG_SYMBOL
             for i in 1..SYMBOL_VALUES + 1 { forward_cell(mut c, sym_at + i * 8) }
+        }
+        while c.los_work.len() > 0 {
+            let node = c.los_work[c.los_work.len() - 1]
+            c.los_work.truncate(c.los_work.len() - 1)
+            scan_los_vector(mut c, node)
         }
         if at < c.free {
             at = scan_to_space_fast(mut c, at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
@@ -575,7 +657,7 @@ fn drain_code_groups(
                 }
             }
         }
-        if s_at < c.free {
+        if s_at < c.free || c.sym_work.len() > 0 || c.los_work.len() > 0 {
             s_at = drain_scan_and_symbols_fast(mut c, s_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
         }
         if c_at < c.free {
@@ -669,7 +751,7 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
             } else if v != TAG_FORWARDED && v >= c.from && v < c.from_end && is_movable(v) {
                 store(t_tls + i * 8, forward(mut c, v))
             } else if c.los_count > 0 {
-                mark_los_if_member(c, v)
+                mark_los_if_member(mut c, v)
             }
         }
     }
@@ -727,7 +809,7 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     update_weak_pointers(rt, c, weak_ptrs)
     update_finalizers(rt, c)
     flush_raw_copies(mut c)
-    let _ = los_sweep(rt.shared, rt.stress)
+    let (_, _, _, los_dirty_bytes) = los_sweep(rt.shared, rt.stress)
     let (new_free_head, reclaimed_syms) = sweep_all_symbols(rt.shared, rt.symbol_space, sym_end)
     rt.symbol_free_head = new_free_head
     rt.symbol_count -= reclaimed_syms
@@ -825,7 +907,9 @@ fn collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.Unsa
     let fits = needed <= free && free >= rt.space_bytes / 20
     // When it does not fit, the form is abandoned and the next one starts with a collection.
     rt.kept_end = c.free
-    rt.collect_at = if fits { c.free + std.num.min(free, std.num.max(needed, st_interval_for(rt.stress, live, from_used, rt.space_bytes))) } else { c.free }
+    let eff_live = if rt.stress { live } else { live + los_dirty_bytes }
+    let eff_from = if rt.stress { from_used } else { from_used + los_dirty_bytes }
+    rt.collect_at = if fits { c.free + std.num.min(free, std.num.max(needed, st_interval_for(rt.stress, eff_live, eff_from, rt.space_bytes))) } else { c.free }
     if rt.shared != 0 {
         Sys.shared_set_field(rt.shared, 0, rt.heap)
         Sys.shared_set_field(rt.shared, 1, rt.heap_end)
