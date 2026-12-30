@@ -237,7 +237,12 @@ int64_t art_tcp_listen(const char *host, int32_t port, int32_t backlog, int32_t 
         int one = 1;
         (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
         if (reuseport) {
-            (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+            if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) != 0) {
+                last_errno = errno;
+                close(fd);
+                fd = -1;
+                continue;
+            }
         }
         if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, backlog) == 0) {
             break;
@@ -641,6 +646,15 @@ int32_t art_sock_set_nodelay(int32_t fd, int32_t enable, char *errbuf, uint64_t 
 int64_t art_tcp_accept_nb(int32_t listen_fd, int32_t nodelay, char *errbuf, uint64_t errlen) {
     if (listen_fd < 0) {
         art_set_err(errbuf, errlen, "tcp-accept-nb: invalid listen socket");
+        return ART_ERR;
+    }
+    int fl = fcntl(listen_fd, F_GETFL, 0);
+    if (fl < 0) {
+        art_set_errno_err(errbuf, errlen, "tcp-accept-nb fcntl", errno);
+        return ART_ERR;
+    }
+    if (!(fl & O_NONBLOCK)) {
+        art_set_err(errbuf, errlen, "tcp-accept-nb: listen socket must be nonblocking");
         return ART_ERR;
     }
     for (;;) {
@@ -1355,6 +1369,9 @@ uint64_t art_tls_handle_take(uint64_t handle) {
 
 typedef struct {
     int used;
+    int closing;
+    uint64_t gen;
+    pthread_t owner;
     int ring_fd;
     void *sq_ptr;
     void *cq_ptr;
@@ -1372,12 +1389,14 @@ typedef struct {
     uint32_t *cq_mask;
     struct io_uring_cqe *cqes;
     uint32_t pending;
+    uint64_t in_flight;
     uint64_t max_slots;
     uint64_t buf_size;
     uint8_t *bufs;
 } art_uring;
 
 static pthread_mutex_t art_uring_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t art_uring_next_gen = 1;
 static art_uring art_urings[ART_MAX_URINGS];
 
 static int art_sys_io_uring_setup(uint32_t entries, struct io_uring_params *p) {
@@ -1388,28 +1407,57 @@ static int art_sys_io_uring_enter(int fd, uint32_t to_submit, uint32_t min_compl
     return (int)syscall(SYS_io_uring_enter, fd, to_submit, min_complete, flags, NULL, 0);
 }
 
-static art_uring *art_uring_get(int32_t id) {
-    if (id < 0 || id >= ART_MAX_URINGS) return NULL;
-    if (!art_urings[id].used) return NULL;
-    return &art_urings[id];
+static int art_sys_io_uring_register(int fd, unsigned int opcode, void *arg, unsigned int nr_args) {
+    return (int)syscall(SYS_io_uring_register, fd, opcode, arg, nr_args);
 }
 
-static struct io_uring_sqe *art_uring_next_sqe(art_uring *u) {
+static art_uring *art_uring_get_owned_locked(int64_t handle) {
+    if (handle <= 0) return NULL;
+    int id = (int)(handle & 0xff);
+    uint64_t gen = (uint64_t)handle >> 8;
+    if (id < 0 || id >= ART_MAX_URINGS || gen == 0) return NULL;
+    art_uring *u = &art_urings[id];
+    if (!u->used || u->closing || u->gen != gen) return NULL;
+    if (!pthread_equal(u->owner, pthread_self())) return NULL;
+    return u;
+}
+
+static int art_uring_flush_pending(art_uring *u) {
+    while (u->pending > 0) {
+        int rc = art_sys_io_uring_enter(u->ring_fd, u->pending, 0, 0);
+        if (rc > 0) {
+            uint32_t done = (uint32_t)rc;
+            u->pending = (done >= u->pending) ? 0 : (u->pending - done);
+            continue;
+        }
+        if (rc < 0 && errno == EINTR) continue;
+        return rc;
+    }
+    return 0;
+}
+
+static int art_uring_reserve_sqe(art_uring *u, struct io_uring_sqe **out_sqe, uint32_t *out_idx, uint32_t *out_tail) {
     uint32_t head = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
     uint32_t tail = *u->sq_tail;
     if (tail - head >= (*u->sq_mask + 1)) {
-        (void)art_sys_io_uring_enter(u->ring_fd, u->pending, 0, 0);
-        u->pending = 0;
+        if (art_uring_flush_pending(u) < 0) return -1;
         head = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
-        if (tail - head >= (*u->sq_mask + 1)) return NULL;
+        if (tail - head >= (*u->sq_mask + 1)) return -1;
     }
     uint32_t idx = tail & *u->sq_mask;
     struct io_uring_sqe *sqe = &u->sqes[idx];
     memset(sqe, 0, sizeof(*sqe));
+    *out_sqe = sqe;
+    *out_idx = idx;
+    *out_tail = tail;
+    return 0;
+}
+
+static void art_uring_commit_sqe(art_uring *u, uint32_t idx, uint32_t tail) {
     u->sq_array[idx] = idx;
     atomic_store_explicit((_Atomic uint32_t *)u->sq_tail, tail + 1, memory_order_release);
     u->pending++;
-    return sqe;
+    u->in_flight++;
 }
 
 int64_t art_uring_open(int32_t entries, int32_t max_slots, int32_t buf_size, char *errbuf, uint64_t errlen) {
@@ -1492,7 +1540,15 @@ int64_t art_uring_open(int32_t entries, int32_t max_slots, int32_t buf_size, cha
         return ART_ERR;
     }
     art_uring *u = &art_urings[id];
+    uint64_t gen = art_uring_next_gen++;
+    if (gen == 0 || gen > ((1ULL << 50) - 1)) {
+        art_uring_next_gen = 1;
+        gen = art_uring_next_gen++;
+    }
     u->used = 1;
+    u->closing = 0;
+    u->gen = gen;
+    u->owner = pthread_self();
     u->ring_fd = rfd;
     u->sq_ptr = sq_ptr;
     u->cq_ptr = cq_ptr;
@@ -1510,44 +1566,91 @@ int64_t art_uring_open(int32_t entries, int32_t max_slots, int32_t buf_size, cha
     u->cq_mask = (uint32_t *)((char *)cq_ptr + p.cq_off.ring_mask);
     u->cqes = (struct io_uring_cqe *)((char *)cq_ptr + p.cq_off.cqes);
     u->pending = 0;
+    u->in_flight = 0;
     u->max_slots = (uint64_t)max_slots;
     u->buf_size = (uint64_t)buf_size;
     u->bufs = bufs;
+    int64_t handle = (int64_t)((gen << 8) | (uint64_t)id);
     pthread_mutex_unlock(&art_uring_mu);
-    return (int64_t)id;
+    return handle;
 }
 
-int32_t art_uring_close(int32_t id, char *errbuf, uint64_t errlen) {
+int32_t art_uring_close(int64_t handle, char *errbuf, uint64_t errlen) {
     pthread_mutex_lock(&art_uring_mu);
-    art_uring *u = art_uring_get(id);
+    art_uring *u = art_uring_get_owned_locked(handle);
     if (!u) {
         pthread_mutex_unlock(&art_uring_mu);
-        art_set_err(errbuf, errlen, "uring-close: invalid ring handle");
+        art_set_err(errbuf, errlen, "uring-close: invalid, stale, or foreign ring handle");
         return ART_ERR;
     }
-    free(u->bufs);
-    munmap(u->sqes, u->sqes_sz);
-    if (!u->single_mmap) munmap(u->cq_ptr, u->cring_sz);
-    munmap(u->sq_ptr, u->sring_sz);
-    close(u->ring_fd);
+    u->closing = 1;
+    int rfd = u->ring_fd;
+    void *sq_ptr = u->sq_ptr;
+    void *cq_ptr = u->cq_ptr;
+    size_t sring_sz = u->sring_sz;
+    size_t cring_sz = u->cring_sz;
+    int single_mmap = u->single_mmap;
+    struct io_uring_sqe *sqes = u->sqes;
+    size_t sqes_sz = u->sqes_sz;
+    uint8_t *bufs = u->bufs;
+    uint32_t pending = u->pending;
+    uint64_t in_flight = u->in_flight;
+    pthread_mutex_unlock(&art_uring_mu);
+
+    // Flush any queued SQEs and synchronously cancel outstanding kernel ops BEFORE unmapping/freeing buffers.
+    if (pending > 0) {
+        uint32_t rem = pending;
+        while (rem > 0) {
+            int rc = art_sys_io_uring_enter(rfd, rem, 0, 0);
+            if (rc > 0) {
+                uint32_t d = (uint32_t)rc;
+                rem = (d >= rem) ? 0 : (rem - d);
+            } else if (rc < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+    }
+    if (in_flight > 0) {
+        struct io_uring_sync_cancel_reg sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.flags = IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL;
+        sc.timeout.tv_sec = 2;
+        sc.timeout.tv_nsec = 0;
+        (void)art_sys_io_uring_register(rfd, IORING_REGISTER_SYNC_CANCEL, &sc, 1);
+    }
+    // Tear down ring fd and mappings before freeing backing slot memory so no kernel op can touch freed buffers.
+    munmap(sqes, sqes_sz);
+    if (!single_mmap) munmap(cq_ptr, cring_sz);
+    munmap(sq_ptr, sring_sz);
+    close(rfd);
+    free(bufs);
+
+    pthread_mutex_lock(&art_uring_mu);
     memset(u, 0, sizeof(*u));
     pthread_mutex_unlock(&art_uring_mu);
     return ART_OK;
 }
 
-int32_t art_uring_buf_put(int32_t id, int32_t slot, uint64_t offset, const uint8_t *src, uint64_t len, char *errbuf, uint64_t errlen) {
-    art_uring *u = art_uring_get(id);
-    if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || offset + len > u->buf_size) {
+int32_t art_uring_buf_put(int64_t handle, int32_t slot, uint64_t offset, const uint8_t *src, uint64_t len, char *errbuf, uint64_t errlen) {
+    pthread_mutex_lock(&art_uring_mu);
+    art_uring *u = art_uring_get_owned_locked(handle);
+    if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || offset > u->buf_size || len > u->buf_size - offset) {
+        pthread_mutex_unlock(&art_uring_mu);
         art_set_err(errbuf, errlen, "uring-buf-put: invalid ring, slot, or range");
         return ART_ERR;
     }
     if (len > 0) memcpy(u->bufs + (uint64_t)slot * u->buf_size + offset, src, (size_t)len);
+    pthread_mutex_unlock(&art_uring_mu);
     return ART_OK;
 }
 
-int32_t art_uring_buf_memmove(int32_t id, int32_t slot, uint64_t dst_off, uint64_t src_off, uint64_t len, char *errbuf, uint64_t errlen) {
-    art_uring *u = art_uring_get(id);
-    if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || dst_off + len > u->buf_size || src_off + len > u->buf_size) {
+int32_t art_uring_buf_memmove(int64_t handle, int32_t slot, uint64_t dst_off, uint64_t src_off, uint64_t len, char *errbuf, uint64_t errlen) {
+    pthread_mutex_lock(&art_uring_mu);
+    art_uring *u = art_uring_get_owned_locked(handle);
+    if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || dst_off > u->buf_size || len > u->buf_size - dst_off || src_off > u->buf_size || len > u->buf_size - src_off) {
+        pthread_mutex_unlock(&art_uring_mu);
         art_set_err(errbuf, errlen, "uring-buf-memmove: invalid ring, slot, or range");
         return ART_ERR;
     }
@@ -1555,38 +1658,51 @@ int32_t art_uring_buf_memmove(int32_t id, int32_t slot, uint64_t dst_off, uint64
         uint8_t *b = u->bufs + (uint64_t)slot * u->buf_size;
         memmove(b + dst_off, b + src_off, (size_t)len);
     }
+    pthread_mutex_unlock(&art_uring_mu);
     return ART_OK;
 }
 
-int64_t art_uring_buf_find4(int32_t id, int32_t slot, uint64_t start, uint64_t end, uint32_t pat, char *errbuf, uint64_t errlen) {
-    art_uring *u = art_uring_get(id);
-    if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || start > end || end > u->buf_size) {
+int64_t art_uring_buf_find4(int64_t handle, int32_t slot, uint64_t start, uint64_t end, uint32_t pat, char *errbuf, uint64_t errlen) {
+    pthread_mutex_lock(&art_uring_mu);
+    art_uring *u = art_uring_get_owned_locked(handle);
+    if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || end > u->buf_size || start > end) {
+        pthread_mutex_unlock(&art_uring_mu);
         art_set_err(errbuf, errlen, "uring-buf-find4: invalid ring, slot, or range");
         return -2;
     }
-    if (end - start < 4) return -1;
+    if (end - start < 4) {
+        pthread_mutex_unlock(&art_uring_mu);
+        return -1;
+    }
     uint8_t b0 = (uint8_t)((pat >> 24) & 0xff);
     uint8_t b1 = (uint8_t)((pat >> 16) & 0xff);
     uint8_t b2 = (uint8_t)((pat >> 8) & 0xff);
     uint8_t b3 = (uint8_t)(pat & 0xff);
     const uint8_t *b = u->bufs + (uint64_t)slot * u->buf_size;
     uint64_t limit = end - 3;
+    int64_t found = -1;
     for (uint64_t i = start; i < limit; i++) {
         if (b[i] == b0 && b[i + 1] == b1 && b[i + 2] == b2 && b[i + 3] == b3) {
-            return (int64_t)(i + 4);
+            found = (int64_t)(i + 4);
+            break;
         }
     }
-    return -1;
+    pthread_mutex_unlock(&art_uring_mu);
+    return found;
 }
 
-int32_t art_uring_prep_accept(int32_t id, int32_t lfd, uint64_t tag, char *errbuf, uint64_t errlen) {
-    art_uring *u = art_uring_get(id);
+int32_t art_uring_prep_accept(int64_t handle, int32_t lfd, uint64_t tag, char *errbuf, uint64_t errlen) {
+    pthread_mutex_lock(&art_uring_mu);
+    art_uring *u = art_uring_get_owned_locked(handle);
     if (!u || lfd < 0) {
+        pthread_mutex_unlock(&art_uring_mu);
         art_set_err(errbuf, errlen, "uring-prep-accept: invalid ring or fd");
         return ART_ERR;
     }
-    struct io_uring_sqe *sqe = art_uring_next_sqe(u);
-    if (!sqe) {
+    struct io_uring_sqe *sqe = NULL;
+    uint32_t idx = 0, tail = 0;
+    if (art_uring_reserve_sqe(u, &sqe, &idx, &tail) != 0) {
+        pthread_mutex_unlock(&art_uring_mu);
         art_set_err(errbuf, errlen, "uring-prep-accept: submission queue full");
         return ART_ERR;
     }
@@ -1594,17 +1710,23 @@ int32_t art_uring_prep_accept(int32_t id, int32_t lfd, uint64_t tag, char *errbu
     sqe->fd = lfd;
     sqe->accept_flags = SOCK_NONBLOCK | SOCK_CLOEXEC;
     sqe->user_data = tag;
+    art_uring_commit_sqe(u, idx, tail);
+    pthread_mutex_unlock(&art_uring_mu);
     return ART_OK;
 }
 
-int32_t art_uring_prep_recv(int32_t id, int32_t slot, int32_t fd, uint64_t offset, uint64_t len, uint64_t tag, char *errbuf, uint64_t errlen) {
-    art_uring *u = art_uring_get(id);
-    if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || fd < 0 || offset + len > u->buf_size) {
+int32_t art_uring_prep_recv(int64_t handle, int32_t slot, int32_t fd, uint64_t offset, uint64_t len, uint64_t tag, char *errbuf, uint64_t errlen) {
+    pthread_mutex_lock(&art_uring_mu);
+    art_uring *u = art_uring_get_owned_locked(handle);
+    if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || fd < 0 || offset > u->buf_size || len > u->buf_size - offset) {
+        pthread_mutex_unlock(&art_uring_mu);
         art_set_err(errbuf, errlen, "uring-prep-recv: invalid ring, slot, fd, or range");
         return ART_ERR;
     }
-    struct io_uring_sqe *sqe = art_uring_next_sqe(u);
-    if (!sqe) {
+    struct io_uring_sqe *sqe = NULL;
+    uint32_t idx = 0, tail = 0;
+    if (art_uring_reserve_sqe(u, &sqe, &idx, &tail) != 0) {
+        pthread_mutex_unlock(&art_uring_mu);
         art_set_err(errbuf, errlen, "uring-prep-recv: submission queue full");
         return ART_ERR;
     }
@@ -1613,17 +1735,23 @@ int32_t art_uring_prep_recv(int32_t id, int32_t slot, int32_t fd, uint64_t offse
     sqe->addr = (uint64_t)(uintptr_t)(u->bufs + (uint64_t)slot * u->buf_size + offset);
     sqe->len = (uint32_t)len;
     sqe->user_data = tag;
+    art_uring_commit_sqe(u, idx, tail);
+    pthread_mutex_unlock(&art_uring_mu);
     return ART_OK;
 }
 
-int32_t art_uring_prep_send(int32_t id, int32_t slot, int32_t fd, uint64_t offset, uint64_t len, uint64_t tag, char *errbuf, uint64_t errlen) {
-    art_uring *u = art_uring_get(id);
-    if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || fd < 0 || offset + len > u->buf_size) {
+int32_t art_uring_prep_send(int64_t handle, int32_t slot, int32_t fd, uint64_t offset, uint64_t len, uint64_t tag, char *errbuf, uint64_t errlen) {
+    pthread_mutex_lock(&art_uring_mu);
+    art_uring *u = art_uring_get_owned_locked(handle);
+    if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || fd < 0 || offset > u->buf_size || len > u->buf_size - offset) {
+        pthread_mutex_unlock(&art_uring_mu);
         art_set_err(errbuf, errlen, "uring-prep-send: invalid ring, slot, fd, or range");
         return ART_ERR;
     }
-    struct io_uring_sqe *sqe = art_uring_next_sqe(u);
-    if (!sqe) {
+    struct io_uring_sqe *sqe = NULL;
+    uint32_t idx = 0, tail = 0;
+    if (art_uring_reserve_sqe(u, &sqe, &idx, &tail) != 0) {
+        pthread_mutex_unlock(&art_uring_mu);
         art_set_err(errbuf, errlen, "uring-prep-send: submission queue full");
         return ART_ERR;
     }
@@ -1633,44 +1761,88 @@ int32_t art_uring_prep_send(int32_t id, int32_t slot, int32_t fd, uint64_t offse
     sqe->len = (uint32_t)len;
     sqe->msg_flags = MSG_NOSIGNAL;
     sqe->user_data = tag;
+    art_uring_commit_sqe(u, idx, tail);
+    pthread_mutex_unlock(&art_uring_mu);
     return ART_OK;
 }
 
-int32_t art_uring_prep_close(int32_t id, int32_t fd, uint64_t tag, char *errbuf, uint64_t errlen) {
-    art_uring *u = art_uring_get(id);
+int32_t art_uring_prep_close(int64_t handle, int32_t fd, uint64_t tag, char *errbuf, uint64_t errlen) {
+    pthread_mutex_lock(&art_uring_mu);
+    art_uring *u = art_uring_get_owned_locked(handle);
     if (!u || fd < 0) {
+        pthread_mutex_unlock(&art_uring_mu);
         art_set_err(errbuf, errlen, "uring-prep-close: invalid ring or fd");
         return ART_ERR;
     }
-    struct io_uring_sqe *sqe = art_uring_next_sqe(u);
-    if (!sqe) {
+    struct io_uring_sqe *sqe = NULL;
+    uint32_t idx = 0, tail = 0;
+    if (art_uring_reserve_sqe(u, &sqe, &idx, &tail) != 0) {
+        pthread_mutex_unlock(&art_uring_mu);
         art_set_err(errbuf, errlen, "uring-prep-close: submission queue full");
         return ART_ERR;
     }
     sqe->opcode = IORING_OP_CLOSE;
     sqe->fd = fd;
     sqe->user_data = tag;
+    art_uring_commit_sqe(u, idx, tail);
+    pthread_mutex_unlock(&art_uring_mu);
     return ART_OK;
 }
 
-int64_t art_uring_submit_wait(int32_t id, uint64_t *out_pairs, int32_t max_cqes, int32_t min_complete, char *errbuf, uint64_t errlen) {
-    art_uring *u = art_uring_get(id);
+int64_t art_uring_submit_wait(int64_t handle, uint64_t *out_pairs, int32_t max_cqes, int32_t min_complete, char *errbuf, uint64_t errlen) {
+    pthread_mutex_lock(&art_uring_mu);
+    art_uring *u = art_uring_get_owned_locked(handle);
     if (!u) {
-        art_set_err(errbuf, errlen, "uring-submit-wait: invalid ring handle");
+        pthread_mutex_unlock(&art_uring_mu);
+        art_set_err(errbuf, errlen, "uring-submit-wait: invalid, stale, or foreign ring handle");
         return ART_ERR;
     }
-    if (max_cqes <= 0) return 0;
+    if (max_cqes <= 0) {
+        pthread_mutex_unlock(&art_uring_mu);
+        return 0;
+    }
     if (max_cqes > 1024) max_cqes = 1024;
     if (min_complete < 0) min_complete = 0;
+    int rfd = u->ring_fd;
     uint32_t to_sub = u->pending;
-    u->pending = 0;
+    pthread_mutex_unlock(&art_uring_mu);
+
     uint32_t flags = (min_complete > 0) ? IORING_ENTER_GETEVENTS : 0;
+    uint32_t submitted = 0;
     if (to_sub > 0 || min_complete > 0) {
-        int rc = art_sys_io_uring_enter(u->ring_fd, to_sub, (uint32_t)min_complete, flags);
-        if (rc < 0 && errno != EINTR && errno != EAGAIN) {
-            art_set_errno_err(errbuf, errlen, "uring-submit-wait", errno);
+        for (;;) {
+            int rc = art_sys_io_uring_enter(rfd, to_sub - submitted, (uint32_t)min_complete, flags);
+            if (rc >= 0) {
+                submitted += (uint32_t)rc;
+                if (submitted >= to_sub) break;
+                if (min_complete > 0) break;
+                continue;
+            }
+            if (errno == EINTR) {
+                if (min_complete > 0) break;
+                continue;
+            }
+            if (errno == EAGAIN) break;
+            int e = errno;
+            pthread_mutex_lock(&art_uring_mu);
+            if (submitted > 0 && art_uring_get_owned_locked(handle) == u) {
+                u->pending = (submitted >= u->pending) ? 0 : (u->pending - submitted);
+            }
+            pthread_mutex_unlock(&art_uring_mu);
+            art_set_errno_err(errbuf, errlen, "uring-submit-wait", e);
             return ART_ERR;
         }
+    }
+
+    pthread_mutex_lock(&art_uring_mu);
+    u = art_uring_get_owned_locked(handle);
+    if (!u) {
+        pthread_mutex_unlock(&art_uring_mu);
+        art_set_err(errbuf, errlen, "uring-submit-wait: ring closed during wait");
+        return ART_ERR;
+    }
+    if (submitted > 0) {
+        u->pending = (submitted >= u->pending) ? 0 : (u->pending - submitted);
     }
     uint32_t head = *u->cq_head;
     uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)u->cq_tail, memory_order_acquire);
@@ -1684,5 +1856,8 @@ int64_t art_uring_submit_wait(int32_t id, uint64_t *out_pairs, int32_t max_cqes,
         n++;
     }
     atomic_store_explicit((_Atomic uint32_t *)u->cq_head, head, memory_order_release);
+    if ((uint64_t)n <= u->in_flight) u->in_flight -= (uint64_t)n;
+    else u->in_flight = 0;
+    pthread_mutex_unlock(&art_uring_mu);
     return (int64_t)n;
 }

@@ -1257,10 +1257,10 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
     ctx_write(ctx, s->layout.ctx_collections, atomic_load_explicit(&s->gc_epoch, memory_order_acquire) * 2ULL);
     ctx_write(ctx, s->layout.ctx_safepoint, 0);
     ctx_write(ctx, s->layout.ctx_thread, (uint64_t)(uintptr_t)t);
+    ctx_write(ctx, s->layout.ctx_stack_top, stack_end);
     if (!reused) {
         uint64_t mctx = s->main_ctx;
         ctx_write(ctx, s->layout.ctx_stack_limit, stack_base + ARTERIAL_STACK_MARGIN);
-        ctx_write(ctx, s->layout.ctx_stack_top, stack_end);
         ctx_write(ctx, s->layout.ctx_nil, s->nil);
         ctx_write(ctx, s->layout.ctx_t, s->t);
         ctx_write(ctx, s->layout.ctx_undefined, s->undefined);

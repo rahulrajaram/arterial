@@ -207,6 +207,23 @@ fn net_put_data(buf: u64, data: u64, start: u64, end_val: u64, nil_val: u64) -> 
     .None
 }
 
+/// Decodes a validated signed fixnum as `i64`, or `.None` for non-fixnums.
+@inline fn net_fixnum(v: u64) -> Option<i64> {
+    if is_fixnum(v) { .Some(v.to_i64() / 2) } else { .None }
+}
+
+/// Decodes a validated signed fixnum fitting in `i32`.
+@inline fn net_fixnum_i32(v: u64) -> Option<i32> {
+    let raw = net_fixnum(v)?
+    if raw < -2147483648 || raw > 2147483647 { .None } else { .Some(raw.to_i32()) }
+}
+
+/// Decodes a validated non-negative fixnum as `u64`.
+@inline fn net_fixnum_u64(v: u64) -> Option<u64> {
+    let raw = net_fixnum(v)?
+    if raw < 0 { .None } else { .Some(raw.to_u64()) }
+}
+
 /// Decodes an optional timeout-ms argument (`NIL` -> `-1`, fixnum >= 0 -> value).
 fn net_timeout_arg(v: u64, nil_val: u64) -> i32 {
     if v == nil_val || !is_fixnum(v) { -1 }
@@ -234,10 +251,12 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             if !net_put_cstr(hostbuf, 4096, argument(rt, 4, 0), rt.nil)? {
                 return net_error(mut rt, "tcp-listen: host must be a string or NIL")?
             }
-            let port = (argument(rt, 4, 1).to_i64() / 2).to_i32()
-            let backlog = (argument(rt, 4, 2).to_i64() / 2).to_i32()
+            let port = net_fixnum_i32(argument(rt, 4, 1)) ?? return net_error(mut rt, "tcp-listen: port must be a fixnum")?
+            let backlog = net_fixnum_i32(argument(rt, 4, 2)) ?? return net_error(mut rt, "tcp-listen: backlog must be a fixnum")?
             let reuseport: i32 = if argument(rt, 4, 3) != rt.nil { 1 } else { 0 }
+            net_enter_blocked(rt)
             let fd = Sys.tcp_listen(hostbuf, port, backlog, reuseport, errbuf, NET_ERR_LEN)
+            net_leave_blocked(mut rt)
             if fd < 0 { return net_buf_error(mut rt, "tcp-listen failed")? }
             .Value((fd * 2).to_u64())
         }
@@ -503,19 +522,20 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             .Value((epfd * 2).to_u64())
         }
         .EpollCtl => {
-            let epfd = (argument(rt, 5, 0).to_i64() / 2).to_i32()
-            let op = (argument(rt, 5, 1).to_i64() / 2).to_i32()
-            let fd = (argument(rt, 5, 2).to_i64() / 2).to_i32()
-            let events = ((argument(rt, 5, 3).to_i64() / 2) & 0xffff_ffff).to_u32()
-            let data = (argument(rt, 5, 4).to_i64() / 2).to_u64()
+            let epfd = net_fixnum_i32(argument(rt, 5, 0)) ?? return net_error(mut rt, "epoll-ctl: epfd must be a fixnum")?
+            let op = net_fixnum_i32(argument(rt, 5, 1)) ?? return net_error(mut rt, "epoll-ctl: op must be a fixnum")?
+            let fd = net_fixnum_i32(argument(rt, 5, 2)) ?? return net_error(mut rt, "epoll-ctl: fd must be a fixnum")?
+            let events_i = net_fixnum(argument(rt, 5, 3)) ?? return net_error(mut rt, "epoll-ctl: events must be a fixnum")?
+            let events = (events_i & 0xffff_ffff).to_u32()
+            let data = (net_fixnum(argument(rt, 5, 4)) ?? return net_error(mut rt, "epoll-ctl: data must be a fixnum")?).to_u64()
             let rc = Sys.epoll_ctl(epfd, op, fd, events, data, errbuf, NET_ERR_LEN)
             if rc < 0 { return net_buf_error(mut rt, "epoll-ctl failed")? }
             .Value(rt.t)
         }
         .EpollWait => {
-            let epfd = (argument(rt, 4, 0).to_i64() / 2).to_i32()
+            let epfd = net_fixnum_i32(argument(rt, 4, 0)) ?? return net_error(mut rt, "epoll-wait: epfd must be a fixnum")?
             let ev_vec = argument(rt, 4, 1)
-            let max_raw = argument(rt, 4, 2).to_i64() / 2
+            let max_raw = net_fixnum(argument(rt, 4, 2)) ?? return net_error(mut rt, "epoll-wait: max-events must be a fixnum")?
             let tmo = net_timeout_arg(argument(rt, 4, 3), rt.nil)
             if !is_row(ev_vec) { return net_error(mut rt, "epoll-wait: events buffer must be a simple-vector or vector")? }
             let cap_pairs = row_length(ev_vec) / 2
@@ -541,21 +561,21 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             .Value(n * 2)
         }
         .SockSetNonblock => {
-            let fd = (argument(rt, 2, 0).to_i64() / 2).to_i32()
+            let fd = net_fixnum_i32(argument(rt, 2, 0)) ?? return net_error(mut rt, "socket-set-nonblock: fd must be a fixnum")?
             let enable: i32 = if argument(rt, 2, 1) != rt.nil { 1 } else { 0 }
             let rc = Sys.sock_set_nonblock(fd, enable, errbuf, NET_ERR_LEN)
             if rc < 0 { return net_buf_error(mut rt, "socket-set-nonblock failed")? }
             .Value(rt.t)
         }
         .SockSetNodelay => {
-            let fd = (argument(rt, 2, 0).to_i64() / 2).to_i32()
+            let fd = net_fixnum_i32(argument(rt, 2, 0)) ?? return net_error(mut rt, "socket-set-nodelay: fd must be a fixnum")?
             let enable: i32 = if argument(rt, 2, 1) != rt.nil { 1 } else { 0 }
             let rc = Sys.sock_set_nodelay(fd, enable, errbuf, NET_ERR_LEN)
             if rc < 0 { return net_buf_error(mut rt, "socket-set-nodelay failed")? }
             .Value(rt.t)
         }
         .TcpAcceptNb => {
-            let lfd = (argument(rt, 2, 0).to_i64() / 2).to_i32()
+            let lfd = net_fixnum_i32(argument(rt, 2, 0)) ?? return net_error(mut rt, "tcp-accept-nb: listen fd must be a fixnum")?
             let nodelay: i32 = if argument(rt, 2, 1) != rt.nil { 1 } else { 0 }
             let cfd = Sys.tcp_accept_nb(lfd, nodelay, errbuf, NET_ERR_LEN)
             if cfd == NET_TIMEOUT_SENTINEL { return .Value(rt.nil) }
@@ -563,13 +583,13 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             .Value((cfd * 2).to_u64())
         }
         .SockReadNb => {
-            let fd = (argument(rt, 4, 0).to_i64() / 2).to_i32()
+            let fd = net_fixnum_i32(argument(rt, 4, 0)) ?? return net_error(mut rt, "socket-read-nb: fd must be a fixnum")?
             let buf = argument(rt, 4, 1)
-            let start = argument(rt, 4, 2) / 2
+            let start = net_fixnum_u64(argument(rt, 4, 2)) ?? return net_error(mut rt, "socket-read-nb: start must be a non-negative fixnum")?
             let end_val = argument(rt, 4, 3)
             if !is_octet_vector(buf) { return net_error(mut rt, "socket-read-nb: buffer must be an (unsigned-byte 8) vector")? }
             let len = active_octets(buf)
-            let stop = if end_val == rt.nil { len } else { end_val / 2 }
+            let stop = if end_val == rt.nil { len } else { net_fixnum_u64(end_val) ?? return net_error(mut rt, "socket-read-nb: end must be NIL or a non-negative fixnum")? }
             if start > stop || stop > len { return net_error(mut rt, "socket-read-nb: bounds out of range")? }
             let dst = octet_start(buf) + start
             let got = Sys.sock_read_nb(fd, dst, stop - start, errbuf, NET_ERR_LEN)
@@ -578,13 +598,13 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             .Value((got * 2).to_u64())
         }
         .SockWriteNb => {
-            let fd = (argument(rt, 4, 0).to_i64() / 2).to_i32()
+            let fd = net_fixnum_i32(argument(rt, 4, 0)) ?? return net_error(mut rt, "socket-write-nb: fd must be a fixnum")?
             let buf = argument(rt, 4, 1)
-            let start = argument(rt, 4, 2) / 2
+            let start = net_fixnum_u64(argument(rt, 4, 2)) ?? return net_error(mut rt, "socket-write-nb: start must be a non-negative fixnum")?
             let end_val = argument(rt, 4, 3)
             if !is_octet_vector(buf) { return net_error(mut rt, "socket-write-nb: buffer must be an (unsigned-byte 8) vector")? }
             let len = active_octets(buf)
-            let stop = if end_val == rt.nil { len } else { end_val / 2 }
+            let stop = if end_val == rt.nil { len } else { net_fixnum_u64(end_val) ?? return net_error(mut rt, "socket-write-nb: end must be NIL or a non-negative fixnum")? }
             if start > stop || stop > len { return net_error(mut rt, "socket-write-nb: bounds out of range")? }
             let src = octet_start(buf) + start
             let sent = Sys.sock_write_nb(fd, src, stop - start, errbuf, NET_ERR_LEN)
@@ -593,101 +613,106 @@ fn net_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
             .Value((sent * 2).to_u64())
         }
         .UringOpen => {
-            let entries = (argument(rt, 3, 0).to_i64() / 2).to_i32()
-            let max_slots = (argument(rt, 3, 1).to_i64() / 2).to_i32()
-            let buf_size = (argument(rt, 3, 2).to_i64() / 2).to_i32()
-            let id = Sys.uring_open(entries, max_slots, buf_size, errbuf, NET_ERR_LEN)
-            if id < 0 { return net_buf_error(mut rt, "uring-open failed")? }
-            .Value((id * 2).to_u64())
+            let entries = net_fixnum_i32(argument(rt, 3, 0)) ?? return net_error(mut rt, "uring-open: entries must be a fixnum")?
+            let max_slots = net_fixnum_i32(argument(rt, 3, 1)) ?? return net_error(mut rt, "uring-open: max-slots must be a fixnum")?
+            let buf_size = net_fixnum_i32(argument(rt, 3, 2)) ?? return net_error(mut rt, "uring-open: buf-size must be a fixnum")?
+            net_enter_blocked(rt)
+            let handle = Sys.uring_open(entries, max_slots, buf_size, errbuf, NET_ERR_LEN)
+            net_leave_blocked(mut rt)
+            if handle < 0 { return net_buf_error(mut rt, "uring-open failed")? }
+            .Value((handle * 2).to_u64())
         }
         .UringClose => {
-            let id = (argument(rt, 1, 0).to_i64() / 2).to_i32()
-            let rc = Sys.uring_close(id, errbuf, NET_ERR_LEN)
+            let handle = net_fixnum(argument(rt, 1, 0)) ?? return net_error(mut rt, "uring-close: handle must be a fixnum")?
+            net_enter_blocked(rt)
+            let rc = Sys.uring_close(handle, errbuf, NET_ERR_LEN)
+            net_leave_blocked(mut rt)
             if rc < 0 { return net_buf_error(mut rt, "uring-close failed")? }
             .Value(rt.t)
         }
         .UringBufPut => {
-            let id = (argument(rt, 6, 0).to_i64() / 2).to_i32()
-            let slot = (argument(rt, 6, 1).to_i64() / 2).to_i32()
-            let offset = argument(rt, 6, 2) / 2
+            let handle = net_fixnum(argument(rt, 6, 0)) ?? return net_error(mut rt, "uring-buf-put: handle must be a fixnum")?
+            let slot = net_fixnum_i32(argument(rt, 6, 1)) ?? return net_error(mut rt, "uring-buf-put: slot must be a fixnum")?
+            let offset = net_fixnum_u64(argument(rt, 6, 2)) ?? return net_error(mut rt, "uring-buf-put: offset must be a non-negative fixnum")?
             let data = argument(rt, 6, 3)
-            let start = argument(rt, 6, 4) / 2
+            let start = net_fixnum_u64(argument(rt, 6, 4)) ?? return net_error(mut rt, "uring-buf-put: start must be a non-negative fixnum")?
             let end_val = argument(rt, 6, 5)
             let n = net_put_data(databuf, data, start, end_val, rt.nil)? ?? return net_error(mut rt, "uring-buf-put: invalid data or bounds")?
-            let rc = Sys.uring_buf_put(id, slot, offset, databuf, n, errbuf, NET_ERR_LEN)
+            let rc = Sys.uring_buf_put(handle, slot, offset, databuf, n, errbuf, NET_ERR_LEN)
             if rc < 0 { return net_buf_error(mut rt, "uring-buf-put failed")? }
             .Value(n * 2)
         }
         .UringBufMemmove => {
-            let id = (argument(rt, 5, 0).to_i64() / 2).to_i32()
-            let slot = (argument(rt, 5, 1).to_i64() / 2).to_i32()
-            let dst_off = argument(rt, 5, 2) / 2
-            let src_off = argument(rt, 5, 3) / 2
-            let len = argument(rt, 5, 4) / 2
-            let rc = Sys.uring_buf_memmove(id, slot, dst_off, src_off, len, errbuf, NET_ERR_LEN)
+            let handle = net_fixnum(argument(rt, 5, 0)) ?? return net_error(mut rt, "uring-buf-memmove: handle must be a fixnum")?
+            let slot = net_fixnum_i32(argument(rt, 5, 1)) ?? return net_error(mut rt, "uring-buf-memmove: slot must be a fixnum")?
+            let dst_off = net_fixnum_u64(argument(rt, 5, 2)) ?? return net_error(mut rt, "uring-buf-memmove: dst-off must be a non-negative fixnum")?
+            let src_off = net_fixnum_u64(argument(rt, 5, 3)) ?? return net_error(mut rt, "uring-buf-memmove: src-off must be a non-negative fixnum")?
+            let len = net_fixnum_u64(argument(rt, 5, 4)) ?? return net_error(mut rt, "uring-buf-memmove: len must be a non-negative fixnum")?
+            let rc = Sys.uring_buf_memmove(handle, slot, dst_off, src_off, len, errbuf, NET_ERR_LEN)
             if rc < 0 { return net_buf_error(mut rt, "uring-buf-memmove failed")? }
             .Value(rt.t)
         }
         .UringBufFind4 => {
-            let id = (argument(rt, 5, 0).to_i64() / 2).to_i32()
-            let slot = (argument(rt, 5, 1).to_i64() / 2).to_i32()
-            let start = argument(rt, 5, 2) / 2
-            let end_v = argument(rt, 5, 3) / 2
-            let pat = ((argument(rt, 5, 4).to_i64() / 2) & 0xffff_ffff).to_u32()
-            let pos = Sys.uring_buf_find4(id, slot, start, end_v, pat, errbuf, NET_ERR_LEN)
+            let handle = net_fixnum(argument(rt, 5, 0)) ?? return net_error(mut rt, "uring-buf-find4: handle must be a fixnum")?
+            let slot = net_fixnum_i32(argument(rt, 5, 1)) ?? return net_error(mut rt, "uring-buf-find4: slot must be a fixnum")?
+            let start = net_fixnum_u64(argument(rt, 5, 2)) ?? return net_error(mut rt, "uring-buf-find4: start must be a non-negative fixnum")?
+            let end_v = net_fixnum_u64(argument(rt, 5, 3)) ?? return net_error(mut rt, "uring-buf-find4: end must be a non-negative fixnum")?
+            let pat_raw = net_fixnum(argument(rt, 5, 4)) ?? return net_error(mut rt, "uring-buf-find4: pattern must be a fixnum")?
+            if pat_raw < 0 || pat_raw > 0xffff_ffff { return net_error(mut rt, "uring-buf-find4: pattern must fit in (unsigned-byte 32)")? }
+            let pos = Sys.uring_buf_find4(handle, slot, start, end_v, pat_raw.to_u32(), errbuf, NET_ERR_LEN)
             if pos == -2 { return net_buf_error(mut rt, "uring-buf-find4 failed")? }
             .Value((pos * 2).to_u64())
         }
         .UringPrepAccept => {
-            let id = (argument(rt, 3, 0).to_i64() / 2).to_i32()
-            let lfd = (argument(rt, 3, 1).to_i64() / 2).to_i32()
-            let tag = (argument(rt, 3, 2).to_i64() / 2).to_u64()
-            let rc = Sys.uring_prep_accept(id, lfd, tag, errbuf, NET_ERR_LEN)
+            let handle = net_fixnum(argument(rt, 3, 0)) ?? return net_error(mut rt, "uring-prep-accept: handle must be a fixnum")?
+            let lfd = net_fixnum_i32(argument(rt, 3, 1)) ?? return net_error(mut rt, "uring-prep-accept: fd must be a fixnum")?
+            let tag = (net_fixnum(argument(rt, 3, 2)) ?? return net_error(mut rt, "uring-prep-accept: tag must be a fixnum")?).to_u64()
+            let rc = Sys.uring_prep_accept(handle, lfd, tag, errbuf, NET_ERR_LEN)
             if rc < 0 { return net_buf_error(mut rt, "uring-prep-accept failed")? }
             .Value(rt.t)
         }
         .UringPrepRecv => {
-            let id = (argument(rt, 6, 0).to_i64() / 2).to_i32()
-            let slot = (argument(rt, 6, 1).to_i64() / 2).to_i32()
-            let fd = (argument(rt, 6, 2).to_i64() / 2).to_i32()
-            let offset = argument(rt, 6, 3) / 2
-            let len = argument(rt, 6, 4) / 2
-            let tag = (argument(rt, 6, 5).to_i64() / 2).to_u64()
-            let rc = Sys.uring_prep_recv(id, slot, fd, offset, len, tag, errbuf, NET_ERR_LEN)
+            let handle = net_fixnum(argument(rt, 6, 0)) ?? return net_error(mut rt, "uring-prep-recv: handle must be a fixnum")?
+            let slot = net_fixnum_i32(argument(rt, 6, 1)) ?? return net_error(mut rt, "uring-prep-recv: slot must be a fixnum")?
+            let fd = net_fixnum_i32(argument(rt, 6, 2)) ?? return net_error(mut rt, "uring-prep-recv: fd must be a fixnum")?
+            let offset = net_fixnum_u64(argument(rt, 6, 3)) ?? return net_error(mut rt, "uring-prep-recv: offset must be a non-negative fixnum")?
+            let len = net_fixnum_u64(argument(rt, 6, 4)) ?? return net_error(mut rt, "uring-prep-recv: len must be a non-negative fixnum")?
+            let tag = (net_fixnum(argument(rt, 6, 5)) ?? return net_error(mut rt, "uring-prep-recv: tag must be a fixnum")?).to_u64()
+            let rc = Sys.uring_prep_recv(handle, slot, fd, offset, len, tag, errbuf, NET_ERR_LEN)
             if rc < 0 { return net_buf_error(mut rt, "uring-prep-recv failed")? }
             .Value(rt.t)
         }
         .UringPrepSend => {
-            let id = (argument(rt, 6, 0).to_i64() / 2).to_i32()
-            let slot = (argument(rt, 6, 1).to_i64() / 2).to_i32()
-            let fd = (argument(rt, 6, 2).to_i64() / 2).to_i32()
-            let offset = argument(rt, 6, 3) / 2
-            let len = argument(rt, 6, 4) / 2
-            let tag = (argument(rt, 6, 5).to_i64() / 2).to_u64()
-            let rc = Sys.uring_prep_send(id, slot, fd, offset, len, tag, errbuf, NET_ERR_LEN)
+            let handle = net_fixnum(argument(rt, 6, 0)) ?? return net_error(mut rt, "uring-prep-send: handle must be a fixnum")?
+            let slot = net_fixnum_i32(argument(rt, 6, 1)) ?? return net_error(mut rt, "uring-prep-send: slot must be a fixnum")?
+            let fd = net_fixnum_i32(argument(rt, 6, 2)) ?? return net_error(mut rt, "uring-prep-send: fd must be a fixnum")?
+            let offset = net_fixnum_u64(argument(rt, 6, 3)) ?? return net_error(mut rt, "uring-prep-send: offset must be a non-negative fixnum")?
+            let len = net_fixnum_u64(argument(rt, 6, 4)) ?? return net_error(mut rt, "uring-prep-send: len must be a non-negative fixnum")?
+            let tag = (net_fixnum(argument(rt, 6, 5)) ?? return net_error(mut rt, "uring-prep-send: tag must be a fixnum")?).to_u64()
+            let rc = Sys.uring_prep_send(handle, slot, fd, offset, len, tag, errbuf, NET_ERR_LEN)
             if rc < 0 { return net_buf_error(mut rt, "uring-prep-send failed")? }
             .Value(rt.t)
         }
         .UringPrepClose => {
-            let id = (argument(rt, 3, 0).to_i64() / 2).to_i32()
-            let fd = (argument(rt, 3, 1).to_i64() / 2).to_i32()
-            let tag = (argument(rt, 3, 2).to_i64() / 2).to_u64()
-            let rc = Sys.uring_prep_close(id, fd, tag, errbuf, NET_ERR_LEN)
+            let handle = net_fixnum(argument(rt, 3, 0)) ?? return net_error(mut rt, "uring-prep-close: handle must be a fixnum")?
+            let fd = net_fixnum_i32(argument(rt, 3, 1)) ?? return net_error(mut rt, "uring-prep-close: fd must be a fixnum")?
+            let tag = (net_fixnum(argument(rt, 3, 2)) ?? return net_error(mut rt, "uring-prep-close: tag must be a fixnum")?).to_u64()
+            let rc = Sys.uring_prep_close(handle, fd, tag, errbuf, NET_ERR_LEN)
             if rc < 0 { return net_buf_error(mut rt, "uring-prep-close failed")? }
             .Value(rt.t)
         }
         .UringSubmitWait => {
-            let id = (argument(rt, 4, 0).to_i64() / 2).to_i32()
+            let handle = net_fixnum(argument(rt, 4, 0)) ?? return net_error(mut rt, "uring-submit-wait: handle must be a fixnum")?
             let ev_vec = argument(rt, 4, 1)
-            let max_raw = argument(rt, 4, 2).to_i64() / 2
-            let min_c = (argument(rt, 4, 3).to_i64() / 2).to_i32()
+            let max_raw = net_fixnum(argument(rt, 4, 2)) ?? return net_error(mut rt, "uring-submit-wait: max-cqes must be a fixnum")?
+            let min_c = net_fixnum_i32(argument(rt, 4, 3)) ?? return net_error(mut rt, "uring-submit-wait: min-complete must be a fixnum")?
             if !is_row(ev_vec) { return net_error(mut rt, "uring-submit-wait: cqe buffer must be a vector")? }
             let cap_pairs = row_length(ev_vec) / 2
             if max_raw < 0 { return net_error(mut rt, "uring-submit-wait: max-cqes must be non-negative")? }
             let max_ev = std.num.min(std.num.min(max_raw.to_u64(), cap_pairs), 1024u64).to_i32()
             if max_ev == 0 { return .Value(0) }
             if min_c > 0 { net_enter_blocked(rt) }
-            let got = Sys.uring_submit_wait(id, databuf, max_ev, min_c, errbuf, NET_ERR_LEN)
+            let got = Sys.uring_submit_wait(handle, databuf, max_ev, min_c, errbuf, NET_ERR_LEN)
             if min_c > 0 { net_leave_blocked(mut rt) }
             if got < 0 { return net_buf_error(mut rt, "uring-submit-wait failed")? }
             let n = got.to_u64()

@@ -465,3 +465,85 @@ test "io_uring reactor handles nonblocking TCP accept, pinned-buffer recv/send, 
         assert net_last_line(prog) == "(T 13 T)"
     } }
 }
+
+test "net reactor validation: blocking accept-nb, non-fixnum args, stale/foreign uring handle, close with pending recv, and GC during submit-wait" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(let* ((srv (arterial:tcp-listen 0 :host "127.0.0.1" :backlog 16))
+       (lfd (arterial:socket-fd srv))
+       (port (arterial:socket-local-port srv))
+       (blk-err (handler-case
+                    (progn (arterial:tcp-accept-nb srv) :no-err)
+                  (error () :blk-err)))
+       (bad-epoll (handler-case
+                      (progn (arterial:epoll-ctl "nope" 1 lfd 1 0) :no-err)
+                    (error () :bad-epoll)))
+       (bad-read (handler-case
+                     (progn (arterial:socket-read-nb lfd (make-array 4 :element-type '(unsigned-byte 8)) :start :bad) :no-err)
+                   (error () :bad-read)))
+       (bad-uring (handler-case
+                      (progn (arterial:uring-open :entries "x" :max-slots 4 :buf-size 64) :no-err)
+                    (error () :bad-uring)))
+       (ring (arterial:uring-open :entries 16 :max-slots 4 :buf-size 256))
+       (stale-after-close nil)
+       (foreign-err nil)
+       (pending-close-ok nil)
+       (gc-wait-ok nil)
+       (cqes (make-array 16 :initial-element 0)))
+  (unwind-protect
+      (progn
+        ;; Foreign thread cannot use main's ring handle.
+        (setq foreign-err
+              (arterial:join-thread
+                (arterial:make-thread
+                  (lambda ()
+                    (handler-case
+                        (progn (arterial:uring-submit-wait ring cqes 4 0) :no-err)
+                      (error () :foreign-err)))
+                  :name "uring-foreign")))
+        ;; Closing a ring with an in-flight recv cancels cleanly and invalidates the handle.
+        (arterial:socket-set-nonblock lfd t)
+        (let* ((cli (arterial:tcp-connect "127.0.0.1" port :timeout-ms 2000))
+               (ep (arterial:epoll-create))
+               (acc (arterial:tcp-accept-nb srv :nodelay t)))
+          (unless acc
+            (let ((evs (make-array 4)))
+              (tagbody wait-acc
+                (arterial:epoll-wait ep evs 2 10)
+                (setq acc (arterial:tcp-accept-nb srv :nodelay t))
+                (unless acc (go wait-acc)))))
+          (ignore-errors (arterial:socket-close ep))
+          (unwind-protect
+              (progn
+                (arterial:uring-prep-recv ring 0 acc 0 256 1)
+                (arterial:uring-submit-wait ring cqes 4 0)
+                ;; Trigger a GC in another thread while main waits on a real completion.
+                (let ((w (arterial:make-thread
+                           (lambda ()
+                             (arterial:gc)
+                             (arterial:socket-write-nb (arterial:socket-fd cli)
+                               (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(65 66 67))
+                               :start 0 :end 3)
+                             t)
+                           :name "uring-gc")))
+                  (let ((n (arterial:uring-submit-wait ring cqes 4 1)))
+                    (arterial:join-thread w)
+                    (setq gc-wait-ok (and (= n 1) (= (svref cqes 0) 3)))))
+                ;; Submit another recv that will stay in-flight when we close the ring.
+                (arterial:uring-prep-recv ring 0 acc 0 256 2)
+                (arterial:uring-submit-wait ring cqes 4 0)
+                (setq pending-close-ok (arterial:uring-close ring))
+                (setq stale-after-close
+                      (handler-case
+                          (progn (arterial:uring-submit-wait ring cqes 4 0) :no-err)
+                        (error () :stale-err)))
+                (setq ring nil))
+            (when (>= acc 0) (ignore-errors (arterial:socket-close acc)))
+            (when cli (ignore-errors (close cli))))))
+    (when ring (ignore-errors (arterial:uring-close ring)))
+    (ignore-errors (arterial:socket-close srv)))
+  (list blk-err bad-epoll bad-read bad-uring foreign-err gc-wait-ok pending-close-ok stale-after-close))
+"#
+        assert net_last_line(prog) == "(:BLK-ERR :BAD-EPOLL :BAD-READ :BAD-URING :FOREIGN-ERR T T :STALE-ERR)"
+    } }
+}
