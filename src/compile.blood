@@ -4474,6 +4474,586 @@ fn pick_extra_pin(f: Fn, t: Tree, cands: [u64; 4], skip1: u64, skip2: u64, skip3
     NO_BODY
 }
 
+@derive(Copy) enum DfExpr {
+    Var(u8)
+    Const(u8)
+    Bin { op: x64.FloatOp, left: u16, right: u16 }
+}
+
+@derive(Copy) struct DfStmt {
+    var_slot: u8
+    expr: u16
+}
+
+struct DoubleLoopPlan {
+    idx_var: u64
+    limit_var: u64
+    leave_block: u64
+    leave_val: u64
+    vars: Vec<u64>
+    mutated: Vec<bool>
+    consts: Vec<u64>
+    exprs: Vec<DfExpr>
+    stmts: Vec<DfStmt>
+}
+
+fn df_var_xmm(slot: u8) -> x64.Xmm {
+    match slot {
+        0 => .Xmm0, 1 => .Xmm1, 2 => .Xmm2, 3 => .Xmm3, 4 => .Xmm4, _ => .Xmm5
+    }
+}
+
+fn df_const_xmm(slot: u8) -> x64.Xmm {
+    match slot {
+        0 => .Xmm6, 1 => .Xmm7, 2 => .Xmm8, 3 => .Xmm9,
+        4 => .Xmm10, 5 => .Xmm11, 6 => .Xmm12, _ => .Xmm13
+    }
+}
+
+fn df_find_or_add_var(mut plan: DoubleLoopPlan, v: u64, is_mut: bool) -> Option<u8> {
+    let i: u64 = 0
+    while i < plan.vars.len() {
+        if plan.vars[i] == v {
+            if is_mut { plan.mutated[i] = true }
+            return .Some(i.to_u8())
+        }
+        i += 1
+    }
+    if plan.vars.len() >= 6 { return .None }
+    let idx = plan.vars.len().to_u8()
+    plan.vars.push(v)
+    plan.mutated.push(is_mut)
+    .Some(idx)
+}
+
+fn df_find_or_add_const(mut plan: DoubleLoopPlan, at: u64) -> Option<u8> {
+    let i: u64 = 0
+    while i < plan.consts.len() {
+        if plan.consts[i] == at { return .Some(i.to_u8()) }
+        i += 1
+    }
+    if plan.consts.len() >= 8 { return .None }
+    let idx = plan.consts.len().to_u8()
+    plan.consts.push(at)
+    .Some(idx)
+}
+
+fn df_parse_expr(f: Fn, t: Tree, n: u64, mut plan: DoubleLoopPlan, depth: u64) -> Option<u16> {
+    if depth > 4 || plan.exprs.len() >= 64 { return .None }
+    match t.nodes[n].node {
+        .Variable(v) => {
+            if v == plan.idx_var || v == plan.limit_var { return .None }
+            if t.variables[v].owner != f.function || t.is_boxed(v) || t.variables[v].special != 0 { return .None }
+            let slot = df_find_or_add_var(mut plan, v, false)?
+            let id = plan.exprs.len().to_u16()
+            plan.exprs.push(.Var(slot))
+            .Some(id)
+        }
+        .Constant(at) => {
+            let slot = df_find_or_add_const(mut plan, at)?
+            let id = plan.exprs.len().to_u16()
+            plan.exprs.push(.Const(slot))
+            .Some(id)
+        }
+        .Operation { operation: .Arithmetic(arith), args } => {
+            if args.len < 2 { return .None }
+            let op: x64.FloatOp = match arith { .Add => .Add, .Subtract => .Sub, .Multiply => .Mul }
+            let acc = df_parse_expr(f, t, t.children[args.at], mut plan, depth + 1)?
+            let i: u64 = 1
+            while i < args.len {
+                let rhs = df_parse_expr(f, t, t.children[args.at + i], mut plan, depth + 1)?
+                if plan.exprs.len() >= 64 { return .None }
+                let id = plan.exprs.len().to_u16()
+                plan.exprs.push(.Bin { op: op, left: acc, right: rhs })
+                acc = id
+                i += 1
+            }
+            .Some(acc)
+        }
+        _ => .None
+    }
+}
+
+fn df_expr_uses_var(exprs: Vec<DfExpr>, id: u16, target: u8) -> bool {
+    match exprs[id.to_u64()] {
+        .Var(v) => v == target
+        .Const(_) => false
+        .Bin { left, right, .. } => df_expr_uses_var(exprs, left, target) || df_expr_uses_var(exprs, right, target)
+    }
+}
+
+fn df_leaf_xmm(expr: DfExpr) -> Option<x64.Xmm> {
+    match expr {
+        .Var(v) => .Some(df_var_xmm(v))
+        .Const(c) => .Some(df_const_xmm(c))
+        _ => .None
+    }
+}
+
+fn df_is_leaf_or_simple_bin(exprs: Vec<DfExpr>, id: u16) -> bool {
+    match exprs[id.to_u64()] {
+        .Var(_) | .Const(_) => true
+        .Bin { left, right, .. } => df_leaf_xmm(exprs[left.to_u64()]) is .Some(_) && df_leaf_xmm(exprs[right.to_u64()]) is .Some(_)
+    }
+}
+
+fn df_emit_expr(mut f: Fn, exprs: Vec<DfExpr>, id: u16, dst: x64.Xmm, tmp: x64.Xmm) {
+    let e = exprs[id.to_u64()]
+    match e {
+        .Var(v) => f.a.movsd(dst, df_var_xmm(v))
+        .Const(c) => f.a.movsd(dst, df_const_xmm(c))
+        .Bin { op, left, right } => {
+            if df_leaf_xmm(exprs[right.to_u64()]) is .Some(rx) {
+                if df_leaf_xmm(exprs[left.to_u64()]) is .Some(lx) {
+                    f.a.movsd(dst, lx)
+                } else {
+                    df_emit_expr(mut f, exprs, left, dst, tmp)
+                }
+                f.a.float_sd(op, dst, rx)
+            } else if df_leaf_xmm(exprs[left.to_u64()]) is .Some(lx) {
+                df_emit_expr(mut f, exprs, right, tmp, dst)
+                f.a.movsd(dst, lx)
+                f.a.float_sd(op, dst, tmp)
+            } else {
+                // Matcher guarantees `right` is a simple bin (leaves only), so `tmp` never touches `dst`.
+                df_emit_expr(mut f, exprs, left, dst, tmp)
+                df_emit_expr(mut f, exprs, right, tmp, dst)
+                f.a.float_sd(op, dst, tmp)
+            }
+        }
+    }
+}
+
+fn df_check_reg_safety(exprs: Vec<DfExpr>, id: u16) -> bool {
+    match exprs[id.to_u64()] {
+        .Var(_) | .Const(_) => true
+        .Bin { left, right, .. } => {
+            if df_leaf_xmm(exprs[right.to_u64()]) is .Some(_) {
+                df_check_reg_safety(exprs, left)
+            } else if df_leaf_xmm(exprs[left.to_u64()]) is .Some(_) {
+                df_check_reg_safety(exprs, right)
+            } else {
+                df_check_reg_safety(exprs, left) && df_is_leaf_or_simple_bin(exprs, right)
+            }
+        }
+    }
+}
+
+fn df_is_nil_node(t: Tree, n: u64) -> bool {
+    match t.nodes[n].node {
+        .Nil => true
+        .Sequence(seq) => seq.len == 0 || (seq.len == 1 && df_is_nil_node(t, t.children[seq.at]))
+        _ => false
+    }
+}
+
+fn df_is_inc_expr(t: Tree, n: u64, iv: u64) -> bool {
+    match t.nodes[n].node {
+        .Operation { operation: .Increment, args } => {
+            args.len == 1 && t.nodes[t.children[args.at]].node is .Variable(v) && v == iv
+        }
+        .Operation { operation: .Arithmetic(.Add), args } => {
+            if args.len != 2 { return false }
+            let a0 = t.nodes[t.children[args.at]].node
+            let a1 = t.nodes[t.children[args.at + 1]].node
+            (a0 is .Variable(v) && v == iv && a1 is .Literal(c) && c == 2)
+                || (a1 is .Variable(v2) && v2 == iv && a0 is .Literal(c2) && c2 == 2)
+        }
+        _ => false
+    }
+}
+
+fn df_is_inc_stmt(t: Tree, n: u64, iv: u64) -> bool {
+    match t.nodes[n].node {
+        .Assign { variable: av, value: inc } => av == iv && df_is_inc_expr(t, inc, iv)
+        .Let { bindings, body } => {
+            if bindings.len != 2 { return false }
+            let tmp = t.children[bindings.at]
+            if tmp == iv || t.variables[tmp].special != 0 { return false }
+            if !df_is_inc_expr(t, t.children[bindings.at + 1], iv) { return false }
+            match t.nodes[body].node {
+                .Assign { variable: av, value: val } => {
+                    av == iv && t.nodes[val].node is .Variable(rv) && rv == tmp
+                }
+                .Sequence(seq) => {
+                    if seq.len == 0 || seq.len > 2 { return false }
+                    let s0 = t.nodes[t.children[seq.at]].node
+                    (s0 is .Assign { variable: av, value: val } && av == iv && t.nodes[val].node is .Variable(rv) && rv == tmp)
+                        && (seq.len == 1 || df_is_nil_node(t, t.children[seq.at + 1]))
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Recognizes a pure double-float `dotimes` loop (both the 6-item `Go(end)` shape and the
+/// flat 6..13-item `DO`/`DOTIMES` macroexpansion with `Leave(block, nil)`). Body consists of
+/// 1..8 assignments of `+`/`-`/`*` trees over up to 6 local variables and 8 double constants.
+fn match_double_dotimes_loop(f: Fn, t: Tree, all: List) -> Option<DoubleLoopPlan> {
+    if all.len < 6 || all.len > 13 { return .None }
+    let .Tag(t_next) = t.nodes[t.children[all.at]].node else { return .None }
+    let .If { condition, then, otherwise } = t.nodes[t.children[all.at + 1]].node else { return .None }
+    if t.nodes[otherwise].node is .Nil {} else { return .None }
+    let .Tag(t_end) = t.nodes[t.children[all.at + all.len - 1]].node else { return .None }
+    let leave_block = NO_BODY
+    let leave_val = NO_BODY
+    match t.nodes[then].node {
+        .Go(go_end) => { if go_end != t_end { return .None } }
+        .Leave { block, value } => {
+            let fn_blocks = t.functions[f.function].blocks
+            if block < fn_blocks.from || block >= fn_blocks.to { return .None }
+            if t.blocks[block].exit != NO_EXIT { return .None }
+            if !df_is_nil_node(t, value) { return .None }
+            let bi = block - fn_blocks.from
+            if f.blocks_bound[bi] != f.bound.len() { return .None }
+            leave_block = block
+            leave_val = value
+        }
+        _ => return .None
+    }
+    let .Go(go_next) = t.nodes[t.children[all.at + all.len - 2]].node else { return .None }
+    if go_next != t_next { return .None }
+    let .Test { predicate: .Compare(.GreaterEqual), args: cmp_args } = t.nodes[condition].node else { return .None }
+    if cmp_args.len != 2 { return .None }
+    let .Variable(iv) = t.nodes[t.children[cmp_args.at]].node else { return .None }
+    let .Variable(lv) = t.nodes[t.children[cmp_args.at + 1]].node else { return .None }
+    if iv == lv || t.is_boxed(iv) || t.is_boxed(lv) || t.variables[iv].special != 0 || t.variables[lv].special != 0 { return .None }
+    if t.variables[iv].owner != f.function || t.variables[lv].owner != f.function { return .None }
+    if !df_is_inc_stmt(t, t.children[all.at + all.len - 3], iv) { return .None }
+
+    let plan = DoubleLoopPlan {
+        idx_var: iv, limit_var: lv, leave_block: leave_block, leave_val: leave_val,
+        vars: [], mutated: [], consts: [], exprs: [], stmts: []
+    }
+    let nodes: Vec<u64> = []
+    if all.len == 6 {
+        let body = t.children[all.at + 2]
+        match t.nodes[body].node {
+            .Assign { .. } => nodes.push(body)
+            .Sequence(seq) => {
+                if seq.len == 0 || seq.len > 8 { return .None }
+                let i: u64 = 0
+                while i < seq.len {
+                    nodes.push(t.children[seq.at + i])
+                    i += 1
+                }
+            }
+            .Tagbody { all: inner, home: ih } => {
+                if t.tagbodies[ih].exit != NO_EXIT || inner.len == 0 || inner.len > 8 { return .None }
+                let i: u64 = 0
+                while i < inner.len {
+                    let child = t.children[inner.at + i]
+                    if t.nodes[child].node is .Assign { .. } {
+                        nodes.push(child)
+                    } else {
+                        return .None
+                    }
+                    i += 1
+                }
+            }
+            _ => return .None
+        }
+    } else {
+        let i: u64 = 2
+        while i < all.len - 3 {
+            let child = t.children[all.at + i]
+            if t.nodes[child].node is .Assign { .. } {
+                nodes.push(child)
+            } else {
+                return .None
+            }
+            i += 1
+        }
+        if nodes.len() == 0 || nodes.len() > 8 { return .None }
+    }
+    let has_arith = false
+    for sn in nodes {
+        let .Assign { variable: v, value: val } = t.nodes[sn].node else { return .None }
+        if v == iv || v == lv { return .None }
+        if t.variables[v].owner != f.function || t.is_boxed(v) || t.variables[v].special != 0 { return .None }
+        let slot = df_find_or_add_var(mut plan, v, true)?
+        let expr_id = df_parse_expr(f, t, val, mut plan, 0)?
+        if !df_check_reg_safety(plan.exprs, expr_id) { return .None }
+        if plan.exprs[expr_id.to_u64()] is .Bin { .. } { has_arith = true }
+        plan.stmts.push(DfStmt { var_slot: slot, expr: expr_id })
+    }
+    if !has_arith || plan.stmts.len() == 0 { return .None }
+    .Some(plan)
+}
+
+fn emit_df_load_regs(mut f: Fn, t: Tree, plan: DoubleLoopPlan) {
+    let i: u64 = 0
+    while i < plan.vars.len() {
+        f.a.load(.Rax, variable_slot(f, t, plan.vars[i]))
+        f.a.movsd_load(df_var_xmm(i.to_u8()), x64.at(.Rax, 8 - TAG_OBJECT.to_i64()))
+        i += 1
+    }
+    let c: u64 = 0
+    while c < plan.consts.len() {
+        f.a.load_absolute(.Rax, plan.consts[c])
+        f.a.movsd_load(df_const_xmm(c.to_u8()), x64.at(.Rax, 8 - TAG_OBJECT.to_i64()))
+        c += 1
+    }
+    f.a.load(.Rdi, variable_slot(f, t, plan.idx_var))
+    f.a.shift(.RightSigned, .Rdi, 1)
+    f.a.load(.Rsi, variable_slot(f, t, plan.limit_var))
+    f.a.shift(.RightSigned, .Rsi, 1)
+}
+
+fn emit_df_flush_vars(mut f: Fn, t: Tree, plan: DoubleLoopPlan) {
+    let i: u64 = 0
+    while i < plan.vars.len() {
+        if plan.mutated[i] {
+            f.a.load(.Rax, variable_slot(f, t, plan.vars[i]))
+            f.a.movsd_store(x64.at(.Rax, 8 - TAG_OBJECT.to_i64()), df_var_xmm(i.to_u8()))
+        }
+        i += 1
+    }
+}
+
+fn emit_df_clear_mxcsr(mut f: Fn) {
+    // stmxcsr [rsp - 8]; clear sticky flags bits 0..5 (IE/DE/ZE/OE/UE/PE); ldmxcsr [rsp - 8]
+    f.a.raw([0x0fu8, 0xae, 0x5c, 0x24, 0xf8])
+    f.a.load32(.Rax, x64.at(.Rsp, -8))
+    f.a.alu32_imm(.And, .Rax, -64)
+    f.a.store32(x64.at(.Rsp, -8), .Rax)
+    f.a.raw([0x0fu8, 0xae, 0x54, 0x24, 0xf8])
+}
+
+fn emit_df_restore_mxcsr(mut f: Fn, mxcsr_off: i64) {
+    f.a.load(.Rax, x64.at(.Rsp, mxcsr_off))
+    f.a.shift(.Right, .Rax, 1)
+    f.a.store32(x64.at(.Rsp, -8), .Rax)
+    f.a.raw([0x0fu8, 0xae, 0x54, 0x24, 0xf8])
+}
+
+/// Emits a guarded unboxed SSE2 double-float `dotimes` loop with private GC-rooted double boxes,
+/// chunked hardware `MXCSR` overflow/div0/invalid detection (exact replay on failure), and
+/// chunked STW safepoint polling. Preserves exact IEEE 754 rounding (no FMA or reassociation).
+@inline(never) fn emit_double_dotimes_sse2(mut f: Fn, t: Tree, all: List, plan: DoubleLoopPlan, depth: u64) fails { Refused } {
+    let slow_loop = f.a.new_label()
+    let end_loop = f.a.new_label()
+    let chunk_loop = f.a.new_label()
+    let inner_loop = f.a.new_label()
+    let finish_ok = f.a.new_label()
+    let sp_hit = f.a.new_label()
+    let ovf_fallback = f.a.new_label()
+
+    // Guard: dynamic with-call-limit is not active.
+    f.a.alu_mem_imm(.Cmp, field(CTX_CALLS_LEFT), 0)
+    f.a.jump_if(.NotEqual, slow_loop)
+    // Guard: idx is a non-negative fixnum; limit is a fixnum.
+    f.a.load(.Rax, variable_slot(f, t, plan.idx_var))
+    f.a.test8_imm(.Rax, 1)
+    f.a.jump_if(.NotEqual, slow_loop)
+    f.a.test(.Rax, .Rax)
+    f.a.jump_if(.Negative, slow_loop)
+    f.a.load(.Rax, variable_slot(f, t, plan.limit_var))
+    f.a.test8_imm(.Rax, 1)
+    f.a.jump_if(.NotEqual, slow_loop)
+    // Guard: all variables and constants are double-float objects (finite by Arterial invariant).
+    let vi: u64 = 0
+    while vi < plan.vars.len() {
+        f.a.load(.Rax, variable_slot(f, t, plan.vars[vi]))
+        compare_shape(mut f, DOUBLE_SHAPE)
+        f.a.jump_if(.NotEqual, slow_loop)
+        vi += 1
+    }
+    let ci: u64 = 0
+    while ci < plan.consts.len() {
+        f.a.load_absolute(.Rax, plan.consts[ci])
+        compare_shape(mut f, DOUBLE_SHAPE)
+        f.a.jump_if(.NotEqual, slow_loop)
+        ci += 1
+    }
+    // 0-trip fast exit before allocating boxes or touching MXCSR.
+    f.a.load(.Rdi, variable_slot(f, t, plan.idx_var))
+    f.a.shift(.RightSigned, .Rdi, 1)
+    f.a.load(.Rsi, variable_slot(f, t, plan.limit_var))
+    f.a.shift(.RightSigned, .Rsi, 1)
+    f.a.alu(.Cmp, .Rdi, .Rsi)
+    f.a.jump_if(.GreaterEqual, end_loop)
+
+    // Collect indices of mutated variables for private working + backup boxes.
+    let mut_vars: Vec<u8> = []
+    let mi: u64 = 0
+    while mi < plan.vars.len() {
+        if plan.mutated[mi] { mut_vars.push(mi.to_u8()) }
+        mi += 1
+    }
+    let num_mut = mut_vars.len()
+    let alloc_bytes = (num_mut * 32).to_i64()
+    f.a.lea(.Rcx, x64.at(ALLOC, alloc_bytes))
+    f.a.alu_load(.Cmp, .Rcx, field(CTX_HEAP_LIMIT))
+    f.a.jump_if(.Above, slow_loop)
+
+    // Allocate private GC-rooted stack area: [0..num_mut-1] backup boxes, [num_mut] tagged orig_mxcsr, optional pad.
+    let raw_words = num_mut + 1
+    let push_words = raw_words + (raw_words & 1)
+    let frame_bytes = (push_words * 8).to_i64()
+    let mxcsr_off = (num_mut * 8).to_i64()
+    f.a.mov_imm(.R10, header(KIND_NUMBER, 0, 8))
+
+    // Save orig_mxcsr as a tagged fixnum before carving the stack slots.
+    f.a.raw([0x0fu8, 0xae, 0x5c, 0x24, 0xf8]) // stmxcsr [rsp - 8]
+    f.a.load32(.Rdx, x64.at(.Rsp, -8))
+    f.a.shift(.Left, .Rdx, 1)
+
+    f.a.alu_imm(.Sub, .Rsp, frame_bytes)
+    if (raw_words & 1) != 0 {
+        f.a.mov_imm(.Rax, 0)
+        f.a.store(x64.at(.Rsp, (num_mut + 1).to_i64() * 8), .Rax)
+    }
+    f.a.store(x64.at(.Rsp, mxcsr_off), .Rdx)
+
+    // Allocate one private working box (stored into variable_slot) and one backup box (stored on rsp)
+    // per mutated variable so outer aliases never see in-place payload updates.
+    let k: u64 = 0
+    while k < num_mut {
+        let vslot = mut_vars[k].to_u64()
+        let v = plan.vars[vslot]
+        f.a.load(.Rax, variable_slot(f, t, v))
+        f.a.load(.Rdx, x64.at(.Rax, 8 - TAG_OBJECT.to_i64()))
+        // working_box
+        f.a.store(x64.at(ALLOC, 0), .R10)
+        f.a.store(x64.at(ALLOC, 8), .Rdx)
+        f.a.lea(.Rax, x64.at(ALLOC, TAG_OBJECT.to_i64()))
+        f.a.store(variable_slot(f, t, v), .Rax)
+        f.a.alu_imm(.Add, ALLOC, 16)
+        // backup_box
+        f.a.store(x64.at(ALLOC, 0), .R10)
+        f.a.store(x64.at(ALLOC, 8), .Rdx)
+        f.a.lea(.Rax, x64.at(ALLOC, TAG_OBJECT.to_i64()))
+        f.a.store(x64.at(.Rsp, k.to_i64() * 8), .Rax)
+        f.a.alu_imm(.Add, ALLOC, 16)
+        k += 1
+    }
+
+    emit_df_clear_mxcsr(mut f)
+    emit_df_load_regs(mut f, t, plan)
+
+    f.a.bind(chunk_loop)
+    f.a.mov(.R8, .Rdi) // chunk_start_i
+    let bk: u64 = 0
+    while bk < num_mut {
+        let vslot = mut_vars[bk]
+        f.a.load(.Rax, x64.at(.Rsp, bk.to_i64() * 8))
+        f.a.movsd_store(x64.at(.Rax, 8 - TAG_OBJECT.to_i64()), df_var_xmm(vslot))
+        bk += 1
+    }
+    f.a.lea(.R9, x64.at(.Rdi, 4096))
+    f.a.alu(.Cmp, .R9, .Rsi)
+    f.a.move_if(.Greater, .R9, .Rsi)
+
+    f.a.bind(inner_loop)
+    let si: u64 = 0
+    while si < plan.stmts.len() {
+        let st = plan.stmts[si]
+        let dst = df_var_xmm(st.var_slot)
+        let ex = plan.exprs[st.expr.to_u64()]
+        if ex is .Bin { op, left, right }
+           && plan.exprs[left.to_u64()] is .Var(lv) && lv == st.var_slot
+           && !df_expr_uses_var(plan.exprs, right, st.var_slot) {
+            if df_leaf_xmm(plan.exprs[right.to_u64()]) is .Some(rx) {
+                f.a.float_sd(op, dst, rx)
+            } else {
+                df_emit_expr(mut f, plan.exprs, right, .Xmm14, .Xmm15)
+                f.a.float_sd(op, dst, .Xmm14)
+            }
+        } else if ex is .Bin { op: op_out, left: l_out, right: r_out }
+           && plan.exprs[l_out.to_u64()] is .Bin { op: op_in, left: ll, right: lr }
+           && plan.exprs[ll.to_u64()] is .Var(lv) && lv == st.var_slot
+           && !df_expr_uses_var(plan.exprs, lr, st.var_slot)
+           && !df_expr_uses_var(plan.exprs, r_out, st.var_slot) {
+            if df_leaf_xmm(plan.exprs[lr.to_u64()]) is .Some(lrx) {
+                f.a.float_sd(op_in, dst, lrx)
+            } else {
+                df_emit_expr(mut f, plan.exprs, lr, .Xmm14, .Xmm15)
+                f.a.float_sd(op_in, dst, .Xmm14)
+            }
+            if df_leaf_xmm(plan.exprs[r_out.to_u64()]) is .Some(rox) {
+                f.a.float_sd(op_out, dst, rox)
+            } else {
+                df_emit_expr(mut f, plan.exprs, r_out, .Xmm14, .Xmm15)
+                f.a.float_sd(op_out, dst, .Xmm14)
+            }
+        } else {
+            df_emit_expr(mut f, plan.exprs, st.expr, .Xmm14, .Xmm15)
+            f.a.movsd(dst, .Xmm14)
+        }
+        si += 1
+    }
+    f.a.alu_imm(.Add, .Rdi, 1)
+    f.a.alu(.Cmp, .Rdi, .R9)
+    f.a.jump_if(.Less, inner_loop)
+
+    // Check sticky IEEE 754 flags OE(0x08) | ZE(0x04) | IE(0x01) = 0x0d once per chunk.
+    f.a.raw([0x0fu8, 0xae, 0x5c, 0x24, 0xf8]) // stmxcsr [rsp - 8]
+    f.a.load32(.Rax, x64.at(.Rsp, -8))
+    f.a.test8_imm(.Rax, 0x0d)
+    f.a.jump_if(.NotEqual, ovf_fallback)
+
+    f.a.alu(.Cmp, .Rdi, .Rsi)
+    f.a.jump_if(.GreaterEqual, finish_ok)
+    f.a.alu_mem_imm(.Cmp, field(CTX_SAFEPOINT), 0)
+    f.a.jump_if(.NotEqual, sp_hit)
+    f.a.jump(chunk_loop)
+
+    f.a.bind(finish_ok)
+    emit_df_flush_vars(mut f, t, plan)
+    f.a.mov(.Rax, .Rsi)
+    f.a.shift(.Left, .Rax, 1)
+    f.a.store(variable_slot(f, t, plan.idx_var), .Rax)
+    emit_df_restore_mxcsr(mut f, mxcsr_off)
+    f.a.alu_imm(.Add, .Rsp, frame_bytes)
+    f.a.jump(end_loop)
+
+    f.a.bind(sp_hit)
+    emit_df_flush_vars(mut f, t, plan)
+    f.a.mov(.Rax, .Rdi)
+    f.a.shift(.Left, .Rax, 1)
+    f.a.store(variable_slot(f, t, plan.idx_var), .Rax)
+    emit_df_restore_mxcsr(mut f, mxcsr_off)
+    f.a.call_mem(field(CTX_SAFEPOINT_STUB))
+    f.records.add(Record { offset: f.a.len(), place: f.place, ready: f.ready })
+    emit_df_clear_mxcsr(mut f)
+    emit_df_load_regs(mut f, t, plan)
+    f.a.jump(chunk_loop)
+
+    f.a.bind(ovf_fallback)
+    emit_df_restore_mxcsr(mut f, mxcsr_off)
+    let rk: u64 = 0
+    while rk < num_mut {
+        let v = plan.vars[mut_vars[rk].to_u64()]
+        f.a.load(.Rax, x64.at(.Rsp, rk.to_i64() * 8))
+        f.a.load(.Rdx, x64.at(.Rax, 8 - TAG_OBJECT.to_i64()))
+        f.a.load(.Rax, variable_slot(f, t, v))
+        f.a.store(x64.at(.Rax, 8 - TAG_OBJECT.to_i64()), .Rdx)
+        rk += 1
+    }
+    f.a.mov(.Rax, .R8)
+    f.a.shift(.Left, .Rax, 1)
+    f.a.store(variable_slot(f, t, plan.idx_var), .Rax)
+    f.a.alu_imm(.Add, .Rsp, frame_bytes)
+
+    f.a.bind(slow_loop)
+    let saved_var = f.pinned_var
+    let saved_var2 = f.pinned_var2
+    f.pinned_var = NO_BODY
+    f.pinned_var2 = NO_BODY
+    emit_tagbody_body(mut f, t, all, depth)?
+    f.pinned_var = saved_var
+    f.pinned_var2 = saved_var2
+    f.a.bind(end_loop)
+    if plan.leave_block != NO_BODY {
+        let bi = plan.leave_block - t.functions[f.function].blocks.from
+        gen_as(mut f, t, plan.leave_val, f.blocks_all[bi])?
+        f.a.jump(f.blocks[bi])
+    }
+}
+
 @inline(never) fn gen_tagbody(mut f: Fn, t: Tree, all: List, home: Tagbody) fails { Refused } {
     let start = f.depth
     let bound = f.bound.len()
@@ -4494,6 +5074,16 @@ fn pick_extra_pin(f: Fn, t: Tree, cands: [u64; 4], skip1: u64, skip2: u64, skip3
             emit_octet_add_sum_sse2(mut f, t, all, oct_plan, start)?
             reload_pinned_depths(mut f, saved_depth, saved_depth2)
             emit_nil(mut f)
+            return
+        }
+        if match_double_dotimes_loop(f, t, all) is .Some(df_plan) {
+            let has_leave = df_plan.leave_block != NO_BODY
+            spill_pinned_depths(mut f, saved_depth, saved_depth2)
+            emit_double_dotimes_sse2(mut f, t, all, df_plan, start)?
+            if !has_leave {
+                reload_pinned_depths(mut f, saved_depth, saved_depth2)
+                emit_nil(mut f)
+            }
             return
         }
     }

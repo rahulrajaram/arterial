@@ -24,6 +24,7 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('compile','emit_closure','cell','an object being made'),
  ('compile','emit_make_vector_fast|emit_make_string_fast',r'x64\.at\(\.(Rcx, -8|Rsi, 0|Rdi, 0)\)','an object being made'),
  ('compile','gen_handler_case_stack',r'x64\.at\(\.(Rsp|R10), .*','stack-allocated handler-case frame'),
+ ('compile','emit_double_dotimes_sse2',r'x64\.at\(\.(Rsp|Rax), .*','stack slots or raw unboxed IEEE double payload in private KIND_NUMBER box'),
  ('conditions','new_condition','.*','an object being made'),
  ('entries','new_environment','.*','an object being made'),
  ('entries','call_worker_reader_callback',r'args_buf( \+ (8|16))?','scratch buffer outside the heap for worker reader callback arguments'),
