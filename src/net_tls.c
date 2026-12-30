@@ -1657,6 +1657,15 @@ int32_t art_uring_close(int64_t handle, char *errbuf, uint64_t errlen) {
     return ART_OK;
 }
 
+int32_t art_uring_ring_fd(int64_t handle, char *errbuf, uint64_t errlen) {
+    art_uring *u = art_uring_get_owned(handle);
+    if (!u || u->ring_fd < 0) {
+        art_set_err(errbuf, errlen, "uring-ring-fd: invalid, stale, or foreign ring handle");
+        return ART_ERR;
+    }
+    return u->ring_fd;
+}
+
 int32_t art_uring_buf_put(int64_t handle, int32_t slot, uint64_t offset, const uint8_t *src, uint64_t len, char *errbuf, uint64_t errlen) {
     art_uring *u = art_uring_get_owned(handle);
     if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || offset > u->buf_size || len > u->buf_size - offset) {
