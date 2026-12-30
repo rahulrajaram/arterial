@@ -1418,6 +1418,10 @@ static int art_sys_io_uring_enter(int fd, uint32_t to_submit, uint32_t min_compl
     return (int)syscall(SYS_io_uring_enter, fd, to_submit, min_complete, flags, NULL, 0);
 }
 
+static int art_sys_io_uring_enter_ext(int fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags, const void *arg, size_t argsz) {
+    return (int)syscall(SYS_io_uring_enter, fd, to_submit, min_complete, flags, arg, argsz);
+}
+
 static int art_sys_io_uring_register(int fd, unsigned int opcode, void *arg, unsigned int nr_args) {
     return (int)syscall(SYS_io_uring_register, fd, opcode, arg, nr_args);
 }
@@ -1940,7 +1944,7 @@ int32_t art_uring_enable_fixed_files(int64_t handle, int32_t max_files, char *er
 int64_t art_uring_exec_batch(
     int64_t handle, const int64_t *ops, int32_t op_count,
     uint64_t *out_pairs, uint32_t *out_flags, int32_t max_cqes, int32_t min_complete,
-    char *errbuf, uint64_t errlen
+    int32_t timeout_ms, char *errbuf, uint64_t errlen
 ) {
     art_uring *u = art_uring_get_owned(handle);
     if (!u) {
@@ -2047,8 +2051,20 @@ int64_t art_uring_exec_batch(
     uint32_t flags = (min_complete > 0) ? IORING_ENTER_GETEVENTS : 0;
     uint32_t submitted = 0;
     if (to_sub > 0 || min_complete > 0) {
+        int use_ext = (min_complete > 0 && timeout_ms >= 0);
+        struct __kernel_timespec ts;
+        struct io_uring_getevents_arg ext_arg;
+        if (use_ext) {
+            ts.tv_sec = timeout_ms / 1000;
+            ts.tv_nsec = (long long)(timeout_ms % 1000) * 1000000LL;
+            memset(&ext_arg, 0, sizeof(ext_arg));
+            ext_arg.ts = (uint64_t)(uintptr_t)&ts;
+        }
         for (;;) {
-            int rc = art_sys_io_uring_enter(rfd, to_sub - submitted, (uint32_t)min_complete, flags);
+            int rc = use_ext
+                ? art_sys_io_uring_enter_ext(rfd, to_sub - submitted, (uint32_t)min_complete,
+                                             flags | IORING_ENTER_EXT_ARG, &ext_arg, sizeof(ext_arg))
+                : art_sys_io_uring_enter(rfd, to_sub - submitted, (uint32_t)min_complete, flags);
             if (rc >= 0) {
                 submitted += (uint32_t)rc;
                 if (submitted >= to_sub) break;
@@ -2059,7 +2075,7 @@ int64_t art_uring_exec_batch(
                 if (min_complete > 0) break;
                 continue;
             }
-            if (errno == EAGAIN) break;
+            if (errno == EAGAIN || (use_ext && errno == ETIME)) break;
             int e = errno;
             if (submitted > 0) {
                 u->pending = (submitted >= u->pending) ? 0 : (u->pending - submitted);
