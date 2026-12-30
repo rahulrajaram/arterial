@@ -1667,6 +1667,16 @@ int32_t art_uring_buf_put(int64_t handle, int32_t slot, uint64_t offset, const u
     return ART_OK;
 }
 
+int32_t art_uring_buf_get(int64_t handle, int32_t slot, uint64_t offset, uint8_t *dst, uint64_t len, char *errbuf, uint64_t errlen) {
+    art_uring *u = art_uring_get_owned(handle);
+    if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || offset > u->buf_size || len > u->buf_size - offset) {
+        art_set_err(errbuf, errlen, "uring-buf-get: invalid ring, slot, or range");
+        return ART_ERR;
+    }
+    if (len > 0) memcpy(dst, u->bufs + (uint64_t)slot * u->buf_size + offset, (size_t)len);
+    return ART_OK;
+}
+
 int32_t art_uring_buf_memmove(int64_t handle, int32_t slot, uint64_t dst_off, uint64_t src_off, uint64_t len, char *errbuf, uint64_t errlen) {
     art_uring *u = art_uring_get_owned(handle);
     if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || dst_off > u->buf_size || len > u->buf_size - dst_off || src_off > u->buf_size || len > u->buf_size - src_off) {
