@@ -72,26 +72,26 @@ such a case; the standard allows it. So is a circular list for a function that n
 
 The longest pauses come while the data is still growing. Single pauses over 100 ms begin at about 75 MiB of lists. We mean to shorten them.
 
-**Arterial vs SBCL** (2.2.9.debian), median of 3 runs in milliseconds (`pre-release`, measured 2026-12-30T00:49Z on commit `2213d22`, binary `/tmp/arterial-pre-release/arterial`, harness `benchmarks/run_benchmarks.py`):
+**Arterial vs SBCL 2.7.0**, median of 3 runs in milliseconds (`sbcl-2.7.0`, measured 2026-12-30T02:23Z on commit `d53e08c`, binary `/tmp/arterial-c47/arterial`, harness `benchmarks/run_benchmarks.py`):
 
-| Workload | Arterial (ms) | SBCL (ms) | Ratio |
+| Workload | Arterial (ms) | SBCL 2.7.0 (ms) | Ratio |
 | --- | --- | --- | --- |
-| `fib30` (`(fib 33)`) | 82.55 | 100.00 | 0.826x |
-| `tak` (100× `(tak 18 12 6)`) | 52.53 | 48.00 | 1.094x |
-| `cons200k` (10× 200k conses) | 62.28 | 60.00 | 1.038x |
-| `hash50k` (10× 50k `eql` get/set) | 43.20 | 44.00 | 0.982x |
-| `clos-dispatch` (500k calls) | 12.93 | 24.00 | 0.539x |
-| `amop-slot-read` (200k `slot-value-using-class`) | 4.29 | 4.00 | 1.073x |
+| `fib30` (`(fib 33)`) | 76.51 | 103.20 | 0.74x |
+| `tak` (100× `(tak 18 12 6)`) | 51.48 | 58.63 | 0.88x |
+| `cons200k` (10× 200k conses) | 47.16 | 53.31 | 0.88x |
+| `hash50k` (10× 50k `eql` get/set) | 42.79 | 31.82 | 1.34x |
+| `clos-dispatch` (500k calls) | 20.93 | 22.83 | 0.92x |
+| `amop-slot-read` (200k `slot-value-using-class`) | 4.30 | 4.61 | 0.93x |
 
-**Threads, STW GC, and loopback TCP/TLS 1.3** (same `pre-release` run, 2026-12-30):
-- Thread spawn+join: `100.65ms` total, `p50=0.039ms`, `p95=0.068ms` (RSS `8628KB` -> `15448KB`); 16 live threads: `16956KB` vs `15612KB` pre (`84.0 KB`/thread).
-- STW GC pauses (30 collections): `p50=0.935ms`, `p95=1.042ms`, `max=1.062ms`.
-- TCP loopback echo: 64 B `p50=68.0us`, `p95=99.0us`, `p99=695.0us`; 2 MiB echo `58.5ms` (`34.2 MiB/s`).
-- TLS 1.3 loopback echo: 64 B `p50=134.0us`, `p95=185.0us`, `p99=895.0us`; 2 MiB echo `70.7ms` (`28.3 MiB/s`).
+**Threads, STW GC, and loopback TCP/TLS 1.3** (same `sbcl-2.7.0` run, 2026-12-30):
+- Thread spawn+join: `78.95ms` total, `p50=0.032ms`, `p95=0.057ms` (RSS `8556KB` -> `15352KB`); 16 live threads: `17052KB` vs `15516KB` pre (`96.0 KB`/thread).
+- STW GC pauses (30 collections): `p50=0.980ms`, `p95=1.101ms`, `max=1.102ms`.
+- TCP loopback echo: 64 B `p50=77.0us`, `p95=109.0us`, `p99=683.0us`; 2 MiB echo `43.3ms` (`46.2 MiB/s`).
+- TLS 1.3 loopback echo: 64 B `p50=129.0us`, `p95=173.0us`, `p99=889.0us`; 2 MiB echo `69.8ms` (`28.7 MiB/s`).
 
-All six core workloads are well under the 3.0x SBCL target (`clos-dispatch` is 0.539x, `hash50k` is 0.982x, `amop-slot-read` is 1.073x down from 4.952x in `c21-final`, and thread spawn p50 dropped 17x to `0.039ms`).
+Five of six core workloads beat SBCL 2.7.0 (`fib30` 0.74x, `tak` 0.88x, `cons200k` 0.88x, `clos-dispatch` 0.92x, `amop-slot-read` 0.93x), and all six are well under the 3.0x target. In the expanded `perf-study` suite (`sbcl-2.7.0.json` vs SBCL 2.7.0), all four scalar workloads beat SBCL 2.7.0 (`scalar-double-float` `84.61` vs `161.96ms` = `0.52x`, down from `723.5ms` before c45 unboxed SSE2 loops; `scalar-fixnum-loop` `0.50x`; `scalar-octet-vec` `0.04x`; `scalar-bignum-add-mul` `0.71x`), `gc-young-churn` is `0.46x` (`10.4` vs `79.9 MB` HWM), `gc-mt-stw-pauses-4t/8t` are `0.71/0.87ms` vs `9.17/8.79ms`, `cold-load-cl-ppcre` is `0.09x`, and with `--precompile` `gc-mt-churn-warm-1t/4t/8t` run at `0.62x-0.70x` and cold at `1.04x-1.19x` (raw un-precompiled cold `1.85x-2.17x`).
 
-Pause table above: December 2026, a build with a clock around each collection, median and longest of 3 to 5 runs on the same x86-64 guest. Benchmark table: wall-clock timing inside each workload via `get-internal-real-time`, median of 3 runs (individual runs recorded in `benchmarks/runs/pre-release.json`); times vary from run to run.
+Pause table above: December 2026, a build with a clock around each collection, median and longest of 3 to 5 runs on the same x86-64 guest. Benchmark table: wall-clock timing inside each workload via `get-internal-real-time`, median of 3 runs (individual runs recorded in `benchmarks/runs/sbcl-2.7.0.json` and `benchmarks/perf-study/sbcl-2.7.0.json`); times vary from run to run.
 
 ## Known wrong answers
 
@@ -149,7 +149,7 @@ A rank-zero array holds one element.
 
 A vector of element type `nil` is a string because `nil` is a subtype of `character` (CLHS STRING, SIMPLE-STRING and NIL).
 For `(make-array 0 :element-type nil)` and `(make-array 12 :element-type nil)`, arterial returns true for `stringp` and `simple-string-p`
-and false for `simple-base-string`. SBCL 2.2.9 returns false for `stringp` and `simple-string-p`.
+and false for `simple-base-string`. SBCL 2.2.9 and SBCL 2.7.0 return false for `stringp` and `simple-string-p`.
 Ordinary printing shows `""` at length zero (which reads back with element type `character`), `#2A(() ())` for empty multi-dimensional arrays,
 and `#<(SIMPLE-ARRAY NIL DIMS)>` at nonzero total size (for example `#<(SIMPLE-ARRAY NIL (12))>`, `#<(SIMPLE-ARRAY NIL (2 3))>`, or `#<(SIMPLE-ARRAY NIL NIL)>`).
 With `*print-readably*` true, arterial signals `print-not-readable` to preserve the distinction.
