@@ -314,3 +314,97 @@ test "tcp-accept on main thread survives concurrent worker STW GC without pre-co
         assert net_last_line(prog) == "(NIL 1000 5)"
     } }
 }
+
+test "epoll multiplexes nonblocking TCP accept, zero-copy read/write, EAGAIN, and EOF" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let prog = r#"
+(let* ((srv (arterial:tcp-listen 0 :host "127.0.0.1" :backlog 64))
+       (lfd (arterial:socket-fd srv))
+       (port (arterial:socket-local-port srv))
+       (ep (arterial:epoll-create))
+       (evs (make-array 32 :initial-element 0))
+       (buf (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0))
+       (msg (make-array 4 :element-type '(unsigned-byte 8) :initial-contents '(65 66 67 68)))
+       (ncli 8)
+       (clis (make-array ncli :initial-element nil))
+       (accs (make-array ncli :initial-element -1))
+       (accepted 0)
+       (echoed 0)
+       (eofs 0)
+       (empty-accept nil)
+       (empty-wait -1)
+       (eagain-read :unset))
+  (unwind-protect
+      (progn
+        (arterial:socket-set-nonblock lfd t)
+        (arterial:socket-set-nodelay lfd t)
+        (arterial:epoll-ctl ep 1 lfd 1 lfd)
+        (setq empty-accept (arterial:tcp-accept-nb srv))
+        (setq empty-wait (arterial:epoll-wait ep evs 16 10))
+        (dotimes (i ncli)
+          (let ((c (arterial:tcp-connect "127.0.0.1" port :timeout-ms 2000)))
+            (setf (svref clis i) c)
+            (arterial:socket-set-nodelay c t)))
+        (tagbody acc-loop
+          (when (< accepted ncli)
+            (let ((n (arterial:epoll-wait ep evs 16 1000)))
+              (dotimes (k n)
+                (when (= (svref evs (+ (* k 2) 1)) lfd)
+                  (tagbody drain
+                    (let ((cfd (arterial:tcp-accept-nb srv :nodelay t)))
+                      (when cfd
+                        (setf (svref accs accepted) cfd)
+                        (when (= accepted 0)
+                          (setq eagain-read (arterial:socket-read-nb cfd buf)))
+                        (arterial:epoll-ctl ep 1 cfd 1 (+ 1000 accepted))
+                        (incf accepted)
+                        (go drain)))))))
+            (go acc-loop)))
+        (dotimes (i ncli)
+          (arterial:socket-write-nb (arterial:socket-fd (svref clis i)) msg :start 0 :end 4))
+        (tagbody echo-loop
+          (when (< echoed ncli)
+            (let ((n (arterial:epoll-wait ep evs 16 1000)))
+              (dotimes (k n)
+                (let ((tag (svref evs (+ (* k 2) 1))))
+                  (when (>= tag 1000)
+                    (let* ((idx (- tag 1000))
+                           (cfd (svref accs idx))
+                           (got (arterial:socket-read-nb cfd buf :start 0 :end 64)))
+                      (when (and got (> got 0))
+                        (arterial:socket-write-nb cfd buf :start 0 :end got)
+                        (incf echoed)))))))
+            (go echo-loop)))
+        (let ((match-p t))
+          (dotimes (i ncli)
+            (let ((rbuf (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0)))
+              (read-sequence rbuf (svref clis i))
+              (dotimes (j 4)
+                (when (/= (aref rbuf j) (+ 65 j)) (setq match-p nil)))
+              (close (svref clis i))
+              (setf (svref clis i) nil)))
+          (tagbody eof-loop
+            (when (< eofs ncli)
+              (let ((n (arterial:epoll-wait ep evs 16 1000)))
+                (dotimes (k n)
+                  (let ((tag (svref evs (+ (* k 2) 1))))
+                    (when (>= tag 1000)
+                      (let* ((idx (- tag 1000))
+                             (cfd (svref accs idx))
+                             (got (arterial:socket-read-nb cfd buf :start 0 :end 64)))
+                        (when (and got (= got 0))
+                          (arterial:epoll-ctl ep 3 cfd 0 0)
+                          (arterial:socket-close cfd)
+                          (setf (svref accs idx) -1)
+                          (incf eofs)))))))
+              (go eof-loop)))
+          (list empty-accept empty-wait eagain-read accepted echoed match-p eofs)))
+    (dotimes (i ncli)
+      (when (svref clis i) (ignore-errors (close (svref clis i))))
+      (when (>= (svref accs i) 0) (ignore-errors (arterial:socket-close (svref accs i)))))
+    (ignore-errors (arterial:socket-close ep))
+    (ignore-errors (arterial:socket-close srv))))
+"#
+        assert net_last_line(prog) == "(NIL 0 NIL 8 8 T 8)"
+    } }
+}

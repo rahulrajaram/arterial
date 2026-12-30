@@ -4,12 +4,14 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <time.h>
@@ -543,6 +545,143 @@ int32_t art_sock_listen(int32_t fd) {
     if (rc == 0) return 0;
     if (pfd.revents & POLLNVAL) return -1;
     return (pfd.revents & (POLLIN | POLLHUP | POLLERR)) ? 1 : 0;
+}
+
+int64_t art_epoll_create(char *errbuf, uint64_t errlen) {
+    int epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (epfd < 0) {
+        art_set_errno_err(errbuf, errlen, "epoll-create", errno);
+        return ART_ERR;
+    }
+    return (int64_t)epfd;
+}
+
+int32_t art_epoll_ctl(int32_t epfd, int32_t op, int32_t fd, uint32_t events, uint64_t data, char *errbuf, uint64_t errlen) {
+    if (epfd < 0 || fd < 0) {
+        art_set_err(errbuf, errlen, "epoll-ctl: invalid descriptor");
+        return ART_ERR;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = events;
+    ev.data.u64 = data;
+    if (epoll_ctl(epfd, op, fd, &ev) != 0) {
+        art_set_errno_err(errbuf, errlen, "epoll-ctl", errno);
+        return ART_ERR;
+    }
+    return ART_OK;
+}
+
+int64_t art_epoll_wait(int32_t epfd, uint64_t *out_pairs, int32_t max_events, int32_t timeout_ms, char *errbuf, uint64_t errlen) {
+    if (epfd < 0) {
+        art_set_err(errbuf, errlen, "epoll-wait: invalid epoll descriptor");
+        return ART_ERR;
+    }
+    if (max_events <= 0) return 0;
+    if (max_events > 1024) max_events = 1024;
+    struct epoll_event evs[1024];
+    int has_deadline = (timeout_ms > 0);
+    int64_t deadline = has_deadline ? art_now_ms() + timeout_ms : 0;
+    for (;;) {
+        int wait_ms = timeout_ms;
+        if (has_deadline) {
+            int64_t rem = deadline - art_now_ms();
+            if (rem <= 0) return 0;
+            wait_ms = rem > 2147483647LL ? 2147483647 : (int)rem;
+        }
+        int n = epoll_wait(epfd, evs, max_events, wait_ms);
+        if (n >= 0) {
+            for (int i = 0; i < n; i++) {
+                out_pairs[2 * i] = (uint64_t)evs[i].events;
+                out_pairs[2 * i + 1] = evs[i].data.u64;
+            }
+            return (int64_t)n;
+        }
+        if (errno == EINTR) {
+            if (timeout_ms == 0) return 0;
+            continue;
+        }
+        art_set_errno_err(errbuf, errlen, "epoll-wait", errno);
+        return ART_ERR;
+    }
+}
+
+int32_t art_sock_set_nonblock(int32_t fd, int32_t enable, char *errbuf, uint64_t errlen) {
+    if (fd < 0) {
+        art_set_err(errbuf, errlen, "socket-set-nonblock: invalid descriptor");
+        return ART_ERR;
+    }
+    if (art_set_nonblock(fd, enable ? 1 : 0) != 0) {
+        art_set_errno_err(errbuf, errlen, "socket-set-nonblock", errno);
+        return ART_ERR;
+    }
+    return ART_OK;
+}
+
+int32_t art_sock_set_nodelay(int32_t fd, int32_t enable, char *errbuf, uint64_t errlen) {
+    if (fd < 0) {
+        art_set_err(errbuf, errlen, "socket-set-nodelay: invalid descriptor");
+        return ART_ERR;
+    }
+    int v = enable ? 1 : 0;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof(v)) != 0) {
+        art_set_errno_err(errbuf, errlen, "socket-set-nodelay", errno);
+        return ART_ERR;
+    }
+    return ART_OK;
+}
+
+int64_t art_tcp_accept_nb(int32_t listen_fd, int32_t nodelay, char *errbuf, uint64_t errlen) {
+    if (listen_fd < 0) {
+        art_set_err(errbuf, errlen, "tcp-accept-nb: invalid listen socket");
+        return ART_ERR;
+    }
+    for (;;) {
+        int cfd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd >= 0) {
+            if (nodelay) {
+                int one = 1;
+                (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            }
+            return (int64_t)cfd;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return ART_TIMEOUT;
+        art_set_errno_err(errbuf, errlen, "tcp-accept-nb", errno);
+        return ART_ERR;
+    }
+}
+
+int64_t art_sock_read_nb(int32_t fd, uint8_t *buf, uint64_t cap, char *errbuf, uint64_t errlen) {
+    if (fd < 0) {
+        art_set_err(errbuf, errlen, "socket-read-nb: socket is closed");
+        return ART_ERR;
+    }
+    if (cap == 0) return 0;
+    for (;;) {
+        ssize_t got = recv(fd, buf, (size_t)cap, MSG_DONTWAIT);
+        if (got >= 0) return (int64_t)got;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return ART_TIMEOUT;
+        art_set_errno_err(errbuf, errlen, "socket-read-nb", errno);
+        return ART_ERR;
+    }
+}
+
+int64_t art_sock_write_nb(int32_t fd, const uint8_t *buf, uint64_t len, char *errbuf, uint64_t errlen) {
+    if (fd < 0) {
+        art_set_err(errbuf, errlen, "socket-write-nb: socket is closed");
+        return ART_ERR;
+    }
+    if (len == 0) return 0;
+    for (;;) {
+        ssize_t sent = send(fd, buf, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (sent >= 0) return (int64_t)sent;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return ART_TIMEOUT;
+        art_set_errno_err(errbuf, errlen, "socket-write-nb", errno);
+        return ART_ERR;
+    }
 }
 
 /* ---------- OpenSSL 3.5.9 custom MSG_NOSIGNAL BIO ---------- */
