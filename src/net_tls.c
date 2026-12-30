@@ -1704,6 +1704,38 @@ int64_t art_uring_buf_find4(int64_t handle, int32_t slot, uint64_t start, uint64
     return -1;
 }
 
+// Count up to `max_count` non-overlapping occurrences of 4-byte pattern `pat` in [start, end).
+// Returns packed ((int64_t)count << 32) | new_cursor, or -2 on invalid arguments.
+int64_t art_uring_buf_count4(int64_t handle, int32_t slot, uint64_t start, uint64_t end, uint32_t pat, int32_t max_count, char *errbuf, uint64_t errlen) {
+    art_uring *u = art_uring_get_owned(handle);
+    if (!u || slot < 0 || (uint64_t)slot >= u->max_slots || end > u->buf_size || start > end || max_count < 0 || max_count > 1048576) {
+        art_set_err(errbuf, errlen, "uring-buf-count4: invalid ring, slot, range, or max-count");
+        return -2;
+    }
+    if (max_count == 0 || end - start < 4) return (int64_t)start;
+    uint8_t b0 = (uint8_t)((pat >> 24) & 0xff);
+    uint8_t b1 = (uint8_t)((pat >> 16) & 0xff);
+    uint8_t b2 = (uint8_t)((pat >> 8) & 0xff);
+    uint8_t b3 = (uint8_t)(pat & 0xff);
+    const uint8_t *b = u->bufs + (uint64_t)slot * u->buf_size;
+    const uint8_t *p = b + start;
+    const uint8_t *stop = b + (end - 3);
+    int64_t cur = (int64_t)start;
+    int64_t cnt = 0;
+    while (cnt < max_count && p < stop) {
+        const uint8_t *hit = (const uint8_t *)memchr(p, b0, (size_t)(stop - p));
+        if (!hit) break;
+        if (hit[1] == b1 && hit[2] == b2 && hit[3] == b3) {
+            cnt++;
+            p = hit + 4;
+            cur = (int64_t)(p - b);
+        } else {
+            p = hit + 1;
+        }
+    }
+    return (cnt << 32) | (cur & 0xffffffffLL);
+}
+
 int32_t art_uring_prep_accept(int64_t handle, int32_t lfd, uint64_t tag, char *errbuf, uint64_t errlen) {
     art_uring *u = art_uring_get_owned(handle);
     if (!u || lfd < 0) {
