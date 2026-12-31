@@ -840,9 +840,13 @@ def render_home(base: str, page: Page, body_html: str, page_by_url: dict[str, Pa
         <h1 id="hero-title">Arterial Common Lisp</h1>
         <p class="hero-lede">Arterial compiles Common Lisp to native machine code on x86-64 Linux.</p>
         <div class="hero-install">
-          <div class="ar-code">
-            <div class="ar-code-bar"><span>Quick start</span></div>
+          <div class="ar-code is-terminal">
+            <div class="ar-code-bar"><span class="hero-term-title"><span class="hero-term-dots" aria-hidden="true"><i></i><i></i><i></i></span>Quick start</span></div>
             <pre><code>{install_html}</code></pre>
+            <div class="hero-term-out" aria-hidden="true">
+              <div class="hero-term-result">Hello, world!</div>
+              <div class="hero-term-prompt"><span class="hero-cursor"></span></div>
+            </div>
           </div>
         </div>
         <div class="hero-actions">
