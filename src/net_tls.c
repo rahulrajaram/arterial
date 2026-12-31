@@ -2077,15 +2077,19 @@ int64_t art_uring_exec_batch(
             }
             if (errno == EAGAIN || (use_ext && errno == ETIME)) break;
             int e = errno;
-            if (submitted > 0) {
-                u->pending = (submitted >= u->pending) ? 0 : (u->pending - submitted);
+            {
+                uint32_t sq_h = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
+                uint32_t sq_t = atomic_load_explicit((_Atomic uint32_t *)u->sq_tail, memory_order_relaxed);
+                u->pending = (uint32_t)(sq_t - sq_h);
             }
             art_set_errno_err(errbuf, errlen, "uring-exec-batch enter", e);
             return ART_ERR;
         }
     }
-    if (submitted > 0) {
-        u->pending = (submitted >= u->pending) ? 0 : (u->pending - submitted);
+    {
+        uint32_t sq_h = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
+        uint32_t sq_t = atomic_load_explicit((_Atomic uint32_t *)u->sq_tail, memory_order_relaxed);
+        u->pending = (uint32_t)(sq_t - sq_h);
     }
     if (max_cqes == 0) return 0;
     uint32_t head = *u->cq_head;
