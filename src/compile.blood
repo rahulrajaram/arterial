@@ -875,6 +875,7 @@ fn emit_closure(mut f: Fn, t: Tree, n: u64, later: Range) {
         }
     }
     gen_as_tail(mut f, t, body, wants_all, tail)?
+    for i in 0..n { set_slot(mut f, t, first + i, 0) }
     reset_depth(mut f, depth)
 }
 
@@ -2243,6 +2244,8 @@ fn is_pure_handler_scan_node(t: Tree, n: u64, fn_id: u64, cond_var: u64, exit_va
         f.tags[tag_idx] = saved_tag_labels[i]
         f.tags_seen[tag_idx] = false
     }
+    set_slot(mut f, t, plan.cond_var, 0)
+    set_slot(mut f, t, plan.exit_var, 0)
     reload_pinned_depths(mut f, saved_depth, saved_depth2)
     reset_depth(mut f, depth)
 }
@@ -3020,6 +3023,7 @@ fn match_let_push(f: Fn, t: Tree, bindings: List, body: u64) -> Option<LetPush> 
     }
     let depth = f.depth
     let bound = f.bound.len()
+    let bound_vars: Vec<u64> = []
     for i in 0..bindings.len / 2 {
         let variable = t.children[bindings.at + i * 2]
         let init = t.children[bindings.at + i * 2 + 1]
@@ -3074,12 +3078,14 @@ fn match_let_push(f: Fn, t: Tree, bindings: List, body: u64) -> Option<LetPush> 
         if t.is_boxed(variable) { emit_box(mut f) }
         push_value(mut f)?
         set_slot(mut f, t, variable, 0 - f.depth.to_i64() * 8)
+        if bindings.at != f.parameter_bindings { bound_vars.push(variable) }
         if t.variables[variable].special != 0 { emit_bind(mut f, t.variables[variable].special)? }
         if bindings.at != f.parameter_bindings { continue }
         if f.ready < f.parameters.len() && f.parameters[f.ready].holder is .Binding(b) && b == i { f.ready += 1 }
     }
     gen_as_tail(mut f, t, body, wants_all, tail && f.bound.len() == 0)?
     end_bindings(mut f, bound)
+    for v in bound_vars { set_slot(mut f, t, v, 0) }
     reset_depth(mut f, depth)
 }
 
@@ -3427,6 +3433,7 @@ fn emit_pop_list(mut f: Fn) {
         f.a.store(slot(depth + i + 1), .Rax)
     }
     gen_as_tail(mut f, t, body, wants_all, tail)?
+    for i in 0..variables.len { set_slot(mut f, t, t.children[variables.at + i], 0) }
     reset_depth(mut f, depth)
 }
 
@@ -3442,6 +3449,7 @@ fn emit_pop_list(mut f: Fn) {
     if !wants_all {
         gen(mut f, t, check)?
         f.a.load(.Rax, value)
+        set_slot(mut f, t, variable, 0)
         reset_depth(mut f, depth)
         return
     }
@@ -3469,6 +3477,7 @@ fn emit_pop_list(mut f: Fn) {
     f.a.load(.Rax, value)
     f.a.clear_carry()
     f.a.bind(back)
+    set_slot(mut f, t, variable, 0)
     reset_depth(mut f, depth)
 }
 
@@ -5261,6 +5270,7 @@ fn emit_df_restore_mxcsr(mut f: Fn, mxcsr_off: i64) {
                 f.pinned_var4 = extra_p4
             }
         }
+        let saved_vars = f.variables.clone()
         emit_tagbody_body(mut f, t, all, depth)?
         if extra_p3 != NO_BODY {
             f.a.store(variable_slot(f, t, extra_p3), .R8)
@@ -5269,6 +5279,7 @@ fn emit_df_restore_mxcsr(mut f: Fn, mxcsr_off: i64) {
         f.pinned_var3 = saved_var3
         f.pinned_var4 = saved_var4
         f.a.jump(end_loop)
+        f.variables = saved_vars
         for tag in home.tags.from..home.tags.to {
             let k = tag - home.tags.from
             let idx = tag - first_tag
@@ -5500,6 +5511,46 @@ fn emit_df_restore_mxcsr(mut f: Fn, mxcsr_off: i64) {
                 }
             }
             gen_pair_regs(mut f, t, args)?
+            if args.len == 2 && op is .And && (t.nodes[t.children[args.at]].node is .Constant(_) || t.nodes[t.children[args.at + 1]].node is .Constant(_)) {
+                let const_on_right = t.nodes[t.children[args.at + 1]].node is .Constant(_)
+                let slow_and = f.a.new_label()
+                let done_and = f.a.new_label()
+                let fix_r = if const_on_right { x64.Reg.Rdx } else { x64.Reg.Rax }
+                let big_r = if const_on_right { x64.Reg.Rax } else { x64.Reg.Rdx }
+                // Non-negative fixnum masked by a positive bignum constant: `fix & (limb[0] << 1)`.
+                f.a.test8_imm(fix_r, 1)
+                f.a.jump_if(.NotEqual, slow_and)
+                f.a.test(fix_r, fix_r)
+                f.a.jump_if(.Negative, slow_and)
+                f.a.test8_imm(big_r, 1)
+                f.a.jump_if(.Equal, slow_and)
+                f.a.lea(.Rcx, x64.at(big_r, 0 - TAG_OBJECT.to_i64()))
+                f.a.test8_imm(.Rcx, 15)
+                f.a.jump_if(.NotEqual, slow_and)
+                f.a.load(.Rsi, x64.at(.Rcx, 0))
+                f.a.mov(.R8, .Rsi)
+                f.a.shift(.Left, .R8, 28)
+                f.a.shift(.Right, .R8, 28)
+                f.a.alu_imm(.Cmp, .R8, (TAG_HEADER | KIND_INTEGER << 4).to_i64())
+                f.a.jump_if(.NotEqual, slow_and)
+                f.a.shift(.Right, .Rsi, 39)
+                f.a.test(.Rsi, .Rsi)
+                f.a.jump_if(.Equal, slow_and)
+                f.a.load(.R8, x64.at_index(big_r, .Rsi, .Eight, 0 - TAG_OBJECT.to_i64()))
+                f.a.test(.R8, .R8)
+                f.a.jump_if(.Negative, slow_and)
+                f.a.load(.Rcx, x64.at(big_r, 8 - TAG_OBJECT.to_i64()))
+                f.a.shift(.Left, .Rcx, 1)
+                f.a.alu(.And, fix_r, .Rcx)
+                if const_on_right { f.a.mov(.Rax, .Rdx) }
+                f.a.jump(done_and)
+                f.a.bind(slow_and)
+                let way = integer_pair_regs(mut f, t, args, .Bits(op))
+                f.a.alu(op, .Rax, .Rdx)
+                f.a.bind(way.back)
+                f.a.bind(done_and)
+                return
+            }
             let way = integer_pair_regs(mut f, t, args, .Bits(op))
             f.a.alu(op, .Rax, .Rdx)
             f.a.bind(way.back)
@@ -5526,6 +5577,7 @@ fn emit_df_restore_mxcsr(mut f: Fn, mxcsr_off: i64) {
                 emit_cons(mut f)
             }
         }
+        .Vector => emit_vector_inline(mut f, t, args)?
         .Maximum => { gen_pair_regs(mut f, t, args)?; emit_better(mut f, t, args, .LessEqual) }
         .Minimum => { gen_pair_regs(mut f, t, args)?; emit_better(mut f, t, args, .GreaterEqual) }
         .CharCode => { gen_child(mut f, t, args, 0)?; emit_character_code(mut f, t, args) }
@@ -5562,6 +5614,61 @@ fn emit_df_restore_mxcsr(mut f: Fn, mxcsr_off: i64) {
                         f.a.mov_imm(.Rax, cv)
                         push_value(mut f)?
                         emit_leaf_bignum_ash_right(mut f, answered)
+                        f.a.mov_imm(.Rax, request.number())
+                        f.a.lea_label(.Rcx, answered)
+                        f.a.jump_mem(field(CTX_ASK))
+                        f.a.bind(answered)
+                        record(mut f)
+                        reset_depth(mut f, depth)
+                        f.a.bind(done_sh)
+                        return
+                    }
+                    if count == 0 {
+                        gen_child(mut f, t, args, 0)?
+                        if is_proven_fixnum(f, t, t.children[args.at]) { return }
+                        let depth = f.depth
+                        let slow_sh = f.a.new_label()
+                        let answered = f.a.new_label()
+                        let done_sh = f.a.new_label()
+                        f.a.test8_imm(.Rax, 1)
+                        f.a.jump_if(.NotEqual, slow_sh)
+                        f.a.jump(done_sh)
+                        f.a.bind(slow_sh)
+                        push_value(mut f)?
+                        f.a.mov_imm(.Rax, 0)
+                        push_value(mut f)?
+                        f.a.mov_imm(.Rax, request.number())
+                        f.a.lea_label(.Rcx, answered)
+                        f.a.jump_mem(field(CTX_ASK))
+                        f.a.bind(answered)
+                        record(mut f)
+                        reset_depth(mut f, depth)
+                        f.a.bind(done_sh)
+                        return
+                    }
+                    if count > 0 && count <= 62 {
+                        let k = count.to_u8()
+                        gen_child(mut f, t, args, 0)?
+                        let depth = f.depth
+                        let slow_sh = f.a.new_label()
+                        let answered = f.a.new_label()
+                        let done_sh = f.a.new_label()
+                        f.a.mov(.Rdx, .Rax)
+                        if !is_proven_fixnum(f, t, t.children[args.at]) {
+                            f.a.test8_imm(.Rax, 1)
+                            f.a.jump_if(.NotEqual, slow_sh)
+                        }
+                        f.a.shift(.Left, .Rax, k)
+                        f.a.mov(.Rcx, .Rax)
+                        f.a.shift(.RightSigned, .Rcx, k)
+                        f.a.alu(.Cmp, .Rcx, .Rdx)
+                        f.a.jump_if(.NotEqual, slow_sh)
+                        f.a.jump(done_sh)
+                        f.a.bind(slow_sh)
+                        f.a.mov(.Rax, .Rdx)
+                        push_value(mut f)?
+                        f.a.mov_imm(.Rax, cv)
+                        push_value(mut f)?
                         f.a.mov_imm(.Rax, request.number())
                         f.a.lea_label(.Rcx, answered)
                         f.a.jump_mem(field(CTX_ASK))
@@ -6043,6 +6150,27 @@ fn small_vector_length(t: Tree, args: List, i: u64) -> Option<u64> {
         f.a.store_imm(x64.at(ALLOC, (8 + n * 8).to_i64()), 0)
     }
     emit_made(mut f, TAG_OBJECT)
+}
+
+/// Bump-allocates a simple vector of `0 <= args.len <= 8` elements directly from the stack.
+@inline(never) fn emit_vector_inline(mut f: Fn, t: Tree, args: List) fails { Refused } {
+    let depth = f.depth
+    let n = args.len
+    gen_pushed(mut f, t, args)?
+    emit_nil(mut f)
+    f.a.mov(.Rdx, NIL)
+    let h = header(KIND_VECTOR, n, 0)
+    emit_room(mut f, object_size(h))
+    f.a.store_imm(x64.at(ALLOC, 0), h.to_i64())
+    for i in 0..n {
+        f.a.load(.Rax, slot(depth + 1 + i))
+        f.a.store(x64.at(ALLOC, (8 + i * 8).to_i64()), .Rax)
+    }
+    if n % 2 == 0 {
+        f.a.store_imm(x64.at(ALLOC, (8 + n * 8).to_i64()), 0)
+    }
+    emit_made(mut f, TAG_OBJECT)
+    reset_depth(mut f, depth)
 }
 
 /// Inline fast path for `(%make-vector len init)` when `len` is a fixnum in `[0, 64]` and the heap has room.

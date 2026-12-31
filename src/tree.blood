@@ -88,7 +88,7 @@ const NO_BODY: u64 = 0xffff_ffff_ffff_ffff
     Bits(x64.Alu)
     /// A comparison of other than two numbers.
     Chain(x64.Cond)
-    Increment, Decrement, Remainder, Modulo, Quotient, Cons, List, ListStar, Car, Cdr, Second, Third, Fourth, Caar, Cddr, MemberEq, Char, Svref, SetSvref, Aref, SetAref, SetGetHash
+    Increment, Decrement, Remainder, Modulo, Quotient, Cons, List, ListStar, Vector, Car, Cdr, Second, Third, Fourth, Caar, Cddr, MemberEq, Char, Svref, SetSvref, Aref, SetAref, SetGetHash
     /// The slots of a new structure of this type.
     MakeStructure(u32)
     /// A slot of what must be a structure: the type times `SLOTS_APART`, plus the index. These numbers have 32
@@ -1471,6 +1471,12 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
             return .Some(read_inline_ash(mut rt, mut t, args)?)
         }
     }
+    if name == "LDB" && n == 2 && !t.is_library {
+        let sym = standard_symbol(mut rt, "LDB")?
+        if !is_notinline(rt, t, sym) {
+            if read_inline_ldb(mut rt, mut t, args)? is .Some(node) { return .Some(node) }
+        }
+    }
     // With other than two arguments, these are functions of the library.
     if (name == "MAX" || name == "MIN" || name == "CHAR=") && n != 2 { return .None }
     if sign(name) is .Some(c) && n == 1 { return .Some(read_sign(mut rt, mut t, args, c)?) }
@@ -1490,6 +1496,7 @@ enum OperatorKind { Condition, Scope, Control, Composed, Values, Other }
         }
         // With another number of arguments it is a function of the library, which says what is wrong.
         .ListStar => { if n == 0 { return .None } }
+        .Vector => { if n > 8 { return .None } }
         .Remainder | .Modulo | .Quotient | .Bits(_) | .Cons | .Char | .Svref | .Aref => { if n != 2 { return .None } }
         .Ask(.Proclaim) | .Ask(.DefineConstant) | .Ask(.DraftSpecial) => check_defined(rt, part(rt, args, 0))?
         .SetGetHash => { if n != 4 { return .None } }
@@ -1609,6 +1616,49 @@ fn fold_member_eq_const(mut rt: Rt, list_val: u64, orig_addr: u64, item_val: u64
     t.waiting.push(c_var)
     t.waiting.push(c_node)
     t.add(.Let { bindings: t.take(b_start), body: check_x })
+}
+
+/// Fast path for `(ldb (byte size pos) x)` with literal fixnum `0 <= size <= 62` and `0 <= pos <= 62`.
+/// Checks `(integerp x)` and emits `(%and (%shift x -pos) mask)` directly (skipping `BYTE` consing,
+/// `BYTE-SIZE`/`BYTE-POSITION`, `ASH`, and `%bits`).
+@inline(never) fn read_inline_ldb(mut rt: Rt, mut t: Tree, args: Parts) -> Option<u64> needs { Sys, execmem.Sys, std.Unsafe } fails { Refused } {
+    let spec = part(rt, args, 0)
+    if !is_cons(spec) || !is_symbol(car(spec)) { return .None }
+    let byte_sym = car(spec)
+    if operator_name(rt, byte_sym) != "BYTE" { return .None }
+    let std_byte = standard_symbol(mut rt, "BYTE")?
+    if byte_sym != std_byte || t.macro_here(rt, byte_sym) != 0 || find_name(t.function_names, byte_sym) is .Some(_) || is_notinline(rt, t, byte_sym) {
+        return .None
+    }
+    let rest1 = cdr(spec)
+    if !is_cons(rest1) { return .None }
+    let s_val = car(rest1)
+    let rest2 = cdr(rest1)
+    if !is_cons(rest2) || cdr(rest2) != rt.nil { return .None }
+    let p_val = car(rest2)
+    if !is_fixnum(s_val) || !is_fixnum(p_val) { return .None }
+    let s_i = s_val.to_i64() / 2
+    let p_i = p_val.to_i64() / 2
+    if s_i < 0 || s_i > 62 || p_i < 0 || p_i > 62 { return .None }
+    let mask_tagged: u64 = if s_i == 0 { 0 } else { (((1u64 << s_i.to_u8()) - 1) * 2) }
+    let x_node = read_part(mut rt, mut t, args, 1)?
+    let x_var = t.new_variable()
+    t.variables[x_var].is_needed = true
+    let is_int_x = t.add(.Test { predicate: .Integerp, args: t.one(t.add(.Variable(x_var))) })
+    let wt_start = t.waiting.len()
+    t.waiting.push(t.add(.Variable(x_var)))
+    t.waiting.push(t.add(.Literal(4)))
+    t.waiting.push(t.add(.Literal(0)))
+    let err_x = t.add(.Operation { operation: .Ask(.WrongType), args: t.take(wt_start) })
+    let shifted = if p_i == 0 {
+        t.add(.Variable(x_var))
+    } else {
+        let neg_p = (0 - p_i * 2).to_u64()
+        t.add(.Operation { operation: .Ask(.Shift), args: t.pair(t.add(.Variable(x_var)), t.add(.Literal(neg_p))) })
+    }
+    let masked = t.add(.Operation { operation: .Bits(.And), args: t.pair(shifted, t.add(.Literal(mask_tagged))) })
+    let body = t.add(.If { condition: is_int_x, then: masked, otherwise: err_x })
+    .Some(t.add(.Let { bindings: t.pair(x_var, x_node), body: body }))
 }
 
 /// Parses one directive starting at `pos` (pointing at `~`) for `read_inline_format_5`.
@@ -2272,6 +2322,7 @@ fn operator_of(name: str) -> Option<Operator> {
             .None
         }
         84 => { if name == "THIRD" { .Some(.Third) } else { .None } } // 'T'
+        86 => { if name == "VECTOR" { .Some(.Vector) } else { .None } } // 'V'
         _ => .None
     }
 }
