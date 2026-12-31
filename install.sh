@@ -1,12 +1,12 @@
 #!/usr/bin/env sh
 # Install Arterial Common Lisp (Linux x86-64).
-# Defaults to release 0.0.1 in ~/.local/bin/arterial.
+# Defaults to release 0.0.2 in ~/.local/bin/arterial.
 # Set ARTERIAL_BASE to override the install prefix (binary goes to $ARTERIAL_BASE/bin).
 # Set ARTERIAL_VERSION to install a different tagged release.
 
 set -eu
 
-VERSION="${ARTERIAL_VERSION:-0.0.1}"
+VERSION="${ARTERIAL_VERSION:-0.0.2}"
 BASE="${ARTERIAL_BASE:-$HOME/.local}"
 BIN_DIR="${BASE}/bin"
 REPO="rahulrajaram/arterial"

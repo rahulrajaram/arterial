@@ -2,6 +2,19 @@
 
 Notable milestones for Arterial Common Lisp on Linux x86-64.
 
+## 0.0.2 (2026-12-31) — Tagbody pinning fix, bitwise/vector fast paths, and io_uring pending resync
+
+### Fixes
+- **Tagbody variable-pinning miscompile:** Fixed `gen_tagbody` failing to save/restore `f.variables` across the fast/slow loop split, which could cause nested tagbodies in the slow path to load `rbx` from uninitialized inner `let` slots before the `let` executed. Non-parameter variable slots are now reset to `0` on scope exit in `gen_let`, `gen_labels`, `gen_bind_values`, `gen_checked`, and `gen_handler_case_stack`.
+- **`io_uring` pending-count resync:** Resync `u->pending` from `sq_tail - sq_head` after the `art_uring_exec_batch` enter loop so `ETIME`, `EINTR`, and `EAGAIN` cannot drift the pending count.
+
+### Performance
+- **Inline constant positive `ash`:** Fast paths for shifts `0` and `1..62` with signed round-trip overflow checking (`21.4x` faster on `ash_pos_200k` microbenchmark vs c55).
+- **Inline `ldb`:** Lower `(ldb (byte size pos) x)` with literal fixnum `size` and `pos` in `0..62` (when unshadowed and not `notinline`) directly to shift and mask (`38.8x` faster, parity with SBCL 2.7.0).
+- **Inline 64-bit mask `logand`:** Fast path for `(logand non-neg-fixnum pos-bignum-const)` in both operand orders using `limb[0] << 1` (`15.2x` faster on `#xffffffffffffffff` mask).
+- **Inline `vector`:** Direct bump allocation for `0..8` argument `(vector ...)` calls, skipping `&rest` consing and host calls (`6.2x` faster on `vector4_100k`).
+- **Fast `POSITION`:** Direct loop fast path on vectors and strings when `:key`, `:test`, `:test-not`, and `:from-end` are `nil` (`3.2x` faster on `pos_builtin_100k`).
+
 ## 0.0.1 (2026-12-31) — Initial pre-alpha public release
 
 ### Compiler, runtime, and GC
