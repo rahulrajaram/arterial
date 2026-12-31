@@ -72,7 +72,7 @@ such a case; the standard allows it. So is a circular list for a function that n
 
 The longest pauses come while the data is still growing. Single pauses over 100 ms begin at about 75 MiB of lists. We mean to shorten them.
 
-**Arterial vs SBCL 2.7.0**, median of 3 runs in milliseconds (`sbcl-2.7.0`, measured 2026-12-30T02:23Z on commit `d53e08c`, binary `/tmp/arterial-c47/arterial`, harness `benchmarks/run_benchmarks.py`):
+**Arterial vs SBCL 2.7.0**, median of 3 runs in milliseconds (measured 2026-12-30 on Linux x86-64, `--lto full` build):
 
 | Workload | Arterial (ms) | SBCL 2.7.0 (ms) | Ratio |
 | --- | --- | --- | --- |
@@ -83,15 +83,15 @@ The longest pauses come while the data is still growing. Single pauses over 100 
 | `clos-dispatch` (500k calls) | 20.93 | 22.83 | 0.92x |
 | `amop-slot-read` (200k `slot-value-using-class`) | 4.30 | 4.61 | 0.93x |
 
-**Threads, STW GC, and loopback TCP/TLS 1.3** (same `sbcl-2.7.0` run, 2026-12-30):
+**Threads, stop-the-world GC, and loopback TCP/TLS 1.3** (2026-12-30):
 - Thread spawn+join: `78.95ms` total, `p50=0.032ms`, `p95=0.057ms` (RSS `8556KB` -> `15352KB`); 16 live threads: `17052KB` vs `15516KB` pre (`96.0 KB`/thread).
 - STW GC pauses (30 collections): `p50=0.980ms`, `p95=1.101ms`, `max=1.102ms`.
 - TCP loopback echo: 64 B `p50=77.0us`, `p95=109.0us`, `p99=683.0us`; 2 MiB echo `43.3ms` (`46.2 MiB/s`).
 - TLS 1.3 loopback echo: 64 B `p50=129.0us`, `p95=173.0us`, `p99=889.0us`; 2 MiB echo `69.8ms` (`28.7 MiB/s`).
 
-Five of six core workloads beat SBCL 2.7.0 (`fib30` 0.74x, `tak` 0.88x, `cons200k` 0.88x, `clos-dispatch` 0.92x, `amop-slot-read` 0.93x), and all six are well under the 3.0x target. In the expanded `perf-study` suite (`sbcl-2.7.0.json` vs SBCL 2.7.0), all four scalar workloads beat SBCL 2.7.0 (`scalar-double-float` `84.61` vs `161.96ms` = `0.52x`, down from `723.5ms` before c45 unboxed SSE2 loops; `scalar-fixnum-loop` `0.50x`; `scalar-octet-vec` `0.04x`; `scalar-bignum-add-mul` `0.71x`), `gc-young-churn` is `0.46x` (`10.4` vs `79.9 MB` HWM), `gc-mt-stw-pauses-4t/8t` are `0.71/0.87ms` vs `9.17/8.79ms`, `cold-load-cl-ppcre` is `0.09x`, and with `--precompile` `gc-mt-churn-warm-1t/4t/8t` run at `0.62x-0.70x` and cold at `1.04x-1.19x` (raw un-precompiled cold `1.85x-2.17x`).
+Five of six core workloads beat SBCL 2.7.0 (`fib30` 0.74x, `tak` 0.88x, `cons200k` 0.88x, `clos-dispatch` 0.92x, `amop-slot-read` 0.93x), and all six are well under the 3.0x target. In the expanded benchmark suite against SBCL 2.7.0, all four scalar workloads beat SBCL 2.7.0 (`scalar-double-float` `84.61` vs `161.96ms` = `0.52x`, down from `723.5ms` before guarded unboxed SSE2 loops; `scalar-fixnum-loop` `0.50x`; `scalar-octet-vec` `0.04x`; `scalar-bignum-add-mul` `0.71x`), `gc-young-churn` is `0.46x` (`10.4` vs `79.9 MB` HWM), `gc-mt-stw-pauses-4t/8t` are `0.71/0.87ms` vs `9.17/8.79ms`, `cold-load-cl-ppcre` is `0.09x`, and with `--precompile` `gc-mt-churn-warm-1t/4t/8t` run at `0.62x-0.70x` and cold at `1.04x-1.19x` (raw un-precompiled cold `1.85x-2.17x`).
 
-Pause table above: December 2026, a build with a clock around each collection, median and longest of 3 to 5 runs on the same x86-64 guest. Benchmark table: wall-clock timing inside each workload via `get-internal-real-time`, median of 3 runs (individual runs recorded in `benchmarks/runs/sbcl-2.7.0.json` and `benchmarks/perf-study/sbcl-2.7.0.json`); times vary from run to run.
+Pause table above: December 2026, a build with a clock around each collection, median and longest of 3 to 5 runs on the same x86-64 Linux host. Benchmark table: wall-clock timing inside each workload via `get-internal-real-time`, median of 3 runs; times vary from run to run.
 
 ## Known wrong answers
 
@@ -101,7 +101,7 @@ None is known at this revision. Where the standard leaves a choice, see [KNOWN-D
 
 - **Platform:** Linux on x86-64 only.
 - **Blood** is pre-alpha itself. arterial needs exactly version 0.0.24; another one may not build it.
-- **Language:** As of `pre-release` (2026-12-30), `tests/symbols.sh` reports `995` supported, `16` partial, and `1` refused of `1,012` roles, and the ANSI suite passes `21,943 / 21,953` tests (`10` confirmed non-bug failures, `0` refused/crashed/unrunnable). `spec/symbols.tsv` lists every standard name. (Earlier snapshot on 2026-12-25: 67/200 everyday forms worked, 133 refused, 0 wrong.)
+- **Language:** As of release `0.0.1` (2026-12-30), `tests/symbols.sh` reports `995` supported, `16` partial, and `1` refused of `1,012` roles, and the ANSI suite passes `21,943 / 21,953` tests (`10` confirmed non-bug failures, `0` refused/crashed/unrunnable). `spec/symbols.tsv` lists every standard name. (Earlier snapshot on 2026-12-25: 67/200 everyday forms worked, 133 refused, 0 wrong.)
 
 ### Everyday forms that are refused
 

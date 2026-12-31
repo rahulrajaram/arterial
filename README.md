@@ -1,22 +1,48 @@
 # arterial
 
-A Common Lisp compiler written in [Blood](https://github.com/anomalyco/blood). The goals are a
-near-instant edit loop and answers that are never silently wrong.
+A native x86-64 Common Lisp compiler written in [Blood](https://github.com/anomalyco/blood). The goals are a near-instant edit loop and **answers that are never silently wrong**.
 
-A native x86-64 reader, macro expander, and compiler covering most of ANSI Common Lisp (plus CLOS/AMOP, files, streams, Gray streams, ASDF/FASLs, threads, FFI callbacks, and TCP/UDP/TLS). Anything outside what is supported is refused with a message. If we know of an exception, where
-arterial gives a wrong answer without a message, it is listed under
-[Known wrong answers](LIMITS.md#known-wrong-answers) in LIMITS.md.
+**[Documentation site](https://rahulrajaram.github.io/arterial/)** · [Getting started](docs/getting-started.md) · [Benchmarks vs SBCL](docs/guides/benchmarks.md) · [Testing strategy](docs/guides/testing-strategy.md) · [Automation and diagnostics](docs/guides/agents.md) · [CLI reference](docs/cli.md)
 
-Sizes, pauses, speed and missing parts are in [LIMITS.md](LIMITS.md).
+> [!WARNING]
+> Arterial is early pre-alpha software (0.0.1) and will change significantly, with no backward compatibility guarantees before 1.0. It is built in [Blood](https://github.com/anomalyco/blood), which is also pre-1.0. Arterial is not a sandbox and has documented [known issues](docs/reference/compatibility.md#known-issues) and [limits](LIMITS.md). For execution boundaries and vulnerability reporting, see [SECURITY.md](SECURITY.md).
 
-## Build and run
+A native x86-64 reader, macro expander, and compiler covering most of ANSI Common Lisp (plus CLOS/AMOP, files, streams, Gray streams, ASDF/FASLs, OS threads, FFI callbacks, and TCP/UDP/TLS). Anything outside what is supported stops with an explicit refusal (exit `3`). If we know of an exception, where arterial gives a wrong answer without a message, it is listed under [Known wrong answers](LIMITS.md#known-wrong-answers) in LIMITS.md.
 
-You need Blood 0.0.24 on Linux x86-64.
+## Highlights (Linux x86-64 vs [SBCL 2.7.0](https://sourceforge.net/projects/sbcl/files/sbcl/2.7.0/))
+
+| Metric | Arterial | SBCL 2.7.0 | Notes |
+| --- | ---: | ---: | --- |
+| HTTP/1.1 keep-alive (8 workers, depth 1) | **626,668 req/s** | 607,406 req/s | Lock-free Linux `io_uring` (depth 16: 9.65M req/s, 38.9 MB RSS) |
+| Eight-thread stop-the-world GC pause | **0.87 ms** | 8.79 ms | 15 forced collections under 8 allocating threads (0.10x) |
+| Cold-load and run CL-PPCRE | **167.8 ms** | 1,913.5 ms | Compile + load + `ALL-MATCHES` (0.09x; Arterial compiles in memory) |
+| Octet-vector loop | **2.4 ms** | 58.6 ms | Specialized `RAW_OCTETS` SSE2 loop (0.04x) |
+| Double-float loop | **84.6 ms** | 162.0 ms | Portable default-safety CL with guarded unboxed SSE2 (0.52x) |
+| Fixnum loop | **141.5 ms** | 282.0 ms | 50M iterations (0.50x) |
+| [ANSI Common Lisp](https://www.lispworks.com/documentation/HyperSpec/Front/index.htm) test suite | **21,943 / 21,953** | — | 0 refused, 0 crashed, 10 confirmed non-bugs |
+| Common Lisp library corpus | **50 / 50** | — | 34 unpatched + 16 with overlays (incl. Hunchentoot, Serapeum, FSet) |
+
+Full charts, 6-way HTTP server comparison, and methodology are in [Benchmarks vs SBCL 2.7.0](docs/guides/benchmarks.md). Sizes, pauses, and missing parts are in [LIMITS.md](LIMITS.md).
+
+## Install or build
+
+Install release `0.0.1` on Linux x86-64:
+
+```sh
+# Installs arterial to ~/.local/bin (set ARTERIAL_BASE to override)
+curl -fsSL https://rahulrajaram.github.io/arterial/install.sh | sh
+
+# Run a hello-world program from standard input
+echo '(format t "Hello, world!~%")' | arterial run -
+```
+
+Or build from source with Blood 0.0.24 on Linux x86-64:
 
     blood build arterial.main -o arterial --lto full
-    ./arterial build
-    ./arterial run --print-values tests/programs/basics.lisp
-    ./arterial eval -p '(format nil "~R" 42)'
+    install -Dm755 arterial ~/.local/bin/arterial
+    arterial build
+    arterial run --print-values tests/programs/basics.lisp
+    arterial eval -p '(format nil "~R" 42)'
 
 `arterial build` makes the library ready-made for that program and keeps it in a cache directory, which takes a fraction of a second. Without it
 arterial compiles each function of its library from text when a program first needs it, with the same answers but several times the instructions for a
@@ -97,7 +123,7 @@ cannot be written, 3 if the program needs something arterial does not support (s
 - Files, streams, Gray streams (`gray:stream-file-position`, `read`, binary buffered/bulk I/O), `load`, `require`, `compile-file`/FASLs, and ASDF/UIOP.
 - Shared-memory OS threads with stop-the-world GC safepoints, locks, recursive locks, condition variables, and thread-local dynamic bindings (via the `ARTERIAL` package).
 - FFI with callbacks, TCP/UDP/TLS networking, and specialized `(unsigned-byte 8)` vectors (`RAW_OCTETS`).
-- Ecosystem & conformance (Dec 2026, `c21-final`): 961/978 standard symbols supported (17 partial, 0 refused; 995/1,012 roles supported, 16 partial, 1 refused), 21,942/21,953 ANSI tests passing (11 failing, 0 refused/crashed/unrunnable), 71/71 CL corpus libraries loadable with overlays (50/50 baseline + 21/21 additional), and 11 passing real CL library test suites (`cl-ppcre`, `cl-sqlite`, `cl-str`, `cl-yacc`, `com.inuoe.jzon`, `esrap`, `flexi-streams`, `fset`, `lparallel`, `parse-number`, `split-sequence`). `spec/symbols.tsv` lists every standard name.
+- Ecosystem & conformance: 995/1,012 symbol roles supported (16 partial, 1 refused), 21,943/21,953 ANSI CL tests passing (10 confirmed non-bugs, 0 refused/crashed/unrunnable), 50/50 baseline CL corpus systems loadable (34 unpatched, 16 with overlays), and 12 verified real CL library test suites (`cl-ppcre`, `cl-cookie`, `cl-sqlite`, `cl-str`, `cl-yacc`, `com.inuoe.jzon`, `esrap`, `flexi-streams`, `fset`, `lparallel`, `parse-number`, `split-sequence`). `spec/symbols.tsv` lists every standard name. See [Compatibility & limits](docs/reference/compatibility.md).
 
 ## Test
 
@@ -116,6 +142,7 @@ cannot be written, 3 if the program needs something arterial does not support (s
     tests/cli.sh              # the commands against the first forms, and the cached ready-made library
     tests/image.py            # every program of these checks gives the same with and without the ready-made library; needs Python
     tests/reports.py          # error reports with lines and backtraces, from tests/reports.cases; needs Python
+    tests/prelude_parens.py   # balanced parens and single top-level form for all 1,425 LIBRARY entries; needs Python
     tests/stores.py           # every store into an object goes through one function; reads the sources, needs Python
     tests/messages.py         # that error messages are true and their advice works, over many calls; needs Python
     tests/numbers.py          # that no two constants of a family have the same number; needs Python
@@ -171,6 +198,8 @@ changed; write `v[i].x = 1` to change the element.
 | `pkg/x64` | x86-64 assembler, usable on its own |
 | `pkg/execmem` | Memory for generated code, usable on its own |
 
-## License
+## Project docs and license
 
-MIT. See [LICENSE](LICENSE).
+- [Documentation site](https://rahulrajaram.github.io/arterial/) (build locally with `python3 scripts/build_docs.py`)
+- [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Changelog](CHANGELOG.md) · [Third-party notices](THIRD-PARTY-NOTICES.md)
+- MIT License. See [LICENSE](LICENSE).
