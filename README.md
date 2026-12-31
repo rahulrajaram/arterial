@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="docs/_assets/arterial-logo.svg" alt="Arterial — The Sentinel" width="84" height="84">
+</p>
+
 # arterial
 
 A native x86-64 Common Lisp compiler written in [Blood](https://github.com/anomalyco/blood). The goals are a near-instant edit loop and **answers that are never silently wrong**.

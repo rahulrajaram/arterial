@@ -732,13 +732,11 @@ def parse_md(md: str, page: Page, base: str, link_map: dict[str, str]) -> tuple[
     return page_h1, "\n".join(out), toc
 
 
-def render_brand_svg() -> str:
+def render_brand_svg(base: str) -> str:
     return (
-        '<svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true" focusable="false">'
-        '<circle cx="13" cy="13" r="11" fill="none" stroke="currentColor" stroke-width="2"></circle>'
-        '<path d="M8.5 18.5L13 6.5l4.5 12" fill="none" stroke="#FCA5A5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>'
-        '<path d="M10.2 14.5h5.6" fill="none" stroke="#5EEAD4" stroke-width="2" stroke-linecap="round"></path>'
-        '</svg>'
+        f'<span class="ar-brand-mark" aria-hidden="true">'
+        f'<img src="{base}/assets/arterial-logo.svg" width="24" height="24" alt="">'
+        f'</span>'
     )
 
 
@@ -773,7 +771,7 @@ def render_topbar(base: str, page: Page, page_by_url: dict[str, Page]) -> str:
     return f'''<header class="ar-topbar">
   <div class="ar-topbar-inner">
     <a class="ar-brand" href="{base}/" aria-label="Arterial documentation home">
-      {render_brand_svg()}
+      {render_brand_svg(base)}
       <span>arterial</span>
     </a>
     <nav class="ar-topnav" aria-label="Primary">{nav_html}</nav>
@@ -837,7 +835,10 @@ def render_home(base: str, page: Page, body_html: str, page_by_url: dict[str, Pa
   <div class="hero-band">
     <div class="hero">
       <section class="hero-copy" aria-labelledby="hero-title">
-        <h1 id="hero-title">Arterial Common Lisp</h1>
+        <div class="hero-heading">
+          <img class="hero-logo" src="{base}/assets/arterial-logo.svg" width="56" height="56" alt="">
+          <h1 id="hero-title">Arterial Common Lisp</h1>
+        </div>
         <p class="hero-lede">Arterial compiles Common Lisp to native machine code on x86-64 Linux.</p>
         <div class="hero-install">
           <div class="ar-code is-terminal">
@@ -947,6 +948,7 @@ def render_shell(base: str, page: Page, content_html: str, page_by_url: dict[str
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="{html.escape(page.description, quote=True)}">
   <meta name="theme-color" content="#8A0D0D">
+  <link rel="icon" type="image/svg+xml" href="{base}/assets/arterial-logo.svg">
   <link rel="canonical" href="{canonical}">
   <title>{html.escape(page.title)} | Arterial</title>
   <meta property="og:type" content="{'website' if page.is_home else 'article'}">
