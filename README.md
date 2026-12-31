@@ -1,5 +1,5 @@
 <p align="left">
-  <img src="docs/_assets/arterial-logo.svg" alt="Arterial — The Sentinel" width="84" height="84">
+  <img src="docs/_assets/arterial-logo.svg" alt="Arterial — The Sentinel" width="155" height="155">
 </p>
 
 # arterial
@@ -36,8 +36,8 @@ Install release `0.0.1` on Linux x86-64:
 # Installs arterial to ~/.local/bin (set ARTERIAL_BASE to override)
 curl -fsSL https://rahulrajaram.github.io/arterial/install.sh | sh
 
-# Run a hello-world program from standard input
-echo '(format t "Hello, world!~%")' | arterial run -
+# Run a bold, blinking hello-world program from standard input
+echo '(format t "~C[1;5;32mHello, world!~C[0m~%" #\Escape #\Escape)' | arterial run -
 ```
 
 Or build from source with Blood 0.0.24 on Linux x86-64:

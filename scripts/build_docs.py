@@ -827,8 +827,8 @@ def render_home(base: str, page: Page, body_html: str, page_by_url: dict[str, Pa
         "# Installs arterial to ~/.local/bin (set ARTERIAL_BASE to override)\n"
         f"curl -fsSL {CANONICAL_HOST}{base}/install.sh | sh\n"
         "\n"
-        "# Run a hello-world program from standard input\n"
-        "echo '(format t \"Hello, world!~%\")' | arterial run -"
+        "# Run a bold, blinking hello-world program from standard input\n"
+        "echo '(format t \"~C[1;5;32mHello, world!~C[0m~%\" #\\Escape #\\Escape)' | arterial run -"
     )
     install_html = highlight_shell(install_cmd)
     return f'''<main id="main">
@@ -836,7 +836,7 @@ def render_home(base: str, page: Page, body_html: str, page_by_url: dict[str, Pa
     <div class="hero">
       <section class="hero-copy" aria-labelledby="hero-title">
         <div class="hero-heading">
-          <img class="hero-logo" src="{base}/assets/arterial-logo.svg" width="56" height="56" alt="">
+          <img class="hero-logo" src="{base}/assets/arterial-logo.svg" width="155" height="155" alt="">
           <h1 id="hero-title">Arterial Common Lisp</h1>
         </div>
         <p class="hero-lede">Arterial compiles Common Lisp to native machine code on x86-64 Linux.</p>
