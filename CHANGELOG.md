@@ -2,7 +2,7 @@
 
 Notable milestones for Arterial Common Lisp on Linux x86-64.
 
-## Unreleased — Blood 0.0.30 toolchain upgrade and GENERIC closure GC fix
+## 0.0.3 (2027-01-01) — Blood 0.0.30 toolchain upgrade and GENERIC closure GC fix
 
 ### Fixes
 - **GENERIC closure header-size mismatch (heap corruption):** Commit `a30872ec` bumped `GENERIC_CAPTURES` from 5 to 6, making ordinary generic closures 7 value words (64 bytes, no padding word), while `make_generic` still stamped `header(KIND_FUNCTION, 7, 8)` (80 bytes). Every generic function therefore overlapped the next 16 bytes in the heap, causing GC scanning and verification failures (`check_words` at `src/verify.blood:412`/`466`) once inline 6-argument vector allocation (`97ef6e8e`) shifted heap layout.
