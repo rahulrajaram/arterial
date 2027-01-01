@@ -1,6 +1,6 @@
 # Getting started
 
-Install Arterial on x86-64 Linux, precompile the standard library, and verify the binary. Source-build commands were tested on Arterial `0.0.2` with Blood 0.0.29.
+Install Arterial on x86-64 Linux, precompile the standard library, and verify the binary. Source-build commands were tested on Arterial `0.0.2` with Blood 0.0.30.
 
 ## Install release 0.0.1
 
@@ -16,7 +16,7 @@ Ensure `~/.local/bin` (or `$ARTERIAL_BASE/bin`) is on `PATH`, then continue to [
 ## Prerequisites (building from source)
 
 - **Operating system:** Linux on x86-64.
-- **Blood 0.0.29:** Install the `0.0.29` release from [github.com/anomalyco/blood](https://github.com/anomalyco/blood). Other versions might fail to build Arterial.
+- **Blood 0.0.30:** Install the `0.0.30` release from [github.com/anomalyco/blood](https://github.com/anomalyco/blood). Other versions might fail to build Arterial.
 - **Required C libraries:** OpenSSL (`libssl`, `libcrypto`) and `libffi` development headers/libraries (linked by `package.blood`; runtime libraries are also required for the prebuilt binary).
 - **Optional tools:**
   - Python 3 (runs static checks and builds this site).
@@ -29,7 +29,7 @@ blood --version
 ```
 
 ```output caption="Expected output"
-blood 0.0.29
+blood 0.0.30
 ```
 
 ## 1. Clone and build
@@ -43,7 +43,7 @@ blood build arterial.main -o arterial --lto full
 install -Dm755 arterial ~/.local/bin/arterial
 ```
 
-`--lto full` produces the release binary (equivalent to `--release --opt 3 --lto full` on Blood 0.0.29). Building without `--lto full` finishes faster and gives the same results, but runs more instructions and collects garbage about three times slower.
+`--lto full` produces the release binary (equivalent to `--release --opt 3 --lto full` on Blood 0.0.30). Building without `--lto full` finishes faster and gives the same results, but runs more instructions and collects garbage about three times slower.
 
 ## 2. Precompile the standard library
 
@@ -82,7 +82,7 @@ echo '(+ 40 2)' | arterial check -
 
 | Symptom | Cause | Action |
 | --- | --- | --- |
-| `blood build` fails with a syntax error | Wrong Blood version | Confirm `blood --version` reports `0.0.29`. |
+| `blood build` fails with a syntax error | Wrong Blood version | Confirm `blood --version` reports `0.0.30`. |
 | `arterial build` exits `2` | `ARTERIAL_CACHE=off` or no absolute cache path | Set `ARTERIAL_CACHE_DIR` to an absolute path and unset `ARTERIAL_CACHE`. |
 | First run is slow after a rebuild | Cached image does not match the new binary | Run `arterial build` again. |
 | Program exits `3` | Feature is not supported yet | Read the error on stderr, then check [Everyday forms that are refused](../LIMITS.md#everyday-forms-that-are-refused). |

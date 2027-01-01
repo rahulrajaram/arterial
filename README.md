@@ -40,7 +40,7 @@ curl -fsSL https://rahulrajaram.github.io/arterial/install.sh | sh
 echo '(format t "~C[1;5;32mHello, world!~C[0m~%" #\Escape #\Escape)' | arterial run -
 ```
 
-Or build from source with Blood 0.0.29 on Linux x86-64:
+Or build from source with Blood 0.0.30 on Linux x86-64:
 
     blood build arterial.main -o arterial --lto full
     install -Dm755 arterial ~/.local/bin/arterial
@@ -56,7 +56,7 @@ one that is damaged is refused. `arterial help` lists the commands, and [docs/cl
 still do.
 
 Without `--lto full` it builds in about a third of the time and gives the same answers, but runs up to a third
-more instructions, and collecting garbage takes about three times as long: Blood 0.0.29 then leaves calls of very small functions in place. `tests/quick.sh` builds that way.
+more instructions, and collecting garbage takes about three times as long: Blood 0.0.30 then leaves calls of very small functions in place. `tests/quick.sh` builds that way.
 
 `arterial run FILE`, or just `arterial FILE`, evaluates each form in the file and prints what the program writes. With `--print-values` before the
 file it also prints the value or the error of each form on a line of its own; all tests use that. An error ends only
@@ -161,7 +161,7 @@ SBCL, and fails on any difference. `tests/compare.sh 100 300` runs 100 seeds of 
 
 ## Forms to avoid in Blood code
 
-Blood 0.0.22 accepted these (and we still avoid them on Blood 0.0.29), in every kind of build, without `blood check` warning.
+Blood 0.0.22 accepted these (and we still avoid them on Blood 0.0.30), in every kind of build, without `blood check` warning.
 
 | Don't write | What happens | Write | Upstream |
 | --- | --- | --- | --- |
