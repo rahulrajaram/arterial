@@ -100,7 +100,7 @@ None is known at this revision. Where the standard leaves a choice, see [KNOWN-D
 ## Missing
 
 - **Platform:** Linux on x86-64 only.
-- **Blood** is pre-alpha itself. arterial needs exactly version 0.0.24; another one may not build it.
+- **Blood** is pre-alpha itself. arterial needs exactly version 0.0.29; another one may not build it.
 - **Language:** As of release `0.0.1` (2026-12-30), `tests/symbols.sh` reports `995` supported, `16` partial, and `1` refused of `1,012` roles, and the ANSI suite passes `21,943 / 21,953` tests (`10` confirmed non-bug failures, `0` refused/crashed/unrunnable). `spec/symbols.tsv` lists every standard name. (Earlier snapshot on 2026-12-25: 67/200 everyday forms worked, 133 refused, 0 wrong.)
 
 ### Everyday forms that are refused

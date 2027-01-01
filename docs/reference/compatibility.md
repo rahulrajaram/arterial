@@ -5,7 +5,7 @@ Use this page to decide whether Arterial fits your application, which libraries 
 ## What Arterial supports
 
 - **Platform:** Linux on x86-64 only.
-- **Compiler build prerequisite:** Blood 0.0.24 (exact version).
+- **Compiler build prerequisite:** Blood 0.0.29 (exact version).
 - **Language and runtime:** Most of [ANSI Common Lisp](https://www.lispworks.com/documentation/HyperSpec/Front/index.htm) (ANSI INCITS 226-1994 / Common Lisp HyperSpec), plus CLOS/AMOP, ASDF/UIOP, Gray streams, OS threads with locks and condition variables, weak references and finalizers, CFFI (via `libffi`), TCP/UDP, OpenSSL TLS 1.2–1.3, Linux `epoll`, and Linux `io_uring`.
 - **Standard features (`*features*`):** `:arterial`, `:common-lisp`, `:x86-64`, `:linux`, `:unix`, `:asdf`, `:asdf2`, `:asdf3`, `:asdf3.1`, `:asdf3.2`, `:asdf3.3`. `:ansi-cl` is omitted while parts of the standard remain partial.
 - **License:** MIT ([LICENSE](../../LICENSE)).
