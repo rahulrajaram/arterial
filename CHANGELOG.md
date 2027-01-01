@@ -2,6 +2,37 @@
 
 Notable milestones for Arterial Common Lisp on Linux x86-64.
 
+## Unreleased — Blood 0.0.30 toolchain upgrade and GENERIC closure GC fix
+
+### Fixes
+- **GENERIC closure header-size mismatch (heap corruption):** Commit `a30872ec` bumped `GENERIC_CAPTURES` from 5 to 6, making ordinary generic closures 7 value words (64 bytes, no padding word), while `make_generic` still stamped `header(KIND_FUNCTION, 7, 8)` (80 bytes). Every generic function therefore overlapped the next 16 bytes in the heap, causing GC scanning and verification failures (`check_words` at `src/verify.blood:412`/`466`) once inline 6-argument vector allocation (`97ef6e8e`) shifted heap layout.
+  - Bumped `GENERIC_CAPTURES` to 7 (8 value words -> 80 bytes with a zero padding word that safely becomes the 8 raw bytes of `GENERIC`, preserving `object_size` across `make_generic`).
+  - Added explicit `object_size` parity assertions in both `make_generic` and `make_funcallable`.
+  - Kept `maybe_wrap_slot_value` at 7 values (64 bytes) to match its `has_room(64)` reservation.
+  - Added the unused `pad` capture in `%wrap-discriminating-fn` and `%entry-*` closures in `src/prelude.blood`, and cleared capture 6 to `NIL` in `enter_pic`.
+  - Note: published pre-release `v0.0.2` (`b8cda04d`) predates this fix.
+
+### Toolchain & Performance (Blood 0.0.22 vs 0.0.30, commit `eb604aaf`, `--lto full`)
+- **Upgraded pinned compiler to Blood 0.0.30** (after validating 0.0.29; Blood 0.0.29 and 0.0.30 produce bit-for-bit identical full-LTO binaries, sha256 `73473be5e7060b300c08898868a3fdc8b53bfe6af6cd6eab0c923b3fc28f2393`). Updated CI, `README.md`, `LIMITS.md`, and docs.
+- **Binary size:** 4.2 MB (0.0.22) -> 4.0 MB (0.0.30), ~5% smaller.
+- **Microbenchmarks & startup (median of 5 interleaved rounds):** all ratios within `0.98x`–`1.04x` (noise level):
+  - `startup_eval`: 11.09 -> 11.31 ms (+2.0%, 1.02x)
+  - `ash_pos_200k`: 5.574 -> 5.447 ms (-2.3%, 0.98x)
+  - `mul_pos_200k`: 3.620 -> 3.551 ms (-1.9%, 0.98x)
+  - `ldb_200k`: 2.132 -> 2.141 ms (+0.4%, 1.00x)
+  - `ldb_manual_200k`: 2.105 -> 2.183 ms (+3.7%, 1.04x)
+  - `mask64_200k`: 2.375 -> 2.334 ms (-1.7%, 0.98x)
+  - `mask32_200k`: 2.181 -> 2.152 ms (-1.3%, 0.99x)
+  - `vector4_100k`: 3.057 -> 3.079 ms (+0.7%, 1.01x)
+  - `make_array4_100k`: 17.614 -> 17.535 ms (-0.4%, 1.00x)
+  - `pos_builtin_100k`: 21.914 -> 21.910 ms (0.0%, 1.00x)
+  - `pos_manual_100k`: 12.744 -> 13.079 ms (+2.6%, 1.03x)
+- **Full suite (`run_benchmarks.py`, median of 3 runs):** no broad regression (`fib30` 78.64 -> 78.94 ms, `cons200k` 52.98 -> 51.98 ms, `hash50k` 39.99 -> 40.18 ms, `clos-dispatch` 19.75 -> 19.97 ms, `amop-slot-read` 4.15 -> 4.25 ms, thread spawn p50 0.037 -> 0.041 ms, TCP 2 MiB echo 47.1 -> 47.5 MiB/s, TLS 2 MiB echo 27.3 -> 26.4 MiB/s).
+  - `tak` jittered across runs: initial 42.31 vs 51.47 ms, 5 interleaved rounds median 44.52 (37.19–46.32) vs 47.14 (30.42–51.72) ms, 3 extra paired runs had 0.0.30 faster 2/3 (41.05 vs 46.59, 51.03 vs 54.48, 52.13 vs 51.83 ms).
+  - **STW GC pause note:** across 3 paired runs (`count=30`, 4 allocating threads), 0.0.30 showed slightly higher pause times (p50 `0.658 / 0.871 / 0.923 ms` vs `0.450 / 0.859 / 0.888 ms`; max `1.028 / 1.258 / 1.132 ms` vs `0.595 / 1.023 / 0.992 ms`). Because the harness times explicit collections end-to-end, that measurement blends safepoint wait/OS scheduling, collector tracing/copying, and thread resumption; follow-up is to split safepoint wait from collector body time if investigating further.
+- **Verification on Blood 0.0.30:** `blood check` ok; `prelude_parens.py` (1431/0), `numbers.py` (377/0), `stores.py` (607/0); 888/888 unit tests accounted for (`mop_tests.blood` 16/16, `defclass`/`collector`/`read_structure`/`types` all pass with 120s timeout for 3 slow stress tests, thread TLAB/LOS test pass); ANSI Common Lisp suite `21943 pass, 10 known fail, 0 refused, 0 crashed, 0 unrunnable` of `21953`.
+- **Independent review:** `gpt-6.3-astra` confirmed no broad regression, agreed the `eb604aaf` header-size fix is sound, and found no other size-changing live-object header overwrites in `src/`.
+
 ## 0.0.2 (2026-12-31) — Tagbody pinning fix, bitwise/vector fast paths, and io_uring pending resync
 
 ### Fixes
