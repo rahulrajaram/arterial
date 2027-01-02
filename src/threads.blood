@@ -28,10 +28,10 @@
 ///     Lisp code and may call `compile_library` or acquire `meta_mutex` (reentrancy/deadlock risk).
 namespace arterial
 
-const THREAD_TAG_THREAD: u64 = 1
-const THREAD_TAG_LOCK: u64 = 2
-const THREAD_TAG_CV: u64 = 3
-const THREAD_TAG_RECURSIVE_LOCK: u64 = 4
+const THREAD_TAG_THREAD: u64 = OPAQUE_TAG_THREAD
+const THREAD_TAG_LOCK: u64 = OPAQUE_TAG_LOCK
+const THREAD_TAG_CV: u64 = OPAQUE_TAG_CV
+const THREAD_TAG_RECURSIVE_LOCK: u64 = OPAQUE_TAG_RECURSIVE_LOCK
 const MAX_ALL_THREADS: u64 = 4096
 
 /// Library marks for the 19 exported concurrency symbols in `ARTERIAL`.
@@ -88,10 +88,9 @@ fn thread_symbol_text(name: str) -> Option<str> {
         "THREAD-ALIVE-P" => .Some(r#"(defun arterial:thread-alive-p (thread)
   (%thread-alive-p thread))"#)
         "THREAD-NAME" => .Some(r#"(defun arterial:thread-name (thread)
-  (unless (and (simple-vector-p thread) (eql (%vector-length thread) 3) (eql (svref thread 0) 1))
-    (error 'type-error :datum thread :expected-type 'thread))
-  (let ((n (svref thread 2)))
-    (if (stringp n) n "")))"#)
+  (let ((n (%handle-info thread 1)))
+    (if (stringp n) n
+        (error 'type-error :datum thread :expected-type 'thread))))"#)
         "THREAD-YIELD" => .Some(r#"(defun arterial:thread-yield ()
   (%cv-notify 0)
   (values))"#)
@@ -115,11 +114,11 @@ fn thread_symbol_text(name: str) -> Option<str> {
         "MAKE-RECURSIVE-LOCK" => .Some(r#"(defun arterial:make-recursive-lock (&optional name)
   (%make-lock (cons t (if name (string name) ""))))"#)
         "ACQUIRE-RECURSIVE-LOCK" => .Some(r#"(defun arterial:acquire-recursive-lock (lock &optional (wait-p t) timeout)
-  (unless (and (simple-vector-p lock) (eql (%vector-length lock) 3) (eql (svref lock 0) 4))
+  (unless (%handle-info lock 4)
     (error 'type-error :datum lock :expected-type 'recursive-lock))
   (%acquire-lock lock (if wait-p (or timeout t) nil)))"#)
         "RELEASE-RECURSIVE-LOCK" => .Some(r#"(defun arterial:release-recursive-lock (lock)
-  (unless (and (simple-vector-p lock) (eql (%vector-length lock) 3) (eql (svref lock 0) 4))
+  (unless (%handle-info lock 4)
     (error 'type-error :datum lock :expected-type 'recursive-lock))
   (%release-lock lock))"#)
         "WITH-RECURSIVE-LOCK-HELD" => .Some(r#"(defmacro arterial:with-recursive-lock-held ((lock) &body body)
@@ -134,14 +133,14 @@ fn thread_symbol_text(name: str) -> Option<str> {
         "CONDITION-WAIT" => .Some(r#"(defun arterial:condition-wait (cv lock &optional timeout)
   (%cv-wait cv lock timeout))"#)
         "CONDITION-NOTIFY" => .Some(r#"(defun arterial:condition-notify (cv)
-  (unless (and (simple-vector-p cv) (eql (%vector-length cv) 3) (eql (svref cv 0) 3))
+  (unless (%handle-info cv 3)
     (error 'type-error :datum cv :expected-type 'condition-variable))
   (%cv-notify cv)
   nil)"#)
         "CONDITION-BROADCAST" => .Some(r#"(defun arterial:condition-broadcast (cv)
-  (unless (and (simple-vector-p cv) (eql (%vector-length cv) 3) (eql (svref cv 0) 3))
+  (unless (%handle-info cv 3)
     (error 'type-error :datum cv :expected-type 'condition-variable))
-  (%cv-notify (- (svref cv 1)))
+  (%cv-notify (cons cv t))
   nil)"#)
         _ => .None
     }
@@ -255,22 +254,23 @@ fn read_back_thread_roots(mut rt: Rt) needs { Sys, std.Unsafe } {
     }
 }
 
-/// Allocates a small 3-slot Lisp vector handle: `#(marker-tag-fixnum id-fixnum name)`.
+/// Allocates an unforgeable `OPAQUE_NAMED` handle (`KIND_BOX` with 1 traced name slot and 16 raw bytes:
+/// subkind tag at `+16`, raw id at `+24`). Lisp code cannot forge or mutate these handles.
 fn make_handle_obj(mut rt: Rt, kind_tag: u64, id: u64, name: u64) -> u64 needs { Sys, std.Unsafe } fails { Refused } {
-    let at = alloc_object(mut rt, KIND_VECTOR, 3, 0)?
-    store(at + 8, kind_tag * 2)
-    store(at + 16, id * 2)
-    store(at + 24, name)
+    let at = alloc_object(mut rt, KIND_BOX, 1, 16)?
+    store(at + BOX_VALUE, name)
+    store(at + OPAQUE_TAG_OFF, kind_tag)
+    store(at + OPAQUE_ID_OFF, id)
     at + TAG_OBJECT
 }
 
 fn is_handle_obj(v: u64, kind_tag: u64) -> bool needs { std.Unsafe } {
-    is_vector(v) && vector_length(v) == 3 && vector_element(v, 0) == kind_tag * 2
+    is_opaque_named(v, kind_tag)
 }
 
 fn handle_id(v: u64, kind_tag: u64) -> Option<u64> needs { std.Unsafe } {
-    if is_handle_obj(v, kind_tag) && is_fixnum(vector_element(v, 1)) {
-        .Some(vector_element(v, 1) / 2)
+    if is_handle_obj(v, kind_tag) {
+        .Some(opaque_named_id(v))
     } else {
         .None
     }
@@ -795,7 +795,7 @@ fn thread_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, execmem.Sys, s
             let main_alloc = ctx_get(rt, CTX_ALLOC)
             let new_id = Sys.thread_spawn(sp, rt.thread, main_alloc, func, name_ptr, name_len)
             if new_id == 0 { fail refuse("cannot spawn OS thread") }
-            store(obj - TAG_OBJECT + 16, new_id * 2)
+            store(obj - TAG_OBJECT + OPAQUE_ID_OFF, new_id)
             Sys.thread_set_obj(sp, new_id, obj)
             if !was_mt {
                 // First transition ST -> MT: enforce TLAB limit in `alloc` and carve a fresh TLAB.
@@ -992,14 +992,36 @@ fn thread_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, execmem.Sys, s
             let arg = argument(rt, 1, 0)
             if arg == 0 {
                 Sys.thread_yield()
-            } else if is_fixnum(arg) && arg.to_i64() < 0 {
-                let cv_id = (-(arg.to_i64() / 2)).to_u64()
+            } else if is_cons(arg) && cdr(arg) == rt.t {
+                let .Some(cv_id) = handle_id(car(arg), THREAD_TAG_CV) else { fail refuse("CONDITION-BROADCAST expected a condition variable") }
                 let _ = Sys.cv_broadcast(sp, cv_id)
             } else {
                 let .Some(cv_id) = handle_id(arg, THREAD_TAG_CV) else { fail refuse("CONDITION-NOTIFY expected a condition variable") }
                 let _ = Sys.cv_notify(sp, cv_id)
             }
             .Value(rt.nil)
+        }
+        .HandleInfo => {
+            let obj = argument(rt, 2, 0)
+            let op = argument(rt, 2, 1)
+            if !is_fixnum(op) { return .Value(rt.nil) }
+            match op / 2 {
+                1 => {
+                    if is_handle_obj(obj, THREAD_TAG_THREAD) {
+                        let n = opaque_named_name(obj)
+                        if is_text(n) { .Value(n) } else {
+                            if !has_room_for_string(mut rt, 0)? { return heap_error(rt) }
+                            .Value(new_string(mut rt, [])?)
+                        }
+                    } else {
+                        .Value(rt.nil)
+                    }
+                }
+                2 => .Value(if is_handle_obj(obj, THREAD_TAG_LOCK) { rt.t } else { rt.nil }),
+                3 => .Value(if is_handle_obj(obj, THREAD_TAG_CV) { rt.t } else { rt.nil }),
+                4 => .Value(if is_handle_obj(obj, THREAD_TAG_RECURSIVE_LOCK) { rt.t } else { rt.nil }),
+                _ => .Value(rt.nil)
+            }
         }
         _ => {
             assert false

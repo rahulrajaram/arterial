@@ -6,8 +6,8 @@
 ///     C and freed immediately after the call returns.
 ///   - `arterial_ffi_call` is bracketed by `ffi_enter_blocked` / `ffi_leave_blocked` (guarded
 ///     by `is_mt(rt)`) so blocking foreign calls (e.g. `usleep`) never stall STW GC.
-///   - Foreign pointers are represented as 2-element simple-vectors `#(%foreign-pointer addr)`
-///     where `addr` is an unsigned integer (fixnum or bignum).
+///   - Foreign pointers are unforgeable `OPAQUE_PTR` (`KIND_BOX` with 0 traced slots and 16 raw bytes)
+///     objects storing the raw 64-bit address; Lisp cannot forge or mutate them.
 ///
 /// Honest scope / deferred follow-ups:
 ///   - Callbacks / libffi closures (`ffi_closure_alloc`) are deferred to a follow-up slice
@@ -209,31 +209,27 @@ fn ffi_from_u64(mut rt: Rt, x: u64) -> Outcome needs { Sys, std.Unsafe } fails {
 }
 
 fn ffi_is_ptr(v: u64) -> bool needs { std.Unsafe } {
-    if !is_row(v) || row_length(v) != 2 { return false }
-    let tag = row_element(v, 0)
-    is_symbol(tag) && home_of(tag) == INTERNAL_PACKAGE && symbol_name(tag) == "%foreign-pointer"
+    is_opaque_ptr(v, OPAQUE_TAG_FOREIGN_PTR)
 }
 
 fn ffi_ptr_addr(v: u64, nil_val: u64) -> Option<u64> needs { std.Unsafe } {
     if v == nil_val { return .Some(0) }
-    if ffi_is_ptr(v) { return ffi_to_u64(row_element(v, 1)) }
+    if ffi_is_ptr(v) { return .Some(opaque_ptr_data(v)) }
     .None
 }
 
-fn ffi_make_ptr_with_tag(mut rt: Rt, tag: u64, addr: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
-    let addr_need = if addr >> 62 == 0 { 0 } else if addr >> 63 == 0 { object_size(header(KIND_INTEGER, 0, 8)) } else { object_size(header(KIND_INTEGER, 0, 16)) }
-    let vec_need = object_size(header(KIND_VECTOR, 2, 0))
-    if !has_room(mut rt, addr_need + vec_need) { return heap_error(rt) }
-    let addr_val = if addr >> 62 == 0 { addr << 1 } else if addr >> 63 == 0 { integer_of(mut rt, [addr])? } else { integer_of(mut rt, [addr, 0])? }
-    let at = alloc_object(mut rt, KIND_VECTOR, 2, 0)?
-    store(at + 8, tag)
-    store(at + 16, addr_val)
+fn ffi_make_ptr_with_tag(mut rt: Rt, _tag: u64, addr: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
+    let need = object_size(OPAQUE_PTR)
+    if !has_room(mut rt, need) { return heap_error(rt) }
+    let at = alloc_object(mut rt, KIND_BOX, 0, 16)?
+    store(at + OPAQUE_PTR_TAG_OFF, OPAQUE_TAG_FOREIGN_PTR)
+    store(at + OPAQUE_PTR_DATA_OFF, addr)
+    store(at + 24, 0)
     .Value(at + TAG_OBJECT)
 }
 
 fn ffi_make_ptr(mut rt: Rt, addr: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
-    let tag = internal(mut rt, "%foreign-pointer")?
-    ffi_make_ptr_with_tag(mut rt, tag, addr)?
+    ffi_make_ptr_with_tag(mut rt, 0, addr)?
 }
 
 fn ffi_read_lisp_string(mut rt: Rt, addr: u64, max_len: u64) -> Outcome needs { Sys, std.Unsafe } fails { Refused } {
@@ -288,12 +284,12 @@ fn ffi_decode_value(code: u32, v: u64, nil_val: u64, mut c_strings: Vec<u64>) ->
         }
         FFI_TYPE_POINTER => {
             if v == nil_val { return .Some(0) }
-            if ffi_is_ptr(v) { return ffi_to_u64(row_element(v, 1)) }
+            if ffi_is_ptr(v) { return .Some(opaque_ptr_data(v)) }
             ffi_to_u64(v)
         }
         FFI_TYPE_STRING => {
             if v == nil_val { return .Some(0) }
-            if ffi_is_ptr(v) { return ffi_to_u64(row_element(v, 1)) }
+            if ffi_is_ptr(v) { return .Some(opaque_ptr_data(v)) }
             if ffi_alloc_cstr(v)? is .Some(p) {
                 c_strings.push(p)
                 return .Some(p)
@@ -423,7 +419,7 @@ fn ffi_request(mut rt: Rt, r: Request) -> Outcome needs { Sys, std.Unsafe } fail
         .FfiMakePtr => {
             let v = argument(rt, 1, 0)
             let addr = if v == rt.nil { 0 } else if ffi_is_ptr(v) {
-                ffi_to_u64(row_element(v, 1)) ?? return ffi_error(mut rt, "make-foreign-pointer: invalid address")?
+                opaque_ptr_data(v)
             } else {
                 ffi_to_u64(v) ?? return ffi_error(mut rt, "make-foreign-pointer: address must be a non-negative integer")?
             }
