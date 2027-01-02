@@ -124,8 +124,10 @@ void arterial_ffi_free(uint64_t ptr) {
     }
 }
 
+static _Thread_local int32_t g_last_ffi_errno = 0;
+
 int32_t arterial_ffi_errno(void) {
-    return (int32_t)errno;
+    return g_last_ffi_errno;
 }
 
 int32_t arterial_ffi_write_bytes(uint64_t ptr, const uint8_t *src, uint64_t len) {
@@ -380,6 +382,7 @@ int32_t arterial_ffi_call(uint64_t fn_ptr, uint32_t ret_type,
     memset(&rval, 0, sizeof(rval));
 
     ffi_call(&cif, (void (*)(void))(uintptr_t)fn_ptr, &rval, avalues);
+    g_last_ffi_errno = (int32_t)errno;
 
     if (ret_out) {
         switch (ret_type) {
