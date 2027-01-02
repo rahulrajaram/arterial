@@ -115,17 +115,11 @@ fn check_setter(rt: Rt, f: u64, cannot: str) needs { Sys, std.Unsafe } fails { R
     if is_lisps_name(rt, f) { fail is_lisps_own("(SETF ${shown(rt, f)}) belongs to Lisp itself and cannot $cannot", 1) }
 }
 
-/// The captured values of a generic function: its state, five that `%entry-for` in prelude.blood explains, and one padding slot
-/// so the header stays odd-free (8 values -> 80 bytes with a zero word that becomes the 8 raw bytes of `GENERIC`).
-const GENERIC_CAPTURES: u64 = 7
-/// 8 raw bytes, which no ordinary closure has, so that the header alone tells what it is.
-const GENERIC: u64 = header(KIND_FUNCTION, GENERIC_CAPTURES + 1, 8)
-
 /// Makes a generic function of `function`, a closure, and returns it. Its zero word becomes the raw bytes, so its size stays the same.
 fn make_generic(function: u64) -> u64 needs { std.Unsafe } {
     let at = function - TAG_FUNCTION
     assert load(at) == header(KIND_FUNCTION, GENERIC_CAPTURES + 1, 0)
-    assert object_size(load(at)) == object_size(GENERIC)
+    assert_function_header_size_parity(GENERIC_CAPTURES + 1, GENERIC)
     store(at, GENERIC)
     function
 }
@@ -134,6 +128,7 @@ fn make_generic(function: u64) -> u64 needs { std.Unsafe } {
 /// and look at the captured values only before they call a method.
 /// Under MT execution, publishes all words inside a non-GC stop-the-world pause so concurrent callers never observe torn (entry, captures) pairs.
 fn enter_by(mut rt: Rt, generic: u64, function: u64) -> u64 needs { Sys, std.Unsafe } {
+    rt.enter_by_count += 1
     if is_mt(rt) {
         let sp = rt.shared
         let tp = rt.thread
@@ -416,6 +411,7 @@ fn enter_pic(mut rt: Rt, generic: u64, fallback: u64, kind: u64) -> u64 needs { 
         if Sys.stw_enter(rt.shared, rt.thread, 1) == 0 {
             read_back_thread_roots(mut rt)
             sync_rt_from_shared(mut rt)
+            rt.pic_bails += 1
             // Another GC or STW pause ran while waiting; skip this optional cache install
             // rather than publishing stale local pointers after possible heap movement.
             return argument(rt, 3, 0)
@@ -430,6 +426,7 @@ fn enter_pic(mut rt: Rt, generic: u64, fallback: u64, kind: u64) -> u64 needs { 
     set_cell(g + FUNCTION_CAPTURES + 40, rt.nil)
     set_cell(g + FUNCTION_CAPTURES + 48, rt.nil)
     set_cell(g + FUNCTION_ENTRY, chosen_entry)
+    rt.pic_installs += 1
     if is_mt(rt) {
         Sys.stw_leave(rt.shared, rt.thread)
     }
@@ -501,7 +498,7 @@ fn maybe_wrap_default_svuc(mut rt: Rt) -> u64 needs { Sys, execmem.Sys, std.Unsa
     if !is_function(maker) { return 0 }
     let unbound_sym = internal(mut rt, "%unbound")?
     let mkh = load(maker - TAG_FUNCTION)
-    if mkh == header(KIND_FUNCTION, 5, 8)
+    if mkh == SVUC_MAKER
         && load(maker - TAG_FUNCTION + FUNCTION_CAPTURES + 8) == loc_sym
         && load(maker - TAG_FUNCTION + FUNCTION_CAPTURES + 16) == unbound_sym {
         return load(maker - TAG_FUNCTION + FUNCTION_CAPTURES + 32)
@@ -521,7 +518,7 @@ fn maybe_wrap_default_svuc(mut rt: Rt) -> u64 needs { Sys, execmem.Sys, std.Unsa
     let maker_origin = (rt.code.next() + 15) / 16 * 16
     let maker_entry = install_at(mut rt, maker_origin, maker_code)?
     insert_unit(mut rt, Unit { is_inner: false, group: 0, name: 0, code: maker_entry, code_end: maker_entry + maker_aligned, constants: rt.constants, constants_end: rt.constants, table: rt.table.len(), table_end: rt.table.len(), uses: rt.uses.len(), uses_end: rt.uses.len(), place: 0, is_library: true })
-    let w = alloc_object(mut rt, KIND_FUNCTION, 5, 8)?
+    let w = alloc_object(mut rt, KIND_FUNCTION, header_values(SVUC_MAKER), header_bytes(SVUC_MAKER))?
     set_cell(w + FUNCTION_ENTRY, maker_entry)
     set_cell(w + FUNCTION_CAPTURES, maker)
     set_cell(w + FUNCTION_CAPTURES + 8, loc_sym)
@@ -537,16 +534,11 @@ fn maybe_wrap_default_svuc(mut rt: Rt) -> u64 needs { Sys, execmem.Sys, std.Unsa
 fn is_generic(function: u64) -> bool needs { std.Unsafe } { is_function(function) && load(function - TAG_FUNCTION) == GENERIC }
 fn generic_state(function: u64) -> u64 needs { std.Unsafe } { load(function - TAG_FUNCTION + FUNCTION_CAPTURES) }
 
-/// The captured values of a funcallable standard object: target function, layout, and slots vector.
-const FUNCALLABLE_CAPTURES: u64 = 3
-/// 8 raw bytes, distinct from GENERIC (6 values) and ordinary closures (0 raw bytes).
-const FUNCALLABLE: u64 = header(KIND_FUNCTION, FUNCALLABLE_CAPTURES + 1, 8)
-
 /// Turns a 3-capture trampoline closure (captures: %fn, %layout, %slots) into a funcallable instance.
 fn make_funcallable(function: u64) -> u64 needs { std.Unsafe } {
     let at = function - TAG_FUNCTION
     assert load(at) == header(KIND_FUNCTION, FUNCALLABLE_CAPTURES + 1, 0)
-    assert object_size(load(at)) == object_size(FUNCALLABLE)
+    assert_function_header_size_parity(FUNCALLABLE_CAPTURES + 1, FUNCALLABLE)
     store(at, FUNCALLABLE)
     function
 }
