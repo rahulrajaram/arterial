@@ -1967,6 +1967,43 @@ void arterial_gc_end(uint64_t sp, uint64_t tp, uint64_t new_heap, uint64_t new_h
     pthread_mutex_unlock(&s->gc_mutex);
 }
 
+// Parks all other mutator threads at safepoints without starting a collection.
+// Returns 1 when the caller holds gc_mutex with all other threads stopped
+// (caller MUST call arterial_stw_leave), or 0 if a GC/STW ran while waiting
+// (caller should reload moved roots and retry or bail out).
+uint64_t arterial_stw_enter(uint64_t sp, uint64_t tp, uint64_t waiting) {
+    return arterial_gc_begin(sp, tp, waiting);
+}
+
+static void restore_all_safepoints_locked(ArterialShared *s) {
+    for (ArterialThread *t = s->threads_head; t != NULL; t = t->next) {
+        uint32_t st = atomic_load_explicit(&t->state, memory_order_relaxed);
+        if (st == ARTERIAL_STATE_EXITED) continue;
+        uint64_t tlab_end = ctx_read(t->ctx, s->layout.ctx_tlab_end);
+        uint64_t cur_alloc = ctx_read(t->ctx, s->layout.ctx_alloc);
+        _Atomic uint64_t *hl = (_Atomic uint64_t *)(uintptr_t)(t->ctx + s->layout.ctx_heap_limit);
+        atomic_store_explicit(hl, (cur_alloc != 0 && cur_alloc <= tlab_end) ? tlab_end : 0ULL, memory_order_release);
+        _Atomic uint64_t *sp_flag = (_Atomic uint64_t *)(uintptr_t)(t->ctx + s->layout.ctx_safepoint);
+        atomic_store_explicit(sp_flag, 0ULL, memory_order_release);
+    }
+}
+
+// Releases a non-GC stop-the-world pause acquired by arterial_stw_enter without
+// bumping gc_epoch or discarding thread-local allocation buffers.
+void arterial_stw_leave(uint64_t sp, uint64_t tp) {
+    ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
+    ArterialThread *self = (ArterialThread *)(uintptr_t)tp;
+    restore_all_safepoints_locked(s);
+    atomic_store_explicit(&s->safepoint_requested, 0u, memory_order_release);
+    s->gc_in_progress = 0;
+    atomic_store_explicit(&s->gc_active, 0u, memory_order_release);
+    atomic_store_explicit(&self->state, ARTERIAL_STATE_RUNNING, memory_order_release);
+    if (s->gc_resume_waiters > 0) {
+        pthread_cond_broadcast(&s->gc_resume_cond);
+    }
+    pthread_mutex_unlock(&s->gc_mutex);
+}
+
 // Carves a TLAB of at least `needed` bytes from shared->bump.
 // When `force` == 1 (immediately after STW GC confirmed space fits), ignores collect_at
 // so the retrying allocation succeeds even in stress mode.

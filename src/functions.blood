@@ -132,7 +132,25 @@ fn make_generic(function: u64) -> u64 needs { std.Unsafe } {
 
 /// Gives a generic function the code and the captured values of `function`, a closure with the same state. Calls that are running stay in the code they are in,
 /// and look at the captured values only before they call a method.
-fn enter_by(generic: u64, function: u64) -> u64 needs { std.Unsafe } {
+/// Under MT execution, publishes all words inside a non-GC stop-the-world pause so concurrent callers never observe torn (entry, captures) pairs.
+fn enter_by(mut rt: Rt, generic: u64, function: u64) -> u64 needs { Sys, std.Unsafe } {
+    if is_mt(rt) {
+        let sp = rt.shared
+        let tp = rt.thread
+        loop {
+            sync_thread_roots(rt)
+            if Sys.stw_enter(sp, tp, 1) != 0 { break }
+            read_back_thread_roots(mut rt)
+            sync_rt_from_shared(mut rt)
+        }
+        let g = argument(rt, 2, 0)
+        let f = argument(rt, 2, 1)
+        let at = f - TAG_FUNCTION
+        assert is_generic(g) && load(at) == header(KIND_FUNCTION, GENERIC_CAPTURES + 1, 0) && generic_state(f) == generic_state(g)
+        for i in 0..GENERIC_CAPTURES + 1 { set_cell(g - TAG_FUNCTION + FUNCTION_ENTRY + i * 8, load(at + FUNCTION_ENTRY + i * 8)) }
+        Sys.stw_leave(sp, tp)
+        return g
+    }
     let at = function - TAG_FUNCTION
     assert is_generic(generic) && load(at) == header(KIND_FUNCTION, GENERIC_CAPTURES + 1, 0) && generic_state(function) == generic_state(generic)
     for i in 0..GENERIC_CAPTURES + 1 { set_cell(generic - TAG_FUNCTION + FUNCTION_ENTRY + i * 8, load(at + FUNCTION_ENTRY + i * 8)) }
@@ -393,6 +411,16 @@ fn enter_pic(mut rt: Rt, generic: u64, fallback: u64, kind: u64) -> u64 needs { 
     let chosen_entry = if is_reader {
         if is_mono { load(stub + 16) } else { load(stub + 24) }
     } else if is_mono { load(stub) } else { load(stub + 8) }
+    if is_mt(rt) {
+        sync_thread_roots(rt)
+        if Sys.stw_enter(rt.shared, rt.thread, 1) == 0 {
+            read_back_thread_roots(mut rt)
+            sync_rt_from_shared(mut rt)
+            // Another GC or STW pause ran while waiting; skip this optional cache install
+            // rather than publishing stale local pointers after possible heap movement.
+            return argument(rt, 3, 0)
+        }
+    }
     let g = cur_generic - TAG_FUNCTION
     set_cell(g + FUNCTION_CAPTURES, load(at2 + FUNCTION_CAPTURES))
     set_cell(g + FUNCTION_CAPTURES + 8, load(at2 + FUNCTION_CAPTURES + 8))
@@ -402,6 +430,9 @@ fn enter_pic(mut rt: Rt, generic: u64, fallback: u64, kind: u64) -> u64 needs { 
     set_cell(g + FUNCTION_CAPTURES + 40, rt.nil)
     set_cell(g + FUNCTION_CAPTURES + 48, rt.nil)
     set_cell(g + FUNCTION_ENTRY, chosen_entry)
+    if is_mt(rt) {
+        Sys.stw_leave(rt.shared, rt.thread)
+    }
     cur_generic
 }
 

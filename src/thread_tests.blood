@@ -1536,3 +1536,58 @@ test "pooled worker resets unwind chain and stack top after deep abnormal exit" 
         }
     }
 }
+
+test "concurrent generic-function PIC updates and method redefinition stay coherent" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(progn
+  (defclass gfa () ((v :initarg :v :reader gfa-v)))
+  (defclass gfb () ((v :initarg :v :reader gfb-v)))
+  (defclass gfc () ((v :initarg :v :reader gfc-v)))
+  (defclass gfd () ((v :initarg :v :reader gfd-v)))
+  (defgeneric gf-val (x))
+  (defmethod gf-val ((x gfa)) (gfa-v x))
+  (let* ((a (make-instance 'gfa :v 1))
+         (b (make-instance 'gfb :v 2))
+         (c (make-instance 'gfc :v 3))
+         (d (make-instance 'gfd :v 4)))
+    ;; Warm the mono-PIC stub on the main thread before spawning workers so
+    ;; concurrent workers exercise the live enter_pic / enter_by publication path.
+    (assert (eql (gf-val a) 1))
+    (assert (eql (gf-val a) 1))
+    (let* ((t1 (arterial:make-thread
+                 (lambda ()
+                   (let ((s 0))
+                     (dotimes (i 2000 s)
+                       (setq s (+ s (gf-val a))))))
+                 :name "gf-r1"))
+           (t2 (arterial:make-thread
+                 (lambda ()
+                   (let ((s 0))
+                     (dotimes (i 2000 s)
+                       (setq s (+ s (gf-val a))))))
+                 :name "gf-r2"))
+           (t3 (arterial:make-thread
+                 (lambda ()
+                   (defmethod gf-val ((x gfb)) (gfb-v x))
+                   (defmethod gf-val ((x gfc)) (gfc-v x))
+                   (defmethod gf-val ((x gfd)) (gfd-v x))
+                   (let ((s 0))
+                     (dotimes (i 1000 s)
+                       (setq s (+ s (gf-val b) (gf-val c) (gf-val d))))))
+                 :name "gf-w"))
+           (r1 (arterial:join-thread t1))
+           (r2 (arterial:join-thread t2))
+           (r3 (arterial:join-thread t3)))
+      (list r1 r2 r3 (gf-val a) (gf-val b) (gf-val c) (gf-val d)))))
+"#
+                let out = run_thread_program(code, Memory { bytes: 8388608 })?
+                assert out.len() == 1
+                assert out[0] == "(2000 2000 9000 1 2 3 4)"
+            }
+        }
+    }
+}
+
