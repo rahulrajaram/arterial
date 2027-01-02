@@ -623,6 +623,133 @@ fn drain_scan_and_symbols_fast(
     at
 }
 
+/// Builds constant-slot ownership maps for code/constant GC:
+/// `slot_owner[i]` is the owning compilation group ID, `CONST_PINNED`, `CONST_FREE`, or `0` (shared/legacy).
+fn build_code_gc_maps(rt: Rt) -> (Vec<u64>, Map<u64, (u64, u64)>, Map<u64, Vec<u64>>) {
+    let slot_owner: Vec<u64> = []
+    let group_consts: Map<u64, (u64, u64)> = Map.new()
+    let group_reused: Map<u64, Vec<u64>> = Map.new()
+    for _ in 0..rt.constants { slot_owner.push(0) }
+    for i in 0..std.num.min(FIXED_CONSTANTS, rt.constants) { slot_owner[i] = CONST_PINNED }
+    for slot in rt.const_free {
+        if slot >= FIXED_CONSTANTS && slot < rt.constants { slot_owner[slot] = CONST_FREE }
+    }
+    for u in rt.units {
+        if u.group == 0 || u.is_library {
+            for i in u.constants..u.constants_end { slot_owner[i] = CONST_PINNED }
+        } else {
+            for i in u.constants..u.constants_end {
+                if slot_owner[i] == 0 || slot_owner[i] == CONST_FREE { slot_owner[i] = u.group }
+                else if slot_owner[i] != u.group { slot_owner[i] = CONST_PINNED }
+            }
+            let (lo, hi) = try { group_consts.get(u.group)? } catch { _ => (u.constants, u.constants_end) }
+            group_consts.insert(u.group, (std.num.min(lo, u.constants), std.num.max(hi, u.constants_end)))
+        }
+    }
+    for (slot, owner_g) in rt.const_reused_owner.entries() {
+        if slot < rt.constants {
+            if slot_owner[slot] == 0 || slot_owner[slot] == CONST_FREE { slot_owner[slot] = owner_g }
+            else if slot_owner[slot] != owner_g { slot_owner[slot] = CONST_PINNED }
+            let slots = try { group_reused.get(owner_g)? } catch { _ => [] }
+            slots.push(slot)
+            group_reused.insert(owner_g, move slots)
+        }
+    }
+    (slot_owner, group_consts, group_reused)
+}
+
+/// Conservatively scans every word in stack segment `[s.rsp, s.top)` for live code PCs inside `[code_lo, code_hi)`.
+fn mark_segment_pcs(rt: Rt, s: Segment, code_lo: u64, code_hi: u64, mut live_groups: Set<u64>, mut live_queue: Vec<u64>) needs { std.Unsafe } {
+    let sp = s.rsp
+    while sp < s.top {
+        let w = load(sp)
+        if w >= code_lo && w < code_hi {
+            mark_pc_group(rt, w, mut live_groups, mut live_queue)
+        }
+        if w > code_lo && w <= code_hi {
+            mark_pc_group(rt, w - 1, mut live_groups, mut live_queue)
+        }
+        sp += 8
+    }
+}
+
+/// Releases unmarked non-library compilation groups from `rt.units`/`rt.code`, clears their exclusive
+/// constant slots, trims `rt.constants` when trailing slots are all dead/free, and updates `shared_const_addr`.
+fn reclaim_dead_code_units(mut rt: Rt, mut slot_owner: Vec<u64>, live_groups: Set<u64>) -> bool needs { Sys, std.Unsafe } {
+    let reclaimed: u64 = 0
+    let kept_units: Vec<Unit> = []
+    let dead_groups: Set<u64> = Set.new()
+    let newly_freed: Vec<u64> = []
+    for u in rt.units {
+        if u.group != 0 && !u.is_library && !live_groups.contains(u.group) {
+            rt.code.release(u.code, u.code_end)
+            rt.reclaimed_code_bytes += u.code_end - u.code
+            rt.reclaimed_units += 1
+            reclaimed += 1
+            dead_groups.insert(u.group)
+            for i in u.constants..u.constants_end {
+                if slot_owner[i] == u.group {
+                    store(constant_at(rt, i), rt.nil)
+                    slot_owner[i] = CONST_FREE
+                    newly_freed.push(i)
+                }
+            }
+        } else {
+            kept_units.push(u)
+        }
+    }
+    if reclaimed == 0 { return false }
+    rt.units = move kept_units
+    rt.code_epoch += 1
+    if rt.const_reused_owner.len() > 0 {
+        let kept_reused: Map<u64, u64> = Map.new()
+        for (slot, owner_g) in rt.const_reused_owner.entries() {
+            if dead_groups.contains(owner_g) {
+                if slot < rt.constants && slot_owner[slot] == owner_g {
+                    store(constant_at(rt, slot), rt.nil)
+                    slot_owner[slot] = CONST_FREE
+                    newly_freed.push(slot)
+                }
+            } else {
+                kept_reused.insert(slot, owner_g)
+            }
+        }
+        rt.const_reused_owner = move kept_reused
+    }
+    let max_c: u64 = FIXED_CONSTANTS
+    for u in rt.units {
+        if u.constants_end > max_c { max_c = u.constants_end }
+    }
+    for (slot, _) in rt.const_reused_owner.entries() {
+        if slot + 1 > max_c { max_c = slot + 1 }
+    }
+    rt.max_unit_constants = max_c
+    let can_trim = max_c < rt.constants
+    if can_trim {
+        for i in max_c..rt.constants {
+            if slot_owner[i] == 0 || slot_owner[i] == CONST_PINNED {
+                can_trim = false
+                break
+            }
+        }
+    }
+    if can_trim {
+        rt.constants = max_c
+        if rt.shared_const_addr != 0 { store(rt.shared_const_addr, rt.constants) }
+        let kept_free: Vec<u64> = []
+        for slot in rt.const_free {
+            if slot < rt.constants { kept_free.push(slot) }
+        }
+        rt.const_free = move kept_free
+    }
+    for slot in newly_freed {
+        if slot >= FIXED_CONSTANTS && slot < rt.constants {
+            rt.const_free.push(slot)
+        }
+    }
+    true
+}
+
 /// Drains newly live compilation groups: forwards their exclusive constant slots, scans newly
 /// copied objects to Cheney fixpoint, and marks any newly discovered `KIND_FUNCTION` groups.
 fn drain_code_groups(
@@ -661,7 +788,11 @@ fn drain_code_groups(
             }
         }
         if s_at < c.free || c.sym_work.len() > 0 || c.los_work.len() > 0 {
-            s_at = drain_scan_and_symbols_fast(mut c, s_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+            if c.defer_vectors {
+                s_at = drain_scan_and_symbols_fast(mut c, s_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+            } else {
+                s_at = drain_scan_and_symbols(mut c, s_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+            }
         }
         if c_at < c.free {
             mark_functions_in(rt, c_at, c.free, mut live_groups, mut live_queue)
@@ -695,36 +826,10 @@ fn collect_mode(mut rt: Rt, waiting: bool, needed: u64, allow_code_gc: bool) -> 
     let stopped = ctx_get(rt, CTX_ERROR)
     let waiting_ok = !waiting || (load(rt.ctx + CTX_RESUME) != 0 && (stopped == WANTS_ROOM || stopped == WANTS_ANSWER))
     let reclaim_code = !is_mt(rt) && allow_code_gc && waiting_ok && rt.nesting == 0 && rt.compiling == 0 && !rt.noted.is_on && rt.units.any(|u| u.group != 0 && !u.is_library)
-    let slot_owner: Vec<u64> = []
-    let group_consts: Map<u64, (u64, u64)> = Map.new()
-    let group_reused: Map<u64, Vec<u64>> = Map.new()
-    if reclaim_code {
-        for _ in 0..rt.constants { slot_owner.push(0) }
-        for i in 0..std.num.min(FIXED_CONSTANTS, rt.constants) { slot_owner[i] = CONST_PINNED }
-        for slot in rt.const_free {
-            if slot >= FIXED_CONSTANTS && slot < rt.constants { slot_owner[slot] = CONST_FREE }
-        }
-        for u in rt.units {
-            if u.group == 0 || u.is_library {
-                for i in u.constants..u.constants_end { slot_owner[i] = CONST_PINNED }
-            } else {
-                for i in u.constants..u.constants_end {
-                    if slot_owner[i] == 0 || slot_owner[i] == CONST_FREE { slot_owner[i] = u.group }
-                    else if slot_owner[i] != u.group { slot_owner[i] = CONST_PINNED }
-                }
-                let (lo, hi) = try { group_consts.get(u.group)? } catch { _ => (u.constants, u.constants_end) }
-                group_consts.insert(u.group, (std.num.min(lo, u.constants), std.num.max(hi, u.constants_end)))
-            }
-        }
-        for (slot, owner_g) in rt.const_reused_owner.entries() {
-            if slot < rt.constants {
-                if slot_owner[slot] == 0 || slot_owner[slot] == CONST_FREE { slot_owner[slot] = owner_g }
-                else if slot_owner[slot] != owner_g { slot_owner[slot] = CONST_PINNED }
-                let slots = try { group_reused.get(owner_g)? } catch { _ => [] }
-                slots.push(slot)
-                group_reused.insert(owner_g, move slots)
-            }
-        }
+    let (slot_owner, group_consts, group_reused): (Vec<u64>, Map<u64, (u64, u64)>, Map<u64, Vec<u64>>) = if reclaim_code {
+        build_code_gc_maps(rt)
+    } else {
+        ([], Map.new(), Map.new())
     }
     if waiting {
         forward_cell(mut c, rt.ctx + CTX_SAVED_RAX)
@@ -794,19 +899,7 @@ fn collect_mode(mut rt: Rt, waiting: bool, needed: u64, allow_code_gc: bool) -> 
         let code_lo = ctx_get(rt, CTX_RAISE)
         let code_hi = rt.code.next()
         for s in segments(rt, waiting) {
-            // Conservatively scan every stack word in `[s.rsp, s.top)` for return addresses
-            // and cleanup/landing PCs (e.g., `RECORD_PROTECT` / `RECORD_HANDLER` / non-frame stubs).
-            let sp = s.rsp
-            while sp < s.top {
-                let w = load(sp)
-                if w >= code_lo && w < code_hi {
-                    mark_pc_group(rt, w, mut live_groups, mut live_queue)
-                }
-                if w > code_lo && w <= code_hi {
-                    mark_pc_group(rt, w - 1, mut live_groups, mut live_queue)
-                }
-                sp += 8
-            }
+            mark_segment_pcs(rt, s, code_lo, code_hi, mut live_groups, mut live_queue)
         }
         let (ns, nc) = drain_code_groups(rt, mut c, scan_at, code_scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, slot_owner, group_consts, group_reused, mut live_groups, mut live_queue)
         scan_at = ns
@@ -828,81 +921,10 @@ fn collect_mode(mut rt: Rt, waiting: bool, needed: u64, allow_code_gc: bool) -> 
     let (new_free_head, reclaimed_syms) = sweep_all_symbols(rt.shared, rt.symbol_space, sym_end)
     rt.symbol_free_head = new_free_head
     rt.symbol_count -= reclaimed_syms
-    let reclaimed_any = false
-    if reclaim_code {
-        let reclaimed: u64 = 0
-        let kept_units: Vec<Unit> = []
-        let dead_groups: Set<u64> = Set.new()
-        let newly_freed: Vec<u64> = []
-        for u in rt.units {
-            if u.group != 0 && !u.is_library && !live_groups.contains(u.group) {
-                rt.code.release(u.code, u.code_end)
-                rt.reclaimed_code_bytes += u.code_end - u.code
-                rt.reclaimed_units += 1
-                reclaimed += 1
-                dead_groups.insert(u.group)
-                for i in u.constants..u.constants_end {
-                    if slot_owner[i] == u.group {
-                        store(constant_at(rt, i), rt.nil)
-                        slot_owner[i] = CONST_FREE
-                        newly_freed.push(i)
-                    }
-                }
-            } else {
-                kept_units.push(u)
-            }
-        }
-        if reclaimed > 0 {
-            reclaimed_any = true
-            rt.units = move kept_units
-            rt.code_epoch += 1
-            if rt.const_reused_owner.len() > 0 {
-                let kept_reused: Map<u64, u64> = Map.new()
-                for (slot, owner_g) in rt.const_reused_owner.entries() {
-                    if dead_groups.contains(owner_g) {
-                        if slot < rt.constants && slot_owner[slot] == owner_g {
-                            store(constant_at(rt, slot), rt.nil)
-                            slot_owner[slot] = CONST_FREE
-                            newly_freed.push(slot)
-                        }
-                    } else {
-                        kept_reused.insert(slot, owner_g)
-                    }
-                }
-                rt.const_reused_owner = move kept_reused
-            }
-            let max_c: u64 = FIXED_CONSTANTS
-            for u in rt.units {
-                if u.constants_end > max_c { max_c = u.constants_end }
-            }
-            for (slot, _) in rt.const_reused_owner.entries() {
-                if slot + 1 > max_c { max_c = slot + 1 }
-            }
-            rt.max_unit_constants = max_c
-            let can_trim = max_c < rt.constants
-            if can_trim {
-                for i in max_c..rt.constants {
-                    if slot_owner[i] == 0 || slot_owner[i] == CONST_PINNED {
-                        can_trim = false
-                        break
-                    }
-                }
-            }
-            if can_trim {
-                rt.constants = max_c
-                if rt.shared_const_addr != 0 { store(rt.shared_const_addr, rt.constants) }
-                let kept_free: Vec<u64> = []
-                for slot in rt.const_free {
-                    if slot < rt.constants { kept_free.push(slot) }
-                }
-                rt.const_free = move kept_free
-            }
-            for slot in newly_freed {
-                if slot >= FIXED_CONSTANTS && slot < rt.constants {
-                    rt.const_free.push(slot)
-                }
-            }
-        }
+    let reclaimed_any = if reclaim_code {
+        reclaim_dead_code_units(mut rt, mut slot_owner, live_groups)
+    } else {
+        false
     }
     forward_notes(mut rt)
     rt.allocated += used_end - rt.kept_end

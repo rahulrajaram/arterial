@@ -376,6 +376,36 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
     let c = Copier { from: heap, from_end: used_end, free: to, symbol_space: symbol_space, symbol_end: sym_end, sym_chunks_addr: Sys.shared_field_addr(sp, 40), sym_chunks_len_addr: Sys.shared_field_addr(sp, 41) }
     init_copier_los(mut c, sp)
 
+    // MT code/constant GC runs only when the main thread coordinates STW GC (it owns `rt.units`,
+    // `rt.code`, and `rt.const_reused_owner`) and every active waiting thread has an exact resume PC.
+    let collections_before = Sys.shared_get_field(sp, 9)
+    let allow_code_mt = !rt.is_worker && (!stress || collections_before % 64 == 0)
+    let reclaim_code = allow_code_mt && rt.nesting == 0 && rt.compiling == 0 && !rt.noted.is_on && rt.units.any(|u| u.group != 0 && !u.is_library)
+    let pc_segments: Vec<Segment> = []
+    let resume_pcs: Vec<u64> = []
+    if reclaim_code {
+        let chk = Sys.threads_head(sp)
+        while chk != 0 {
+            let t_ctx = Sys.thread_get_field(chk, 0)
+            let t_wait = Sys.thread_get_field(chk, 6) != 0
+            let t_st = Sys.thread_get_field(chk, 7)
+            if t_st != 3 && t_wait {
+                let t_err = load(t_ctx + CTX_ERROR)
+                let t_res = load(t_ctx + CTX_RESUME)
+                if t_res == 0 || (t_err != WANTS_ROOM && t_err != WANTS_ANSWER && t_err != WANTS_SAFEPOINT) {
+                    reclaim_code = false
+                    break
+                }
+            }
+            chk = Sys.thread_get_field(chk, 12)
+        }
+    }
+    let (slot_owner, group_consts, group_reused): (Vec<u64>, Map<u64, (u64, u64)>, Map<u64, Vec<u64>>) = if reclaim_code {
+        build_code_gc_maps(rt)
+    } else {
+        ([], Map.new(), Map.new())
+    }
+
     // 1. Trace ALL registered threads (saved registers, stack frames, nested segments, held[], tls[], metadata roots).
     // Exited non-main threads with a published handle and zero join waiters are treated weakly so
     // unjoined threads whose handles were dropped (e.g. per-request server workers) are reclaimed
@@ -428,11 +458,17 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
                 forward_cell(mut c, t_ctx + CTX_SAVED_RDX)
                 let seg = Segment { rsp: load(t_ctx + CTX_SAVED_RSP), rbp: load(t_ctx + CTX_SAVED_RBP), top: load(t_ctx + CTX_STACK_TOP) }
                 forward_frames(mut c, seg)
+                if reclaim_code {
+                    pc_segments.push(seg)
+                    resume_pcs.push(load(t_ctx + CTX_RESUME))
+                }
             }
             if t_seg_base != 0 {
                 for i in 0..t_seg_len {
                     let at = t_seg_base + i * 24
-                    forward_frames(mut c, Segment { rsp: load(at), rbp: load(at + 8), top: load(at + 16) })
+                    let seg = Segment { rsp: load(at), rbp: load(at + 8), top: load(at + 16) }
+                    forward_frames(mut c, seg)
+                    if reclaim_code { pc_segments.push(seg) }
                 }
             }
             if t_held != 0 {
@@ -465,12 +501,19 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
         let used = Sys.sym_chunk_get(sp, i, 1)
         forward_fixed_roots(mut c, base, base + used)
     }
-    for i in 0..constants { forward_cell(mut c, symbol_space + SYMBOL_BYTES + i * 8) }
+    if reclaim_code {
+        for i in 0..constants {
+            if i >= slot_owner.len() || slot_owner[i] == 0 || slot_owner[i] == CONST_PINNED {
+                forward_cell(mut c, symbol_space + SYMBOL_BYTES + i * 8)
+            }
+        }
+    } else {
+        for i in 0..constants { forward_cell(mut c, symbol_space + SYMBOL_BYTES + i * 8) }
+    }
     forward_finalizers(rt, mut c)
     forward_ffi_callbacks(mut c)
 
     // 3. Cheney copying scan + marked-symbol worklist fixpoint across to-space.
-    let collections_before = Sys.shared_get_field(sp, 9)
     let weak_header = header(KIND_BOX, 0, 8)
     let weak_table_header = header(KIND_TABLE, TABLE_VALUES, 8)
     let weak_ptrs: Vec<u64> = []
@@ -480,10 +523,40 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
     // 3b. Retain results for exited threads whose handle is still strongly reachable.
     scan_at = retain_reapable_threads(mut c, mut reapable, scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
 
+    // 3c. Trace live compilation groups from all active thread PCs, parked stacks, and copied closures.
+    let live_groups: Set<u64> = Set.new()
+    let live_queue: Vec<u64> = []
+    let code_scan_at = to
+    if reclaim_code {
+        for res in resume_pcs {
+            if res > 0 {
+                mark_pc_group(rt, res - 1, mut live_groups, mut live_queue)
+                mark_pc_group(rt, res, mut live_groups, mut live_queue)
+            }
+        }
+        for e in rt.entries {
+            if e.waits && e.resume > 0 {
+                mark_pc_group(rt, e.resume - 1, mut live_groups, mut live_queue)
+                mark_pc_group(rt, e.resume, mut live_groups, mut live_queue)
+            }
+        }
+        let code_lo = ctx_get(rt, CTX_RAISE)
+        let code_hi = rt.code.next()
+        for seg in pc_segments {
+            mark_segment_pcs(rt, seg, code_lo, code_hi, mut live_groups, mut live_queue)
+        }
+        let (ns, nc) = drain_code_groups(rt, mut c, scan_at, code_scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, slot_owner, group_consts, group_reused, mut live_groups, mut live_queue)
+        scan_at = ns
+        code_scan_at = nc
+    }
+
     // 4. Update weak hash tables (ephemeron fixed-point), weak pointers, and finalizers.
     update_weak_tables(rt, mut c, scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, collections_before)
     // Re-check in case a live weak-table entry retained an exited thread handle.
     let _ = retain_reapable_threads(mut c, mut reapable, c.free, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
+    if reclaim_code && code_scan_at < c.free {
+        let _ = drain_code_groups(rt, mut c, c.free, code_scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, slot_owner, group_consts, group_reused, mut live_groups, mut live_queue)
+    }
     for rtp in reapable {
         Sys.thread_reap_exited(sp, rtp)
     }
@@ -497,6 +570,11 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
     let new_sym_count = if symbol_count >= reclaimed { symbol_count - reclaimed } else { 0 }
     Sys.shared_set_field(sp, 15, new_sym_count)
     Sys.shared_set_field(sp, 39, new_free_head)
+
+    // 4c. Reclaim unmarked non-library compilation groups while all threads remain parked.
+    if reclaim_code {
+        let _ = reclaim_dead_code_units(mut rt, mut slot_owner, live_groups)
+    }
 
     // 5. Commit new space & wake all parked threads.
     let new_allocated = allocated + (if used_end >= kept_end { used_end - kept_end } else { 0 })

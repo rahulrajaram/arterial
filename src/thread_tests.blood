@@ -1620,3 +1620,71 @@ test "opaque thread, lock, recursive-lock, and cv handles cannot be forged or mu
     }
 }
 
+test "MT STW GC reclaims dead compiled code while keeping live worker closures intact" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { execmem.Sys } {
+                let code = r#"
+(let* ((lk (arterial:make-lock "mt-code-gc"))
+       (done 0)
+       (worker-fn (compile nil '(lambda (n)
+                                  (let ((s 0))
+                                    (dotimes (i n s)
+                                      (setq s (+ s (car (cons i nil)))))))) )
+       (w1 (arterial:make-thread
+             (lambda ()
+               (let ((acc 0))
+                 (dotimes (r 20)
+                   (setq acc (+ acc (funcall worker-fn 200))))
+                 (arterial:with-lock-held (lk) (setq done (1+ done)))
+                 acc))
+             :name "code-gc-w1"))
+       (w2 (arterial:make-thread
+             (lambda ()
+               (let ((acc 0))
+                 (dotimes (r 20)
+                   (setq acc (+ acc (funcall worker-fn 200))))
+                 (arterial:with-lock-held (lk) (setq done (1+ done)))
+                 acc))
+             :name "code-gc-w2"))
+       (window nil)
+       (u1 0)
+       (u2 0)
+       (c1 0)
+       (c2 0)
+       (sum 0))
+  (dotimes (i 200)
+    (let ((fn (compile nil `(lambda (x) (+ x ,i)))))
+      (setq sum (+ sum (funcall fn 1)))
+      (setq window (cons fn window))
+      (when (> (length window) 8)
+        (setf (cdr (nthcdr 7 window)) nil))
+      (when (= i 99)
+        (arterial:gc)
+        (setq u1 (getf (arterial:runtime-stats) :code-units))
+        (setq c1 (getf (arterial:runtime-stats) :constant-slots)))))
+  (arterial:gc)
+  (setq u2 (getf (arterial:runtime-stats) :code-units))
+  (setq c2 (getf (arterial:runtime-stats) :constant-slots))
+  (let ((r1 (arterial:join-thread w1))
+        (r2 (arterial:join-thread w2))
+        (wsum 0))
+    (dolist (old window) (setq wsum (+ wsum (funcall old 0))))
+    (setq window nil)
+    (arterial:gc)
+    ;; sum(i=0..199)(i+1) = 20100; wsum = sum(192..199) = 1564; worker = 20 * 19900 = 398000
+    (list (getf (arterial:runtime-stats) :is-mt)
+          (> (getf (arterial:runtime-stats) :reclaimed-units) 0)
+          (<= u2 (+ u1 16))
+          (<= c2 (+ c1 16))
+          (< (getf (arterial:runtime-stats) :code-units) u2)
+          done r1 r2 sum wsum)))
+"#
+                let out = run_thread_program(code, Memory { bytes: 8388608 })?
+                assert out.len() == 1
+                assert out[0] == "(T T T T T 2 398000 398000 20100 1564)"
+            }
+        }
+    }
+}
+
