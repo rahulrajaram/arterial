@@ -61,6 +61,9 @@ struct Copier {
     los_work: Vec<u64> = []
     nil_v: u64 = 0
     t_v: u64 = 0
+    recl_lo: u64 = 0
+    recl_hi: u64 = 0
+    fn_pcs: Vec<u64> = []
 }
 
 /// Populates `c`'s LOS lookup set and clears every LOS node's mark bit before tracing.
@@ -476,28 +479,28 @@ fn unit_index_at(units: [Unit], pc: u64) -> Option<u64> {
     if lo < units.len() && units[lo].code <= pc { .Some(lo) } else { .None }
 }
 
-/// Marks the compilation group owning `pc` as live, enqueueing it if newly discovered.
-fn mark_pc_group(rt: Rt, pc: u64, mut live_groups: Set<u64>, mut live_queue: Vec<u64>) {
-    let .Some(idx) = unit_index_at(rt.units, pc) else { return }
-    let g = rt.units[idx].group
-    if g == 0 { return }
-    if live_groups.insert(g) { live_queue.push(g) }
-}
-
-/// Marks compilation groups of every `KIND_FUNCTION` object in `[from, to)` in to-space.
-fn mark_functions_in(rt: Rt, from: u64, to: u64, mut live_groups: Set<u64>, mut live_queue: Vec<u64>) needs { std.Unsafe } {
-    let at = from
-    while at < to {
-        let first = load(at)
-        if is_header(first) {
-            if header_kind(first) == KIND_FUNCTION && header_values(first) >= 1 {
-                mark_pc_group(rt, load(at + FUNCTION_ENTRY), mut live_groups, mut live_queue)
-            }
-            at += object_size(first)
-        } else {
-            at += 16
+/// Returns `(has_reclaimable, lo, hi)` bounding all non-library compilation units (`group != 0 && !is_library`).
+fn reclaimable_code_bounds(units: [Unit]) -> (bool, u64, u64) {
+    let found = false
+    let lo: u64 = std.u64.MAX
+    let hi: u64 = 0
+    for u in units {
+        if u.group != 0 && !u.is_library {
+            found = true
+            if u.code < lo { lo = u.code }
+            if u.code_end > hi { hi = u.code_end }
         }
     }
+    (found, lo, hi)
+}
+
+/// Marks the compilation group owning `pc` as live if `pc` lies inside `[recl_lo, recl_hi)`.
+@inline fn mark_pc_group_in(rt: Rt, pc: u64, recl_lo: u64, recl_hi: u64, mut live_groups: Set<u64>, mut live_queue: Vec<u64>) {
+    if pc < recl_lo || pc >= recl_hi { return }
+    let .Some(idx) = unit_index_at(rt.units, pc) else { return }
+    let g = rt.units[idx].group
+    if g == 0 || rt.units[idx].is_library { return }
+    if live_groups.insert(g) { live_queue.push(g) }
 }
 
 /// Copies consecutive 8-word (64-byte) blocks of a `KIND_VECTOR` starting at word index `start`
@@ -578,6 +581,10 @@ fn scan_to_space_fast(
         if is_header(first) {
             if first == weak_header { weak_ptrs.push(at) }
             else if first == weak_table_header { weak_tables.push(at) }
+            else if c.recl_hi > 0 && header_kind(first) == KIND_FUNCTION && header_values(first) >= 1 {
+                let ep = load(at + FUNCTION_ENTRY)
+                if ep >= c.recl_lo && ep < c.recl_hi { c.fn_pcs.push(ep) }
+            }
             let vals = header_values(first)
             if c.defer_vectors && is_large_vector(first) {
                 copy_and_scan_large_vector(mut c, at, vals)
@@ -658,16 +665,16 @@ fn build_code_gc_maps(rt: Rt) -> (Vec<u64>, Map<u64, (u64, u64)>, Map<u64, Vec<u
     (slot_owner, group_consts, group_reused)
 }
 
-/// Conservatively scans every word in stack segment `[s.rsp, s.top)` for live code PCs inside `[code_lo, code_hi)`.
-fn mark_segment_pcs(rt: Rt, s: Segment, code_lo: u64, code_hi: u64, mut live_groups: Set<u64>, mut live_queue: Vec<u64>) needs { std.Unsafe } {
+/// Conservatively scans every word in stack segment `[s.rsp, s.top)` for live code PCs inside `[recl_lo, recl_hi)`.
+fn mark_segment_pcs(rt: Rt, s: Segment, recl_lo: u64, recl_hi: u64, mut live_groups: Set<u64>, mut live_queue: Vec<u64>) needs { std.Unsafe } {
     let sp = s.rsp
     while sp < s.top {
         let w = load(sp)
-        if w >= code_lo && w < code_hi {
-            mark_pc_group(rt, w, mut live_groups, mut live_queue)
+        if w >= recl_lo && w < recl_hi {
+            mark_pc_group_in(rt, w, recl_lo, recl_hi, mut live_groups, mut live_queue)
         }
-        if w > code_lo && w <= code_hi {
-            mark_pc_group(rt, w - 1, mut live_groups, mut live_queue)
+        if w > recl_lo && w <= recl_hi {
+            mark_pc_group_in(rt, w - 1, recl_lo, recl_hi, mut live_groups, mut live_queue)
         }
         sp += 8
     }
@@ -676,6 +683,14 @@ fn mark_segment_pcs(rt: Rt, s: Segment, code_lo: u64, code_hi: u64, mut live_gro
 /// Releases unmarked non-library compilation groups from `rt.units`/`rt.code`, clears their exclusive
 /// constant slots, trims `rt.constants` when trailing slots are all dead/free, and updates `shared_const_addr`.
 fn reclaim_dead_code_units(mut rt: Rt, mut slot_owner: Vec<u64>, live_groups: Set<u64>) -> bool needs { Sys, std.Unsafe } {
+    let any_dead = false
+    for u in rt.units {
+        if u.group != 0 && !u.is_library && !live_groups.contains(u.group) {
+            any_dead = true
+            break
+        }
+    }
+    if !any_dead { return false }
     let reclaimed: u64 = 0
     let kept_units: Vec<Unit> = []
     let dead_groups: Set<u64> = Set.new()
@@ -750,13 +765,14 @@ fn reclaim_dead_code_units(mut rt: Rt, mut slot_owner: Vec<u64>, live_groups: Se
     true
 }
 
-/// Drains newly live compilation groups: forwards their exclusive constant slots, scans newly
-/// copied objects to Cheney fixpoint, and marks any newly discovered `KIND_FUNCTION` groups.
+/// Drains newly live compilation groups using `c.fn_pcs` captured during Cheney scan (no second heap pass):
+/// forwards their exclusive constant slots and scans newly copied objects to fixpoint.
 fn drain_code_groups(
     rt: Rt,
     mut c: Copier,
     scan_at: u64,
-    code_scan_at: u64,
+    recl_lo: u64,
+    recl_hi: u64,
     weak_header: u64,
     weak_table_header: u64,
     mut weak_ptrs: Vec<u64>,
@@ -766,11 +782,12 @@ fn drain_code_groups(
     group_reused: Map<u64, Vec<u64>>,
     mut live_groups: Set<u64>,
     mut live_queue: Vec<u64>
-) -> (u64, u64) needs { std.Unsafe } {
+) -> u64 needs { std.Unsafe } {
     let s_at = scan_at
-    let c_at = code_scan_at
-    mark_functions_in(rt, c_at, c.free, mut live_groups, mut live_queue)
-    c_at = c.free
+    while c.fn_pcs.len() > 0 {
+        let ep = c.fn_pcs.pop() catch { _ => { break } }
+        mark_pc_group_in(rt, ep, recl_lo, recl_hi, mut live_groups, mut live_queue)
+    }
     while live_queue.len() > 0 {
         let g = live_queue.pop() catch { _ => { break } }
         let range_opt: Option<(u64, u64)> = try { .Some(group_consts.get(g)?) } catch { _ => .None }
@@ -794,12 +811,12 @@ fn drain_code_groups(
                 s_at = drain_scan_and_symbols(mut c, s_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
             }
         }
-        if c_at < c.free {
-            mark_functions_in(rt, c_at, c.free, mut live_groups, mut live_queue)
-            c_at = c.free
+        while c.fn_pcs.len() > 0 {
+            let ep = c.fn_pcs.pop() catch { _ => { break } }
+            mark_pc_group_in(rt, ep, recl_lo, recl_hi, mut live_groups, mut live_queue)
         }
     }
-    (s_at, c_at)
+    s_at
 }
 
 /// Collects, and returns whether there is now room for `needed` bytes. `waiting` says whether the newest entry's
@@ -825,7 +842,16 @@ fn collect_mode(mut rt: Rt, waiting: bool, needed: u64, allow_code_gc: bool) -> 
     init_copier_los(mut c, rt.shared)
     let stopped = ctx_get(rt, CTX_ERROR)
     let waiting_ok = !waiting || (load(rt.ctx + CTX_RESUME) != 0 && (stopped == WANTS_ROOM || stopped == WANTS_ANSWER))
-    let reclaim_code = !is_mt(rt) && allow_code_gc && waiting_ok && rt.nesting == 0 && rt.compiling == 0 && !rt.noted.is_on && rt.units.any(|u| u.group != 0 && !u.is_library)
+    let (has_recl, recl_lo, recl_hi): (bool, u64, u64) = if !is_mt(rt) && allow_code_gc && waiting_ok && rt.nesting == 0 && rt.compiling == 0 && !rt.noted.is_on {
+        reclaimable_code_bounds(rt.units)
+    } else {
+        (false, 0, 0)
+    }
+    let reclaim_code = has_recl
+    if reclaim_code {
+        c.recl_lo = recl_lo
+        c.recl_hi = recl_hi
+    }
     let (slot_owner, group_consts, group_reused): (Vec<u64>, Map<u64, (u64, u64)>, Map<u64, Vec<u64>>) = if reclaim_code {
         build_code_gc_maps(rt)
     } else {
@@ -881,29 +907,24 @@ fn collect_mode(mut rt: Rt, waiting: bool, needed: u64, allow_code_gc: bool) -> 
     let scan_at = drain_scan_and_symbols_fast(mut c, to, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
     let live_groups: Set<u64> = Set.new()
     let live_queue: Vec<u64> = []
-    let code_scan_at = to
     if reclaim_code {
         if waiting {
             let resume = load(rt.ctx + CTX_RESUME)
             if resume > 0 {
-                mark_pc_group(rt, resume - 1, mut live_groups, mut live_queue)
-                mark_pc_group(rt, resume, mut live_groups, mut live_queue)
+                mark_pc_group_in(rt, resume - 1, recl_lo, recl_hi, mut live_groups, mut live_queue)
+                mark_pc_group_in(rt, resume, recl_lo, recl_hi, mut live_groups, mut live_queue)
             }
         }
         for e in rt.entries {
             if e.waits && e.resume > 0 {
-                mark_pc_group(rt, e.resume - 1, mut live_groups, mut live_queue)
-                mark_pc_group(rt, e.resume, mut live_groups, mut live_queue)
+                mark_pc_group_in(rt, e.resume - 1, recl_lo, recl_hi, mut live_groups, mut live_queue)
+                mark_pc_group_in(rt, e.resume, recl_lo, recl_hi, mut live_groups, mut live_queue)
             }
         }
-        let code_lo = ctx_get(rt, CTX_RAISE)
-        let code_hi = rt.code.next()
         for s in segments(rt, waiting) {
-            mark_segment_pcs(rt, s, code_lo, code_hi, mut live_groups, mut live_queue)
+            mark_segment_pcs(rt, s, recl_lo, recl_hi, mut live_groups, mut live_queue)
         }
-        let (ns, nc) = drain_code_groups(rt, mut c, scan_at, code_scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, slot_owner, group_consts, group_reused, mut live_groups, mut live_queue)
-        scan_at = ns
-        code_scan_at = nc
+        scan_at = drain_code_groups(rt, mut c, scan_at, recl_lo, recl_hi, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, slot_owner, group_consts, group_reused, mut live_groups, mut live_queue)
     }
     // `update_weak_tables` uses `weak.blood:drain_scan_and_symbols`, which expects copied vectors to be populated.
     assert c.vec_copy_idx == c.vec_copies.len()
@@ -911,8 +932,8 @@ fn collect_mode(mut rt: Rt, waiting: bool, needed: u64, allow_code_gc: bool) -> 
     c.vec_copy_idx = 0
     c.defer_vectors = false
     update_weak_tables(rt, mut c, scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, rt.collections)
-    if reclaim_code && code_scan_at < c.free {
-        let _ = drain_code_groups(rt, mut c, c.free, code_scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, slot_owner, group_consts, group_reused, mut live_groups, mut live_queue)
+    if reclaim_code && (c.fn_pcs.len() > 0 || live_queue.len() > 0) {
+        let _ = drain_code_groups(rt, mut c, c.free, recl_lo, recl_hi, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, slot_owner, group_consts, group_reused, mut live_groups, mut live_queue)
     }
     update_weak_pointers(rt, c, weak_ptrs)
     update_finalizers(rt, c)

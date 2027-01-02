@@ -380,7 +380,12 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
     // `rt.code`, and `rt.const_reused_owner`) and every active waiting thread has an exact resume PC.
     let collections_before = Sys.shared_get_field(sp, 9)
     let allow_code_mt = !rt.is_worker && (!stress || collections_before % 64 == 0)
-    let reclaim_code = allow_code_mt && rt.nesting == 0 && rt.compiling == 0 && !rt.noted.is_on && rt.units.any(|u| u.group != 0 && !u.is_library)
+    let (has_recl, recl_lo, recl_hi): (bool, u64, u64) = if allow_code_mt && rt.nesting == 0 && rt.compiling == 0 && !rt.noted.is_on {
+        reclaimable_code_bounds(rt.units)
+    } else {
+        (false, 0, 0)
+    }
+    let reclaim_code = has_recl
     let pc_segments: Vec<Segment> = []
     let resume_pcs: Vec<u64> = []
     if reclaim_code {
@@ -401,6 +406,8 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
         }
     }
     let (slot_owner, group_consts, group_reused): (Vec<u64>, Map<u64, (u64, u64)>, Map<u64, Vec<u64>>) = if reclaim_code {
+        c.recl_lo = recl_lo
+        c.recl_hi = recl_hi
         build_code_gc_maps(rt)
     } else {
         ([], Map.new(), Map.new())
@@ -526,36 +533,31 @@ fn stw_collect(mut rt: Rt, waiting: bool, needed: u64) -> bool needs { Sys, std.
     // 3c. Trace live compilation groups from all active thread PCs, parked stacks, and copied closures.
     let live_groups: Set<u64> = Set.new()
     let live_queue: Vec<u64> = []
-    let code_scan_at = to
     if reclaim_code {
         for res in resume_pcs {
             if res > 0 {
-                mark_pc_group(rt, res - 1, mut live_groups, mut live_queue)
-                mark_pc_group(rt, res, mut live_groups, mut live_queue)
+                mark_pc_group_in(rt, res - 1, recl_lo, recl_hi, mut live_groups, mut live_queue)
+                mark_pc_group_in(rt, res, recl_lo, recl_hi, mut live_groups, mut live_queue)
             }
         }
         for e in rt.entries {
             if e.waits && e.resume > 0 {
-                mark_pc_group(rt, e.resume - 1, mut live_groups, mut live_queue)
-                mark_pc_group(rt, e.resume, mut live_groups, mut live_queue)
+                mark_pc_group_in(rt, e.resume - 1, recl_lo, recl_hi, mut live_groups, mut live_queue)
+                mark_pc_group_in(rt, e.resume, recl_lo, recl_hi, mut live_groups, mut live_queue)
             }
         }
-        let code_lo = ctx_get(rt, CTX_RAISE)
-        let code_hi = rt.code.next()
         for seg in pc_segments {
-            mark_segment_pcs(rt, seg, code_lo, code_hi, mut live_groups, mut live_queue)
+            mark_segment_pcs(rt, seg, recl_lo, recl_hi, mut live_groups, mut live_queue)
         }
-        let (ns, nc) = drain_code_groups(rt, mut c, scan_at, code_scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, slot_owner, group_consts, group_reused, mut live_groups, mut live_queue)
-        scan_at = ns
-        code_scan_at = nc
+        scan_at = drain_code_groups(rt, mut c, scan_at, recl_lo, recl_hi, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, slot_owner, group_consts, group_reused, mut live_groups, mut live_queue)
     }
 
     // 4. Update weak hash tables (ephemeron fixed-point), weak pointers, and finalizers.
     update_weak_tables(rt, mut c, scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, collections_before)
     // Re-check in case a live weak-table entry retained an exited thread handle.
     let _ = retain_reapable_threads(mut c, mut reapable, c.free, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables)
-    if reclaim_code && code_scan_at < c.free {
-        let _ = drain_code_groups(rt, mut c, c.free, code_scan_at, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, slot_owner, group_consts, group_reused, mut live_groups, mut live_queue)
+    if reclaim_code && (c.fn_pcs.len() > 0 || live_queue.len() > 0) {
+        let _ = drain_code_groups(rt, mut c, c.free, recl_lo, recl_hi, weak_header, weak_table_header, mut weak_ptrs, mut weak_tables, slot_owner, group_consts, group_reused, mut live_groups, mut live_queue)
     }
     for rtp in reapable {
         Sys.thread_reap_exited(sp, rtp)
