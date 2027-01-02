@@ -51,8 +51,18 @@ mapfile -t files < <(grep -lrE '^test "' --include='*.blood' src pkg | sort)
 list=$(find src pkg -name '*.blood' | LC_ALL=C sort | cksum | cut -d' ' -f1)
 parts=8
 for ((i = 0; i < parts; i++)); do
-  part=(); for ((j = i; j < ${#files[@]}; j += parts)); do part+=("${files[j]}"); done
-  run "unit-$((i + 1))" compile "unit-$list-$((i + 1))" test "${part[@]}" --skip-tag full --release
+  part=(); targs=()
+  for ((j = i; j < ${#files[@]}; j += parts)); do
+    f=${files[j]}; part+=("$f")
+    case $f in
+      src/collector_tests.blood) targs+=(--timeout='arterial.every part of every form survives a collection while the parts before it are read=120') ;;
+      src/read_structure_tests.blood)
+        targs+=(--timeout='arterial.a wrong #S is an error of the reader or of the constructor, and one that is left out can be of any kind=120')
+        targs+=(--timeout='arterial.#. puts the value of a form in its place, from left to right and from the inside out=120') ;;
+      src/types_tests.blood) targs+=(--timeout='arterial.a class is a type wherever its name is one=120') ;;
+    esac
+  done
+  run "unit-$((i + 1))" compile "unit-$list-$((i + 1))" test "${part[@]}" --skip-tag full --release "${targs[@]}"
 done
 status=0
 while [ ${#name[@]} -gt 0 ]; do

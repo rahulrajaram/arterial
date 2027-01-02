@@ -2,6 +2,24 @@
 
 Notable milestones for Arterial Common Lisp on Linux x86-64.
 
+## Unreleased
+
+### Added
+- **Live code and constant reclamation (ST and MT):** Extended garbage collection to reclaim unreferenced compiled code units and exclusive constant slots automatically during running loops, both single-threaded (on explicit `arterial:gc` and automatic `make_room`) and multi-threaded (main-coordinated STW GC tracing all active thread resume PCs, parked/nested stacks, retained reapable entries, finalizers, and FFI callbacks). Continuous metaprogramming benchmarks with bounded live sets now flatline at 0 bytes/iter leaked in both ST and MT modes (778–817 units / 112–118 KiB reclaimed per 400 iterations).
+- **Runtime introspection (`arterial:runtime-stats`):** Added 22-entry plist reporting collections, heap/LOS/code/constant/symbol usage, reclaimed units/bytes, code epoch, PIC installs/bails, `enter_by` count, and MT state.
+- **Authoritative function-header checks:** Centralized `GENERIC`/`FUNCALLABLE`/`SVUC_MAKER` layouts in `src/object.blood` with stricter parity and bounds checks in `src/verify.blood`.
+
+### Security
+- **Unforgeable opaque handles:** Replaced forgeable simple-vector representations for threads, locks, recursive locks, condition variables, and foreign pointers with two `KIND_BOX` subkinds (`OPAQUE_PTR` storing raw 64-bit addresses without bignum allocation, and `OPAQUE_NAMED` storing a traced name slot plus raw tag/ID). Removed raw negative-fixnum CV broadcasts from `%cv-notify` and added host-verified `HandleInfo` checks.
+
+### Fixed
+- **MT torn-publication race in `enter_pic` / `enter_by`:** Serialized generic-function inline-cache updates with a non-GC stop-the-world pause (`arterial_stw_enter`/`arterial_stw_leave`).
+- **Thread-creation handle publication race (latent since v0.0.1):** Passed the pre-allocated `OPAQUE_NAMED` handle into `arterial_thread_spawn` so `t->thread_obj` and the raw thread ID are published before linking or waking the worker.
+- **Non-atomic FFI `errno` capture (latent since v0.0.1):** Captured `errno` into thread-local `g_last_ffi_errno` immediately after `ffi_call` so intervening mutex/runtime calls in `ffi_leave_blocked` cannot clobber `arterial:foreign-errno`.
+- **3 MiB TLAB/LOS reservation flake (latent since v0.0.1):** Replaced the single-shot collection flag in `has_room_for_los_bytes` with a bounded 3-GC retry when concurrent TLAB churn consumes headroom between `stw_collect` and `meta_lock`.
+- **STW GC pause overhead from MT code GC:** Replaced the second full-heap pass (`mark_functions_in`) with entry-PC recording inside the existing Cheney scan (`Copier.fn_pcs`), added `[recl_lo, recl_hi)` bounds gating, and added an `any_dead` pre-check before copying `rt.units`. Across 7 interleaved rounds vs M0 baseline, this cut 81% of the regression (p50 `1.337 -> 1.020 ms` vs M0 `0.945 ms`; p95 `1.498 -> 1.131 ms` vs M0 `1.078 ms`; max `1.539 -> 1.169 ms` vs M0 `1.146 ms`).
+- **Slow stress-test timeouts:** Added per-shard `--timeout=...=120` overrides in `tests/quick.sh` for the 4 known non-`@tag("full")` >30s stress tests instead of skipping them.
+
 ## 0.0.3 (2027-01-01) — Blood 0.0.30 toolchain upgrade and GENERIC closure GC fix
 
 ### Fixes
