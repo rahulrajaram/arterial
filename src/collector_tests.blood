@@ -558,6 +558,59 @@ test "reclaimed code units pass stress verification" {
     } }
 }
 
+test "explicit arterial:gc inside running Lisp reclaims dead compiled code and stabilizes live set" {
+    provide { std.Unsafe } { provide { Sys, execmem.Sys } {
+        let program = r#"
+(progn
+  (defclass gc-a () ((x :initarg :x :accessor gc-x)))
+  (defclass gc-b () ((x :initarg :x :accessor gc-x)))
+  (defgeneric gc-step (o))
+  (defmethod gc-step ((o gc-a)) (arterial:gc) (+ (gc-x o) 1))
+  (defmethod gc-step ((o gc-b)) (arterial:gc) (+ (gc-x o) 2))
+  (let ((win nil)
+        (inst (make-instance 'gc-a :x 10))
+        (u1 nil)
+        (c1 0)
+        (u2 0)
+        (c2 0)
+        (sum 0))
+    (dotimes (i 250)
+      (let ((fn (compile nil `(lambda (n) (+ n ,i)))))
+        (setq sum (+ sum (funcall fn 1)))
+        (setq win (cons fn win))
+        (when (> (length win) 8)
+          (setf (cdr (nthcdr 7 win)) nil))
+        (when (= i 99)
+          (arterial:gc)
+          (setq u1 (getf (arterial:runtime-stats) :code-units))
+          (setq c1 (getf (arterial:runtime-stats) :constant-slots)))
+        (when (= (mod i 50) 0)
+          (change-class inst (if (typep inst 'gc-a) 'gc-b 'gc-a))
+          (unwind-protect
+              (setq sum (+ sum (gc-step inst)))
+            (arterial:gc)))))
+    (arterial:gc)
+    (setq u2 (getf (arterial:runtime-stats) :code-units))
+    (setq c2 (getf (arterial:runtime-stats) :constant-slots))
+    (let ((wsum 0))
+      (dolist (old win) (setq wsum (+ wsum (funcall old 0))))
+      (setq win nil)
+      (arterial:gc)
+      (list (> (getf (arterial:runtime-stats) :reclaimed-units) 0)
+            (<= u2 (+ u1 16))
+            (<= c2 (+ c1 16))
+            (< (getf (arterial:runtime-stats) :code-units) u2)
+            sum wsum))))
+"#
+        let s = Session.with(program, Memory { bytes: 16777216, stress: false }) catch { _ => { assert false; return } }
+        let out = next_of(mut s)
+        // Expected: reclaimed > 0, units & consts bounded flat, window release shrinks units.
+        // sum = sum(i+1 for i in 0..249) + (12+11+12+11+12) = 31375 + 58 = 31433
+        // wsum = sum(242..249) = 1964
+        assert out == "(T T T T 31433 1964)"
+    } }
+}
+
 test "interleaved live and dead compiled units reuse dead middle constant slots" {
     provide { std.Unsafe } { provide { Sys, execmem.Sys } {
         let s = Session.with("", Memory { bytes: 16777216, stress: false }) catch { _ => { assert false; return } }
