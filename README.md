@@ -9,7 +9,7 @@ A native x86-64 Common Lisp compiler written in [Blood](https://github.com/anoma
 **[Documentation site](https://rahulrajaram.github.io/arterial/)** · [Getting started](docs/getting-started.md) · [Benchmarks vs SBCL](docs/guides/benchmarks.md) · [Testing strategy](docs/guides/testing-strategy.md) · [Automation and diagnostics](docs/guides/agents.md) · [CLI reference](docs/cli.md)
 
 > [!WARNING]
-> Arterial is early pre-alpha software (0.0.3) and will change significantly, with no backward compatibility guarantees before 1.0. It is built in [Blood](https://github.com/anomalyco/blood), which is also pre-1.0. Arterial is not a sandbox and has documented [known issues](docs/reference/compatibility.md#known-issues) and [limits](LIMITS.md). For execution boundaries and vulnerability reporting, see [SECURITY.md](SECURITY.md).
+> Arterial is early pre-alpha software (0.0.4) and will change significantly, with no backward compatibility guarantees before 1.0. It is built in [Blood](https://github.com/anomalyco/blood), which is also pre-1.0. Arterial is not a sandbox and has documented [known issues](docs/reference/compatibility.md#known-issues) and [limits](LIMITS.md). For execution boundaries and vulnerability reporting, see [SECURITY.md](SECURITY.md).
 
 A native x86-64 reader, macro expander, and compiler covering most of ANSI Common Lisp (plus CLOS/AMOP, files, streams, Gray streams, ASDF/FASLs, OS threads, FFI callbacks, and TCP/UDP/TLS). Anything outside what is supported stops with an explicit refusal (exit `3`). If we know of an exception, where arterial gives a wrong answer without a message, it is listed under [Known wrong answers](LIMITS.md#known-wrong-answers) in LIMITS.md.
 
@@ -30,7 +30,7 @@ Full charts, 6-way HTTP server comparison, and methodology are in [Benchmarks vs
 
 ## Install or build
 
-Install release `0.0.3` on Linux x86-64:
+Install release `0.0.4` on Linux x86-64:
 
 ```sh
 # Installs arterial to ~/.local/bin (set ARTERIAL_BASE to override)

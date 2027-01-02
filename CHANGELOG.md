@@ -2,7 +2,7 @@
 
 Notable milestones for Arterial Common Lisp on Linux x86-64.
 
-## Unreleased
+## 0.0.4 (2027-01-02) — Live ST/MT code GC, unforgeable handles, and concurrency fixes
 
 ### Added
 - **Live code and constant reclamation (ST and MT):** Extended garbage collection to reclaim unreferenced compiled code units and exclusive constant slots automatically during running loops, both single-threaded (on explicit `arterial:gc` and automatic `make_room`) and multi-threaded (main-coordinated STW GC tracing all active thread resume PCs, parked/nested stacks, retained reapable entries, finalizers, and FFI callbacks). Continuous metaprogramming benchmarks with bounded live sets now flatline at 0 bytes/iter leaked in both ST and MT modes (778–817 units / 112–118 KiB reclaimed per 400 iterations).
