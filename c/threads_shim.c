@@ -1140,7 +1140,7 @@ uint64_t arterial_thread_register_main(uint64_t sp, uint64_t ctx, uint64_t stack
 }
 
 uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t main_alloc,
-                               uint64_t entry_fn, uint64_t name_ptr, uint64_t name_len) {
+                               uint64_t entry_fn, uint64_t thread_obj, uint64_t name_ptr, uint64_t name_len) {
     ArterialShared *s = (ArterialShared *)(uintptr_t)sp;
     ArterialThread *main_t = (ArterialThread *)(uintptr_t)main_thread_ptr;
     (void)main_t;
@@ -1240,7 +1240,7 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
     t->result_count = 1;
     t->results[0] = s->nil;
     t->exit_condition = s->nil;
-    t->thread_obj = s->nil;
+    t->thread_obj = thread_obj ? thread_obj : s->nil;
     t->error_code = 0;
     t->error_msg_len = 0;
     t->error_msg[0] = '\0';
@@ -1319,6 +1319,11 @@ uint64_t arterial_thread_spawn(uint64_t sp, uint64_t main_thread_ptr, uint64_t m
         return 0;
     }
     t->thread_id = tid_num;
+    // Stamp the raw thread ID into the pre-allocated OPAQUE_NAMED handle (TAG_OBJECT=7, OPAQUE_ID_OFF=24)
+    // BEFORE linking or waking the worker so current-thread/thread-name never races with publication.
+    if (thread_obj && thread_obj != s->nil) {
+        *(uint64_t *)(uintptr_t)(thread_obj - ARTERIAL_TAG_OBJECT + 24ULL) = tid_num;
+    }
     if (atomic_load_explicit(&s->multi_threaded, memory_order_relaxed) == 0) {
         // Transition from single-threaded bump pointer to shared atomic TLAB bump.
         atomic_store_explicit(&s->bump, main_alloc, memory_order_release);

@@ -85,7 +85,6 @@ RULES=[  # file, function and target as regular expressions, and what is there
  ('threads','set_sym_value',r'tls \+ idx \* 8','per-thread TLS dynamic binding array'),
  ('threads','sync_thread_roots',r'held_base \+ i \* 8|at( \+ (8|16))?','per-thread root snapshot outside the heap'),
  ('threads','make_handle_obj',r'at \+ (BOX_VALUE|OPAQUE_TAG_OFF|OPAQUE_ID_OFF)','an object being made'),
- ('threads','thread_request',r'obj - TAG_OBJECT \+ OPAQUE_ID_OFF','raw thread id on newly created opaque handle'),
  ('threads','stw_collect',r't_tls \+ i \* 8','the collector'),
  ('threads','name_to_scratch',r'.*','bytes for the system, outside the heap'),
  ('threads','run_worker_thread',r'val_buf( \+ i \* 8)?|.*msg_buf.*','scratch buffer outside the heap for worker exit values and error message'),
